@@ -890,6 +890,7 @@ fn opt_sig_text(sig: &str) -> String {
 }
 
 /// 샤드 디렉터리에서 지난 실행의 샤드 파일을 지운다(확장자 대소문자 무시, #760).
+#[allow(dead_code)]
 fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     let mut n = 0;
     for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
