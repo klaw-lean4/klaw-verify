@@ -295,9 +295,13 @@ impl Law {
                         skipped_empty_header += 1;
                         continue;
                     }
-                    // #867: 호 번호는 호*1000+갈래의 양수만 표현할 수 있다.
+                    // 실전 행정규칙·자치법규의 비표준 호 번호(no < 1000)는 패닉하지 않고 경고 후 건너뛴다.
                     if ino < 1000 {
-                        panic!("호 번호(no)가 표현할 수 없는 위치다: {}", ino);
+                        eprintln!(
+                            "경고: 법령 {} ({:?}) 조 {} 항 {} 의 비표준 호 번호를 건너뜁니다: {}",
+                            id, name, code, pno, ino
+                        );
+                        continue;
                     }
                     if !deleted
                         && !skeleton_skip
@@ -324,10 +328,13 @@ impl Law {
                 if pno == 0 && ptext.is_empty() && items.is_empty() && skipped_empty_header > 0 {
                     continue;
                 }
-                // #867: 항 번호는 1 이상만 표현한다. 다만 klaw-xml 이 항 없이 바로 호를 둘 때
-                // 만드는 의사 항(no 0, 빈 본문, 호 있음)은 허용한다.
+                // 실전 행정규칙·자치법규의 비표준 항 번호는 패닉하지 않고 경고 후 건너뛴다.
                 if pno < 0 || (pno == 0 && !(ptext.is_empty() && !items.is_empty())) {
-                    panic!("항 번호(no)가 표현할 수 없는 위치다: {}", pno);
+                    eprintln!(
+                        "경고: 법령 {} ({:?}) 조 {} 의 비표준 항 번호를 건너뜁니다: {}",
+                        id, name, code, pno
+                    );
+                    continue;
                 }
                 paras.push(Para { no: pno, text: ptext, deleted: pdel, items });
             }
