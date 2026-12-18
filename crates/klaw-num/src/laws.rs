@@ -349,27 +349,28 @@ impl Law {
             let mut warned_annex: HashSet<(i64, i64)> = HashSet::new();
             raw_annexes
                 .iter()
-                .map(|x| {
+                .filter_map(|x| {
                     let kind = i_of(x.get("kind"), "별표 구분");
                     let code = i_of(x.get("code"), "별표 번호");
-                    // #897: 별표 구분(1 별표, 2 별지·서식)과 번호(N*1000+M, N>=1)의 범위를 검사한다.
-                    if !(1..=2).contains(&kind) {
-                        panic!("별표 구분(kind)이 표현할 수 없는 값이다: {}", kind);
-                    }
-                    if code < 1000 {
-                        panic!("별표 번호(code)가 표현할 수 없는 위치다: {}", code);
+                    // 실전 행정규칙·자치법규의 무번호 별표(code=0) 또는 비표준 구분은 패닉하지 않고 경고 후 건너뛴다.
+                    if !(1..=2).contains(&kind) || code < 1000 {
+                        eprintln!(
+                            "경고: 법령 {} ({:?}) 의 비표준 별표를 건너뜁니다: kind {} code {}",
+                            id, name, kind, code
+                        );
+                        return None;
                     }
                     // #817: 실제 자치법규·행정규칙에는 같은 번호의 별표·별지 서식이 여럿 공존하므로 패닉하지 않고
                     // 경고를 남기며, `kfine` 의 `annex-duplicate-number` 모호성 표지로 이어지게 한다.
                     if !seen_annex.insert((kind, code)) && warned_annex.insert((kind, code)) {
                         eprintln!("경고: 법령 {} ({:?}) 의 별표 번호가 중복된다: kind {} code {}", id, name, kind, code);
                     }
-                    Annex {
+                    Some(Annex {
                         kind,
                         code,
                         title: s_of(x.get("title"), "별표 title"),
                         text: s_of(x.get("text"), "별표 text"),
-                    }
+                    })
                 })
                 .collect()
         };
