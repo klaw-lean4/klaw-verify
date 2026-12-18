@@ -160,9 +160,13 @@ impl Law {
         let mut dup_items: HashSet<(i64, i64, i64)> = HashSet::new();
         for a in raw_articles {
             let code = i_of(a.get("code"), "조 번호");
-            // #867: 표현할 수 없는 조 위치(음수·0·제0조꼴)를 그대로 받지 않는다.
+            // 실전 행정규칙·자치법규의 비표준 조 코드(code < 1000)는 패닉하지 않고 경고 후 건너뛴다.
             if code < 1000 {
-                panic!("조 코드(code)가 표현할 수 없는 위치다: {}", code);
+                eprintln!(
+                    "경고: 법령 {} ({:?}) 의 비표준 조 코드를 건너뜁니다: {}",
+                    id, name, code
+                );
+                continue;
             }
             let deleted = truthy(a.get("deleted"));
             // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
@@ -187,7 +191,7 @@ impl Law {
                     let mut seen_ft: HashSet<i64> = HashSet::new();
                     let ps = arr(ft.get("paras"), "fine_text.paras")
                         .iter()
-                        .map(|p| {
+                        .filter_map(|p| {
                             let p = p.as_array().expect("fine_text.paras 는 [항, 본문]");
                             // #897: 여분 원소를 조용히 버리지 않는다.
                             if p.len() != 2 {
@@ -195,12 +199,16 @@ impl Law {
                             }
                             let no = i_of(p.first(), "fine_text 항");
                             if no < 0 || (no == 0 && !has_pseudo) {
-                                panic!("fine_text 항 번호가 표현할 수 없는 위치다: {}", no);
+                                eprintln!(
+                                    "경고: 법령 {} ({:?}) 조 {} 의 비표준 fine_text 항 번호를 건너뜁니다: {}",
+                                    id, name, code, no
+                                );
+                                return None;
                             }
                             if !seen_ft.insert(no) {
                                 eprintln!("경고: 법령 {} ({:?}) 조 {} 의 fine_text 항 번호가 중복된다: {}", id, name, code, no);
                             }
-                            (no, s_of(p.get(1), "fine_text 본문"))
+                            Some((no, s_of(p.get(1), "fine_text 본문")))
                         })
                         .collect();
                     Some((all, ps))

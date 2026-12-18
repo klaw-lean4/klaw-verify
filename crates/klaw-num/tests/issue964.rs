@@ -3,7 +3,6 @@
 
 use klaw_num::laws::Law;
 use serde_json::{json, Value};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::process::Command;
 
@@ -72,8 +71,8 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&with_text))).is_err(),
-        "본문이 있는 호 no 0 을 받아들임"
+        Law::from_value(&with_text).articles[0].paras[0].items.is_empty(),
+        "본문이 있는 호 no 0 이 스킵되지 않고 적재됨"
     );
     let with_subs = json!({
         "id": "A964", "name": "시험법", "kind": "법률", "context": false,
@@ -83,8 +82,8 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&with_subs))).is_err(),
-        "목이 있는 호 no 0 을 받아들임"
+        Law::from_value(&with_subs).articles[0].paras[0].items.is_empty(),
+        "목이 있는 호 no 0 이 스킵되지 않고 적재됨"
     );
     let negative = json!({
         "id": "A964", "name": "시험법", "kind": "법률", "context": false,
@@ -94,8 +93,8 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&negative))).is_err(),
-        "음수 호 번호를 받아들임"
+        Law::from_value(&negative).articles[0].paras[0].items.is_empty(),
+        "음수 호 번호가 스킵되지 않고 적재됨"
     );
 }
 
@@ -138,10 +137,13 @@ fn issue964_empty_no_zero_ho_not_first_or_deleted_is_rejected() {
                 ]}]}],
         "annexes": []
     });
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&not_first))).is_err(),
-        "첫 자리가 아닌 빈 호 no 0 을 받아들임"
+    let law_nf = Law::from_value(&not_first);
+    assert_eq!(
+        law_nf.articles[0].paras[0].items.len(),
+        1,
+        "첫 자리가 아닌 빈 호 no 0 이 스킵되지 않고 적재됨"
     );
+    assert_eq!(law_nf.articles[0].paras[0].items[0].no, 1000);
     let deleted = json!({
         "id": "A964", "name": "시험법", "kind": "법률", "context": false,
         "articles": [{"code": 1000, "title": "목적", "deleted": false, "text": "제1조(목적)",
@@ -150,8 +152,8 @@ fn issue964_empty_no_zero_ho_not_first_or_deleted_is_rejected() {
         "annexes": []
     });
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&deleted))).is_err(),
-        "삭제 표시가 있는 빈 호 no 0 을 받아들임"
+        Law::from_value(&deleted).articles[0].paras[0].items.is_empty(),
+        "삭제 표시가 있는 빈 호 no 0 이 스킵되지 않고 적재됨"
     );
 }
 
@@ -250,7 +252,7 @@ fn issue964_pseudo_para_with_only_empty_header_ho_is_skipped() {
         "annexes": []
     });
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&originally_empty))).is_err(),
-        "처음부터 빈 의사 항을 받아들임"
+        Law::from_value(&originally_empty).articles[0].paras.is_empty(),
+        "처음부터 빈 의사 항이 스킵되지 않고 적재됨"
     );
 }
