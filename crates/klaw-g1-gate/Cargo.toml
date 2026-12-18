@@ -1,0 +1,20 @@
+[package]
+name = "klaw-g1-gate"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Klaw Part 3 Gate G1 verifier: 8 non-local mutation scenarios byte-level 0-Diff verification (#388)"
+
+[[bin]]
+name = "klaw-g1-gate"
+path = "src/main.rs"
+
+[dependencies]
+indexmap = "2"
+klaw-check = { path = "../klaw-check" }
+klaw-rec = { path = "../klaw-rec" }
+klaw-resolve = { path = "../klaw-resolve" }
+klaw-sem = { path = "../klaw-sem" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+sha2 = "0.10"

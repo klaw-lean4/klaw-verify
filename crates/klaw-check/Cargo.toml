@@ -1,0 +1,25 @@
+[package]
+name = "klaw-check"
+version = "0.1.0"
+edition = "2021"
+description = "구조 검사(ksem/klawc.py check, detc_check) 포팅"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-check"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+indexmap = "2"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
+fancy-regex = "0.14"
+rayon = "1"
+roxmltree = "0.20"
+sha2 = "0.10"

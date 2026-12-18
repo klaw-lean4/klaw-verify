@@ -1,0 +1,33 @@
+name: GPU Parity
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/klaw-gpu/**"
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: gpu-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gpu-parity:
+    runs-on: [self-hosted, klaw-gpu]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require NVIDIA / Vulkan GPU (no vacuous pass)
+        run: |
+          set -euo pipefail
+          if ! command -v nvidia-smi >/dev/null 2>&1; then
+            echo "ERROR: nvidia-smi not found on [self-hosted, klaw-gpu] runner (no vacuous pass, #955)" >&2
+            exit 1
+          fi
+          nvidia-smi -L
+          if command -v vulkaninfo >/dev/null 2>&1; then
+            vulkaninfo --summary | head -n 40
+          fi
+      - name: Run klaw-gpu parity tests
+        run: cargo test --locked -p klaw-gpu -- --nocapture

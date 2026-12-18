@@ -1,0 +1,436 @@
+//! 문언 신호 (#142, M): `klawc.py` 의 `_SIG_*`, `days_in`, `text_signals`, `_CIRC_NO`, `_SIG_MSG`, `_first_gap`,
+//! `signal_faults` 를 옮긴 것. 법령을 읽을 때(본문을 버리기 전에) 법령마다 결함을 만들어 둔다.
+//!
+//! 파이썬 정규식의 뒤보기·앞보기·역참조는 Rust `regex` 에 없어서, 그것을 뺀 정규식으로 찾은 뒤 조건을 손으로 보고
+//! 어긋나면 한 글자 뒤에서 다시 찾는다(파이썬 finditer 가 그 자리에서 실패하고 다음 자리로 가는 것과 같다).
+//! 뺀 정규식이 한 자리에서 낼 수 있는 일치는 하나뿐이라(각 함수 주석) 이렇게 해도 일치 범위가 같다.
+
+use crate::py::*;
+use regex::Regex;
+use serde_json::{Map, Value};
+use std::sync::OnceLock;
+
+type Obj = Map<String, Value>;
+
+fn rx(pat: &str) -> Regex {
+    regex::RegexBuilder::new(pat).size_limit(1 << 26).build().unwrap_or_else(|e| panic!("{pat}: {e}"))
+}
+
+macro_rules! lazy_rx {
+    ($name:ident, $make:expr) => {
+        fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| rx(&$make))
+        }
+    };
+}
+
+// _SIG_SEQ_RX, _SIG_UNIT_RX: 둘러보기 없음
+lazy_rx!(seq_rx, pyre(r"(?:제\d+(?:조|항|호)(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)(?:제\d+(?:조|항|호)(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)+"));
+lazy_rx!(unit_rx, pyre(r"제\d+(조|항|호)(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허](목)"));
+// _SIG_SEQ_SKIP_RX 의 search: 파이썬 `$`(MULTILINE 아님)는 끝 또는 끝 줄바꿈 바로 앞. 참거짓만 보므로 `\n?\z` 와 같다.
+// `\S` 는 파이썬 공백표의 여집합으로.
+lazy_rx!(skip_rx, {
+    let sp = format!("[{}]", space_class());
+    let ns = format!("[^{}]", space_class());
+    format!(r"별표{sp}*{ns}*{sp}*\n?\z|(?:법령|법률|령|규칙|고시|훈령|예규|조례|공고){sp}*\n?\z")
+});
+// _SIG_DATE_RXS 에서 (?<!\d), (?<![\d.]), (?!\d) 를 뺀 것
+lazy_rx!(date1_rx, pyre(r"((?:19|20)\d{2})년\s*(\d{1,2})월\s*(\d{1,2})일"));
+lazy_rx!(date2_rx, pyre(r"((?:19|20)\d{2})\.\s*(\d{1,2})\.\s*(\d{1,2})\."));
+// _SIG_DUP_RX 에서 (?<![^\s(]), \1, (?=\s) 를 뺀 것. 낱말들은 첫 글자가 모두 달라 한 자리에서 맞는 낱말은 하나뿐이고,
+// \1 은 공백이 아닌 글자로 시작하므로 \s+ 는 공백을 모두 먹는다: 두 낱말이 같을 때 범위가 파이썬과 같다.
+lazy_rx!(dup_rx, pyre(r"(및|또는|그|이|의|을|를|에|는|은|등)\s+(및|또는|그|이|의|을|를|에|는|은|등)"));
+lazy_rx!(quote_rx, r#""[^"]*"|“[^”]*”|「[^」]*」|‘[^’]*’|'[^']*'"#.to_string());
+// HEADING (units 의 조문 머리 지우기, count=1). `^` 는 문자열 처음만.
+lazy_rx!(heading_rx, pyre(r"\A\s*제\d+조(?:의\d+)?(?:\([^)]*\))?"));
+
+const SIG_DAYS: [i64; 12] = [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const CIRC_NO: [&str; 20] = [
+    "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+];
+
+/// `days_in(y, m)` (lean/KLawC/Core/Calendar.lean 의 daysIn)
+pub fn days_in(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0) { 29 } else { 28 };
+    }
+    if (1..=12).contains(&m) {
+        SIG_DAYS[(m - 1) as usize]
+    } else {
+        0
+    }
+}
+
+/// `text[max(0, s - 30): e + 30]` (글자 단위). s, e 는 바이트 위치.
+fn ctx(text: &str, s: usize, e: usize, n: usize) -> &str {
+    let a = text[..s].char_indices().rev().take(n).last().map_or(s, |(i, _)| i);
+    let b = match text[e..].char_indices().nth(n) {
+        Some((i, _)) => e + i,
+        None => text.len(),
+    };
+    &text[a..b]
+}
+
+fn char_before(text: &str, i: usize) -> Option<char> {
+    text[..i].chars().next_back()
+}
+
+fn next_pos(text: &str, i: usize) -> usize {
+    i + text[i..].chars().next().map_or(1, |c| c.len_utf8())
+}
+
+fn s(x: &str) -> Value {
+    Value::String(x.to_string())
+}
+
+/// 한 신호: (종류, 내용 dict, 원문 조각)
+pub struct Signal {
+    pub kind: &'static str,
+    pub info: Obj,
+    pub quote: String,
+}
+
+/// 인용 자리와 표 줄을 지운 본문. 파이썬은 인용 글자를 "Q", 표 줄 글자를 " " 로 바꾸어 글자 수를 지키는데,
+/// 여기서는 바이트 수까지 지켜 위치를 그대로 원문에 쓸 수 있게 한다: 인용 글자는 같은 바이트 길이의 공백 아닌 글자
+/// (낱말·'(' 가 아닌 것), 표 줄 글자는 같은 바이트 길이의 파이썬 공백(4바이트 글자는 2바이트 공백 둘)으로.
+/// 같은 어절 찾기에는 공백인지, '(' 인지, 낱말 글자인지만 쓰이므로 결과가 같다.
+fn masked(text: &str) -> String {
+    let mut tq = String::with_capacity(text.len());
+    let mut last = 0;
+    for m in quote_rx().find_iter(text) {
+        tq.push_str(&text[last..m.start()]);
+        for c in m.as_str().chars() {
+            tq.push(match c.len_utf8() {
+                1 => 'Q',
+                2 => 'Ω',
+                3 => '丂',
+                _ => '𐀀',
+            });
+        }
+        last = m.end();
+    }
+    tq.push_str(&text[last..]);
+    let mut out = String::with_capacity(tq.len());
+    for (k, ln) in tq.split('\n').enumerate() {
+        if k > 0 {
+            out.push('\n');
+        }
+        if ln.contains('│') || ln.contains('┃') {
+            for c in ln.chars() {
+                match c.len_utf8() {
+                    1 => out.push(' '),
+                    2 => out.push('\u{a0}'),
+                    3 => out.push('\u{3000}'),
+                    _ => out.push_str("\u{a0}\u{a0}"),
+                }
+            }
+        } else {
+            out.push_str(ln);
+        }
+    }
+    debug_assert_eq!(out.len(), text.len());
+    out
+}
+
+/// `text_signals(text)`
+pub fn text_signals(text: &str) -> Vec<Signal> {
+    let mut out = Vec::new();
+    for m in seq_rx().find_iter(text) {
+        let rk: Vec<u8> = unit_rx()
+            .captures_iter(m.as_str())
+            .map(|u| match u.get(1).or_else(|| u.get(2)).unwrap().as_str() {
+                "조" => 0,
+                "항" => 1,
+                "호" => 2,
+                _ => 3,
+            })
+            .collect();
+        if rk[0] == 3 || skip_rx().is_match(ctx_before(text, m.start(), 12)) {
+            continue;
+        }
+        if rk.windows(2).any(|w| w[1] <= w[0]) {
+            let mut info = Obj::new();
+            info.insert("cite".into(), s(m.as_str()));
+            out.push(Signal { kind: "citeOrder", info, quote: ctx(text, m.start(), m.end(), 30).to_string() });
+        }
+    }
+    for (k, re) in [date1_rx(), date2_rx()].into_iter().enumerate() {
+        let mut pos = 0;
+        while pos <= text.len() {
+            let Some(c) = re.captures_at(text, pos) else { break };
+            let m = c.get(0).unwrap();
+            let bad_before = match char_before(text, m.start()) {
+                Some(b) => is_decimal(b) || (k == 1 && b == '.'),
+                None => false,
+            };
+            let bad_after = k == 1 && text[m.end()..].chars().next().is_some_and(is_decimal);
+            if bad_before || bad_after {
+                pos = next_pos(text, m.start());
+                continue;
+            }
+            pos = m.end();
+            let y = small_int(&c[1]);
+            let mo = small_int(&c[2]);
+            let d = small_int(&c[3]);
+            if mo == 0 || d == 0 {
+                continue; // "6월 00일", "2017. 5. 0." 은 자리 표시자
+            }
+            if d > days_in(y, mo) {
+                let mut info = Obj::new();
+                info.insert("date".into(), Value::Array(vec![y.into(), mo.into(), d.into()]));
+                info.insert("text".into(), s(m.as_str()));
+                out.push(Signal { kind: "invalidDate", info, quote: ctx(text, m.start(), m.end(), 30).to_string() });
+            }
+        }
+    }
+    let tq = masked(text);
+    let mut pos = 0;
+    while pos <= tq.len() {
+        let Some(c) = dup_rx().captures_at(&tq, pos) else { break };
+        let m = c.get(0).unwrap();
+        let ok_before = char_before(&tq, m.start()).map_or(true, |b| is_space(b) || b == '(');
+        let ok_after = tq[m.end()..].chars().next().is_some_and(is_space);
+        if !(ok_before && &c[1] == &c[2] && ok_after) {
+            pos = next_pos(&tq, m.start());
+            continue;
+        }
+        pos = m.end();
+        let mut info = Obj::new();
+        info.insert("word".into(), s(&c[1]));
+        out.push(Signal { kind: "repeatedWord", info, quote: ctx(text, m.start(), m.end(), 30).to_string() });
+    }
+    out
+}
+
+/// `text[max(0, start - n):start]`
+fn ctx_before(text: &str, start: usize, n: usize) -> &str {
+    let a = text[..start].char_indices().rev().take(n).last().map_or(start, |(i, _)| i);
+    &text[a..start]
+}
+
+fn get_str<'a>(o: &'a Obj, k: &str) -> Result<&'a str, String> {
+    o.get(k).and_then(|v| v.as_str()).ok_or_else(|| format!("신호 내용에 {k} 가 없다"))
+}
+
+/// `_SIG_MSG[kind](info)`
+pub fn sig_msg(kind: &str, info: &Obj) -> Result<String, String> {
+    Ok(match kind {
+        "citeOrder" => format!("인용 '{}'의 단위가 조 > 항 > 호 > 목 순서로 내려가지 않는다", get_str(info, "cite")?),
+        "invalidDate" => {
+            let d = info.get("date").and_then(|v| v.as_array()).ok_or("date 가 없다")?;
+            let y = d.first().and_then(|v| v.as_i64()).ok_or("date[0]")?;
+            let mo = d.get(1).and_then(|v| v.as_i64()).ok_or("date[1]")?;
+            format!("날짜 '{}'은 달력에 없다({}월은 {}일까지)", get_str(info, "text")?, d[1], days_in(y, mo))
+        }
+        "repeatedWord" => format!("같은 어절 '{}'가 잇달아 나온다", get_str(info, "word")?),
+        k => return Err(format!("모르는 신호 종류: {k}")),
+    })
+}
+
+/// `_first_gap(nos)`
+fn first_gap(nos: &[Code]) -> Option<(Code, Code)> {
+    for (k, n) in nos.iter().enumerate() {
+        if *n != Code::S(k as i64 + 1) {
+            return Some((if k > 0 { nos[k - 1].clone() } else { Code::ZERO }, n.clone()));
+        }
+    }
+    None
+}
+
+fn f0(n: &Code) -> String {
+    match n {
+        Code::S(v) if (1..=20).contains(v) => CIRC_NO[(*v - 1) as usize].to_string(),
+        n => n.to_string(),
+    }
+}
+
+/// 신호 계산에 쓰는 법령 본문 (compact_law 가 버리기 전에 넘겨준다)
+pub struct SArt<'a> {
+    pub code: Code,
+    pub deleted: bool,
+    pub text: &'a str,
+    pub paras: Vec<SPara<'a>>,
+}
+pub struct SPara<'a> {
+    pub no: Code,
+    pub deleted: bool,
+    pub text: &'a str,
+    pub items: Vec<(Code, String)>,
+}
+
+/// `signal_faults([l])` (문맥 전용 법령이 아닐 때)
+pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -> Result<Vec<Obj>, String> {
+    let base = |kind: &str| {
+        let mut o = Obj::new();
+        o.insert("grade".into(), s("M"));
+        o.insert("law".into(), s(id));
+        o.insert("law_name".into(), s(name));
+        o.insert("kind".into(), s(kind));
+        o
+    };
+    let mut out = Vec::new();
+    let unit = |out: &mut Vec<Obj>, code: &Code, pno: &Code, ino: &Code, text: &str| -> Result<(), String> {
+        for sg in text_signals(text) {
+            let mut o = base(sg.kind);
+            o.insert("art".into(), code.to_value());
+            o.insert("para".into(), pno.to_value());
+            o.insert("item".into(), ino.to_value());
+            let msg = sig_msg(sg.kind, &sg.info)?;
+            o.extend(sg.info);
+            o.insert("quote".into(), s(&sg.quote));
+            o.insert("msg".into(), s(&msg));
+            out.push(o);
+        }
+        Ok(())
+    };
+    // units(l)
+    for a in arts {
+        if a.deleted {
+            continue;
+        }
+        let head = heading_rx().find(a.text).map_or(0, |m| m.end());
+        unit(&mut out, &a.code, &Code::ZERO, &Code::ZERO, &a.text[head..])?;
+        for p in &a.paras {
+            if p.deleted {
+                continue;
+            }
+            unit(&mut out, &a.code, &p.no, &Code::ZERO, p.text)?;
+            for (ino, t) in &p.items {
+                unit(&mut out, &a.code, &p.no, ino, t)?;
+            }
+        }
+    }
+    // l.get("add_signals", ())
+    match add_signals {
+        Value::Null => {}
+        Value::Array(xs) => {
+            for x in xs {
+                let t = x.as_array().filter(|t| t.len() == 4).ok_or("add_signals 항목이 4짝이 아니다")?;
+                let kind = t[1].as_str().ok_or("add_signals 종류")?;
+                let info = t[2].as_object().ok_or("add_signals 내용")?;
+                // 부칙공포일자는 달력에 있는 YYYYMMDD 문자열이거나, 모르면 null 이다.
+                // 빈 문자열·부분 날짜를 조용히 addendum_date 로 내보내지 않는다 (#843).
+                let add_date = match &t[0] {
+                    Value::Null => None,
+                    Value::String(s) if s.is_empty() => {
+                        return Err("add_signals 의 부칙공포일자가 빈 문자열이다(모르면 null 이어야 한다)".into())
+                    }
+                    Value::String(s) => {
+                        let ok = s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit());
+                        let ymd = ok.then(|| (s[0..4].parse::<i64>().unwrap_or(0), s[4..6].parse::<i64>().unwrap_or(0), s[6..8].parse::<i64>().unwrap_or(0)));
+                        match ymd {
+                            Some((y, m, d)) if y >= 1 && (1..=12).contains(&m) && (1..=days_in(y, m)).contains(&d) => Some(s.clone()),
+                            _ => return Err(format!("add_signals 의 부칙공포일자가 달력 날짜가 아니다: '{s}'")),
+                        }
+                    }
+                    other => return Err(format!("add_signals 의 부칙공포일자가 문자열도 null 도 아니다: {other}")),
+                };
+                let mut o = base(kind);
+                o.insert("art".into(), 0.into());
+                o.insert("para".into(), 0.into());
+                o.insert("item".into(), 0.into());
+                o.insert("addendum_date".into(), add_date.clone().map(Value::String).unwrap_or(Value::Null));
+                for (k, v) in info {
+                    o.insert(k.clone(), v.clone());
+                }
+                o.insert("quote".into(), t[3].clone());
+                let day = match &add_date {
+                    Some(d) => d.clone(),
+                    None => "공포일자 미상".to_string(),
+                };
+                o.insert("msg".into(), s(&format!("부칙({day}): {}", sig_msg(kind, info)?)));
+                out.push(o);
+            }
+        }
+        v => return Err(format!("add_signals 가 목록이 아니다: {v}")),
+    }
+    // 항·호 번호 건너뜀
+    let mut seen: std::collections::HashMap<&Code, usize> = std::collections::HashMap::new();
+    for a in arts {
+        *seen.entry(&a.code).or_default() += 1;
+    }
+    for a in arts {
+        if a.deleted || seen[&a.code] > 1 {
+            continue;
+        }
+        let mut nos: Vec<Code> = a.paras.iter().filter(|p| p.no.nz()).map(|p| p.no.clone()).collect();
+        if !nos.is_empty() && nos[0] == Code::S(2) && a.text.contains('①') {
+            nos.insert(0, Code::S(1));
+        }
+        if let Some((g0, g1)) = first_gap(&nos) {
+            let mut o = base("paraJump");
+            o.insert("art".into(), a.code.to_value());
+            o.insert("para".into(), 0.into());
+            o.insert("item".into(), 0.into());
+            o.insert("numbers".into(), Value::Array(nos.iter().map(Code::to_value).collect()));
+            let tail = if g0.nz() {
+                format!("{} 다음 {}로 이어진다", f0(&g0), f0(&g1))
+            } else {
+                format!("{}부터 시작한다", f0(&g1))
+            };
+            o.insert("msg".into(), s(&format!("원문 XML의 {} 항 번호가 {tail}", artlabel(&a.code))));
+            out.push(o);
+        }
+        for p in &a.paras {
+            if p.items.is_empty() || p.items.iter().any(|(n, _)| !n.nz()) {
+                continue;
+            }
+            let bases: Vec<Code> = p
+                .items
+                .iter()
+                .filter_map(|(n, _)| {
+                    let (q, r) = n.divmod1000();
+                    (r == 0).then(|| Code::from_dec(&q))
+                })
+                .collect();
+            if let Some((g0, g1)) = first_gap(&bases) {
+                let where_ = artlabel(&a.code) + &if p.no.nz() { format!(" 제{}항", p.no) } else { String::new() };
+                let mut o = base("itemJump");
+                o.insert("art".into(), a.code.to_value());
+                o.insert("para".into(), p.no.to_value());
+                o.insert("item".into(), 0.into());
+                o.insert("numbers".into(), Value::Array(bases.iter().map(Code::to_value).collect()));
+                let tail = if g0.nz() {
+                    format!("제{g0}호 다음 제{g1}호로 이어진다")
+                } else {
+                    format!("제{g1}호부터 시작한다")
+                };
+                o.insert("msg".into(), s(&format!("원문 XML의 {where_} 호 번호가 {tail}")));
+                out.push(o);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn basic() {
+        let v = text_signals("제3조제2항제1호제4조 및 및 2023년 2월 29일 2024. 2. 30. (그 그 것)");
+        let k: Vec<_> = v.iter().map(|x| x.kind).collect();
+        assert_eq!(k, ["citeOrder", "invalidDate", "invalidDate", "repeatedWord", "repeatedWord"]);
+        assert_eq!(days_in(1900, 2), 28);
+        assert_eq!(days_in(2000, 2), 29);
+    }
+
+    #[test]
+    fn add_signal_unknown_date_is_null_and_bad_dates_are_rejected_843() {
+        let sig = |date: Value| {
+            serde_json::json!([date, "repeatedWord", {"word": "및"}, "및 및"])
+        };
+        let out = signal_faults("1", "시험법", &[], &serde_json::json!([sig(Value::Null)])).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["addendum_date"], Value::Null);
+        assert!(out[0]["msg"].as_str().unwrap().contains("공포일자 미상"), "{out:?}");
+
+        let ok = signal_faults("1", "시험법", &[], &serde_json::json!([sig(serde_json::json!("20240229"))])).unwrap();
+        assert_eq!(ok[0]["addendum_date"], serde_json::json!("20240229"));
+        for bad in [serde_json::json!(""), serde_json::json!("2024"), serde_json::json!("20240230"), serde_json::json!(20240101)] {
+            let v = serde_json::json!([sig(bad.clone())]);
+            assert!(signal_faults("1", "시험법", &[], &v).is_err(), "{bad:?}");
+        }
+    }
+}

@@ -1,0 +1,1361 @@
+//! 입력 법령 AST (klawc.parse_law_xml 이 만드는 dict 중 이 단계가 읽는 칸만).
+
+use crate::json::J;
+use crate::py::is_space;
+use crate::re::rx;
+use regex::Regex;
+use serde::de::Error as _;
+use serde::de::{Deserializer, Visitor};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// `context`·`deleted`·`future` 같은 참거짓 칸. 파이썬 truthiness 대신 **JSON true/false 만** 받는다 (#765).
+/// 문자열 `"false"`·숫자·null 을 그대로 읽으면 판정이 조용히 뒤집혔다(문자열 `"false"` 는 참).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flag(pub bool);
+
+impl<'de> Deserialize<'de> for Flag {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        strict_flag(deserializer, "참거짓 칸")
+    }
+}
+
+/// 칸 이름을 붙여 true/false 만 받는다. 다른 꼴이면 `true/false 만 받습니다 (받은 값: …)` 로 멈춘다 (#765).
+fn strict_flag<'de, D: Deserializer<'de>>(deserializer: D, name: &str) -> Result<Flag, D::Error> {
+    struct V<'a>(&'a str);
+    impl<'de> Visitor<'de> for V<'_> {
+        type Value = Flag;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "`{}` 는 true/false 만 받습니다", self.0)
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Flag, E> {
+            Ok(Flag(v))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Flag, E> {
+            Err(E::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: {:?})",
+                self.0, v
+            )))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Flag, E> {
+            self.visit_str(&v)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Flag, E> {
+            Err(E::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: {})",
+                self.0, v
+            )))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Flag, E> {
+            Err(E::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: {})",
+                self.0, v
+            )))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Flag, E> {
+            Err(E::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: {})",
+                self.0, v
+            )))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Flag, E> {
+            Err(E::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: null)",
+                self.0
+            )))
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Flag, E> {
+            self.visit_unit()
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Flag, D2::Error> {
+            strict_flag(d, self.0)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Flag, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Err(A::Error::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: 배열)",
+                self.0
+            )))
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Flag, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Err(A::Error::custom(format!(
+                "`{}` 는 true/false 만 받습니다 (받은 값: 객체)",
+                self.0
+            )))
+        }
+    }
+    deserializer.deserialize_any(V(name))
+}
+
+fn de_context<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
+    strict_flag(d, "context")
+}
+fn de_deleted<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
+    strict_flag(d, "deleted")
+}
+fn de_future<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
+    strict_flag(d, "future")
+}
+
+pub trait AsTruthy {
+    fn is_truthy(&self) -> bool;
+}
+
+impl AsTruthy for Flag {
+    fn is_truthy(&self) -> bool {
+        self.0
+    }
+}
+
+impl AsTruthy for bool {
+    fn is_truthy(&self) -> bool {
+        *self
+    }
+}
+
+impl AsTruthy for Value {
+    fn is_truthy(&self) -> bool {
+        match self {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Sub {
+    pub no: i64,
+    pub text: String,
+    /// 삭제된 목. 삭제된 호와 마찬가지로 본문이 표·대응 검사에 섞이지 않게 거른다 (#822).
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Item {
+    pub no: i64,
+    pub text: String,
+    #[serde(default)]
+    pub subs: Vec<Sub>,
+    /// 삭제된 호. 예전에는 `Item` 에 이 칸이 없어, 삭제된 호의 본문이 그대로 표 검사에 들어졌다 (#822).
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
+}
+
+impl Item {
+    /// 시험·기본값용 자리. 삭제되지 않은 호다.
+    #[cfg(test)]
+    pub fn live(no: i64, text: impl Into<String>) -> Item {
+        Item { no, text: text.into(), subs: Vec::new(), deleted: Flag(false) }
+    }
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Para {
+    pub no: i64,
+    pub text: String,
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
+    pub items: Vec<Item>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Article {
+    pub code: i64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
+    #[serde(default)]
+    pub effective: Value,
+    #[serde(default, deserialize_with = "de_future")]
+    pub future: Flag,
+    pub paras: Vec<Para>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Annex {
+    pub kind: i64,
+    pub code: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct Law {
+    pub id: Value,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub annexes: Vec<Annex>,
+    #[serde(default, deserialize_with = "de_context")]
+    pub context: Flag,
+    #[serde(default)]
+    pub effective: Value,
+    /// 개정문 (kamend_impact 만 읽는다)
+    #[serde(default)]
+    pub amendment: String,
+    pub articles: Vec<Article>,
+}
+
+/// klaw-xml `parse` 의 한 줄 `{"file", "law", "err"}`. `law` 키는 **있어야** 한다(null 가능, #765).
+#[derive(Deserialize)]
+struct WrappedLaw {
+    law: Option<Law>,
+}
+
+/// `law` 를 읽기 전에 래퍼인지만 가리는 데 쓴다(값은 버린다).
+#[derive(Deserialize)]
+struct WrappedShape {
+    #[serde(default)]
+    err: Option<Value>,
+    #[serde(default)]
+    file: String,
+    #[serde(rename = "law")]
+    _law: serde::de::IgnoredAny,
+}
+
+/// 문자열인지만 보고 버린다. 골격의 빈 본문을 적재하지 않으면서 `text: 123` 같은 꼴 어긋남은 잡는다.
+#[derive(Default)]
+struct DiscardString;
+impl<'de> Deserialize<'de> for DiscardString {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = DiscardString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("문자열")
+            }
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<DiscardString, E> {
+                Ok(DiscardString)
+            }
+            fn visit_string<E: serde::de::Error>(self, _v: String) -> Result<DiscardString, E> {
+                Ok(DiscardString)
+            }
+        }
+        d.deserialize_string(V)
+    }
+}
+
+/// `compact` 빠른 경로에서 원소 스키마만 대조하는 머리 구조체들. 본문 문자열은 버리므로
+/// 골격을 적재하지 않지만, 필수 칸·타입은 전체 역직렬화(`Article`·`Annex` 등)와 같은 기준으로 본다.
+#[derive(Deserialize)]
+struct SubHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+}
+#[derive(Deserialize)]
+struct ItemHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+    #[serde(default, rename = "subs")]
+    _subs: Vec<SubHead>,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+}
+#[derive(Deserialize)]
+struct ParaHead {
+    #[serde(rename = "no")]
+    _no: i64,
+    #[serde(rename = "text")]
+    _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+    #[serde(rename = "items")]
+    _items: Vec<ItemHead>,
+}
+#[derive(Deserialize)]
+struct ArticleHead {
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(default, rename = "title")]
+    _title: Option<DiscardString>,
+    #[serde(default, rename = "text")]
+    _text: DiscardString,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
+    #[serde(default, rename = "effective")]
+    _effective: serde::de::IgnoredAny,
+    #[serde(default, deserialize_with = "de_future", rename = "future")]
+    _future: Flag,
+    #[serde(rename = "paras")]
+    _paras: Vec<ParaHead>,
+}
+#[derive(Deserialize)]
+struct AnnexHead {
+    #[serde(rename = "kind")]
+    _kind: i64,
+    #[serde(rename = "code")]
+    _code: i64,
+    #[serde(default, rename = "title")]
+    _title: DiscardString,
+    #[serde(default, rename = "text")]
+    _text: DiscardString,
+}
+
+fn de_array_of<'de, D, T>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct ArrayVisitor<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ArrayVisitor<T> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("JSON 배열")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<T>()?.is_some() {}
+            Ok(())
+        }
+    }
+    d.deserialize_seq(ArrayVisitor::<T>(std::marker::PhantomData))
+}
+
+fn de_articles<'de, D>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_array_of::<D, ArticleHead>(d)
+}
+
+fn de_annexes<'de, D>(d: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_array_of::<D, AnnexHead>(d)
+}
+
+#[derive(Deserialize)]
+pub struct LawHead {
+    pub id: Value,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, deserialize_with = "de_context")]
+    pub context: Flag,
+    #[serde(default)]
+    pub effective: Value,
+    /// `compact` 빠른 경로에서도 `articles`·`annexes` 누락·비배열·원소 스키마 위반을 놓치지 않는다 (#765).
+    #[serde(rename = "articles", deserialize_with = "de_articles")]
+    _articles: (),
+    #[serde(default, rename = "annexes", deserialize_with = "de_annexes")]
+    _annexes: (),
+}
+
+#[derive(Deserialize)]
+struct WrappedHead {
+    law: Option<LawHead>,
+}
+
+/// 파이썬 참 거짓 (None, False, 0, "", [], {} 는 거짓).
+pub fn truthy<T: AsTruthy>(v: &T) -> bool {
+    v.is_truthy()
+}
+
+const AMEND_TAX_BASE: [&str; 5] = [
+    "소득세법",
+    "법인세법",
+    "조세특례제한법",
+    "상속세및증여세법",
+    "부가가치세법",
+];
+
+fn is_amend_tax_name(lname: &str) -> bool {
+    // kamend 는 국세 법령(5종과 시행령)의 amendment 만 읽는다. 지방세 개정문까지 보존하지 않는다 (#843).
+    AMEND_TAX_BASE.contains(&lname)
+        || lname
+            .strip_suffix("시행령")
+            .is_some_and(|b| AMEND_TAX_BASE.contains(&b))
+}
+
+fn is_unescaped_quote(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 0
+}
+
+/// JSON 줄 안에 비어 있지 않은 `"text": "..."` 값이 있는지 빠르게 검사한다.
+/// `skeleton()` 이 만든 문맥 전용 골격(`context: true`)은 모든 조·항·호·목·별표의 `"text"` 가 `""` 이므로
+/// 수백만 개의 빈 `Article`/`Para`/`Item`/`Sub` 구조체를 역직렬화하지 않고 헤더만 남길 수 있다 (#576).
+/// 생산자가 없는 `plain_text` 는 글의 출처로 치지 않는다 (#843).
+fn has_non_empty_text_field(line: &str) -> bool {
+    let b = line.as_bytes();
+    for needle in ["\"text\""] {
+        let mut pos = 0usize;
+        while pos + needle.len() < b.len() {
+            let Some(rel) = line[pos..].find(needle) else {
+                break;
+            };
+            let idx = pos + rel;
+            pos = idx + needle.len();
+            if !is_unescaped_quote(b, idx) {
+                continue;
+            }
+            let mut j = pos;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= b.len() || b[j] != b':' {
+                continue;
+            }
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= b.len() {
+                continue;
+            }
+            if b[j] == b'"' {
+                if j + 1 >= b.len() || b[j + 1] != b'"' {
+                    return true;
+                }
+            } else if !b[j..].starts_with(b"null") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn line_marks_context(line: &str) -> bool {
+    line.contains("\"context\":true") || line.contains("\"context\": true")
+}
+
+/// 한 줄을 읽은 결과 (#765).
+///
+/// 래퍼의 `err` 는 앞 단계(klaw-xml)가 남긴 실패다. 이 단계가 그 법령을 표·대응 검사에서 빼놓은 채
+/// 성공으로 보고하면 안 되므로, 부르는 쪽이 `ErrLine` 을 받아 명시 오류로 올린다.
+#[derive(Debug)]
+pub enum Line {
+    Law(Box<Law>),
+    ErrLine { file: String, err: String },
+}
+
+/// `read_plain` 이 가리는 두 꼴: 법령 dict 하나, 또는 래퍼에 `err` 가 실린 줄.
+enum Parsed {
+    Law(Law),
+    ErrLine { file: String, err: String },
+}
+
+/// 줄 수·법령 수·의도적으로 건너뛴 문맥 골격 수·중복·모르는 키 수 (#765).
+#[derive(Default, Debug, Clone, Copy)]
+pub struct InputStats {
+    pub lines: i64,
+    pub laws: i64,
+    /// 래퍼가 `err` 를 실어 건너뛴 줄
+    pub err: i64,
+    pub context: i64,
+    pub dup_name: i64,
+    pub dup_id: i64,
+}
+
+fn err_message(v: &Option<Value>) -> Result<Option<String>, String> {
+    match v.as_ref() {
+        // 칸이 없거나 null 이면 앞 단계가 실패를 남기지 않은 줄이다.
+        None | Some(Value::Null) => Ok(None),
+        // 빈 문자열도 "오류 표시가 있다"로 드러낸다(예전에는 없음으로 접혔다, #822).
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(Some("(빈 문자열)".to_string())),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        // `0`·`false` 같은 값을 오류 줄로 읽지 않는다. `err` 칸은 사유 문자열 칸이다 (#822).
+        Some(v) => Err(format!("err 는 문자열이어야 합니다 (받은 값: {v})")),
+    }
+}
+
+/// 법령 dict 로 읽힌 줄에 래퍼 키(`err`·`law`)가 남아 있는지 보는 최소 골격 (#822).
+/// 칸이 없는 것과 `null` 인 것을 가르려고 이중 `Option` 으로 받는다.
+#[derive(Deserialize)]
+struct StrayWrapperKeys {
+    #[serde(default, deserialize_with = "de_present")]
+    err: Option<Option<Value>>,
+    #[serde(default, rename = "law", deserialize_with = "de_present")]
+    law: Option<Option<Value>>,
+}
+
+fn de_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D::Error> {
+    Option::<Value>::deserialize(d).map(Some)
+}
+
+/// 법령 dict 에 남은 래퍼 키를 드러낸다. `err` 문자열이면 오류 줄 사유를 돌려준다.
+///
+/// 확인 파싱이 실패하면(같은 `err`·`law` 키 중복 등) 건너뛰지 않고 오류로 낸다.
+/// `err: null`·`law: null` 도 래퍼 키가 남은 것이므로 없음으로 접지 않는다.
+fn stray_wrapper_err(line: &str, file: &str) -> Result<Option<String>, String> {
+    if !(line.contains("\"err\"") || line.contains("\"law\"") || line.contains("\\u")) {
+        return Ok(None);
+    }
+    let s: StrayWrapperKeys = serde_json::from_str(line).map_err(|e| {
+        add_file(
+            &format!("법령 dict 의 래퍼 키(err·law) 확인 실패: {e}"),
+            file,
+        )
+    })?;
+    if s.law.is_some() {
+        return Err(add_file(
+            "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
+            file,
+        ));
+    }
+    match s.err {
+        None => Ok(None),
+        Some(None) => Err(add_file(
+            "법령 dict 에 래퍼 키 err 가 null 로 함께 있습니다",
+            file,
+        )),
+        Some(v) => err_message(&v).map_err(|e| add_file(&e, file)),
+    }
+}
+
+fn add_file(msg: &str, file: &str) -> String {
+    if file.is_empty() {
+        msg.to_string()
+    } else {
+        format!("{msg} (파일 {file})")
+    }
+}
+
+impl Law {
+    /// JSONL 한 줄: 법령 dict, 또는 klaw-xml 의 `{"file","law","err"}`.
+    ///
+    /// 꼴(직접 dict / 래퍼)을 먼저 확정하고, 어느 쪽으로도 읽히지 않거나 스키마를 어기거나 `err` 를 실은 줄은
+    /// 조용히 버리지 않고 `Err(사유)` · `Line::ErrLine` 으로 드러낸다 (#765).
+    pub fn read_line(line: &str, compact: bool) -> Result<Line, String> {
+        scan_unknown_keys(line);
+        // JSON \uXXXX 이스케이프가 들어 있으면 원시 문자열 fast path 가 키("text" 등)를 놓칠 수 있으므로
+        // serde_json 전체 디코드 경로로 내려보낸다 (#630).
+        if compact
+            && !line.contains("\\u")
+            && line_marks_context(line)
+            && !has_non_empty_text_field(line)
+        {
+            let h = match serde_json::from_str::<LawHead>(line) {
+                Ok(h) => h,
+                Err(e_law) => {
+                    let shape = match serde_json::from_str::<WrappedShape>(line) {
+                        Ok(s) => s,
+                        Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
+                    };
+                    let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
+                    if let Some(err) = err {
+                        return Ok(Line::ErrLine {
+                            file: shape.file,
+                            err,
+                        });
+                    }
+                    match serde_json::from_str::<WrappedHead>(line) {
+                        Ok(w) => match w.law {
+                            Some(h) => h,
+                            None => {
+                                return Err(format!(
+                                    "래퍼의 law 가 null 인데 err 가 없습니다{}",
+                                    if shape.file.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" (파일 {})", shape.file)
+                                    }
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            return Err(format!(
+                                "래퍼 law 스키마 위반{}",
+                                if shape.file.is_empty() {
+                                    format!(": {e}")
+                                } else {
+                                    format!(" (파일 {}): {e}", shape.file)
+                                }
+                            ));
+                        }
+                    }
+                }
+            };
+            if truthy(&h.context) {
+                // 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
+                if let Some(err) = stray_wrapper_err(line, &h.file)? {
+                    return Ok(Line::ErrLine { file: h.file, err });
+                }
+                let l = Law {
+                    id: h.id,
+                    name: h.name,
+                    kind: h.kind,
+                    file: h.file,
+                    sha256: h.sha256,
+                    annexes: Vec::new(),
+                    context: h.context,
+                    effective: h.effective,
+                    amendment: String::new(),
+                    articles: Vec::new(),
+                };
+                l.check()?;
+                return Ok(Line::Law(Box::new(l)));
+            }
+        }
+        match Self::read_plain(line)? {
+            Parsed::Law(mut l) => {
+                if compact {
+                    if l.is_context() && !l.has_any_text() {
+                        l.articles = Vec::new();
+                        l.annexes = Vec::new();
+                        l.amendment = String::new();
+                    } else if !is_amend_tax_name(&l.lname()) {
+                        l.amendment = String::new();
+                    }
+                }
+                l.check()?;
+                Ok(Line::Law(Box::new(l)))
+            }
+            Parsed::ErrLine { file, err } => Ok(Line::ErrLine { file, err }),
+        }
+    }
+
+    /// 꼴을 가려 읽는다. `err` 를 실은 래퍼는 `Parsed::ErrLine` 으로 돌려준다(버리지 않는다).
+    fn read_plain(line: &str) -> Result<Parsed, String> {
+        match serde_json::from_str::<Law>(line) {
+            Ok(l) => {
+                // 법령 dict 로 읽혔는데 래퍼 키(`err`·`law`)가 함께 있으면 그 표시를 버리지 않는다 (#822).
+                // 예전에는 serde 가 모르는 키로 보고 넘어가, 실패 표시가 붙은 줄을 정상 법령으로 처리했다.
+                if let Some(err) = stray_wrapper_err(line, &l.file)? {
+                    return Ok(Parsed::ErrLine { file: l.file, err });
+                }
+                Ok(Parsed::Law(l))
+            }
+            Err(e_law) => {
+                // `law` 키가 있어야 래퍼다. 없으면 법령 dict 로 읽다 실패한 줄이다(예전에는 이것도 래퍼로 읽혀 `law: null` 이 됰다).
+                let shape = match serde_json::from_str::<WrappedShape>(line) {
+                    Ok(s) => s,
+                    Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
+                };
+                let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
+                if let Some(err) = err {
+                    return Ok(Parsed::ErrLine {
+                        file: shape.file,
+                        err,
+                    });
+                }
+                match serde_json::from_str::<WrappedLaw>(line) {
+                    Ok(w) => match w.law {
+                        Some(l) => Ok(Parsed::Law(l)),
+                        // `law: null` 인데 err 도 없다: 처리할 법령이 없다는 사실만 남긴다.
+                        None => Err(format!(
+                            "래퍼의 law 가 null 인데 err 가 없습니다{}",
+                            if shape.file.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (파일 {})", shape.file)
+                            }
+                        )),
+                    },
+                    Err(e) => Err(format!(
+                        "래퍼 law 스키마 위반{}",
+                        if shape.file.is_empty() {
+                            format!(": {e}")
+                        } else {
+                            format!(" (파일 {}): {e}", shape.file)
+                        }
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 실행 전에 반드시 통과해야 하는 검사: `id`·`name` 꼴과 골격/본문 모순 (#765, #822).
+    fn check(&self) -> Result<(), String> {
+        self.check_id()?;
+        // 이름이 없으면 경고·보고서에서 그 법령을 가리킬 수 없다. 예전에는 지나갔다 (#822).
+        if self.name.trim().is_empty() {
+            return Err(format!("법령 이름이 비어 있습니다 — id {}", self.id_str()));
+        }
+        // 코드·번호의 모양은 문맥 표에 그대로 들어가는 값이라 조용히 지나가면 안 된다.
+        // 다만 실코퍼스에 있을 수 있어 멈추지 않고 경고와 통계로 드러만 낸다 (#822).
+        self.note_code_problems();
+        if !self.is_context() && self.articles.is_empty() && !self.has_any_text() {
+            note_law_problem(
+                &EMPTY_LAWS,
+                &format!(
+                    "조문도 본문도 없는 비문맥 법령입니다: 「{}」 id {}",
+                    self.name,
+                    self.id_str()
+                ),
+            );
+        }
+        // 조·항 구조는 있는데 본문이 한 글자도 없는 법령은 문맥 골격이다. `context` 가 아니면
+        // mirror·표 검사가 빈 본문으로 성립해 버리므로(`conext` 오타 같은 경로) 멈춘다.
+        if !self.is_context() && !self.articles.is_empty() && !self.has_any_text() {
+            return Err(format!(
+                "본문이 모두 비어 있는데 context 가 아닙니다 (골격이면 context: true) — 「{}」 id {}",
+                self.name,
+                self.id_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// `id` 는 비어 있지 않은 문자열이나 i64 범위 정수만. 예전에는 `1.5`·`true`·`null`·i64 밖 정수에서 처리 중 패닉했고,
+    /// 빈 문자열도 그대로 지나갔다 (#765, #822).
+    fn check_id(&self) -> Result<(), String> {
+        match &self.id {
+            Value::String(s) if s.trim().is_empty() => Err("법령 id 가 빈 문자열입니다".to_string()),
+            Value::String(_) => Ok(()),
+            Value::Number(n) if n.as_i64().is_some() => Ok(()),
+            Value::Number(n) => Err(format!("법령 id 가 i64 범위의 정수가 아님: {n}")),
+            v => Err(format!("법령 id 가 문자열도 정수도 아님: {v}")),
+        }
+    }
+
+    pub fn has_any_text(&self) -> bool {
+        if self.annexes.iter().any(|ax| !ax.text.is_empty()) {
+            return true;
+        }
+        self.articles.iter().any(|a| {
+            !a.text.is_empty()
+                || a.paras.iter().any(|p| {
+                    !p.text.is_empty()
+                        || p.items.iter().any(|it| {
+                            !it.text.is_empty() || it.subs.iter().any(|s| !s.text.is_empty())
+                        })
+                })
+        })
+    }
+    pub fn is_context(&self) -> bool {
+        truthy(&self.context)
+    }
+    /// str(l["id"])
+    pub fn id_str(&self) -> String {
+        match &self.id {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            // `check_id` 를 지난 법령에는 오지 않는다. 패닉 대신 글자로 바꿔 남긴다 (#765).
+            v => v.to_string(),
+        }
+    }
+    /// 출력에 쓰는 `J` 로 바꾼 `id`. 파이썬 `json.dumps(l["id"])` 와 같은 바이트.
+    pub fn id_json(&self) -> J {
+        match &self.id {
+            Value::String(s) => J::Str(s.clone()),
+            Value::Number(n) => match n.as_i64() {
+                Some(i) => J::I(i),
+                None => J::Str(n.to_string()),
+            },
+            v => J::Str(v.to_string()),
+        }
+    }
+    /// re.sub(r"\s+", "", name)
+    pub fn lname(&self) -> String {
+        self.name.chars().filter(|&c| !is_space(c)).collect()
+    }
+
+    /// 조·항·호·목 코드·번호의 음수·중복을 법령 하나당 한 번씩 알린다 (#822).
+    fn note_code_problems(&self) {
+        let mut bad: Vec<String> = Vec::new();
+        let mut arts: HashSet<i64> = HashSet::new();
+        for a in &self.articles {
+            if a.code < 0 {
+                bad.push(format!("조 코드가 음수: {}", a.code));
+            }
+            if !arts.insert(a.code) {
+                bad.push(format!("조 코드가 겹침: {}", a.code));
+            }
+            let mut paras: HashSet<i64> = HashSet::new();
+            for p in &a.paras {
+                if p.no < 0 {
+                    bad.push(format!("제{}조의 항 번호가 음수: {}", a.code.div_euclid(1000), p.no));
+                }
+                if !paras.insert(p.no) {
+                    bad.push(format!("제{}조의 항 번호가 겹침: {}", a.code.div_euclid(1000), p.no));
+                }
+                let mut items: HashSet<i64> = HashSet::new();
+                for it in &p.items {
+                    if it.no < 0 {
+                        bad.push(format!("제{}조제{}항의 호 번호가 음수: {}", a.code.div_euclid(1000), p.no, it.no));
+                    }
+                    if !items.insert(it.no) {
+                        bad.push(format!("제{}조제{}항의 호 번호가 겹침: {}", a.code.div_euclid(1000), p.no, it.no));
+                    }
+                    let mut subs: HashSet<i64> = HashSet::new();
+                    for s in &it.subs {
+                        if s.no < 0 {
+                            bad.push(format!("목 번호가 음수: {}", s.no));
+                        }
+                        if !subs.insert(s.no) {
+                            bad.push(format!("목 번호가 겹침: {}", s.no));
+                        }
+                    }
+                }
+            }
+        }
+        if bad.is_empty() {
+            return;
+        }
+        note_law_problem(
+            &CODE_PROBLEMS,
+            &format!(
+                "「{}」 id {}: {}",
+                self.name,
+                self.id_str(),
+                bad.join(", ")
+            ),
+        );
+    }
+}
+
+fn heading() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?"))
+}
+
+/// klawc.units: (조코드, 항번호, 호번호, 텍스트)
+pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
+    let mut out = Vec::new();
+    for a in &law.articles {
+        if truthy(&a.deleted) {
+            continue;
+        }
+        out.push((
+            a.code,
+            0,
+            0,
+            heading().replacen(&a.text, 1, "").into_owned(),
+        ));
+        for p in &a.paras {
+            if truthy(&p.deleted) {
+                continue;
+            }
+            out.push((a.code, p.no, 0, p.text.clone()));
+            for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
+                let subs: Vec<&str> = it
+                    .subs
+                    .iter()
+                    .filter(|s| !truthy(&s.deleted))
+                    .map(|s| s.text.as_str())
+                    .collect();
+                out.push((
+                    a.code,
+                    p.no,
+                    it.no,
+                    format!("{} {}", it.text, subs.join(" ")),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// `LAWS.jsonl` (또는 `"-"`) 을 1 MiB 버퍼 스트리밍으로 읽으면서 문맥 골격 AST 를 즉시 경량화한다 (#576).
+/// 줄 수·문맥 골격 수는 `InputStats` 로 돌려주고, 래퍼 `err`·스키마 위반·법령 0건은 명시 오류다 (#765).
+pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), String> {
+    let input: Box<dyn BufRead> = if laws_path == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let f = File::open(laws_path).map_err(|e| format!("--laws 읽기 실패: {e}"))?;
+        Box::new(BufReader::with_capacity(1 << 20, f))
+    };
+    let mut laws = Vec::new();
+    let mut stats = InputStats::default();
+    for (k, line) in input.lines().enumerate() {
+        let line = line.map_err(|e| format!("--laws 읽기 실패: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        stats.lines += 1;
+        match Law::read_line(&line, true).map_err(|e| format!("{}번째 줄: {e}", k + 1))? {
+            Line::Law(l) => {
+                stats.laws += 1;
+                laws.push(*l);
+            }
+            Line::ErrLine { file, err } => {
+                stats.err += 1;
+                if file.is_empty() {
+                    eprintln!(
+                        "경고: {}번째 줄: klaw-xml 이 남긴 err — {err} (건너뜁니다)",
+                        k + 1
+                    );
+                } else {
+                    eprintln!(
+                        "경고: {}번째 줄: klaw-xml 이 남긴 err ({file}) — {err} (건너뜁니다)",
+                        k + 1
+                    );
+                }
+            }
+        }
+    }
+    if laws.is_empty() {
+        return Err(format!(
+            "입력에 법령이 없습니다: {laws_path} (줄 {}건 가운데 err {}건, 읽은 법령 0건)",
+            stats.lines, stats.err
+        ));
+    }
+    Ok((laws, stats))
+}
+
+// ------------------------------------------------------------ 모르는 키(오타) 경고
+
+/// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
+/// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
+const READ_KEYS: [&str; 17] = [
+    "name",
+    "kind",
+    "file",
+    "sha256",
+    "annexes",
+    "context",
+    "effective",
+    "amendment",
+    "articles",
+    "code",
+    "title",
+    "text",
+    "deleted",
+    "future",
+    "paras",
+    "items",
+    "subs",
+];
+
+/// klaw-xml 이 실제로 내는 키. 오타 판정에서 제외한다(이 단계가 안 읽는 칸은 정상이다).
+const UPSTREAM_KEYS: [&str; 79] = [
+    "add_signals",
+    "addendum",
+    "addendum_date",
+    "alias_text",
+    "all",
+    "amendment",
+    "annex_known",
+    "annex_unsure",
+    "annexes",
+    "art",
+    "articles",
+    "base_date",
+    "case_atom",
+    "cite",
+    "code",
+    "context",
+    "date",
+    "deleted",
+    "doc",
+    "doc_date",
+    "doc_stats",
+    "eff",
+    "eff_clause",
+    "effective",
+    "expires",
+    "expiry",
+    "fam",
+    "fams",
+    "file",
+    "fine_text",
+    "form",
+    "from",
+    "id",
+    "item",
+    "items",
+    "kind",
+    "level",
+    "mark",
+    "n",
+    "name",
+    "no",
+    "no_sem",
+    "note_date",
+    "note_detc",
+    "old_version",
+    "org",
+    "own_name",
+    "para",
+    "paras",
+    "prom",
+    "prom_date",
+    "proviso",
+    "quote",
+    "ratified",
+    "reg_date",
+    "roundtrip_checked",
+    "roundtrip_ok",
+    "sha256",
+    "skipped",
+    "skipped_checks",
+    "structure",
+    "subs",
+    "targets",
+    "text",
+    "title",
+    "unit",
+    "valid",
+    "why",
+    "word",
+    "addenda",
+    "definitions",
+    "delegation_links",
+    "entries",
+    "hierarchy_nodes",
+    "linked_articles",
+    "new_articles",
+    "old_articles",
+    "related_laws",
+    "relations",
+];
+
+fn warned_keys() -> &'static Mutex<HashSet<String>> {
+    static W: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+static UNKNOWN_KEYS: AtomicUsize = AtomicUsize::new(0);
+/// 경고로 알린 서로 다른 키 수(출력 상한용).
+static UNKNOWN_PRINTED: AtomicUsize = AtomicUsize::new(0);
+const UNKNOWN_KEY_PRINT_LIMIT: usize = 20;
+
+/// 음수·중복 코드·번호가 있는 법령 수 (#822).
+static CODE_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
+/// 조문도 본문도 없는 비문맥 법령 수 (#822).
+static EMPTY_LAWS: AtomicUsize = AtomicUsize::new(0);
+static LAW_PRINTED: AtomicUsize = AtomicUsize::new(0);
+const LAW_PRINT_LIMIT: usize = 20;
+
+pub fn code_problem_count() -> i64 {
+    CODE_PROBLEMS.load(Ordering::Relaxed) as i64
+}
+
+pub fn empty_law_count() -> i64 {
+    EMPTY_LAWS.load(Ordering::Relaxed) as i64
+}
+
+/// 법령 하나에서 찾은 문제를 세고, 앞 `LAW_PRINT_LIMIT` 건만 표준오류에 남긴다.
+fn note_law_problem(counter: &AtomicUsize, what: &str) {
+    counter.fetch_add(1, Ordering::Relaxed);
+    let n = LAW_PRINTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= LAW_PRINT_LIMIT {
+        eprintln!("경고: {what}");
+    } else if n == LAW_PRINT_LIMIT + 1 {
+        eprintln!("경고: 법령 입력 문제가 더 있습니다 (앞 {LAW_PRINT_LIMIT}개만 알렸습니다)");
+    }
+}
+
+/// 모르는 키의 **발생 건수**. 예전에는 서로 다른 키 수만 세어, 같은 오타가 100줄에 있어도 1이었다 (#822).
+pub fn unknown_key_count() -> i64 {
+    UNKNOWN_KEYS.load(Ordering::Relaxed) as i64
+}
+
+/// 오타로 보이는 키를 본다. 발생은 매번 세고, 경고는 키마다 처음 한 번만 남긴다.
+fn note_unknown_key(key: &str) -> Option<&'static str> {
+    if UPSTREAM_KEYS.contains(&key) || READ_KEYS.contains(&key) {
+        return None;
+    }
+    let guessed = READ_KEYS.iter().copied().find(|k| is_one_edit(key, k))?;
+    UNKNOWN_KEYS.fetch_add(1, Ordering::Relaxed);
+    if !warned_keys()
+        .lock()
+        .expect("경고 잠금")
+        .insert(key.to_string())
+    {
+        return Some(guessed);
+    }
+    let n = UNKNOWN_PRINTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= UNKNOWN_KEY_PRINT_LIMIT {
+        eprintln!("경고: 모르는 키 '{key}' — '{guessed}' 오타로 보입니다 (이 단계는 '{guessed}' 만 읽습니다)");
+    } else if n == UNKNOWN_KEY_PRINT_LIMIT + 1 {
+        eprintln!("경고: 모르는 키가 더 있습니다 (앞 {UNKNOWN_KEY_PRINT_LIMIT}개만 알렸습니다)");
+    }
+    Some(guessed)
+}
+
+/// JSON 한 줄의 객체 키(문자열 바로 뒤에 `:` 가 오는 것)를 모두 훑는다. 값 안의 문자열은 건너뛴다.
+/// 이스케이프된 키(`\u0063ontext`)도 풀어서 넘긴다. 예전에는 오타 스캔에서 통째로 건너뛰었다 (#822).
+fn for_each_key(line: &str, mut f: impl FnMut(&str)) {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut escaped = false;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => {
+                    escaped = true;
+                    j += 2;
+                }
+                b'"' => break,
+                _ => j += 1,
+            }
+        }
+        if j >= b.len() {
+            return;
+        }
+        let mut k = j + 1;
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if k < b.len() && b[k] == b':' {
+            let raw = &line[start..j];
+            if !escaped {
+                f(raw);
+            } else if let Some(decoded) = json_key_unescape(raw) {
+                f(&decoded);
+            }
+        }
+        i = j + 1;
+    }
+}
+
+/// JSON 문자열 키의 이스케이프를 푼다. `\uXXXX` 짝이 아닌 서로게이트·알 수 없는 이스케이프는 `None`.
+fn json_key_unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let hex: String = (0..4).map(|_| it.next().unwrap_or('\0')).collect();
+                let v = u32::from_str_radix(&hex, 16).ok()?;
+                if (0xD800..0xE000).contains(&v) {
+                    return None;
+                }
+                out.push(char::from_u32(v)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn scan_unknown_keys(line: &str) {
+    for_each_key(line, |k| {
+        note_unknown_key(k);
+    });
+}
+
+/// 두 낱말이 한 번의 삽입·삭제·바꿔쓰기·맞바꿈으로 같아지는가.
+fn is_one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b {
+        return false;
+    }
+    if a.len() == b.len() {
+        let diff: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        return match diff.len() {
+            1 => true,
+            2 => diff[1] == diff[0] + 1 && a[diff[0]] == b[diff[1]] && a[diff[1]] == b[diff[0]],
+            _ => false,
+        };
+    }
+    let (short, long) = if a.len() < b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    if long.len() != short.len() + 1 {
+        return false;
+    }
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub fn law_of(line: &str, compact: bool) -> Law {
+    match Law::read_line(line, compact).expect("법령 줄 읽기") {
+        Line::Law(l) => *l,
+        Line::ErrLine { file, err } => panic!("err 줄: {file}: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_line_compact_skips_empty_context_skeleton_ast_and_keeps_non_empty_context() {
+        let skel = r#"{"id":"CTX1","name":"문맥골격법","kind":"법률","context":true,"amendment":"개정문","annexes":[{"kind":1,"code":1000,"title":"","text":""}],"articles":[{"code":1000,"title":"목적","text":"","deleted":false,"paras":[{"no":1,"text":"","deleted":false,"items":[{"no":1000,"text":"","subs":[{"no":1,"text":""}]}]}],"fine_text":{"all":"과태료 100만원","paras":[[1,"과태료 100만원"]]}}]}"#;
+        let l = law_of(skel, true);
+        assert!(l.is_context());
+        assert_eq!(l.id_str(), "CTX1");
+        assert_eq!(l.name, "문맥골격법");
+        assert!(
+            l.articles.is_empty(),
+            "빈 본문 문맥 골격은 조·항·호·목 AST 를 적재하지 않아야 함"
+        );
+        assert!(l.annexes.is_empty());
+        assert!(l.amendment.is_empty());
+
+        // #561: --part K/N 에서 조문 본문이 보존된 국세 문맥 법령은 본문을 그대로 유지해야 한다.
+        let preserved_ctx = r#"{"id":"NAT1","name":"조세특례제한법","kind":"법률","context":true,"articles":[{"code":1000,"title":"목적","text":"제1조(목적) 이 법은 조세 특례를 정한다.","paras":[]}]}"#;
+        let keep = law_of(preserved_ctx, true);
+        assert!(keep.is_context());
+        assert_eq!(keep.articles.len(), 1);
+        assert!(keep.articles[0].text.contains("조세 특례"));
+    }
+
+    #[test]
+    fn from_line_compact_retains_amendment_only_for_tax_laws() {
+        let general = r#"{"id":"L1","name":"일반행정법","kind":"법률","context":false,"amendment":"제1조 중 10을 20으로 한다.","articles":[]}"#;
+        let tax = r#"{"id":"T1","name":"조세특례제한법","kind":"법률","context":false,"amendment":"제10조 중 100분의 10을 100분의 20으로 한다.","articles":[]}"#;
+        let gl = law_of(general, true);
+        let tl = law_of(tax, true);
+        assert!(gl.amendment.is_empty());
+        assert!(!tl.amendment.is_empty());
+    }
+
+    #[test]
+    fn compact_drops_local_tax_amendment_and_plain_text_is_not_text_843() {
+        // kamend 는 국세 법령의 개정문만 읽는다. 지방세 개정문은 보존하지 않는다.
+        for name in ["지방세법", "지방세특례제한법"] {
+            let line = format!(
+                r#"{{"id":"L2","name":"{name}","kind":"법률","context":false,"amendment":"제10조 중 100분의 10을 100분의 20으로 한다.","articles":[]}}"#
+            );
+            assert!(law_of(&line, true).amendment.is_empty(), "{name}");
+        }
+        // 생산자가 없는 plain_text 를 본문으로 치지 않는다: 본문이 빈 골격 모순은 거부된다.
+        let e = Law::read_line(
+            r#"{"id":"P1","name":"수제법","kind":"법률","plain_text":"제1조 제1항 시험.","articles":[{"code":1000,"text":"","paras":[]}]}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("본문이 모두 비어 있는데"), "{e}");
+    }
+
+    #[test]
+    fn from_line_compact_handles_unicode_escaped_json_keys_without_dropping_body() {
+        let escaped = r#"{"id":"ESC1","name":"유니코드시험법","kind":"법률","context":true,"articles":[{"code":1000,"title":"목적","\u0074ext":"제1조(목적) 보존되어야 하는 본문.","paras":[]}]}"#;
+        let l = law_of(escaped, true);
+        assert!(l.is_context());
+        assert_eq!(l.articles.len(), 1);
+        assert!(l.articles[0].text.contains("보존되어야 하는 본문"));
+    }
+
+    #[test]
+    fn read_line_rejects_broken_law_dict_and_wrapper_err() {
+        // 래퍼가 아닌 깨진 법령 dict 는 `law: null` 로 읽혀 조용히 버려지면 안 된다 (#765).
+        let e = Law::read_line(r#"{"id":"1","name":"시험법","kind":"법률"}"#, false).unwrap_err();
+        assert!(e.contains("법령 JSON 을 읽지 못함"), "{e}");
+
+        let e = Law::read_line(
+            r#"{"id":"1","id":"2","name":"시험법","articles":[]}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("법령 JSON 을 읽지 못함"), "{e}");
+
+        // `context` 가 null/문자열이면 참거짓 판정이 뒤집히지 않게 멈춘다.
+        let e = Law::read_line(
+            r#"{"id":"1","name":"시험법","context":"false","articles":[]}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("true/false 만 받습니다"), "{e}");
+
+        // 조 구조만 있고 본문이 모두 빈 법령은 골격이다(context 오타 경로).
+        let e = Law::read_line(
+            r#"{"id":"1","name":"지방세법","conext":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("본문이 모두 비어 있는데"), "{e}");
+    }
+
+    #[test]
+    fn read_line_reports_wrapper_err_and_null_law() {
+        match Law::read_line(r#"{"file":"a.xml","law":null,"err":"파싱 실패"}"#, false).unwrap()
+        {
+            Line::ErrLine { file, err } => {
+                assert_eq!(file, "a.xml");
+                assert_eq!(err, "파싱 실패");
+            }
+            Line::Law(_) => panic!("err 줄이 법령으로 읽힘"),
+        }
+        let e = Law::read_line(r#"{"file":"a.xml","law":null,"err":null}"#, false).unwrap_err();
+        assert!(e.contains("err 가 없습니다"), "{e}");
+        let e = Law::read_line(
+            r#"{"file":"a.xml","law":{"id":"1","name":"A","articles":"x"},"err":null}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(e.contains("law 스키마 위반"), "{e}");
+    }
+
+    #[test]
+    fn is_one_edit_catches_typos() {
+        assert!(is_one_edit("conext", "context"));
+        assert!(is_one_edit("delited", "deleted"));
+        assert!(is_one_edit("articels", "articles"));
+        assert!(is_one_edit("item", "items"));
+        assert!(!is_one_edit("item", "items_") && !is_one_edit("org", "code"));
+        assert!(!is_one_edit("text", "text"));
+    }
+
+    #[test]
+    fn for_each_key_skips_string_values() {
+        let mut keys = Vec::new();
+        for_each_key(
+            r#"{"id":"\"text\": 1", "text": "a:b", "paras": [{"no": 1, "text": "x"}]}"#,
+            |k| keys.push(k.to_string()),
+        );
+        assert_eq!(keys, vec!["id", "text", "paras", "no", "text"], "{keys:?}");
+    }
+}

@@ -1,0 +1,580 @@
+//! klaw-rec: `ksem/ksemcheck.py` 의 레코드 추출(`_worker` 가 문장 분석 뒤에 하는 일)을 Rust 로 옮긴 것.
+//!
+//! 입력은 파이썬(또는 문장 파서 포팅)이 쓴 `OUT/sem/<law_id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩)과
+//! 법령 dict, 위임 사슬(`delegation_chains`), 명사구 층 표(`knp.analyze` 결과)다.
+//! 법령마다 `(st, recs)` 를 내고, 샤드 줄(`{norm,qty,def,dl}-NN.jsonl`)을 `run_sem.absorb` 와 같은 바이트로 쓴다.
+
+pub mod pyre;
+pub mod qty;
+pub mod rec;
+pub mod recpkl;
+pub mod stats;
+pub mod text;
+pub mod util;
+
+use md5::{Digest, Md5};
+use rec::{law_ctx, law_records, KnpTable, Records};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use util::*;
+
+pub const NSHARD: u32 = 64;
+
+/// `shard_of(key)`: `int(md5(key).hexdigest()[:8], 16) % NSHARD`
+pub fn shard_of(key: &str) -> u32 {
+    let d = Md5::digest(key.as_bytes());
+    let v = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    v % NSHARD
+}
+
+/// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
+pub fn dumps_line(v: &Value) -> Vec<u8> {
+    let mut b = serde_json::to_vec(v).expect("json");
+    b.push(b'\n');
+    b
+}
+
+pub struct LawOut {
+    pub id: Value,
+    pub st: Option<Value>,
+    pub recs: Option<Records>,
+    pub err: Option<String>,
+}
+
+impl LawOut {
+    pub fn to_json(&self) -> Value {
+        let recs = match &self.recs {
+            Some(r) => json!([r.norms, r.qtys, r.defs, r.typing, r.dls]),
+            None => json!([[], [], [], [], []]),
+        };
+        json!({"id": self.id, "st": self.st, "recs": recs, "err": self.err})
+    }
+}
+
+/// 법령 id 를 파일 이름으로 쓸 수 있는지. 쓸 수 없으면 sem 캐시 경로가 폴더 밖을 가리킬 수 있다(#742).
+/// `recpkl::rec_path` 도 같은 판정을 쓴다(그쪽은 못 쓰는 id 를 sha256 이름으로 바꾼다).
+pub fn safe_law_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        && !id.starts_with('.')
+        && id != ".."
+}
+
+/// sem 캐시 읽기. 다음이 하나라도 어긋나면 오류다(#742).
+/// - 첫 줄 `_meta` 가 `true` (참값 `1`·`"x"` 는 받지 않는다)
+/// - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같다 (없는 법령은 다른 법령의 캐시를 받아들이지 않는다)
+/// - `_meta.version` 이 `--sem-version` 과 같다
+pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
+    let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    let mut rd = BufReader::new(f);
+    let mut line = String::new();
+    let n = rd.read_line(&mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    if n == 0 {
+        return Err(format!("sem cache {}: 비어 있습니다", path.display()));
+    }
+    let meta: Value = serde_json::from_str(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
+    match meta.get("_meta") {
+        Some(Value::Bool(true)) => {}
+        _ => return Err(format!("sem cache {}: 첫 줄 _meta 가 true 가 아닙니다", path.display())),
+    }
+    let sha = match law.get("sha256") {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        _ => return Err("sem cache: 법령에 sha256 이 없어 캐시를 대조할 수 없습니다".into()),
+    };
+    match meta.get("sha256") {
+        Some(Value::String(m)) if m == sha => {}
+        Some(_) => return Err("sem cache: sha256 mismatch".into()),
+        None => return Err(format!("sem cache {}: _meta 에 sha256 이 없습니다", path.display())),
+    }
+    match meta.get("version") {
+        Some(Value::String(v)) if v == version => {}
+        Some(Value::String(v)) => return Err(format!("sem cache: version mismatch ({v} != {version})")),
+        Some(_) => return Err("sem cache: version 이 문자열이 아닙니다".into()),
+        None => return Err(format!("sem cache {}: _meta 에 version 이 없습니다", path.display())),
+    }
+    let mut res = vec![];
+    for (i, l) in rd.lines().enumerate() {
+        let l = l.map_err(|e| format!("sem cache {}:{}: {e}", path.display(), i + 2))?;
+        res.push(serde_json::from_str(&l).map_err(|e| format!("sem row {}:{}: {e}", path.display(), i + 2))?);
+    }
+    Ok(res)
+}
+
+/// `_worker` 의 sem 뒤 부분: law_ctx → law_records → _stats (+ qty_drop)
+pub fn process_rows(
+    law: &Value,
+    res: &[Value],
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> R<(Value, Records)> {
+    let ctx = law_ctx(law, chains, ord_deleg)?;
+    let recs = law_records(law, res, &ctx, knp)?;
+    let st = stats::stats(law, res, ctx.level, &recs)?;
+    Ok((st, recs))
+}
+
+pub fn process_law(
+    law: &Value,
+    sem_dir: &std::path::Path,
+    version: &str,
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> LawOut {
+    let id = law.get("id").cloned().unwrap_or(Value::Null);
+    let lid = text::py_str(&id);
+    // id 를 그대로 파일 이름에 넣으면 `../` 나 절대 경로가 sem 폴더 밖을 가리킨다. 없거나 참거짓 값이면
+    // `None.jsonl`·`True.jsonl` 같은 엉뚱한 이름을 찾는다(#742).
+    let lid = match &id {
+        Value::String(s) if safe_law_id(s) => s.clone(),
+        _ => {
+            return LawOut { id, st: None, recs: None, err: Some(format!("sem cache: 법령 id 를 파일 이름으로 쓸 수 없습니다: {lid:?}")) };
+        }
+    };
+    let path = sem_dir.join(format!("{lid}.jsonl"));
+    let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp, ord_deleg));
+    match r {
+        Ok((st, recs)) => LawOut { id, st: Some(st), recs: Some(recs), err: None },
+        Err(e) => LawOut { id, st: None, recs: None, err: Some(e) },
+    }
+}
+
+/// `absorb` 가 쓰는 샤드 줄: (종류, 샤드 번호, 바이트) 를 norms → qtys → defs → dls 순서로.
+/// 효력 기한이 지난 조항(#214): 규범은 표지를 단 채 보내고, 수치·정의·기한은 여기서 뺀다.
+pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
+    let mut out = vec![];
+    let g = |v: &Value, k: &str| -> R<String> { Ok(text::py_str(req(v, k)?)) };
+    for n in &r.norms {
+        out.push(("norm", shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
+    }
+    // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
+    for q in &r.qtys {
+        if !truthy(q.get("expired")) {
+            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
+        }
+    }
+    for d in &r.defs {
+        if !truthy(d.get("expired")) {
+            out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
+        }
+    }
+    for d in &r.dls {
+        if !truthy(d.get("expired")) {
+            out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
+        }
+    }
+    Ok(out)
+}
+
+/// knp 표 읽기: 줄마다 `{"text","ok","truncated","heads","keys"}`.
+/// 칸의 형을 가리지 않는다: `heads`·`keys` 는 목록, `ok`·`truncated` 는 참거짓이어야 하고(둘 다 꼭 있어야 한다),
+/// 같은 `text` 가 두 번 나오면 오류다. 예전에는 `heads` 가 목록이 아니면 빈 목록으로 접고, `ok: "false"` 를 참으로,
+/// `truncated` 를 아무 형이나 받아 레코드에 그대로 실었고, 같은 text 는 마지막 줄이 조용히 이겼다(#742).
+pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
+    let f = std::fs::File::open(path).map_err(|e| format!("knp {}: {e}", path.display()))?;
+    let mut t = std::collections::HashMap::new();
+    for (n, l) in BufReader::new(f).lines().enumerate() {
+        let at = format!("knp {}:{}", path.display(), n + 1);
+        let l = l.map_err(|e| format!("{at}: {e}"))?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&l).map_err(|e| format!("{at}: {e}"))?;
+        let strs = |x: &Value, k: &str| -> R<Vec<String>> {
+            x.as_array()
+                .ok_or_else(|| format!("{at}: {k} 가 목록이 아닙니다"))?
+                .iter()
+                .map(|y| as_s(y).map(|z| z.to_string()).map_err(|e| format!("{at}: {k}: {e}")))
+                .collect()
+        };
+        let text = match v.get("text") {
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(format!("{at}: text 가 문자열이 아닙니다")),
+            None => return Err(format!("{at}: text 가 없습니다")),
+        };
+        let ok = match v.get("ok") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("{at}: ok 가 참거짓이 아닙니다")),
+            None => return Err(format!("{at}: ok 가 없습니다")),
+        };
+        let truncated = match v.get("truncated") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(format!("{at}: truncated 가 참거짓이 아닙니다")),
+            None => return Err(format!("{at}: truncated 가 없습니다")),
+        };
+        let heads = match v.get("heads") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|h| strs(h, "heads"))
+                .collect::<R<Vec<_>>>()?,
+            Some(_) => return Err(format!("{at}: heads 가 목록이 아닙니다")),
+            None => vec![],
+        };
+        let keys = match v.get("keys") {
+            Some(k) => strs(k, "keys")?,
+            None => vec![],
+        };
+        if t.contains_key(&text) {
+            return Err(format!("{at}: 같은 text 가 두 번 나옵니다: {text:?}"));
+        }
+        t.insert(text, rec::Knp { ok, truncated: Value::Bool(truncated), heads, keys });
+    }
+    Ok(KnpTable::from_table(t))
+}
+
+/// `--kiwi-model DIR` (와 `--kiwi-lib FILE`): 명사구 층을 표 없이 그 자리에서 klaw-knp(libkiwi)로 분석한다.
+/// `--knp-templates FILE` 은 분석한 글의 템플릿을, `--knp-keep IDS.json`(법령 id 목록)이 있으면 그 법령의 글만 쓴다.
+pub fn live_knp<S: std::hash::BuildHasher>(opt: &std::collections::HashMap<String, String, S>) -> Result<Option<KnpTable>, String> {
+    let Some(model) = opt.get("kiwi-model") else { return Ok(None) };
+    let an = klaw_knp::Analyzer::load(opt.get("kiwi-lib").map(|s| s.as_str()), Some(model))?;
+    let keep = match opt.get("knp-keep") {
+        Some(p) => {
+            let v: Vec<String> = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p).map_err(|e| format!("knp-keep: {e}"))?))
+                .map_err(|e| format!("knp-keep: {e}"))?;
+            Some(v.into_iter().collect())
+        }
+        None => None,
+    };
+    Ok(Some(KnpTable::live(an, opt.contains_key("knp-templates"), keep)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("klaw_rec_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sem_file(dir: &std::path::Path, meta: &Value, rows: &[Value]) -> std::path::PathBuf {
+        let p = dir.join("L1.jsonl");
+        let mut s = String::new();
+        s.push_str(&serde_json::to_string(meta).unwrap());
+        s.push('\n');
+        for r in rows {
+            s.push_str(&serde_json::to_string(r).unwrap());
+            s.push('\n');
+        }
+        std::fs::write(&p, s).unwrap();
+        p
+    }
+
+    fn law_with_sha() -> Value {
+        json!({"id": "L1", "name": "시험법", "kind": "법률", "org": "", "sha256": "abc"})
+    }
+
+    fn sem_row() -> Value {
+        json!({"ok": true, "unit": "para", "art": 1000, "para": 1, "item": 0, "sent": 0, "role": "main",
+               "text": "신청인은 신청해야 한다.", "refs": [], "readings": 1,
+               "ir": [{"mod": "OBL", "subj": "신청인", "act": "신청", "obj": "", "args": [], "conds": [], "excs": []}]})
+    }
+
+    #[test]
+    fn safe_law_id_rejects_path_shaped_names() {
+        for ok in ["L001", "000001", "a.b-c_1", "ORD-2024-1"] {
+            assert!(safe_law_id(ok), "{ok}");
+        }
+        for bad in ["", "../x", "a/b", "/abs", "..", ".hidden", "a b", "x\ny", "가나다"] {
+            assert!(!safe_law_id(bad), "{bad}");
+        }
+        assert!(safe_law_id(&"a".repeat(120)));
+        assert!(!safe_law_id(&"a".repeat(121)));
+    }
+
+    #[test]
+    fn read_sem_requires_true_meta_and_matching_sha_and_version() {
+        let d = tmp("read_sem");
+        let law = law_with_sha();
+        // `1` 은 참값이지만 `_meta` 로는 받지 않는다
+        let p = sem_file(&d, &json!({"_meta": 1, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
+        let p = sem_file(&d, &json!({"_meta": "x", "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
+        // 해시가 다르면 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "zzz", "version": "v1"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("sha256"));
+        // 버전이 다르면 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v2"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
+        // 버전이 없어도 오류
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc"}), &[sem_row()]);
+        assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
+        // 해시가 없는 법령은 다른 법령의 캐시를 받아들이지 않는다
+        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        let no_sha = json!({"id": "L1", "name": "시험법", "kind": "법률"});
+        assert!(read_sem(&p, &no_sha, "v1").unwrap_err().contains("sha256"));
+        // 빈 파일
+        let empty = d.join("empty.jsonl");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_sem(&empty, &law, "v1").unwrap_err().contains("비어"));
+        // 맞는 캐시
+        assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn process_law_rejects_ids_that_escape_the_sem_dir() {
+        let d = tmp("escape");
+        // sem 폴더 밖에 캐시를 두고 `../` 로 읽히는지 본다
+        let outside = d.join("outside.jsonl");
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"_meta": true, "sha256": "abc", "version": "v1"})).unwrap(),
+            serde_json::to_string(&sem_row()).unwrap()
+        );
+        std::fs::write(&d.join("x.jsonl"), body).unwrap();
+        std::fs::create_dir_all(d.join("sem")).unwrap();
+        std::fs::copy(&d.join("x.jsonl"), &outside).unwrap();
+        for id in [json!("../outside"), json!("/etc/passwd"), Value::Null, json!(true)] {
+            let law = json!({"id": id, "name": "시험법", "kind": "법률", "sha256": "abc"});
+            let o = process_law(&law, &d.join("sem"), "v1", None, None, None);
+            let e = o.err.unwrap_or_default();
+            assert!(e.contains("파일 이름으로 쓸 수 없습니다"), "{id}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn err_of<T>(r: R<T>) -> String {
+        match r {
+            Ok(_) => panic!("오류여야 합니다"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn read_knp_checks_types_and_duplicates() {
+        let d = tmp("read_knp");
+        let write = |name: &str, lines: &[&str]| {
+            let p = d.join(name);
+            std::fs::write(&p, lines.join("\n")).unwrap();
+            p
+        };
+        let good = "{\"text\":\"신청인\",\"ok\":true,\"truncated\":false,\"heads\":[[\"신청인\"]],\"keys\":[\"a\"]}";
+        assert_eq!(read_knp(&write("ok.jsonl", &[good])).unwrap().table.len(), 1);
+        // heads 가 목록이 아니면 예전에는 빈 목록으로 접었다
+        let p = write("heads.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":3}"]);
+        assert!(err_of(read_knp(&p)).contains("heads"));
+        let p = write("heads2.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":[\"t\"]}"]);
+        assert!(err_of(read_knp(&p)).contains("heads"));
+        // keys 가 목록이 아니면 오류(예전과 같다)
+        let p = write("keys.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        assert!(err_of(read_knp(&p)).contains("keys"));
+        // ok 가 문자열이면 예전에는 참으로 읽었다
+        let p = write("okstr.jsonl", &["{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}"]);
+        assert!(err_of(read_knp(&p)).contains("ok"));
+        // ok 가 없어도 오류
+        let p = write("oknone.jsonl", &["{\"text\":\"t\",\"truncated\":false}"]);
+        assert!(err_of(read_knp(&p)).contains("ok"));
+        // truncated 는 형을 보지 않고 그대로 실렸다
+        let p = write("trunc.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":\"yes\"}"]);
+        assert!(err_of(read_knp(&p)).contains("truncated"));
+        // 같은 text 가 두 번이면 마지막 줄이 이기던 것
+        let p = write("dup.jsonl", &[good, good]);
+        assert!(err_of(read_knp(&p)).contains("두 번"));
+        // 줄 번호를 알려 준다
+        let p = write("line.jsonl", &["", "{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        assert!(err_of(read_knp(&p)).contains(":2"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn recs(qty: Value, def: Value, dl: Value) -> rec::Records {
+        rec::Records {
+            norms: vec![json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            qtys: vec![qty],
+            defs: vec![def],
+            typing: vec![],
+            dls: vec![dl],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        }
+    }
+
+    #[test]
+    fn shard_lines_drop_only_truthy_expired() {
+        // 만료가 아닌 값(false·null·0)이 실린 레코드는 샤드에서 사라지면 안 된다
+        let r = recs(
+            json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": false}),
+            json!({"fam": "f", "term": "t", "expired": Value::Null}),
+            json!({"fam": "f", "expired": 0}),
+        );
+        assert_eq!(shard_lines(&r).unwrap().len(), 4, "규범 1 + 수치·정의·기한 3");
+        let r = recs(
+            json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            json!({"fam": "f", "term": "t", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            json!({"fam": "f", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+        );
+        // 규범은 만료 표지를 단 채 남고, 수치·정의·기한은 빠진다
+        let out = shard_lines(&r).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "norm");
+    }
+
+    #[test]
+    fn shard_of_matches_python() {
+        assert_eq!(shard_of("a|b|c"), 62);
+        assert_eq!(shard_of("민법|채권자|이행|청구"), 56);
+        assert_eq!(shard_of(""), 25);
+    }
+
+    #[test]
+    fn quantities_like_python() {
+        let (q, d) = qty::quantities_ex("위원의 임기는 1년 6개월 이내로 하며 3분의 2 이상, 5명 미만").unwrap();
+        let got: Vec<String> = q.iter().map(|(k, v)| format!("{k} {} {:?} {} {}", v.lo, v.hi.as_ref().map(|h| h.to_string()), v.lo_o, v.hi_o)).collect();
+        assert_eq!(got, vec!["month 0 Some(\"18\") false false", "person 0 Some(\"4\") false false", "ratio 2/3 None false false"]);
+        assert_eq!(d, 0);
+        let (q, d) = qty::quantities_ex("홍보 3명, 통계 1명").unwrap();
+        assert!(q.is_empty());
+        assert_eq!(d, 1);
+    }
+
+    #[test]
+    fn conds_like_python() {
+        let l = text::cond_lits("채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 경우").unwrap();
+        assert_eq!(l, vec![("책임:채권자".to_string(), true), ("책임:채무자".to_string(), true), ("채무가이행할수없게".to_string(), false)]);
+        assert_eq!(text::canon("공개하지"), "공개");
+        assert_eq!(text::cond_atom("신고하지 아니한 경우"), ("신고".to_string(), true));
+        // U+001C 는 파이썬에서 공백이다
+        assert_eq!(text::canon("공개\u{1c}하지"), "공개");
+    }
+
+    #[test]
+    fn case_records_isolate_fams_and_skip_qtys() {
+        let law = json!({
+            "id": "PREC99",
+            "name": "판례 2025다1",
+            "kind": "판례",
+            "org": "",
+            "doc": "prec",
+            "level": 9,
+            "case_atom": "사안: 판례 2025다1 (99)",
+            "fams": ["갑법", "을법"],
+            "articles": [{"code": 100_000_000, "title": "", "text": "", "deleted": false, "paras": [{"no": 1, "text": "피고는 30일 이내에 1억원을 지급하여야 한다.", "items": [], "deleted": false}]}]
+        });
+        let ctx = rec::law_ctx(&law, None, None).unwrap();
+        assert!(ctx.fams.is_none(), "Case documents must not fan out into cited law fams");
+
+        let rows = vec![json!({
+            "law": "PREC99",
+            "art": 200_000_000,
+            "para": 1,
+            "item": 0,
+            "mok": 0,
+            "sent": 1,
+            "unit": "para",
+            "role": "main",
+            "ok": true,
+            "text": "피고는 30일 이내에 1억원을 지급하여야 한다.",
+            "refs": [],
+            "readings": 1,
+            "ir": [{
+                "mod": "OBL",
+                "subj": "피고",
+                "act": "지급",
+                "obj": "1억원",
+                "args": ["30일 이내에"],
+                "conds": [],
+                "excs": []
+            }]
+        })];
+        let (_st, recs) = process_rows(&law, &rows, None, None, None).unwrap();
+        assert_eq!(recs.norms.len(), 1);
+        assert_eq!(recs.norms[0].get("fam").and_then(|v| v.as_str()), Some("PREC99"));
+        assert!(recs.qtys.is_empty(), "Case documents must not emit quantity conflict records");
+        assert!(recs.defs.is_empty());
+        assert!(recs.dls.is_empty());
+    }
+
+    #[test]
+    fn quantities_compound_time_person_ranges_and_krw_work() {
+        // #585: 시간+분 복합 단위, '인' 단위, 양끝 '부터~까지', '을 초과'
+        let (q_hm, _) = qty::quantities_ex("회의는 1시간 30분 이내로 한다").unwrap();
+        assert_eq!(q_hm.len(), 1);
+        assert_eq!(q_hm[0].0, "minute");
+        assert_eq!(q_hm[0].1.lo, num_bigint::BigInt::from(0).into());
+        assert_eq!(q_hm[0].1.hi, Some(num_bigint::BigInt::from(90).into()));
+
+        let (q_in, _) = qty::quantities_ex("위원은 15인 이내로 한다").unwrap();
+        assert_eq!(q_in.len(), 1);
+        assert_eq!(q_in[0].0, "person");
+        assert_eq!(q_in[0].1.lo, num_bigint::BigInt::from(0).into());
+        assert_eq!(q_in[0].1.hi, Some(num_bigint::BigInt::from(15).into()));
+
+        let (q_rng, _) = qty::quantities_ex("15일부터 25일까지 제출한다").unwrap();
+        assert_eq!(q_rng.len(), 1);
+        assert_eq!(q_rng[0].0, "day");
+        assert_eq!(q_rng[0].1.lo, num_bigint::BigInt::from(15).into());
+        assert_eq!(q_rng[0].1.hi, Some(num_bigint::BigInt::from(25).into()));
+        assert!(!q_rng[0].1.lo_o && !q_rng[0].1.hi_o);
+
+        let (q_exc, _) = qty::quantities_ex("30일을 초과하여 보유할 수 없다").unwrap();
+        assert_eq!(q_exc.len(), 1);
+        assert_eq!(q_exc[0].0, "day");
+        assert_eq!(q_exc[0].1.lo, num_bigint::BigInt::from(30).into());
+        assert_eq!(q_exc[0].1.hi, None);
+        assert!(q_exc[0].1.lo_o);
+
+        // #603: 상위 단위 무원 복합 금액 ('1억 5,000만원', '1억 2천5백만원', '1만 500원') 및 제N조 보존
+        for (txt, expected) in [
+            ("사업자는 1억 5,000만원으로 납부한다.", 150_000_000i64),
+            ("사업자는 2억 5,000만원으로 납부한다.", 250_000_000),
+            ("사업자는 1억 500만원으로 납부한다.", 105_000_000),
+            ("사업자는 1억 2천5백만원으로 납부한다.", 125_000_000),
+            ("수수료는 1만 5,000원으로 한다.", 15_000),
+            ("수수료는 1만 500원으로 한다.", 10_500),
+            ("제1조 1억 5,000만원으로 한다.", 150_000_000),
+        ] {
+            let (qs, _) = qty::quantities_ex(txt).unwrap();
+            assert_eq!(qs.len(), 1, "{txt}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, num_bigint::BigInt::from(expected).into(), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(num_bigint::BigInt::from(expected).into()), "{txt}");
+        }
+    }
+
+    #[test]
+    fn deadlines_extract_haeya_and_item_units_with_ext_flag() {
+        // #618: '~해야 한다' 종결형, 호('item') 단위, ext 표지 기록 및 folded 중복 배제
+        let law = json!({
+            "id": "L001",
+            "name": "기한시험법",
+            "kind": "법률",
+            "org": "",
+            "context": true,
+            "articles": [{"code": 1000, "title": "", "text": "", "deleted": false, "paras": []}]
+        });
+        let rows = vec![
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 1000, "mok": 0, "sent": 0,
+                "unit": "item", "role": "main", "ok": true,
+                "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+                "refs": [], "readings": 1, "ir": []
+            }),
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 2000, "mok": 0, "sent": 0,
+                "unit": "item", "role": "main", "ok": true,
+                "text": "신청인은 통보한 날부터 5일 이내에 신청해야 한다.",
+                "refs": [], "readings": 1, "ir": []
+            }),
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 1000, "mok": 0, "sent": 0,
+                "unit": "para", "role": "main", "ok": true, "folded": true,
+                "text": "다음 각 호를 따른다. ⟨신청인은 신청일 10일 전까지 통보해야 한다.⟩",
+                "refs": [], "readings": 1, "ir": []
+            }),
+        ];
+        let (_st, recs) = process_rows(&law, &rows, None, None, None).unwrap();
+        assert_eq!(recs.dls.len(), 2);
+        assert_eq!(recs.dls[0]["item"], 1000);
+        assert_eq!(recs.dls[0]["w"], -10);
+        assert_eq!(recs.dls[0]["ext"], true);
+        assert_eq!(recs.dls[1]["item"], 2000);
+        assert_eq!(recs.dls[1]["w"], 5);
+        assert_eq!(recs.dls[1]["ext"], true);
+    }
+}

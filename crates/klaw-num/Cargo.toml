@@ -1,0 +1,24 @@
+[package]
+name = "klaw-num"
+version = "0.1.0"
+edition = "2021"
+description = "수치·과태료 추출 (ksem/karith.py, ksem/kfine.py, ksem/kcap.py 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_num"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-num"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+fancy-regex = "0.14"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+rayon = "1"
+regex = "1"

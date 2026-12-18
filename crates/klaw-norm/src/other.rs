@@ -1,0 +1,915 @@
+//! check_qty_shard, check_def_shard, check_dl_shard 포팅.
+use crate::difflib::Sm;
+use crate::py::{arr, dumps, pyre, Obj};
+use crate::rec::{bool_field, dumps_get, field, i, int_of, item_of, ksem_label, s};
+use crate::shard::{Grouped, Kind};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::sync::OnceLock;
+
+struct Rx {
+    scoped: Regex,
+    body: Regex,
+    norm_def: Regex,
+}
+
+fn rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx {
+        scoped: pyre(r"^\s*(?:이|그)\s?경우|불구하고|준용되는|준용하는"),
+        body: pyre(r"([가-힣·ㆍ]{2,}(?:위원회|심의회|협의회|심의위원회|조정위원회))"),
+        norm_def: pyre(r"(?:을|를|의|및|또는|·|,|\.)"),
+    })
+}
+
+fn big(v: &Value) -> BigInt {
+    // 참거짓을 정수로 접지 않는다 (#886).
+    match v {
+        Value::Number(n) => n
+            .to_string()
+            .parse::<BigInt>()
+            .unwrap_or_else(|_| panic!("정수가 아니다: {n}")),
+        x => panic!("정수가 아니다: {x}"),
+    }
+}
+
+/// frac(x) = Fraction(x[0], x[1])
+fn frac(v: &Value) -> Option<BigRational> {
+    match v {
+        Value::Null => None,
+        Value::Array(a) => {
+            assert_eq!(a.len(), 2, "구간 끝의 길이가 2 가 아니다: {v}");
+            let den = big(&a[1]);
+            assert!(den != BigInt::from(0), "구간 끝 분모가 0 이다: {v}");
+            Some(BigRational::new(big(&a[0]), den))
+        }
+        x => panic!("구간 끝이 [분자, 분모] 가 아니다: {x}"),
+    }
+}
+
+struct Q {
+    v: Value,
+    full: String,
+    law: String,
+    art_num: i128,
+    para_num: i128,
+    conds: String,
+    modal: Option<String>,
+    subj: String,
+    act: String,
+    qqual: String,
+    defin: bool,
+    anaph: bool,
+    scoped: bool,
+    readings_one: bool,
+    lo: BigRational,
+    hi: Option<BigRational>,
+    lo_o: bool,
+    hi_o: bool,
+    ext: bool,
+}
+
+impl Q {
+    fn new(v: Value) -> Q {
+        let r = rx();
+        let _ = item_of(&v);
+        Q {
+            full: dumps(&v),
+            // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
+            law: s(&v, "law").to_string(),
+            art_num: {
+                let a = i(&v, "art");
+                assert!(a >= 0, "art 가 음수다: {a}");
+                a
+            },
+            para_num: {
+                let p = i(&v, "para");
+                assert!(p >= 0, "para 가 음수다: {p}");
+                p
+            },
+            conds: dumps_get(&v, "conds", "[]"),
+            modal: match field(&v, "mod") {
+                Value::Null => None,
+                Value::String(m) => {
+                    assert!(!m.is_empty(), "mod 가 비어 있다");
+                    Some(m.clone())
+                }
+                x => panic!("mod 가 문자열 또는 null 이 아니다: {x}"),
+            },
+            subj: s(&v, "subj").to_string(),
+            act: s(&v, "act").to_string(),
+            qqual: dumps_get(&v, "qqual", "null"),
+            defin: bool_field(&v, "defin"),
+            anaph: bool_field(&v, "anaph"),
+            scoped: r.scoped.is_match(s(&v, "text")),
+            readings_one: {
+                let rd = int_of(field(&v, "readings"), "readings");
+                assert!(rd >= 1, "readings 가 1 이상이 아니다: {rd}");
+                rd == 1
+            },
+            lo: frac(field(&v, "lo")).expect("lo 가 None"),
+            hi: frac(field(&v, "hi")),
+            lo_o: bool_field(&v, "lo_open"),
+            hi_o: bool_field(&v, "hi_open"),
+            ext: bool_field(&v, "ext"),
+            v,
+        }
+    }
+}
+
+fn hangul_count(s: &str) -> usize {
+    s.chars().filter(|c| ('가'..='힣').contains(c)).count()
+}
+
+fn last_seg(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
+    let g = Grouped::open(path, Kind::Qty);
+    let r = rx();
+    let mut n_out = 0;
+    for gi in 0..g.groups.len() {
+        let vs = g.read(gi);
+        let key = (
+            dumps(field(&vs[0], "fam")),
+            dumps(field(&vs[0], "subj")),
+            dumps(field(&vs[0], "act")),
+            dumps(field(&vs[0], "kind")),
+        );
+        // 같은 구간이라도 법령·조건·한정어·양상·문맥 플래그가 다르면 별도 대표로 유지한다 (#552)
+        // 대표 중복 제거 열쇠는 구조화 튜플이며 조·항을 포함한다 (#758).
+        // 같은 구간의 다른 조가 먼저 나온 조의 대표에 흡수되지 않는다.
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let mut reps: Vec<Q> = Vec::new();
+        for v in vs {
+            let q = Q::new(v);
+            // 구간 끝은 약분한 유리수 값으로 정규화한다: [2,2] 와 [1,1] 은 같은 끝이다.
+            // 상한이 없을 때는 열림 표지가 의미 없으므로 열쇠에서 뺀다 (#886).
+            let lo_s = format!("{}/{}", q.lo.numer(), q.lo.denom());
+            let hi_s = match &q.hi {
+                Some(h) => format!("{}/{}", h.numer(), h.denom()),
+                None => "None".into(),
+            };
+            let mut k = vec![lo_s, hi_s, q.lo_o.to_string()];
+            if q.hi.is_some() {
+                k.push(q.hi_o.to_string());
+            }
+            k.extend([
+                q.law.clone(),
+                q.art_num.to_string(),
+                q.para_num.to_string(),
+                q.conds.clone(),
+                q.qqual.clone(),
+                q.modal.clone().unwrap_or_default(),
+                q.scoped.to_string(),
+                q.anaph.to_string(),
+                q.defin.to_string(),
+                q.ext.to_string(),
+                q.readings_one.to_string(),
+            ]);
+            match seen.get(&k).copied() {
+                None => {
+                    seen.insert(k, reps.len());
+                    reps.push(q);
+                }
+                Some(idx) => {
+                    // 같은 대표 열쇠로 묶이는 중복 레코드 사이에서도 내용 기준 정규 대표를 유지한다 (#886).
+                    if q.full < reps[idx].full {
+                        reps[idx] = q;
+                    }
+                }
+            }
+        }
+        for i in 0..reps.len() {
+            for j in i + 1..reps.len() {
+                let (a, b) = (&reps[i], &reps[j]);
+                if a.ext && b.ext {
+                    continue;
+                }
+                if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
+                    continue;
+                }
+                if a.conds != b.conds {
+                    continue;
+                }
+                let m = |x: &Q, t: &str| x.modal.as_deref() == Some(t);
+                if m(a, "PENALTY") || m(b, "PENALTY") || m(a, "DEEM") || m(b, "DEEM") {
+                    continue;
+                }
+                // 쌍 검사는 순서와 무관하게 대칭으로 적용한다 (#758)
+                if (a.subj.contains("다음각호") || b.subj.contains("다음각호"))
+                    && !(a.law == b.law && a.art_num == b.art_num)
+                {
+                    continue;
+                }
+                if a.scoped || b.scoped {
+                    continue;
+                }
+                if hangul_count(last_seg(&a.subj)) < 2 || hangul_count(last_seg(&b.subj)) < 2 {
+                    continue;
+                }
+                let same_art = a.law == b.law && a.art_num == b.art_num && a.art_num < 600_000_000;
+                if !same_art && (a.anaph || b.anaph || a.subj.starts_with("?/")) {
+                    continue;
+                }
+                if a.qqual != b.qqual {
+                    continue;
+                }
+                if (a.act.starts_with('|') || b.act.starts_with('|')) && !(a.defin && b.defin) {
+                    continue;
+                }
+                let (lo, lo_o) = if a.lo > b.lo {
+                    (&a.lo, a.lo_o)
+                } else if b.lo > a.lo {
+                    (&b.lo, b.lo_o)
+                } else {
+                    (&a.lo, a.lo_o || b.lo_o)
+                };
+                let (hi, hi_o) = match (&a.hi, &b.hi) {
+                    (None, _) => (b.hi.as_ref(), b.hi_o),
+                    (_, None) => (a.hi.as_ref(), a.hi_o),
+                    (Some(ah), Some(bh)) => {
+                        if ah < bh {
+                            (Some(ah), a.hi_o)
+                        } else if bh < ah {
+                            (Some(bh), b.hi_o)
+                        } else {
+                            (Some(ah), a.hi_o || b.hi_o)
+                        }
+                    }
+                };
+                if let Some(hi) = hi {
+                    if hi < lo || (hi == lo && (lo_o || hi_o)) {
+                        let strict = a.defin
+                            && b.defin
+                            && a.readings_one
+                            && b.readings_one
+                            && a.subj == b.subj
+                            && last_seg(&a.subj).contains('의')
+                            && (same_art
+                                || (!a.subj.starts_with("?/")
+                                    && r.body.is_match(&a.subj)
+                                    && !a.subj.contains('⟦')));
+                        let o = Obj::new()
+                            .s("grade", if strict { "B" } else { "C" })
+                            .s("kind", "수치 불일치")
+                            .raw("unit", &key.3)
+                            .raw("subj", &key.1)
+                            .raw("act", &key.2)
+                            .raw("a", &a.full)
+                            .raw("b", &b.full)
+                            .end();
+                        writeln!(out, "{o}").unwrap();
+                        n_out += 1;
+                    }
+                }
+                let _ = &a.v;
+            }
+        }
+    }
+    n_out
+}
+
+pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
+    let g = Grouped::open(path, Kind::Def);
+    let r = rx();
+    let mut n_out = 0;
+    for gi in 0..g.groups.len() {
+        // 그룹이 1건이어도 모든 레코드의 필수 필드를 검증해 깨진 레코드가 침묵 통과하지 않게 한다 (#886).
+        let ds = g.read(gi);
+        for d in &ds {
+            bool_field(d, "ext");
+            s(d, "text");
+            s(d, "body");
+            s(d, "law_name");
+            let _ = ksem_label(d);
+        }
+        if ds.len() < 2 {
+            continue;
+        }
+        // bodies: 정규화 본문 → 정의 목록 (처음 나온 순서). 군집마다 구성원 본문을 모두 쥐고 비교한다 (#758).
+        let mut keys: Vec<(String, Vec<Vec<char>>, Vec<usize>)> = Vec::new();
+        let mut kidx: HashMap<String, usize> = HashMap::new();
+        for (di, d) in ds.iter().enumerate() {
+            let body = s(d, "body");
+            let nb = r.norm_def.replace_all(body, "").into_owned();
+            // 정규화하면 비는 본문끼리는 원문이 같을 때만 같은 변형으로 본다 (#758)
+            let key_nb = if nb.is_empty() {
+                format!("\u{0}empty:{body}")
+            } else {
+                nb.clone()
+            };
+            if let Some(&k) = kidx.get(&key_nb) {
+                keys[k].2.push(di);
+                continue;
+            }
+            let nbc: Vec<char> = nb.chars().collect();
+            let lnb = nbc.len();
+            let mut hit = None;
+            if !nb.is_empty() {
+                for (ki, (_, members, _)) in keys.iter().enumerate() {
+                    // 첫 대표만이 아니라 군집 구성원 전부와 견줘 순서 의존을 줄인다 (#758)
+                    let similar = members.iter().any(|kc| {
+                        let lk = kc.len();
+                        if ((2 * lk.min(lnb)) as f64) < 0.9 * ((lk + lnb) as f64) {
+                            return false;
+                        }
+                        let mut sm = Sm::new(kc, &nbc);
+                        sm.real_quick_ratio() >= 0.9 && sm.quick_ratio() >= 0.9 && sm.ratio() >= 0.9
+                    });
+                    if similar {
+                        hit = Some(ki);
+                        break;
+                    }
+                }
+            }
+            match hit {
+                Some(k) => {
+                    keys[k].1.push(nbc);
+                    keys[k].2.push(di);
+                }
+                None => {
+                    kidx.insert(key_nb, keys.len());
+                    keys.push((nb, vec![nbc], vec![di]));
+                }
+            }
+        }
+        // 외부 정의가 섞인 변형이 있어도 비외부 정의가 있으면 충돌을 억제하지 않는다 (#758)
+        if keys.len() > 1 && !ds.iter().all(|d| bool_field(d, "ext")) {
+            let def_rep_key = |d: &Value| {
+                (
+                    bool_field(d, "ext"),
+                    dumps(field(d, "law")),
+                    dumps(field(d, "law_name")),
+                    ksem_label(d),
+                    dumps(field(d, "text")),
+                    dumps(field(d, "body")),
+                )
+            };
+            let reps: Vec<&Value> = keys
+                .iter()
+                .map(|(_, _, v)| {
+                    v.iter()
+                        .map(|&di| &ds[di])
+                        .min_by_key(|d| def_rep_key(d))
+                        .unwrap()
+                })
+                .collect();
+            // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
+            // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
+            // 동률 비교는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이다. 입력 순서가
+            // 바뀌어도 변형 순서와 6개 절단 탈락이 달라지지 않는다 (#886).
+            let rep_nb: Vec<String> = reps
+                .iter()
+                .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
+                .collect();
+            // 정렬 비교마다 대표 키 문자열을 다시 만들지 않게 미리 계산한다.
+            let rep_keys: Vec<_> = reps.iter().map(|d| def_rep_key(d)).collect();
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            order.sort_by(|&ia, &ib| {
+                keys[ib]
+                    .2
+                    .len()
+                    .cmp(&keys[ia].2.len())
+                    .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
+                    .then_with(|| rep_keys[ia].cmp(&rep_keys[ib]))
+            });
+            let variants = arr(order.iter().take(6).map(|&ki| {
+                let v = &keys[ki].2;
+                let d0 = reps[ki];
+                Obj::new()
+                    .raw("law", &dumps(field(d0, "law_name")))
+                    .s("art", &ksem_label(d0))
+                    .raw("text", &dumps(field(d0, "text")))
+                    .n("count", v.len())
+                    .end()
+            }));
+            let mut o = Obj::new()
+                .s("grade", "M")
+                .s("kind", "정의 불일치")
+                .raw("term", &dumps(field(&ds[0], "term")))
+                .raw("family", &dumps(field(&ds[0], "fam")))
+                .raw("variants", &variants);
+            if keys.len() > 6 {
+                // 변형 절단을 표시 없이 버리지 않는다 (#758). 빠진 변형의 건수 합도 남긴다 (#886).
+                let omitted_members: usize = order.iter().skip(6).map(|&ki| keys[ki].2.len()).sum();
+                o = o
+                    .n("variants_omitted", keys.len() - 6)
+                    .n("variants_omitted_members", omitted_members);
+            }
+            let o = o.end();
+            writeln!(out, "{o}").unwrap();
+            n_out += 1;
+        }
+    }
+    n_out
+}
+
+/// analysis.negative_cycle (Bellman–Ford, 활성 간선 집합 안에서 음수 순환 1개 탐지)
+fn negative_cycle_active(
+    n: usize,
+    edges: &[(usize, usize, i128)],
+    active: &[bool],
+) -> Option<Vec<usize>> {
+    let mut dist = vec![0i128; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut x: Option<usize> = None;
+    for _ in 0..n {
+        x = None;
+        for (k, &(u, v, w)) in edges.iter().enumerate() {
+            if !active[k] {
+                continue;
+            }
+            if dist[u] + w < dist[v] {
+                dist[v] = dist[u] + w;
+                parent[v] = Some(k);
+                if x.is_none() {
+                    x = Some(v);
+                }
+            }
+        }
+        if x.is_none() {
+            return None;
+        }
+    }
+    let mut x = x.unwrap();
+    for _ in 0..n {
+        x = edges[parent[x].expect("parent None")].0;
+    }
+    let mut cyc = Vec::new();
+    let mut v = x;
+    loop {
+        let k = parent[v].expect("parent None");
+        cyc.push(k);
+        v = edges[k].0;
+        if v == x {
+            break;
+        }
+    }
+    cyc.reverse();
+    Some(cyc)
+}
+
+fn dl_event(d: &Value, k: &str) -> String {
+    // 사건 이름 앞뒤의 공백은 같은 사건을 다른 노드로 갈라 놓으므로 다듬고, 빈 이름은 거부한다 (#886).
+    let ev = crate::py::py_strip(s(d, k));
+    assert!(!ev.is_empty(), "{k} 사건 이름이 비어 있다");
+    ev.to_string()
+}
+
+fn dl_source_key(d: &Value) -> (String, String, String, i128, i128, String, bool) {
+    // 같은 간선의 출처 대표와 sources 순서를 입력 순서와 무관하게 정한다 (#886).
+    (
+        dumps(field(d, "law")),
+        dumps(field(d, "law_name")),
+        ksem_label(d),
+        i(d, "para"),
+        item_of(d),
+        dumps(field(d, "text")),
+        bool_field(d, "ext"),
+    )
+}
+
+/// (방출 행 수, 탐색 상한에 닿아 절단된 그룹 수). 상한 도달은 패닉이 아니라 절단으로 표시한다.
+pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
+    let g = Grouped::open(path, Kind::Dl);
+    let mut n_out = 0;
+    let mut n_truncated = 0u64;
+    for gi in 0..g.groups.len() {
+        let ds = g.read(gi);
+        let mut ev: HashMap<String, usize> = HashMap::new();
+        let mut edges: Vec<(usize, usize, i128)> = Vec::new();
+        let mut eidx: HashMap<(usize, usize, i128), usize> = HashMap::new();
+        // 같은 간선의 출처를 모두 남긴다. 사건 이름은 문자열이어야 하고 말미 공백을 다듬는다.
+        // 버려지는 자기 간선(가중치 0 이상) 레코드도 법령 이름·조 등을 검증한다 (#886).
+        let mut srcs: Vec<Vec<&Value>> = Vec::new();
+        for d in &ds {
+            bool_field(d, "ext");
+            s(d, "text");
+            s(d, "law");
+            s(d, "law_name");
+            let _ = ksem_label(d);
+            let f = dl_event(d, "e_from");
+            let u = {
+                let l = ev.len();
+                *ev.entry(f).or_insert(l)
+            };
+            let t = dl_event(d, "e_to");
+            let v = {
+                let l = ev.len();
+                *ev.entry(t).or_insert(l)
+            };
+            let w = i(d, "w");
+            if u != v || w < 0 {
+                if let Some(&idx) = eidx.get(&(u, v, w)) {
+                    srcs[idx].push(d);
+                } else {
+                    let idx = edges.len();
+                    eidx.insert((u, v, w), idx);
+                    edges.push((u, v, w));
+                    srcs.push(vec![d]);
+                }
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        for v in srcs.iter_mut() {
+            v.sort_by_cached_key(|d| dl_source_key(d));
+        }
+        // 간선 대표 출처: 내용 기준 정렬에서 첫 번째 비외부 출처, 없으면 첫 출처
+        let rep_src: Vec<&Value> = srcs
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .copied()
+                    .find(|d| !bool_field(d, "ext"))
+                    .unwrap_or(v[0])
+            })
+            .collect();
+        let edge_ext: Vec<bool> = srcs
+            .iter()
+            .map(|v| v.iter().all(|d| bool_field(d, "ext")))
+            .collect();
+        let n = ev.len();
+        let lin: Vec<(Vec<i128>, i128)> = edges
+            .iter()
+            .map(|&(u, v, w)| {
+                let mut a = vec![0i128; n];
+                a[v] += 1;
+                a[u] -= 1;
+                (a, w)
+            })
+            .collect();
+        let mut emitted_rows: Vec<(String, String)> = Vec::new();
+        // 찾은 순환의 간선을 전부 끄면 간선을 공유하는 두 번째 순환을 놓친다.
+        // 간선 하나씩 끈 갈래를 모두 탐색하고 같은 순환은 한 번만 낸다 (#758).
+        let mut stack: Vec<Vec<bool>> = vec![vec![true; edges.len()]];
+        let mut seen_active: HashSet<Vec<bool>> = HashSet::new();
+        let mut seen_cycles: HashSet<Vec<usize>> = HashSet::new();
+        let mut rounds = 0usize;
+        let mut truncated = false;
+        while let Some(active) = stack.pop() {
+            // 이미 본 활성 집합은 라운드로 세지 않는다. 상한은 실제로 남은 미탐색 갈래에만 적용한다 (#886).
+            if !seen_active.insert(active.clone()) {
+                continue;
+            }
+            if rounds >= 8192 {
+                // 전수 탐색 상한 도달: 이 활성 집합은 아직 탐색하지 않았으므로 절단을 통계에 표시한다
+                truncated = true;
+                break;
+            }
+            rounds += 1;
+            let Some(cyc) = negative_cycle_active(n, &edges, &active) else {
+                continue;
+            };
+            if cyc.is_empty() {
+                continue;
+            }
+            for &k in &cyc {
+                let mut next = active.clone();
+                next[k] = false;
+                stack.push(next);
+            }
+            let mut cyc_key = cyc.clone();
+            cyc_key.sort_unstable();
+            cyc_key.dedup();
+            if !seen_cycles.insert(cyc_key) {
+                continue;
+            }
+            if cyc.iter().all(|&k| edge_ext[k]) {
+                continue;
+            }
+            let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
+            let comb_zero = (0..n).all(|j| {
+                lin.iter()
+                    .zip(&lam)
+                    .map(|((a, _), l)| l * a[j])
+                    .sum::<i128>()
+                    == 0
+            });
+            let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
+            if !(comb_zero && rhs < 0) {
+                continue;
+            }
+            let mut used: Vec<usize> = (0..edges.len()).filter(|k| cyc.contains(k)).collect();
+            used.sort_by(|&ka, &kb| {
+                let (sa, sb) = (rep_src[ka], rep_src[kb]);
+                let key_a = (
+                    dumps(field(sa, "law_name")),
+                    ksem_label(sa),
+                    edges[ka].2,
+                    dl_event(sa, "e_from"),
+                    dl_event(sa, "e_to"),
+                );
+                let key_b = (
+                    dumps(field(sb, "law_name")),
+                    ksem_label(sb),
+                    edges[kb].2,
+                    dl_event(sb, "e_from"),
+                    dl_event(sb, "e_to"),
+                );
+                key_a.cmp(&key_b)
+            });
+            let mut vmap: HashMap<usize, usize> = HashMap::new();
+            for &k in &used {
+                let (u, v, _) = edges[k];
+                let l = vmap.len();
+                vmap.entry(u).or_insert(l);
+                let l = vmap.len();
+                vmap.entry(v).or_insert(l);
+            }
+            let m_v = vmap.len();
+            let lin_j = arr(used.iter().map(|&k| {
+                let (u, v, w) = edges[k];
+                let mut a = vec![0i128; m_v];
+                a[vmap[&v]] += 1;
+                a[vmap[&u]] -= 1;
+                format!("[{}, {}]", arr(a.iter().map(|x| x.to_string())), w)
+            }));
+            let mut cons_keys = Vec::new();
+            let cons = arr(used.iter().map(|&k| {
+                let s = rep_src[k];
+                let law_j = dumps(field(s, "law_name"));
+                let art_j = ksem_label(s);
+                let from_j = crate::py::js(&dl_event(s, "e_from"));
+                let to_j = crate::py::js(&dl_event(s, "e_to"));
+                cons_keys.push(format!("{law_j}|{art_j}|{}|{from_j}|{to_j}", edges[k].2));
+                let mut co = Obj::new()
+                    .raw("law", &law_j)
+                    .s("art", &art_j)
+                    .n("w", edges[k].2)
+                    .raw("from", &from_j)
+                    .raw("to", &to_j)
+                    .raw("text", &dumps(field(s, "text")));
+                if srcs[k].len() > 1 {
+                    // 같은 간선의 다른 법령 출처도 함께 낸다 (#758). 순서는 내용 기준 정렬을 따른다 (#886).
+                    let all = arr(srcs[k].iter().map(|d| {
+                        Obj::new()
+                            .raw("law", &dumps(field(d, "law_name")))
+                            .s("art", &ksem_label(d))
+                            .raw("text", &dumps(field(d, "text")))
+                            .end()
+                    }));
+                    co = co.raw("sources", &all);
+                }
+                co.end()
+            }));
+            let sort_key = cons_keys.join(";;");
+            let o = Obj::new()
+                .s("grade", "C")
+                .s("kind", "기한 모순")
+                .raw("fam", &dumps(field(&ds[0], "fam")))
+                .raw("lin", &lin_j)
+                .raw("lam", &arr(used.iter().map(|_| "1")))
+                .raw("constraints", &cons)
+                .end();
+            if emitted_rows.len() >= 128 {
+                truncated = true;
+                break;
+            }
+            emitted_rows.push((sort_key, o));
+        }
+        if truncated {
+            n_truncated += 1;
+        }
+        emitted_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, o) in emitted_rows {
+            writeln!(out, "{o}").unwrap();
+            n_out += 1;
+        }
+    }
+    (n_out, n_truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_conflicts_emit_only_grade_m_mechanical_signal() {
+        let dir = std::env::temp_dir().join(format!("klaw_norm_def_grade_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_p = dir.join("def-00.jsonl");
+        let rows = [
+            serde_json::json!({
+                "fam": "시험법",
+                "term": "공직자",
+                "scope": "법",
+                "law": "000001",
+                "law_name": "시험법",
+                "art": 2000,
+                "para": 1,
+                "item": 1000,
+                "body": "소속 공무원 및 무기계약직 근로자 전원을 말한다",
+                "text": "\"공직자\"란 소속 공무원 및 무기계약직 근로자 전원을 말한다.",
+                "ext": false
+            }),
+            serde_json::json!({
+                "fam": "시험법",
+                "term": "공직자",
+                "scope": "법",
+                "law": "000001",
+                "law_name": "시험법",
+                "art": 2000,
+                "para": 1,
+                "item": 2000,
+                "body": "선출직 정무직 위원만을 말한다",
+                "text": "\"공직자\"란 선출직 정무직 위원만을 말한다.",
+                "ext": false
+            }),
+        ];
+        std::fs::write(
+            &shard_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let n = check_def_shard(&shard_p.to_string_lossy(), &mut buf);
+        assert_eq!(n, 1);
+        let emitted: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(emitted["grade"], "M");
+        assert_eq!(emitted["kind"], "정의 불일치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qty_dedup_does_not_drop_unconditional_child_sharing_parent_interval() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_qty_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_p = dir.join("qty-00.jsonl");
+        let rows = [
+            // 법률: 조건부(conds 있음) 3년 — 이전에는 같은 구간 [3, 3]이 선행하면 아래 시행령 레코드를 덮어썼음
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000001",
+                "art": 2000,
+                "para": 1,
+                "lo": [3, 1],
+                "hi": [3, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": ["재난이 발생한 경우"],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "재난이 발생한 경우 심의위원회 위원의 임기는 3년으로 한다."
+            }),
+            // 시행령: 무조건(conds 비어 있음) 3년 — 이전에는 (lo,hi) 중복 제거로 탈락
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000002",
+                "art": 3000,
+                "para": 1,
+                "lo": [3, 1],
+                "hi": [3, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기는 3년으로 한다."
+            }),
+            // 법률: 무조건 2년 (시행령 3년과 분리 구간)
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000001",
+                "art": 5000,
+                "para": 1,
+                "lo": [2, 1],
+                "hi": [2, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기는 2년으로 한다."
+            }),
+        ];
+        std::fs::write(
+            &shard_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let n = check_qty_shard(&shard_p.to_string_lossy(), &mut buf);
+        assert!(
+            n >= 1,
+            "시행령 무조건 10일 이내 규범이 법률 조건부 규범에 가려 탈락하지 않아야 한다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_dl_shard_emits_all_independent_cycles_order_independently_and_skips_ext_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_dl_multi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c1_a = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 1000, "para": 1, "item": 1000, "ext": false,
+            "e_from": "신청", "e_to": "통보", "w": -10,
+            "text": "신청일 10일 전까지 통보해야 한다."
+        });
+        let c1_b = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 1000, "para": 1, "item": 2000, "ext": false,
+            "e_from": "통보", "e_to": "신청", "w": 5,
+            "text": "통보한 날부터 5일 이내에 신청해야 한다."
+        });
+        let c2_a = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 2000, "para": 1, "item": 0, "ext": false,
+            "e_from": "개시", "e_to": "승인", "w": -20,
+            "text": "개시일 20일 전까지 승인해야 한다."
+        });
+        let c2_b = serde_json::json!({
+            "fam": "기한시험법", "law": "000001", "law_name": "기한시험법",
+            "art": 2000, "para": 2, "item": 0, "ext": false,
+            "e_from": "승인", "e_to": "개시", "w": 7,
+            "text": "승인한 날부터 7일 이내에 개시해야 한다."
+        });
+        let ext_a = serde_json::json!({
+            "fam": "기한시험법", "law": "999999", "law_name": "문맥전용법",
+            "art": 3000, "para": 1, "item": 0, "ext": true,
+            "e_from": "등록", "e_to": "심사", "w": -15,
+            "text": "등록일 15일 전까지 심사해야 한다."
+        });
+        let ext_b = serde_json::json!({
+            "fam": "기한시험법", "law": "999999", "law_name": "문맥전용법",
+            "art": 3000, "para": 2, "item": 0, "ext": true,
+            "e_from": "심사", "e_to": "등록", "w": 3,
+            "text": "심사한 날부터 3일 이내에 등록해야 한다."
+        });
+
+        let p_fwd = dir.join("dl-fwd.jsonl");
+        let p_rev = dir.join("dl-rev.jsonl");
+        let fwd = [&c1_a, &c1_b, &c2_a, &c2_b, &ext_a, &ext_b];
+        let rev = [&ext_b, &c2_b, &c2_a, &ext_a, &c1_b, &c1_a];
+        std::fs::write(
+            &p_fwd,
+            fwd.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        std::fs::write(
+            &p_rev,
+            rev.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let mut buf_fwd = Vec::new();
+        let mut buf_rev = Vec::new();
+        assert_eq!(
+            check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd),
+            (2, 0)
+        );
+        assert_eq!(
+            check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev),
+            (2, 0)
+        );
+        assert_eq!(
+            String::from_utf8(buf_fwd).unwrap(),
+            String::from_utf8(buf_rev).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

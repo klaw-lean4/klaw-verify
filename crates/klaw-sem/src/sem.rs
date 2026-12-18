@@ -1,0 +1,1386 @@
+//! `ksemcheck.sem_law(law)` 와 `_worker(job)` 의 sem 캐시 처리.
+
+use crate::pyjson::{self, Style};
+use klaw_rec::rec::KnpTable;
+use klaw_rec::util::{truthy, R};
+use ksem_front::V;
+use num_traits::ToPrimitive;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// 문장층 캐시·직렬화 I/O 누적 타이머(나노초) 및 샤드 내 정규화 문장 캐시 히트·미스 카운터.
+pub static CACHE_IO_NS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// 문장층 6개 세부 구간 누적 시간(나노초) 및 정규화 문장 캐시 집계 (`#456` Track `GPU-A`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemPhaseStats {
+    pub tagging_ns: u64,
+    pub libkiwi_ns: u64,
+    pub np_cyk_ns: u64,
+    pub sent_earley_ns: u64,
+    pub kbest_eval_ns: u64,
+    pub cache_io_ns: u64,
+    pub norm_cache_hits: u64,
+    pub norm_cache_misses: u64,
+}
+
+impl SemPhaseStats {
+    pub fn to_json_ms(&self) -> Value {
+        let ms = |ns: u64| ((ns as f64 / 1_000_000.0) * 100.0).round() / 100.0;
+        json!({
+            "tagging_ms": ms(self.tagging_ns),
+            "libkiwi_ms": ms(self.libkiwi_ns),
+            "np_cyk_ms": ms(self.np_cyk_ns),
+            "sent_earley_ms": ms(self.sent_earley_ns),
+            "kbest_eval_ms": ms(self.kbest_eval_ns),
+            "cache_io_ms": ms(self.cache_io_ns),
+        })
+    }
+}
+
+pub fn phase_stats() -> SemPhaseStats {
+    SemPhaseStats {
+        tagging_ns: ksem_front::grammar::TAGGING_NS.load(Ordering::Relaxed),
+        libkiwi_ns: klaw_knp::LIBKIWI_NS.load(Ordering::Relaxed),
+        np_cyk_ns: klaw_knp::NP_CYK_NS.load(Ordering::Relaxed),
+        sent_earley_ns: ksem_front::grammar::SENT_EARLEY_NS.load(Ordering::Relaxed),
+        kbest_eval_ns: ksem_front::grammar::KBEST_EVAL_NS.load(Ordering::Relaxed),
+        cache_io_ns: CACHE_IO_NS.load(Ordering::Relaxed),
+        norm_cache_hits: NORM_CACHE_HITS.load(Ordering::Relaxed),
+        norm_cache_misses: NORM_CACHE_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+pub fn reset_phase_stats() {
+    ksem_front::grammar::TAGGING_NS.store(0, Ordering::Relaxed);
+    klaw_knp::LIBKIWI_NS.store(0, Ordering::Relaxed);
+    klaw_knp::NP_CYK_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::SENT_EARLEY_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::KBEST_EVAL_NS.store(0, Ordering::Relaxed);
+    CACHE_IO_NS.store(0, Ordering::Relaxed);
+    NORM_CACHE_HITS.store(0, Ordering::Relaxed);
+    NORM_CACHE_MISSES.store(0, Ordering::Relaxed);
+}
+
+const NORM_SHARDS: usize = 64;
+const NORM_SHARD_CAP: usize = 1024;
+
+struct BoundedMap<V> {
+    map: HashMap<String, Arc<V>>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.map.get(k).cloned()
+    }
+
+    fn insert(&mut self, k: String, v: Arc<V>) -> Arc<V> {
+        if let Some(existing) = self.map.get(&k) {
+            return existing.clone();
+        }
+        if self.map.len() >= NORM_SHARD_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(k.clone());
+        self.map.insert(k, v.clone());
+        v
+    }
+}
+
+struct ShardedNormCache<V> {
+    shards: [Mutex<BoundedMap<V>>; NORM_SHARDS],
+}
+
+impl<V> ShardedNormCache<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BoundedMap::new())),
+        }
+    }
+
+    fn shard_idx(k: &str) -> usize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish() as usize) & (NORM_SHARDS - 1)
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.shards[Self::shard_idx(k)].lock().unwrap().get(k)
+    }
+
+    fn insert(&self, k: String, v: Arc<V>) -> Arc<V> {
+        self.shards[Self::shard_idx(&k)].lock().unwrap().insert(k, v)
+    }
+}
+
+static NORM_TEXT_CACHE: LazyLock<ShardedNormCache<Vec<Value>>> = LazyLock::new(ShardedNormCache::new);
+static NORM_ITEM_CACHE: LazyLock<ShardedNormCache<(bool, Value)>> = LazyLock::new(ShardedNormCache::new);
+
+#[inline]
+fn norm_unit_cache_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("KLAW_SEM_UNIT_CACHE").ok().as_deref() != Some("0")
+    });
+    *ENABLED
+}
+
+fn analyze_text_cached(cleaned: &str) -> R<Arc<Vec<Value>>> {
+    if !norm_unit_cache_enabled() {
+        let vals = ksem_front::analyze_cleaned_text(cleaned)
+            .into_iter()
+            .map(v_to_json)
+            .collect::<R<Vec<_>>>()?;
+        return Ok(Arc::new(vals));
+    }
+    if let Some(hit) = NORM_TEXT_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let vals = ksem_front::analyze_cleaned_text(cleaned)
+        .into_iter()
+        .map(v_to_json)
+        .collect::<R<Vec<_>>>()?;
+    Ok(NORM_TEXT_CACHE.insert(cleaned.to_string(), Arc::new(vals)))
+}
+
+fn analyze_item_cached(cleaned: &str) -> R<Arc<(bool, Value)>> {
+    if !norm_unit_cache_enabled() {
+        let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+        return Ok(Arc::new((ok, v_to_json(r)?)));
+    }
+    if let Some(hit) = NORM_ITEM_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+    Ok(NORM_ITEM_CACHE.insert(cleaned.to_string(), Arc::new((ok, v_to_json(r)?))))
+}
+
+/// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300)
+pub fn law_input_sig(law: &Value) -> String {
+    // 객체가 아닌 법령을 빈 객체로 해시하면 서로 다른 입력이 같은 서명이 된다 (#760).
+    let b = match law.as_object() {
+        Some(o) => {
+            let mut m = Map::new();
+            for (k, v) in o {
+                if k != "file" && k != "expired" {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            pyjson::sorted_std_bytes(&Value::Object(m))
+        }
+        None => {
+            let mut b = b"non-object:".to_vec();
+            b.extend(pyjson::sorted_std_bytes(law));
+            b
+        }
+    };
+    let d = Sha256::digest(&b);
+    let mut hex = String::with_capacity(16);
+    for byte in &d[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// ksem-front 의 값(삽입 순서 dict) → serde 값. orjson 은 64비트(부호 있는 i64 와 u64)를 넘는 정수에서
+/// `JSONEncodeError: Integer exceeds 64-bit range` 를 낸다. 이 판은 두 꼴 모두에서 그 오류를 낸다
+/// (`json.dumps` 꼴은 큰 정수를 그대로 쓰지만 serde 값이 담지 못한다: README "남은 것").
+pub fn v_to_json(v: V) -> R<Value> {
+    v_to_json_at(v, 0)
+}
+
+/// 깊은 중첩은 스택을 터뜨리므로 한계를 둔다 (#760)
+const MAX_JSON_DEPTH: usize = 200;
+
+fn v_to_json_at(v: V, depth: usize) -> R<Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("RecursionError: 중첩이 {MAX_JSON_DEPTH}단을 넘습니다"));
+    }
+    Ok(match v {
+        V::Null => Value::Null,
+        V::Bool(b) => Value::Bool(b),
+        V::Int(i) => {
+            if let Some(x) = i.to_i64() {
+                Value::from(x)
+            } else if let Some(x) = i.to_u64() {
+                Value::from(x)
+            } else {
+                return Err("JSONEncodeError: Integer exceeds 64-bit range".into());
+            }
+        }
+        V::Str(s) => Value::String(s),
+        V::List(xs) => Value::Array(xs.into_iter().map(|x| v_to_json_at(x, depth + 1)).collect::<R<Vec<_>>>()?),
+        V::Dict(es) => {
+            let mut m = Map::with_capacity(es.len());
+            for (k, x) in es {
+                // 같은 열쇠가 둘이면 앞의 값이 조용히 덮어써진다 (#760)
+                if m.insert(k.clone(), v_to_json_at(x, depth + 1)?).is_some() {
+                    return Err(format!("ValueError: dict 열쇠가 중복됩니다: {k}"));
+                }
+            }
+            Value::Object(m)
+        }
+    })
+}
+
+fn key<'a>(d: &'a Value, k: &str) -> R<&'a Value> {
+    d.get(k).ok_or_else(|| format!("KeyError: '{k}'"))
+}
+
+fn text_of(d: &Value) -> R<&str> {
+    key(d, "text")?.as_str().ok_or_else(|| "TypeError: text is not a str".to_string())
+}
+
+fn list_of<'a>(d: &'a Value, k: &str) -> R<&'a Vec<Value>> {
+    key(d, k)?.as_array().ok_or_else(|| format!("TypeError: {k} is not a list"))
+}
+
+#[cfg(test)]
+/// `put(res, a, p, i, m, unit)`: `res.update({"law", "art", "para", "item", "mok", "unit"})`
+fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &Value, m: &Value, unit: &str) -> R<()> {
+    let mut r = v_to_json(res)?;
+    let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
+    o.insert("law".into(), law_id.clone());
+    o.insert("art".into(), a.clone());
+    o.insert("para".into(), p.clone());
+    o.insert("item".into(), i.clone());
+    o.insert("mok".into(), m.clone());
+    o.insert("unit".into(), Value::String(unit.into()));
+    out.push(r);
+    Ok(())
+}
+
+/// 조문 단위의 미래 시행 여부(`art.get("future")`).
+pub fn art_future(art: &Value) -> bool {
+    flag_on(art.get("future"))
+}
+
+fn sha256_hex16(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &d[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// 조문 내용 서명: `(law_id, art)` 의 정규 정렬 JSON 바이트 sha256 앞 16자.
+/// `code`(`PInt`), `deleted`, `future`, `no_sem`, `text`, `paras` 가 모두 포함되므로
+/// 조문 삽입·삭제·순서 이동이 일어나도 내용이 같은 조문은 슬라이스를 0-Diff 로 재사용할 수 있다.
+pub fn art_content_sig(law_id: &Value, art: &Value) -> String {
+    let b = pyjson::sorted_std_bytes(&json!([law_id, art]));
+    sha256_hex16(&b)
+}
+
+/// 조문 슬롯 서명 (`#388` Part 3: `art_pos` 및 조문 `code` 포함).
+pub fn art_input_sig(law_id: &Value, art_pos: usize, art: &Value) -> String {
+    let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
+    let b = pyjson::sorted_std_bytes(&json!([law_id, art_pos, code, art]));
+    sha256_hex16(&b)
+}
+
+fn put_json(
+    out: &mut Vec<Value>,
+    mut r: Value,
+    law_id: &Value,
+    a: &Value,
+    p: &Value,
+    i: &Value,
+    m: &Value,
+    unit: &str,
+) -> R<()> {
+    let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
+    o.insert("law".into(), law_id.clone());
+    o.insert("art".into(), a.clone());
+    o.insert("para".into(), p.clone());
+    o.insert("item".into(), i.clone());
+    o.insert("mok".into(), m.clone());
+    o.insert("unit".into(), Value::String(unit.into()));
+    out.push(r);
+    Ok(())
+}
+
+/// 단일 조문(`art`)을 분석해 `sem_law` 와 바이트 단위로 동일한 IR 행 목록을 만든다.
+/// 삭제·미래 판정은 develop 의 `flag_on`(`"false"` 문자열 거부, #760)을 쓰고,
+/// 분석 자체는 정규화 문장 캐시(`analyze_*_cached`)를 거친다.
+pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
+    let mut out = vec![];
+    if flag_on(art.get("deleted")) || art_future(art) {
+        return Ok(out);
+    }
+    let zero = Value::from(0);
+    let a = key(art, "code")?;
+    let at = text_of(art)?;
+    if !truthy(art.get("no_sem")) {
+        let ct = ksem_front::clean(at, true);
+        if !ct.is_empty() {
+            let rows = analyze_text_cached(&ct)?;
+            for r in rows.iter() {
+                put_json(&mut out, r.clone(), id, a, &zero, &zero, &zero, "article")?;
+            }
+        }
+    }
+    for para in list_of(art, "paras")? {
+        if flag_on(para.get("deleted")) {
+            continue;
+        }
+        let pt = text_of(para)?;
+        let pno = key(para, "no")?;
+        if !pt.is_empty() {
+            let ct = ksem_front::clean(pt, false);
+            if !ct.is_empty() {
+                let rows = analyze_text_cached(&ct)?;
+                for r in rows.iter() {
+                    put_json(&mut out, r.clone(), id, a, pno, &zero, &zero, "para")?;
+                }
+            }
+        }
+        for it in list_of(para, "items")? {
+            let itext = text_of(it)?;
+            let t = ksem_front::clean(itext, false);
+            // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
+            let ideleted = flag_on(it.get("deleted")) || t == "삭제";
+            if !ideleted && !t.is_empty() {
+                let cached = analyze_item_cached(&t)?;
+                let mut r = cached.1.clone();
+                if let Some(o) = r.as_object_mut() {
+                    o.insert("ok".into(), Value::Bool(cached.0));
+                    o.insert("text".into(), Value::String(t));
+                }
+                put_json(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
+            }
+            if ideleted {
+                continue;
+            }
+            let subs = match it.get("subs") {
+                None => continue,
+                Some(Value::Array(s)) => s,
+                Some(_) => return Err("TypeError: subs is not a list".into()),
+            };
+            for sub in subs {
+                let stext = text_of(sub)?;
+                let t = ksem_front::clean(stext, false);
+                if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
+                    let cached = analyze_item_cached(&t)?;
+                    let mut r = cached.1.clone();
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert("ok".into(), Value::Bool(cached.0));
+                        o.insert("text".into(), Value::String(t));
+                    }
+                    put_json(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 표지 칸(`deleted`·`future`·`expired` 등)의 참 판정. 생산자는 불리언이나 날짜 배열을 쓰므로
+/// `"false"` 문자열이 참으로 읽히면 삭제·만료가 뒤집힌다 (#760 리뷰).
+pub fn flag_on(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        other => truthy(other),
+    }
+}
+
+/// `sem_law(law)`: 조·항·호·목을 기존 파이프라인과 같은 순서·조건으로 ksem 에 보낸다.
+pub fn sem_law(law: &Value) -> R<Vec<Value>> {
+    let (rows, _, _, _) = sem_law_incremental(law, None)?;
+    Ok(rows)
+}
+
+/// 이전 `sem/<id>.jsonl` 의 조문별 캐시 슬라이스(`prev_arts`)가 있으면 미변경 조문을 재사용하고
+/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3).
+pub fn sem_law_incremental(
+    law: &Value,
+    prev_arts: Option<&HashMap<String, Vec<Value>>>,
+) -> R<(Vec<Value>, Vec<Value>, usize, usize)> {
+    let mut out = vec![];
+    let id = key(law, "id")?;
+    let arts = list_of(law, "articles")?;
+    let mut arts_meta = Vec::with_capacity(arts.len());
+    let mut reused_arts = 0usize;
+    let mut parsed_arts = 0usize;
+
+    for (pos, art) in arts.iter().enumerate() {
+        let csig = art_content_sig(id, art);
+        let ssig = art_input_sig(id, pos, art);
+        let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
+        let fut = art_future(art);
+        let n_rows = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
+            reused_arts += 1;
+            out.extend(cached_rows.iter().cloned());
+            cached_rows.len()
+        } else {
+            parsed_arts += 1;
+            let rows = sem_article(id, art)?;
+            let len = rows.len();
+            out.extend(rows);
+            len
+        };
+        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows]));
+    }
+    Ok((out, arts_meta, reused_arts, parsed_arts))
+}
+
+/// `volatile = any(x.get("future") for x in law["articles"])`
+pub fn volatile(law: &Value) -> bool {
+    law.get("articles")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().any(art_future))
+        .unwrap_or(false)
+}
+
+enum SemCacheState {
+    Exact(Vec<Value>),
+    Partial(HashMap<String, Vec<Value>>),
+    Miss,
+}
+
+/// 법령 단위 완전 일치(`Exact`) 또는 조문 단위 슬라이스(`Partial`) 캐시를 읽는다.
+/// `ast`(`law_input_sig`)가 각 조문의 `future` 플래그를 포함하므로 `future` 조문이 있는 법령도
+/// 동일 `--date` 재실행에서는 `Exact` 히트하고, `--date` 변경이나 일부 조문 수정 시에는 미변경 조문을 `Partial` 로 재사용한다.
+///
+/// `_meta` 는 참 거짓이 아니라 **리터럴 `true`** 여야 하고(`"false"` 문자열 거부), 쓰인 행 수(`rows`)와
+/// 마지막 줄바꿈으로 절단을 가른다 (#760). 조문 색인(`arts`)이 없는 옛 `volatile` 캐시는 받지 않는다.
+fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<SemCacheState> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SemCacheState::Miss),
+        Err(e) => return Err(format!("OSError: {e}")),
+    };
+    let mut rd = BufReader::new(f);
+    let mut line = Vec::new();
+    rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+    if line.last() != Some(&b'\n') {
+        return Ok(SemCacheState::Miss); // 메타 줄도 끝나지 않은 잘린 파일
+    }
+    let meta: Value = match serde_json::from_slice(&line) {
+        Ok(v) => v,
+        Err(_) => return Ok(SemCacheState::Miss),
+    };
+    let Some(mo) = meta.as_object() else {
+        return Ok(SemCacheState::Miss);
+    };
+    if mo.get("_meta") != Some(&Value::Bool(true))
+        || mo.get("version").and_then(|v| v.as_str()) != Some(version)
+    {
+        return Ok(SemCacheState::Miss);
+    }
+    let has_arts_index = mo.get("arts").and_then(|v| v.as_array()).is_some();
+    if !has_arts_index && flag_on(mo.get("volatile")) {
+        return Ok(SemCacheState::Miss);
+    }
+    // `rows` 가 없거나 정수가 아니면(구버전·손상 메타) 행 수 대조를 건너뛰지 않고 다시 분석한다 (#760 리뷰)
+    let Some(expect_rows) = mo.get("rows").and_then(|v| v.as_u64()) else {
+        return Ok(SemCacheState::Miss);
+    };
+    let mut rows = vec![];
+    let mut truncated = false;
+    loop {
+        line.clear();
+        let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            truncated = true;
+            break;
+        }
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(v) => rows.push(v),
+            Err(_) => return Ok(SemCacheState::Miss),
+        }
+    }
+    // 줄 경계에서 잘린 캐시는 행 수가 메타와 다르다(메타만 남은 경우 포함, #760)
+    if truncated || expect_rows != rows.len() as u64 {
+        return Ok(SemCacheState::Miss);
+    }
+    let sha = key(law, "sha256")?;
+    if mo.get("sha256") == Some(sha) && mo.get("ast").and_then(|v| v.as_str()) == Some(sig) {
+        return Ok(SemCacheState::Exact(rows));
+    }
+
+    if let Some(arts_arr) = mo.get("arts").and_then(|v| v.as_array()) {
+        let mut cursor = 0usize;
+        let mut slices: Vec<(String, usize, usize)> = Vec::with_capacity(arts_arr.len());
+        let mut valid_index = true;
+        for entry in arts_arr {
+            let Some(arr) = entry.as_array() else {
+                valid_index = false;
+                break;
+            };
+            if arr.len() < 6 {
+                valid_index = false;
+                break;
+            }
+            let Some(csig) = arr[2].as_str() else {
+                valid_index = false;
+                break;
+            };
+            let Some(cnt) = arr[5].as_u64() else {
+                valid_index = false;
+                break;
+            };
+            let cnt = cnt as usize;
+            if cursor + cnt > rows.len() {
+                valid_index = false;
+                break;
+            }
+            slices.push((csig.to_string(), cursor, cnt));
+            cursor += cnt;
+        }
+        if valid_index && cursor == rows.len() {
+            let mut by_csig = HashMap::with_capacity(slices.len());
+            for (csig, start, cnt) in slices {
+                by_csig
+                    .entry(csig)
+                    .or_insert_with(|| rows[start..start + cnt].to_vec());
+            }
+            return Ok(SemCacheState::Partial(by_csig));
+        }
+    }
+    Ok(SemCacheState::Miss)
+}
+
+/// 작업자 하나의 결과 (`_worker` 가 돌려주는 것에서 부모가 쓰는 것)
+pub struct WorkOut {
+    pub st: Option<Value>,
+    pub shard_lines: Vec<(&'static str, u32, Vec<u8>)>,
+    pub typing: Vec<Value>,
+    pub expired: [(&'static str, i64); 5],
+    pub cached: bool,
+    pub err: Option<String>,
+}
+
+/// `absorb` 의 샤드 줄: norms → qtys → defs → dls.
+/// 효력 기한이 지난 조항(#214, #643): 규범은 표지를 단 채 보내고, 수치·정의·기한·법률유보(typing)는 여기서 빼고 집계한다.
+pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 5])> {
+    let g = |v: &Value, k: &str| -> R<String> { Ok(klaw_rec::text::py_str(key(v, k)?)) };
+    // `expired: false`·`null` 은 만료가 아니다: 키의 존재가 아니라 참값으로 가른다 (#760)
+    let is_exp = |x: &Value| flag_on(x.get("expired"));
+    let count_exp = |rows: &[Value]| rows.iter().filter(|x| is_exp(x)).count() as i64;
+    let exp = [
+        ("norm", count_exp(&r.norms)),
+        ("qty", count_exp(&r.qtys)),
+        ("def", count_exp(&r.defs)),
+        ("deadline", count_exp(&r.dls)),
+        ("typing", count_exp(&r.typing)),
+    ];
+    let mut out = Vec::with_capacity(r.norms.len() + r.qtys.len() + r.defs.len() + r.dls.len());
+    for n in &r.norms {
+        out.push(("norm", klaw_rec::shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), pyjson::line(n, style)));
+    }
+    for q in &r.qtys {
+        if !is_exp(q) {
+            out.push(("qty", klaw_rec::shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), pyjson::line(q, style)));
+        }
+    }
+    for d in &r.defs {
+        if !is_exp(d) {
+            out.push(("def", klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), pyjson::line(d, style)));
+        }
+    }
+    for d in &r.dls {
+        if !is_exp(d) {
+            out.push(("dl", klaw_rec::shard_of(&g(d, "fam")?), pyjson::line(d, style)));
+        }
+    }
+    Ok((out, exp))
+}
+
+pub struct Env<'a> {
+    pub sem_dir: &'a Path,
+    pub version: &'a str,
+    pub style: Style,
+    pub chains: Option<&'a Map<String, Value>>,
+    pub knp: Option<&'a KnpTable>,
+    pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
+    /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
+    pub rec: Option<RecOut<'a>>,
+}
+
+pub struct RecOut<'a> {
+    pub dir: &'a Path,
+    pub ver: &'a klaw_rec::recpkl::P,
+    pub todo: &'a std::collections::HashSet<String>,
+}
+
+fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
+    let id = klaw_rec::text::py_str(key(law, "id")?);
+    // id 는 캐시 파일 이름이 된다: 경로를 벗어나는 id 는 법령 오류로 돌려준다 (#760)
+    crate::check_law_id(&id)?;
+    let path = env.sem_dir.join(format!("{id}.jsonl"));
+    let vol = volatile(law);
+    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으면 sem/<id>.jsonl 역직렬화와 process_rows 를 건너뛰고 즉시 복원한다.
+    if !vol {
+        if let Some(r) = &env.rec {
+            if !r.todo.contains(&id) {
+                let t_io = std::time::Instant::now();
+                let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
+                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                    let (lines, exp) = shard_lines(&recs, env.style)?;
+                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                    let active_typing = recs
+                        .typing
+                        .into_iter()
+                        .filter(|t| !flag_on(t.get("expired")))
+                        .collect();
+                    return Ok(WorkOut {
+                        st: Some(st),
+                        shard_lines: lines,
+                        typing: active_typing,
+                        expired: exp,
+                        cached: true,
+                        err: None,
+                    });
+                }
+                CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    let t_rd = std::time::Instant::now();
+    let sig = law_input_sig(law);
+    let cache_state = read_cache_state(&path, law, env.version, &sig)?;
+    CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let mut cached = false;
+    let mut processed = None;
+    match &cache_state {
+        SemCacheState::Exact(res) => {
+            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
+            // 폐기하고 다시 분석한다 (#490).
+            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
+                Ok(pair) => {
+                    cached = true;
+                    processed = Some(pair);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        SemCacheState::Partial(_) => {}
+        SemCacheState::Miss => {
+            // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let (st, recs) = match processed {
+        Some(pair) => pair,
+        None => {
+            let prev_map = match &cache_state {
+                SemCacheState::Partial(m) => Some(m),
+                _ => None,
+            };
+            let (res, arts_meta, _, _) = sem_law_incremental(law, prev_map)?;
+            let t_wr = std::time::Instant::now();
+            let mut meta = Map::new();
+            meta.insert("_meta".into(), Value::Bool(true));
+            meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            meta.insert("version".into(), Value::String(env.version.into()));
+            meta.insert("ast".into(), Value::String(sig));
+            // 행 수를 적어 두면 줄 경계에서 잘린 캐시를 다음 실행이 알아챈다 (#760)
+            meta.insert("rows".into(), Value::from(res.len() as u64));
+            if vol {
+                meta.insert("has_future".into(), Value::Bool(true));
+            }
+            meta.insert("arts".into(), Value::Array(arts_meta));
+            // 임시 파일 이름은 실행·호출마다 고유하다(같은 id 동시 실행 경합과 미리 놓은 심볼릭 링크 회피, #760)
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(format!(".tmp-{}-{}", std::process::id(), next_tmp_seq()));
+            let write_res = (|| -> R<()> {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .map_err(|e| format!("OSError: {e}"))?;
+                let mut f = std::io::BufWriter::new(f);
+                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    f.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                f.flush().map_err(|e| e.to_string())?;
+                let file = f.into_inner().map_err(|e| e.to_string())?;
+                file.sync_all().map_err(|e| format!("OSError: {e}"))?;
+                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
+        }
+    };
+    let t_out = std::time::Instant::now();
+    if let Some(r) = &env.rec {
+        if r.todo.contains(&id) {
+            let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
+            klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
+        }
+    }
+    let (lines, exp) = shard_lines(&recs, env.style)?;
+    CACHE_IO_NS.fetch_add(t_out.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let active_typing = recs
+        .typing
+        .into_iter()
+        .filter(|t| !flag_on(t.get("expired")))
+        .collect();
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
+}
+
+/// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
+fn next_tmp_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `_worker((law, out, ctx))`. 실패한 법령은 err 만 채운다(파이썬은 `f"{type(e).__name__}: {e}"`).
+///
+/// 캐시 삭제는 데이터 오류일 때만 한다. 일시적인 입출력 오류로 캐시를 잃지 않게 하기 위해서다 (#760).
+pub fn worker(law: &Value, env: &Env) -> WorkOut {
+    match work_inner(law, env) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Ok(id_v) = key(law, "id") {
+                let id = klaw_rec::text::py_str(id_v);
+                if !e.starts_with("OSError") && crate::check_law_id(&id).is_ok() {
+                    let _ = std::fs::remove_file(env.sem_dir.join(format!("{id}.jsonl")));
+                    if let Some(r) = &env.rec {
+                        let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
+                    }
+                }
+            }
+            WorkOut {
+                st: None,
+                shard_lines: vec![],
+                typing: vec![],
+                expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
+                cached: false,
+                err: Some(e),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "klaw_sem_760_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sem")).unwrap();
+        d
+    }
+
+    fn good_law() -> Value {
+        json!({
+            "id": "C760",
+            "name": "캐시시험법",
+            "kind": "법률",
+            "sha256": "sha760",
+            "articles": [{"code": 1000, "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []}]
+        })
+    }
+
+    fn env_of<'a>(sem_dir: &'a Path, version: &'a str) -> Env<'a> {
+        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None }
+    }
+
+    /// #760: 캐시 메타의 `_meta` 가 `"false"` 문자열이여도 참으로 읽혔다.
+    #[test]
+    fn issue_760_cache_meta_string_false_is_not_accepted() {
+        let d = tmp_dir("meta_false");
+        let sem = d.join("sem");
+        let law = good_law();
+        let sig = law_input_sig(&law);
+        let body = format!(
+            "{}\n{}\n",
+            json!({"_meta": "false", "sha256": "sha760", "version": "v1", "ast": sig}),
+            json!({"law": "C760", "art": 1000, "para": 0, "item": 0, "mok": 0, "unit": "article", "ok": true, "readings": 1, "ir": []})
+        );
+        std::fs::write(sem.join("C760.jsonl"), body).unwrap();
+        let w = worker(&law, &env_of(&sem, "v1"));
+        assert!(w.err.is_none(), "{:?}", w.err);
+        assert!(!w.cached, "`_meta: \"false\"` 캐시를 히트로 치면 안 됨");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: 행 수·완결성 대조가 없어 줄 경계에서 절단된 캐시가 그대로 수용되었다.
+    #[test]
+    fn issue_760_truncated_cache_is_reanalyzed() {
+        let d = tmp_dir("trunc");
+        let sem = d.join("sem");
+        let law = good_law();
+        std::fs::write(sem.join("C760.jsonl"), "").unwrap();
+        let first = worker(&law, &env_of(&sem, "v1"));
+        assert!(first.err.is_none(), "{:?}", first.err);
+        assert!(!first.cached, "첫 실행은 분석해야 함");
+        let body = std::fs::read_to_string(sem.join("C760.jsonl")).unwrap();
+        let mut lines: Vec<&str> = body.lines().collect();
+        assert!(lines.len() > 1, "캐시에 데이터 줄이 있어야 함: {body}");
+        let meta: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(meta["rows"], json!((lines.len() - 1) as u64), "메타에 행 수가 적혀야 함: {body}");
+
+        let hit = worker(&law, &env_of(&sem, "v1"));
+        assert!(hit.err.is_none(), "{:?}", hit.err);
+        assert!(hit.cached, "행 수가 맞는 캐시는 히트여야 함");
+
+        // 줄 경계에서 한 줄이 잘린 캐시는 다시 분석해야 한다.
+        lines.pop();
+        std::fs::write(sem.join("C760.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+        let miss = worker(&law, &env_of(&sem, "v1"));
+        assert!(miss.err.is_none(), "{:?}", miss.err);
+        assert!(!miss.cached, "절단된 캐시를 받아들이면 안 됨");
+
+        // 메타만 남은 캐시도 마찬가지다.
+        std::fs::write(sem.join("C760.jsonl"), format!("{}\n", lines[0])).unwrap();
+        let miss2 = worker(&law, &env_of(&sem, "v1"));
+        assert!(!miss2.cached, "메타만 있는 캐시를 받아들이면 안 됨");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: `sem_law` 는 호의 `deleted` 를 보지 않아 본문이 `삭제`인 호의 목이 그대로 분석되었다.
+    #[test]
+    fn issue_760_deleted_item_skips_its_subitems() {
+        let law = json!({
+            "id": "D760",
+            "name": "삭제시험법",
+            "kind": "법률",
+            "articles": [{
+                "code": 1000,
+                "text": "",
+                "paras": [{
+                    "no": 1,
+                    "text": "① 다음 각 호의 어느 하나에 해당하는 자는 신고하여야 한다.",
+                    "items": [
+                        {"no": 1000, "text": "1. 삭제", "deleted": true, "subs": [{"no": 1, "text": "가. 시장은 신고하여야 한다."}]},
+                        {"no": 2000, "text": "2. 시장은 등록하여야 한다."}
+                    ]
+                }]
+            }]
+        });
+        let rows = sem_law(&law).expect("sem_law");
+        let items: Vec<i64> = rows
+            .iter()
+            .filter(|r| r.get("unit").and_then(|v| v.as_str()) == Some("mok"))
+            .map(|r| r.get("item").and_then(|v| v.as_i64()).unwrap_or(-1))
+            .collect();
+        assert!(items.is_empty(), "삭제된 호의 목이 분석되면 안 됨: {rows:?}");
+    }
+
+    /// #760: 샤드 단계는 `expired` 키의 존재만으로 만료를 판정해 `expired: false` 행을 뺐다.
+    #[test]
+    fn issue_760_expired_false_row_is_not_expired() {
+        let recs = klaw_rec::rec::Records {
+            norms: vec![],
+            qtys: vec![
+                json!({"fam": "가", "subj": "을", "act": "병", "kind": "수치", "expired": false}),
+                json!({"fam": "가", "subj": "을", "act": "병", "kind": "수치", "expired": null}),
+                json!({"fam": "가", "subj": "을", "act": "병", "kind": "수치", "expired": [2020, 1, 1]}),
+            ],
+            defs: vec![],
+            typing: vec![],
+            dls: vec![],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        };
+        let (lines, exp) = shard_lines(&recs, Style::Std).unwrap();
+        let qty = lines.iter().filter(|(k, _, _)| *k == "qty").count();
+        assert_eq!(qty, 2, "`expired: false`·`null` 행은 샤드로 나가야 함: {lines:?}");
+        let exp_qty = exp.iter().find(|(k, _)| *k == "qty").map(|(_, n)| *n).unwrap_or(0);
+        assert_eq!(exp_qty, 1, "실제로 만료된 행만 집계해야 함");
+    }
+
+    /// #760: 캐시 임시 파일 이름이 고정이라 미리 놓은 심볼릭 링크를 따라 밖 파일을 절삭할 수 있었다.
+    #[test]
+    fn issue_760_cache_write_does_not_follow_preexisting_tmp_symlink() {
+        let d = tmp_dir("symlink");
+        let sem = d.join("sem");
+        let outside = d.join("outside.txt");
+        std::fs::write(&outside, "보존되어야 하는 내용\n").unwrap();
+        std::os::unix::fs::symlink(&outside, sem.join("C760.jsonl.tmp")).unwrap();
+        let w = worker(&good_law(), &env_of(&sem, "v1"));
+        assert!(w.err.is_none(), "{:?}", w.err);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "보존되어야 하는 내용\n", "심볼릭 링크 너머 파일이 절삭됨");
+        assert!(sem.join("C760.jsonl").is_file(), "캐시가 쓰이지 않음");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: 워커 오류 시 sem 캐시를 무조건 지워 일시적 입출력 오류에도 캐시가 사라졌다.
+    #[test]
+    fn issue_760_transient_io_error_keeps_existing_cache() {
+        let d = tmp_dir("ioerr");
+        let sem = d.join("sem");
+        let law = good_law();
+        let sig = law_input_sig(&law);
+        let cached = format!(
+            "{}\n{}\n",
+            json!({"_meta": true, "sha256": "sha760", "version": "v1", "ast": sig, "rows": 1}),
+            json!({"law": "C760", "art": 1000, "para": 0, "item": 0, "mok": 0, "unit": "article", "ok": true, "readings": 1, "ir": []})
+        );
+        let p = sem.join("C760.jsonl");
+        std::fs::write(&p, &cached).unwrap();
+        // 다른 버전으로 돌려 캐시가 무효가 되게 하고, 디렉터리를 읽기 전용으로 만들어 쓰기를 실패시킨다.
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&sem).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&sem, perms).unwrap();
+        let w = worker(&law, &env_of(&sem, "v2"));
+        let mut perms = std::fs::metadata(&sem).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sem, perms).unwrap();
+        assert!(w.err.is_some(), "쓰기 실패는 오류로 보고되어야 함");
+        assert!(p.exists(), "일시적 입출력 오류로 기존 캐시를 지우면 안 됨");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), cached);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: `v_to_json` 이 중복 dict 열쇠를 덮어썼다.
+    #[test]
+    fn issue_760_v_to_json_rejects_duplicate_dict_keys() {
+        let v = V::Dict(vec![("a".into(), V::Int(1.into())), ("a".into(), V::Int(2.into()))]);
+        assert!(v_to_json(v).is_err(), "중복 dict 열쇠는 오류여야 함");
+    }
+
+    /// #760: `law_input_sig` 가 객체 아닌 법령을 빈 객체로 해시해 서로 다른 입력이 같은 서명이 되었다.
+    #[test]
+    fn issue_760_law_input_sig_distinguishes_non_object() {
+        assert_ne!(law_input_sig(&json!("x")), law_input_sig(&json!({})), "비객체 입력이 빈 객체와 같은 서명");
+        assert_ne!(law_input_sig(&json!([])), law_input_sig(&json!({})));
+    }
+
+    #[test]
+    fn issue_643_expired_typing_excluded_and_counted_in_fresh_and_cached() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_sem_643_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sem_dir = dir.join("sem");
+        let rec_dir = sem_dir.join("_rec");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let law = json!({
+            "id": "E643",
+            "name": "테스트법 시행령",
+            "kind": "대통령령",
+            "sha256": "abc643",
+            "expired": [[1000, 0, 0, [2020, 1, 1], true]],
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(만료 의무) 사업자는 영업비밀을 신고하여야 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(현행 의무) 사업자는 시설현황을 보고하여야 한다.",
+                    "paras": []
+                }
+            ]
+        });
+
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo_all = HashSet::new();
+        todo_all.insert("E643".to_string());
+        let env_fresh = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+        };
+        let w1 = worker(&law, &env_fresh);
+        assert!(w1.err.is_none(), "fresh err: {:?}", w1.err);
+        assert_eq!(w1.typing.len(), 1, "만료 조문은 typing에서 제외돼야 함: {:?}", w1.typing);
+        assert_eq!(w1.typing[0]["art"], json!(2000));
+        assert!(w1.typing[0].get("expired").is_none());
+        let exp1: HashMap<&str, i64> = w1.expired.into_iter().collect();
+        assert_eq!(exp1.get("typing"), Some(&1), "expired_records[typing] 누락: {:?}", exp1);
+
+        // 2차 실행: recpkl 캐시 히트 경로에서도 동일하게 만료 typing 제외·집계
+        let empty_todo = HashSet::new();
+        let env_cached = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+        };
+        let w2 = worker(&law, &env_cached);
+        assert!(w2.err.is_none(), "cached err: {:?}", w2.err);
+        assert!(w2.cached, "recpkl 캐시 히트 기대");
+        assert_eq!(w2.typing.len(), 1, "캐시 히트에서도 만료 typing 제외돼야 함: {:?}", w2.typing);
+        assert_eq!(w2.typing[0]["art"], json!(2000));
+        let exp2: HashMap<&str, i64> = w2.expired.into_iter().collect();
+        assert_eq!(exp2.get("typing"), Some(&1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_640_sem_law_to_records_end_to_end() {
+        let law = json!({
+            "id": "L640",
+            "name": "전력망법",
+            "kind": "법률",
+            "org": "",
+            "articles": [
+                {
+                    "code": 2000,
+                    "text": "",
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 이 항에서 사용하는 용어의 뜻은 다음과 같다.",
+                            "items": [
+                                {"no": 1000, "text": "1. \"전용구역\"이란 제1항의 관할 구역을 말한다."},
+                                {"no": 2000, "text": "2. \"단서시설\"이란 토지에 정착하는 영구 구조물을 말한다. 다만, 임시천막은 제외한다."}
+                            ]
+                        },
+                        {
+                            "no": 2,
+                            "text": "② 이 법에서 \"전역용어\"란 국가 전력망 설비를 말한다.",
+                            "items": []
+                        },
+                        {
+                            "no": 3,
+                            "text": "③ 이 법에서 무인용어란 지역 배전망 설비를 말한다.",
+                            "items": []
+                        }
+                    ]
+                }
+            ]
+        });
+        let rows = sem_law(&law).expect("sem_law");
+        let (_st, recs) = klaw_rec::process_rows(&law, &rows, None, None, None).expect("process_rows");
+        let by_term: HashMap<String, (&str, &str)> = recs
+            .defs
+            .iter()
+            .map(|d| {
+                (
+                    d["term"].as_str().unwrap().to_string(),
+                    (d["scope"].as_str().unwrap(), d["scope_key"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(by_term.get("전용구역"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("단서시설"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("전역용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+    }
+
+    fn sample_law(sha: &str, art2_text: &str, art3_future: bool) -> Value {
+        json!({
+            "id": "007777",
+            "sha256": sha,
+            "name": "시험증분법",
+            "kind": "법률",
+            "effective": "20260101",
+            "org": "행정안전부",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "목적",
+                    "text": "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다.",
+                    "deleted": false,
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "title": "의무",
+                    "text": "",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": art2_text,
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "안전점검 기록부", "subs": []}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "code": 3000,
+                    "title": "보고",
+                    "text": "제3조(보고) 관리자는 매년 실적을 장관에게 보고하여야 한다.",
+                    "deleted": false,
+                    "future": art3_future,
+                    "paras": []
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn partial_article_cache_reuses_unchanged_articles_with_zero_diff() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_art_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let env = Env {
+            sem_dir: &dir,
+            version: "v-art-test",
+            style: Style::Orjson,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+
+        let l1 = sample_law("sha_v1", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let w1 = worker(&l1, &env);
+        assert!(w1.err.is_none());
+        assert!(!w1.cached);
+
+        // 동일 법령 재실행: 완전 일치 히트
+        let w1_hit = worker(&l1, &env);
+        assert!(w1_hit.cached);
+        assert_eq!(w1.shard_lines, w1_hit.shard_lines);
+
+        // 제2조만 수정: 제1조·제3조는 캐시 슬라이스 재사용, 제2조만 재분석 → 클린 sem_law 와 바이트 0-Diff
+        let l2 = sample_law("sha_v2", "① 관리자는 다음 각 호의 서류를 5년간 보존하여야 한다.", false);
+        let sig2 = law_input_sig(&l2);
+        let state = read_cache_state(&dir.join("007777.jsonl"), &l2, "v-art-test", &sig2).unwrap();
+        let SemCacheState::Partial(ref pmap) = state else {
+            panic!("expected Partial article cache hit");
+        };
+        let (_, _, reused, parsed) = sem_law_incremental(&l2, Some(pmap)).unwrap();
+        assert_eq!(reused, 2);
+        assert_eq!(parsed, 1);
+
+        let w2 = worker(&l2, &env);
+        assert!(w2.err.is_none());
+        let clean_rows = sem_law(&l2).unwrap();
+        let disk_rows = klaw_rec::read_sem(&dir.join("007777.jsonl"), &l2, "v-art-test").unwrap();
+        assert_eq!(disk_rows, clean_rows);
+
+        // 중간 조문 삽입·삭제 시에도 art_content_sig 기반으로 미변경 조문 재사용 및 0-Diff 보장
+        let mut l3 = l2.clone();
+        l3["sha256"] = json!("sha_v3");
+        let arts = l3["articles"].as_array_mut().unwrap();
+        arts.insert(
+            1,
+            json!({
+                "code": 1002,
+                "title": "정의",
+                "text": "제1조의2(정의) 관리자란 시설 운영자를 말한다.",
+                "deleted": false,
+                "paras": []
+            }),
+        );
+        arts.pop(); // 제3조 삭제
+        let w3 = worker(&l3, &env);
+        assert!(w3.err.is_none());
+        let disk_rows3 = klaw_rec::read_sem(&dir.join("007777.jsonl"), &l3, "v-art-test").unwrap();
+        assert_eq!(disk_rows3, sem_law(&l3).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_article_law_hits_exact_cache_and_parses_only_flipped_article_on_date_advance() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_future_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let env = Env {
+            sem_dir: &dir,
+            version: "v-fut-test",
+            style: Style::Orjson,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+
+        // 제3조가 future=true 인 volatile 법령
+        let l_before = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", true);
+        assert!(volatile(&l_before));
+        let w_first = worker(&l_before, &env);
+        assert!(!w_first.cached);
+
+        // 동일 기준일 재실행 시 기존에는 volatile 이라 전수 재파싱했으나 이제 Exact 캐시 히트한다
+        let w_second = worker(&l_before, &env);
+        assert!(w_second.cached);
+        assert_eq!(w_first.shard_lines, w_second.shard_lines);
+
+        // 기준일(--date) 경과로 sha256 은 그대로인 채 제3조 future 만 false 로 전환
+        let l_after = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let sig_after = law_input_sig(&l_after);
+        let st = read_cache_state(&dir.join("007777.jsonl"), &l_after, "v-fut-test", &sig_after).unwrap();
+        let SemCacheState::Partial(ref pmap) = st else {
+            panic!("expected Partial cache hit when future flag flips");
+        };
+        let (inc_rows, _, reused, parsed) = sem_law_incremental(&l_after, Some(pmap)).unwrap();
+        assert_eq!(reused, 2); // 제1조·제2조 재사용
+        assert_eq!(parsed, 1); // 시행 도래한 제3조 1개만 파싱
+        assert_eq!(inc_rows, sem_law(&l_after).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_unit_cache_and_six_phase_timers_preserve_zero_diff() {
+        reset_phase_stats();
+        let law_a = json!({
+            "id": "009001",
+            "sha256": "sha_a",
+            "name": "가자치구 조례",
+            "kind": "조례",
+            "effective": "20260101",
+            "org": "가자치구",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "시행규칙",
+                    "text": "제10조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.",
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "1. 2. 안전점검 기록부", "subs": []}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let mut law_b = law_a.clone();
+        law_b["id"] = json!("009002");
+        law_b["sha256"] = json!("sha_b");
+        law_b["articles"][0]["code"] = json!(1500);
+        law_b["articles"][0]["text"] = json!("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.");
+
+        let rows_a = sem_law(&law_a).unwrap();
+        let hits_before = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        let rows_b = sem_law(&law_b).unwrap();
+        let hits_after = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        assert!(hits_after >= hits_before + 3, "상용 구문 캐시 히트 누락: {hits_before} -> {hits_after}");
+
+        // 비캐시 직접 ksem_front 호출과 바이트(Value) 100% 동치 확인 (특히 "1. 2. ..." 비멱등 clean 포함)
+        let mut direct_b = Vec::new();
+        let zero = Value::from(0);
+        for r in ksem_front::analyze_text("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.", true) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &zero, &zero, &zero, "article").unwrap();
+        }
+        for r in ksem_front::analyze_text("① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.", false) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &json!(1), &zero, &zero, "para").unwrap();
+        }
+        let it_raw = "1. 2. 안전점검 기록부";
+        let it_clean = ksem_front::clean(it_raw, false);
+        let (ok, mut ir) = ksem_front::analyze_item(it_raw);
+        ir.set("ok", V::Bool(ok));
+        ir.set("text", V::Str(it_clean));
+        put(&mut direct_b, ir, &json!("009002"), &json!(1500), &json!(1), &json!(1), &zero, "item").unwrap();
+
+        assert_eq!(rows_b, direct_b);
+        assert_eq!(rows_a.len(), rows_b.len());
+
+        let ps = phase_stats();
+        assert!(ps.tagging_ns > 0);
+        assert!(ps.sent_earley_ns > 0);
+        assert!(ps.kbest_eval_ns > 0);
+        let j = ps.to_json_ms();
+        assert!(j.get("tagging_ms").is_some());
+        assert!(j.get("libkiwi_ms").is_some());
+        assert!(j.get("np_cyk_ms").is_some());
+        assert!(j.get("sent_earley_ms").is_some());
+        assert!(j.get("kbest_eval_ms").is_some());
+        assert!(j.get("cache_io_ms").is_some());
+    }
+
+    /// #760 리뷰: 캐시 메타 `rows` 가 없거나 비정수면 행 수 대조를 건너뛰어 절단 캐시가 수용됐다.
+    #[test]
+    fn issue_760_cache_rows_must_be_integer() {
+        for rows in [json!("1"), json!(1.0), json!(-1), Value::Null] {
+            let d = tmp_dir("rows_bad");
+            let sem = d.join("sem");
+            let law = good_law();
+            let sig = law_input_sig(&law);
+            let mut meta = json!({"_meta": true, "sha256": "sha760", "version": "v1", "ast": sig});
+            if !rows.is_null() {
+                meta["rows"] = rows.clone();
+            }
+            let body = format!(
+                "{}\n{}\n",
+                meta,
+                json!({"law": "C760", "art": 1000, "para": 0, "item": 0, "mok": 0, "unit": "article", "ok": true, "readings": 1, "ir": []})
+            );
+            std::fs::write(sem.join("C760.jsonl"), body).unwrap();
+            let w = worker(&law, &env_of(&sem, "v1"));
+            assert!(w.err.is_none(), "rows={rows}: {:?}", w.err);
+            assert!(!w.cached, "rows={rows} 인 캐시를 히트로 치면 안 됨");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// #760 리뷰: `deleted: "false"`·`expired: "false"` 문자열이 참으로 읽혀 삭제·만료가 뒤집혔다.
+    #[test]
+    fn issue_760_string_false_flags_are_not_true() {
+        assert!(!flag_on(Some(&json!("false"))));
+        assert!(flag_on(Some(&json!(true))));
+        assert!(flag_on(Some(&json!([2020, 1, 1]))), "만료 날짜 배열은 참이어야 함");
+        let law = json!({
+            "id": "F760", "sha256": "x",
+            "articles": [{"code": 1000, "deleted": "false", "future": "false",
+                "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []}]
+        });
+        let rows = sem_law(&law).expect("sem_law");
+        assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
+        assert!(!volatile(&law));
+    }
+}
+

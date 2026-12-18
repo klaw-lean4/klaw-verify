@@ -1,0 +1,1409 @@
+//! klaw-check CLI. 입력·출력은 모두 JSONL(한 줄에 dict 하나, 파이썬 json.dumps(ensure_ascii=False) 형식).
+//!
+//! klaw-check check --laws F [--laws-wrapped] --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F]
+//!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir DIR] --faults-out F [--refs-out F]
+//!     [--ok-out F] [--stats-out F] [--jobs N]
+//!
+//! 경계 규칙 (#766):
+//! - 출력 경로가 입력 경로와 같거나 출력끼리 같으면 실행하지 않는다(입력 절삭·서로 덮어쓰기 방지).
+//! - 산출물은 같은 디렉터리의 임시 파일에 쓰고, 전부를 만든 뒤 한 번에 rename 한다. 확정 중 실패하면
+//!   옛 산출물 백업을 되돌리므로 이전 실행의 산출물·통계가 새 산출물과 섞이지 않는다.
+//! - 인자는 OsString 으로 읽어 비UTF-8 에서 패닉하지 않고, 중복·옵션 흡수·범위 밖 --jobs 를 명시 오류로 돌려준다.
+
+use klaw_check::py::{dumps, Code};
+use klaw_check::serde_json::{self, Map, Value};
+use klaw_check::{
+    compact_law, detc_bytes_tracked, detc_file, dup_key, glob_xml, jun_nodes, parse_basis_date,
+    parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Mutex;
+
+type Obj = Map<String, Value>;
+type R<T> = Result<T, String>;
+const CHECK_SRC_HASH: &str = env!("KLAW_CHECK_SRC_HASH");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// --jobs 상한. 이보다 크면 스레드 풀을 만들다 실패하거나 사실상 멈춘다 (#766).
+const MAX_JOBS: usize = 1024;
+
+/// 만들어 둔 임시 파일. 오류로 끝나면 지운다(이전 산출물은 손대지 않는다).
+static TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn temp_register(p: &Path) {
+    if let Ok(mut v) = TEMPS.lock() {
+        v.push(p.to_path_buf());
+    }
+}
+fn temp_forget(p: &Path) {
+    if let Ok(mut v) = TEMPS.lock() {
+        v.retain(|x| x != p);
+    }
+}
+fn temp_cleanup() {
+    if let Ok(mut v) = TEMPS.lock() {
+        for p in v.drain(..) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+// ------------------------------------------------------------ 인자
+
+struct Args {
+    laws: PathBuf,
+    /// Some(true)=wrapped, Some(false)=plain, None=줄마다 가린다
+    laws_wrapped: Option<bool>,
+    refs: PathBuf,
+    deleg: PathBuf,
+    junyong_idx: Option<PathBuf>,
+    junyong: Option<PathBuf>,
+    annex: Option<PathBuf>,
+    date: String,
+    detc: Vec<PathBuf>,
+    snapshot: String,
+    faults_out: PathBuf,
+    refs_out: Option<PathBuf>,
+    ok_out: Option<PathBuf>,
+    stats_out: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    jobs: usize,
+}
+
+const USAGE: &str = "사용법: klaw-check check --laws F --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F] [--date D] [--detc DIRS --snapshot D] [--cache-dir DIR] --faults-out F [--refs-out F] [--ok-out F] [--stats-out F] [--jobs N]";
+
+fn read_opt(
+    it: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
+    name: &str,
+    inline: Option<String>,
+) -> R<String> {
+    if let Some(v) = inline {
+        if v.is_empty() {
+            return Err(format!("{name} 값이 비었다"));
+        }
+        return Ok(v);
+    }
+    match it.peek() {
+        None => Err(format!("{name} 에 값이 없다")),
+        Some(n) => {
+            let s = n
+                .to_str()
+                .ok_or_else(|| format!("{name} 값이 UTF-8 이 아니다"))?;
+            if s.starts_with("--") {
+                return Err(format!("{name} 에 값이 없다(다음 옵션을 값으로 먹지 않는다): {s}"));
+            }
+            let s = s.to_string();
+            it.next();
+            Ok(s)
+        }
+    }
+}
+
+fn parse_args() -> R<Args> {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut it = raw.into_iter().peekable();
+    match it.next() {
+        Some(w) if w.to_str() == Some("check") => {}
+        Some(w) => {
+            return Err(format!(
+                "알 수 없는 명령: {} (check 만 받는다). {USAGE}",
+                w.to_string_lossy()
+            ))
+        }
+        None => return Err(USAGE.into()),
+    }
+    let mut laws: Option<PathBuf> = None;
+    let mut laws_wrapped: Option<bool> = None;
+    let mut refs: Option<PathBuf> = None;
+    let mut deleg: Option<PathBuf> = None;
+    let mut junyong_idx: Option<PathBuf> = None;
+    let mut junyong: Option<PathBuf> = None;
+    let mut annex: Option<PathBuf> = None;
+    let mut date = String::new();
+    let mut detc_raw: Option<String> = None;
+    let mut snapshot = String::new();
+    let mut snapshot_seen = false;
+    let mut faults_out: Option<PathBuf> = None;
+    let mut refs_out: Option<PathBuf> = None;
+    let mut ok_out: Option<PathBuf> = None;
+    let mut stats_out: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut jobs = 0usize;
+    let mut jobs_seen = false;
+    let mut seen: HashSet<&'static str> = HashSet::new();
+    let once = |k: &'static str, seen: &mut HashSet<&'static str>| -> R<()> {
+        if !seen.insert(k) {
+            return Err(format!("{k} 를 두 번 주었다(먼저 준 값을 조용히 버리지 않는다)"));
+        }
+        Ok(())
+    };
+
+    while let Some(a) = it.next() {
+        let a = a
+            .to_str()
+            .ok_or_else(|| "인자가 UTF-8 이 아니다".to_string())?
+            .to_string();
+        let (k, inline) = match a.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        match k.as_str() {
+            "--laws" => {
+                once("--laws", &mut seen)?;
+                laws = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--laws-wrapped" | "--laws-plain" => {
+                once("--laws-wrapped·--laws-plain", &mut seen)?;
+                if inline.is_some() {
+                    return Err(format!("{k} 는 값을 받지 않는다"));
+                }
+                laws_wrapped = Some(k == "--laws-wrapped");
+            }
+            "--refs" => {
+                once("--refs", &mut seen)?;
+                refs = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--deleg" => {
+                once("--deleg", &mut seen)?;
+                deleg = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--junyong-idx" => {
+                once("--junyong-idx·--junyong", &mut seen)?;
+                junyong_idx = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--junyong" => {
+                once("--junyong-idx·--junyong", &mut seen)?;
+                junyong = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--annex" => {
+                once("--annex", &mut seen)?;
+                annex = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--date" => {
+                once("--date", &mut seen)?;
+                date = read_opt(&mut it, &k, inline)?;
+            }
+            "--detc" => {
+                once("--detc", &mut seen)?;
+                detc_raw = Some(read_opt(&mut it, &k, inline)?);
+            }
+            "--snapshot" => {
+                once("--snapshot", &mut seen)?;
+                snapshot = read_opt(&mut it, &k, inline)?;
+                snapshot_seen = true;
+            }
+            "--faults-out" => {
+                once("--faults-out", &mut seen)?;
+                faults_out = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--refs-out" => {
+                once("--refs-out", &mut seen)?;
+                refs_out = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--ok-out" => {
+                once("--ok-out", &mut seen)?;
+                ok_out = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--stats-out" => {
+                once("--stats-out", &mut seen)?;
+                stats_out = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--cache-dir" => {
+                once("--cache-dir", &mut seen)?;
+                cache_dir = Some(PathBuf::from(read_opt(&mut it, &k, inline)?));
+            }
+            "--jobs" => {
+                once("--jobs", &mut seen)?;
+                let v = read_opt(&mut it, &k, inline)?;
+                jobs = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("--jobs 는 1 이상 {MAX_JOBS} 이하의 정수: '{v}'"))?;
+                jobs_seen = true;
+            }
+            other => return Err(format!("모르는 인자: {other}. {USAGE}")),
+        }
+    }
+
+    // --detc: 빈 항목을 조용히 접지 않는다(`--detc ,,` 가 --snapshot 요구를 우회하던 자리).
+    let mut detc: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = detc_raw {
+        for part in raw.split(',') {
+            if part.is_empty() {
+                return Err(format!("--detc 에 빈 항목이 있다: '{raw}'"));
+            }
+            let p = PathBuf::from(part);
+            if !detc.iter().any(|q| q == &p) {
+                detc.push(p);
+            }
+        }
+    }
+
+    let laws = laws.ok_or("--laws 는 꼭 있어야 한다")?;
+    let refs = refs.ok_or("--refs 는 꼭 있어야 한다")?;
+    let deleg = deleg.ok_or("--deleg 는 꼭 있어야 한다")?;
+    let faults_out = faults_out.ok_or("--faults-out 는 꼭 있어야 한다")?;
+    if junyong_idx.is_some() == junyong.is_some() {
+        return Err("--junyong-idx 와 --junyong 가운데 하나만 준다".into());
+    }
+    if detc.is_empty() {
+        if snapshot_seen {
+            return Err("--snapshot 은 --detc 와 함께 써야 한다".into());
+        }
+    } else if !snapshot_seen {
+        return Err("--detc 에는 --snapshot YYYYMMDD 가 필요하다".into());
+    }
+    // 빈 --snapshot 은 날짜 없음(--date "")과 다르다: 준 이상 실제 날짜여야 한다.
+    if snapshot_seen && snapshot.trim().is_empty() {
+        return Err("--snapshot 에 빈 값을 줄 수 없다(YYYYMMDD 필요)".into());
+    }
+    if jobs_seen && (jobs == 0 || jobs > MAX_JOBS) {
+        return Err(format!("--jobs 는 1 이상 {MAX_JOBS} 이하: {jobs}"));
+    }
+    if cache_dir.is_none() {
+        cache_dir = std::env::var_os("KLAW_CHECK_CACHE_DIR")
+            .filter(|s| !s.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from);
+    }
+    Ok(Args {
+        laws,
+        laws_wrapped,
+        refs,
+        deleg,
+        junyong_idx,
+        junyong,
+        annex,
+        date,
+        detc,
+        snapshot,
+        faults_out,
+        refs_out,
+        ok_out,
+        stats_out,
+        cache_dir,
+        jobs,
+    })
+}
+
+// ------------------------------------------------------------ 입출력
+
+fn open(p: &Path) -> R<BufReader<File>> {
+    let f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(BufReader::with_capacity(1 << 20, f))
+}
+
+/// 같은 디렉터리의 임시 파일에 쓰고 끝에서 rename 하는 출력 (#766).
+struct Sink {
+    path: PathBuf,
+    tmp: PathBuf,
+    w: BufWriter<File>,
+    lines: usize,
+}
+
+impl Sink {
+    fn create(path: &Path, what: &str) -> R<Sink> {
+        let parent = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{what} 에 파일 이름이 없다: {}", path.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let mut last = String::new();
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = parent.join(format!(
+                ".{name}.klaw-check-{}-{nanos}-{attempt}.tmp",
+                std::process::id()
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => {
+                    temp_register(&tmp);
+                    return Ok(Sink {
+                        path: path.to_path_buf(),
+                        tmp,
+                        w: BufWriter::with_capacity(1 << 20, f),
+                        lines: 0,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last = e.to_string();
+                }
+                Err(e) => return Err(format!("{what} 를 만들지 못했다: {}: {e}", path.display())),
+            }
+        }
+        Err(format!(
+            "{what} 임시 파일을 만들지 못했다: {}: {last}",
+            path.display()
+        ))
+    }
+
+    fn bytes(&mut self, b: &[u8], what: &str) -> R<()> {
+        self.w
+            .write_all(b)
+            .map_err(|e| format!("{what} 쓰기 실패: {}: {e}", self.path.display()))
+    }
+
+    fn obj(&mut self, o: &Obj, what: &str) -> R<()> {
+        let line = line_of(o);
+        self.bytes(line.as_bytes(), what)?;
+        self.lines += 1;
+        Ok(())
+    }
+
+    /// 임시 파일을 비우고 동기화해 확정 준비를 마친다(아직 제자리로 옮기지 않는다).
+    fn finish(self) -> R<Prepared> {
+        let Sink {
+            path, tmp, mut w, ..
+        } = self;
+        w.flush()
+            .map_err(|e| format!("쓰기 실패: {}: {e}", path.display()))?;
+        w.get_ref()
+            .sync_all()
+            .map_err(|e| format!("쓰기 실패: {}: {e}", path.display()))?;
+        drop(w);
+        Ok(Prepared { path, tmp })
+    }
+}
+
+/// 확정 준비가 끝난 산출물(임시 파일 + 실제 경로).
+struct Prepared {
+    path: PathBuf,
+    tmp: PathBuf,
+}
+
+/// 산출물 전부를 한 번에 확정한다. 모든 임시 파일을 먼저 만들고 비운 뒤,
+/// 옛 산출물을 백업으로 옮기고 새 산출물을 제자리로 옮긴다. 중간에 실패하면
+/// 이미 놓인 새 산출물을 지우고 백업을 되돌려, 새것·옛것이 섞인 조합을 남기지 않는다.
+/// (강제 종료 시에는 백업이 남을 수 있다 — 그 경우에도 새 조합이 완성된 것으로 보지 않는다.)
+fn commit_all(sinks: Vec<Sink>) -> R<()> {
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(sinks.len());
+    for s in sinks {
+        prepared.push(s.finish()?);
+    }
+    // 목적지가 디렉터리면 백업으로 옮겨 버리지 않도록, 무엇도 옮기기 전에 거부한다.
+    for p in &prepared {
+        if let Ok(m) = std::fs::symlink_metadata(&p.path) {
+            if m.file_type().is_dir() {
+                return Err(format!("산출물 자리가 디렉터리다: {}", p.path.display()));
+            }
+        }
+    }
+    // 옛 산출물을 백업 이름으로 옮긴다.
+    let mut backups: Vec<Option<PathBuf>> = Vec::with_capacity(prepared.len());
+    for p in &prepared {
+        if std::fs::symlink_metadata(&p.path).is_err() {
+            backups.push(None);
+            continue;
+        }
+        let parent = match p.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let name = p
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut moved = None;
+        let mut last = String::new();
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let bak = parent.join(format!(
+                ".{name}.klaw-check-{}-{nanos}-{attempt}.bak",
+                std::process::id()
+            ));
+            if std::fs::symlink_metadata(&bak).is_ok() {
+                continue;
+            }
+            match std::fs::rename(&p.path, &bak) {
+                Ok(()) => {
+                    temp_register(&bak);
+                    moved = Some(bak);
+                    break;
+                }
+                Err(e) => {
+                    last = e.to_string();
+                    break;
+                }
+            }
+        }
+        match moved {
+            Some(bak) => backups.push(Some(bak)),
+            None => {
+                restore_backups(&prepared, &backups, backups.len());
+                return Err(format!(
+                    "이전 산출물을 백업으로 옮기지 못했다: {}: {last}",
+                    p.path.display()
+                ));
+            }
+        }
+    }
+    // 새 산출물을 제자리로 옮긴다. 실패하면 놓인 새것을 지우고 백업을 되돌린다.
+    for (idx, p) in prepared.iter().enumerate() {
+        if let Err(e) = std::fs::rename(&p.tmp, &p.path) {
+            for q in &prepared[..idx] {
+                let _ = std::fs::remove_file(&q.path);
+            }
+            restore_backups(&prepared, &backups, prepared.len());
+            return Err(format!(
+                "산출물을 옮기지 못했다: {} → {}: {e} (이전 산출물로 되돌렸다)",
+                p.tmp.display(),
+                p.path.display()
+            ));
+        }
+        temp_forget(&p.tmp);
+    }
+    for bak in backups.into_iter().flatten() {
+        if std::fs::remove_file(&bak).is_ok() {
+            temp_forget(&bak);
+        }
+        // 지우지 못한 백업은 임시 파일 정리(temp_cleanup)에 맡긴다.
+    }
+    Ok(())
+}
+
+/// 백업으로 옮겨 둔 옛 산출물을 제자리로 되돌린다(`upto` 개까지).
+fn restore_backups(prepared: &[Prepared], backups: &[Option<PathBuf>], upto: usize) {
+    for (p, bak) in prepared.iter().zip(backups.iter()).take(upto) {
+        if let Some(bak) = bak {
+            if std::fs::rename(bak, &p.path).is_ok() {
+                temp_forget(bak);
+            }
+        }
+    }
+}
+
+/// 빈 줄을 뺀 줄을 n개씩 묶어 읽는다 (줄 앞 BOM 은 떼어 낸다).
+fn windows(p: &Path, n: usize, mut f: impl FnMut(Vec<String>) -> R<()>) -> R<()> {
+    let mut buf = Vec::with_capacity(n);
+    for line in open(p)?.lines() {
+        let mut line = line.map_err(|e| format!("{}: {e}", p.display()))?;
+        if line.starts_with('\u{feff}') {
+            // 줄 앞 BOM 만 떼어 낸다 (나머지 줄은 그대로 넘긴다: 큰 입력에서 복사를 만들지 않는다).
+            line = line.trim_start_matches('\u{feff}').to_string();
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        buf.push(line);
+        if buf.len() == n {
+            f(std::mem::take(&mut buf))?;
+        }
+    }
+    if !buf.is_empty() {
+        f(buf)?;
+    }
+    Ok(())
+}
+
+fn parse_obj(line: &str, what: &str) -> R<Obj> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(o)) => Ok(o),
+        Ok(_) => Err(format!("{what}: dict 가 아닌 줄")),
+        Err(e) => Err(format!("{what}: {e}")),
+    }
+}
+
+fn line_of(o: &Obj) -> String {
+    let mut s = String::new();
+    dumps(&mut s, &Value::Object(o.clone()));
+    s.push('\n');
+    s
+}
+
+fn check_dup_keys(line: &str, what: &str) -> R<()> {
+    match dup_key(line) {
+        Ok(Some(k)) => Err(format!("{what}: 같은 객체에 키 '{k}' 가 두 번 있다")),
+        Ok(None) => Ok(()),
+        // 모양이 깨진 줄은 serde 가 더 정확한 오류로 알려 준다.
+        Err(_) => Ok(()),
+    }
+}
+
+/// `--laws` 한 줄의 꼴. `Some(true)`=wrapped(`{file,law,err}`), `Some(false)`=plain(`{id,...}`).
+fn law_shape(o: &Obj) -> Option<bool> {
+    let has_law = o.contains_key("law");
+    let has_err = o.contains_key("err");
+    let has_id = o.contains_key("id");
+    if has_id && !has_law && !has_err {
+        Some(false)
+    } else if (has_law || has_err) && !has_id {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+// ------------------------------------------------------------ 내부 식별자
+
+#[derive(Default)]
+struct Interner(HashMap<String, u32>);
+impl Interner {
+    fn id(&mut self, s: String) -> R<u32> {
+        if let Some(&v) = self.0.get(&s) {
+            return Ok(v);
+        }
+        let n = u32::try_from(self.0.len()).map_err(|_| {
+            format!(
+                "인용에 나온 법령 이름이 너무 많다(u32 넘침): {}",
+                self.0.len()
+            )
+        })?;
+        self.0.insert(s, n);
+        Ok(n)
+    }
+    fn get(&self, s: &str) -> Option<u32> {
+        self.0.get(s).copied()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedDetcEntry {
+    witness: DetcWitness,
+    read: bool,
+    /// 읽지 못한 까닭 (#766). 옛 캐시 항목에는 없어 기본값 None.
+    #[serde(default)]
+    skip: Option<String>,
+    faults: Vec<Obj>,
+}
+
+fn hex_sha256(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update([0xff]);
+    }
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("check_v_") {
+            continue;
+        }
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+    });
+    for (_, _, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
+    if dst.exists() {
+        return;
+    }
+    let Some(parent) = dst.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CheckCacheStats {
+    pub compact_hits: usize,
+    pub compact_misses: usize,
+    pub detc_hits: usize,
+    pub detc_misses: usize,
+}
+
+
+// ------------------------------------------------------------ 경로 겹침
+
+fn canon_input(p: &Path, what: &str) -> R<PathBuf> {
+    std::fs::canonicalize(p).map_err(|e| format!("{what} 를 찾지 못했다: {}: {e}", p.display()))
+}
+
+fn canon_output(p: &Path, what: &str) -> R<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Ok(c);
+    }
+    let parent = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let dir = std::fs::canonicalize(parent)
+        .map_err(|e| format!("{what} 의 디렉터리를 찾지 못했다: {}: {e}", parent.display()))?;
+    let name = p
+        .file_name()
+        .ok_or_else(|| format!("{what} 에 파일 이름이 없다: {}", p.display()))?;
+    Ok(dir.join(name))
+}
+
+// ------------------------------------------------------------ 본체
+
+fn run() -> R<()> {
+    let a = parse_args()?;
+    if a.jobs > 0 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(a.jobs)
+            .build_global()
+            .map_err(|e| format!("--jobs {} 로 스레드 풀을 만들지 못했다: {e}", a.jobs))?;
+    }
+    run_check(&a).map(|_| ())
+}
+
+/// 3단계 구조·헌재결정례 검사 실행기.
+/// `a.cache_dir` 지정 시 법령별 `compact_law`(문언 신호·시행일·유효기간·부칙 파싱 포함)와
+/// 헌재결정례(`DetcWitness` 비국소 증인 포함)를 내용주소 캐시에서 복원하고,
+/// 11개 결함 출력 섹션 순서와 `deleg_fault` 시행령 역 1-hop(`received`), `junyong_idx` 순환 검사를
+/// 클린 실행과 **바이트 단위 0-Diff**로 유지한다 (`#388` Part 3 비국소 계약 3).
+/// 출력·입력 겹침과 원자적 확정은 #766 경계 규칙을 그대로 따른다.
+fn run_check(a: &Args) -> R<CheckCacheStats> {
+    let date = parse_basis_date(&a.date)?;
+    let snapshot = parse_date_arg(&a.snapshot, "--snapshot")?;
+    let mut cstats = CheckCacheStats::default();
+
+    // 0. 출력이 입력을 건드리지 않는지 먼저 본다 (#766).
+    let mut inputs: Vec<(String, PathBuf)> = Vec::new();
+    inputs.push(("--laws".into(), canon_input(&a.laws, "--laws")?));
+    inputs.push(("--refs".into(), canon_input(&a.refs, "--refs")?));
+    inputs.push(("--deleg".into(), canon_input(&a.deleg, "--deleg")?));
+    if let Some(p) = &a.annex {
+        inputs.push(("--annex".into(), canon_input(p, "--annex")?));
+    }
+    if let Some(p) = &a.junyong_idx {
+        inputs.push(("--junyong-idx".into(), canon_input(p, "--junyong-idx")?));
+    }
+    if let Some(p) = &a.junyong {
+        inputs.push(("--junyong".into(), canon_input(p, "--junyong")?));
+    }
+    let mut detc_dirs: Vec<PathBuf> = Vec::new();
+    let mut detc_dup_dirs = 0usize;
+    for d in &a.detc {
+        let c = canon_input(d, "--detc")?;
+        if !c.is_dir() {
+            return Err(format!("--detc 가 디렉터리가 아니다: {}", d.display()));
+        }
+        if detc_dirs.iter().any(|q| q == &c) {
+            detc_dup_dirs += 1;
+            continue;
+        }
+        detc_dirs.push(c);
+    }
+    // 부모·자식 디렉터리를 함께 주면 자식 아래 파일이 두 번 세어진다: 자식은 부모에 포함되므로 접는다.
+    // (입력 차례는 그대로 둔다.)
+    let mut kept_dirs: Vec<PathBuf> = Vec::new();
+    for (i, d) in detc_dirs.iter().enumerate() {
+        if detc_dirs
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && d.starts_with(q))
+        {
+            detc_dup_dirs += 1;
+            continue;
+        }
+        kept_dirs.push(d.clone());
+    }
+    let detc_dirs = kept_dirs;
+    if detc_dup_dirs > 0 {
+        eprintln!(
+            "klaw-check: 경고: --detc 에 같거나 다른 디렉터리에 포함된 디렉터리가 {}번 다시 나왔다 — 한 번만 본다",
+            detc_dup_dirs
+        );
+    }
+    let mut outputs: Vec<(&'static str, PathBuf)> = vec![(
+        "--faults-out",
+        canon_output(&a.faults_out, "--faults-out")?,
+    )];
+    if let Some(p) = &a.refs_out {
+        outputs.push(("--refs-out", canon_output(p, "--refs-out")?));
+    }
+    if let Some(p) = &a.ok_out {
+        outputs.push(("--ok-out", canon_output(p, "--ok-out")?));
+    }
+    if let Some(p) = &a.stats_out {
+        outputs.push(("--stats-out", canon_output(p, "--stats-out")?));
+    }
+    for (ol, op) in &outputs {
+        for (il, ip) in &inputs {
+            if op == ip {
+                return Err(format!(
+                    "출력 {ol} 가 입력 {il} 와 같은 파일이다(입력을 절삭하지 않으려고 멈춘다): {}",
+                    op.display()
+                ));
+            }
+        }
+        for d in &detc_dirs {
+            if op.starts_with(d) {
+                return Err(format!(
+                    "출력 {ol} 가 --detc 디렉터리 안이다: {}",
+                    op.display()
+                ));
+            }
+        }
+    }
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            if outputs[i].1 == outputs[j].1 {
+                return Err(format!(
+                    "출력 {} 와 {} 가 같은 파일이다: {}",
+                    outputs[i].0,
+                    outputs[j].0,
+                    outputs[i].1.display()
+                ));
+            }
+        }
+    }
+    if let Some(cache) = &a.cache_dir {
+        let cache_c = canon_output(cache, "--cache-dir")?;
+        for d in &detc_dirs {
+            if cache_c.starts_with(d) || d.starts_with(&cache_c) {
+                return Err(format!(
+                    "--cache-dir 가 --detc 디렉터리와 겹친다(캐시 정리가 입력 디렉터리를 건드리지 않게 멈춘다): {}",
+                    cache_c.display()
+                ));
+            }
+        }
+        for (ol, op) in &outputs {
+            if op.starts_with(&cache_c) {
+                return Err(format!(
+                    "출력 {ol} 가 --cache-dir 안이다: {}",
+                    op.display()
+                ));
+            }
+        }
+    }
+    let want_amend = !detc_dirs.is_empty();
+    let bucket_dir = a.cache_dir.as_deref().and_then(|root| {
+        let vname = format!("check_v_{CHECK_SRC_HASH}");
+        let bdir = root.join(&vname);
+        fs::create_dir_all(bdir.join("compact")).ok()?;
+        fs::create_dir_all(bdir.join("detc")).ok()?;
+        gc_check_cache_versions(root, &vname, 2);
+        Some(bdir)
+    });
+
+    // 1. 법령: 검사에 쓰는 뼈대만 남긴다 (본문은 버린다)
+    let mut laws = Vec::new();
+    let mut detail_err: Option<String> = None;
+    let compact_cache = bucket_dir.as_ref().map(|b| b.join("compact"));
+    windows(&a.laws, 256, |buf| {
+        let got: Vec<R<(Option<Law>, bool, Option<(PathBuf, Vec<u8>)>)>> = buf
+            .par_iter()
+            .map(|line| {
+                check_dup_keys(line, "laws")?;
+                let v: Value =
+                    serde_json::from_str(line).map_err(|e| format!("laws: {e}"))?;
+                let Value::Object(o) = v else {
+                    return Err("laws: dict 가 아닌 줄".to_string());
+                };
+                let wrapped = match a.laws_wrapped {
+                    Some(w) => w,
+                    None => law_shape(&o).ok_or_else(|| {
+                        "laws: 줄이 wrapped({law,err}) 인지 plain(id,…) 인지 가릴 수 없다. \
+                         --laws-wrapped 나 --laws-plain 로 지정해야 한다"
+                            .to_string()
+                    })?,
+                };
+                // wrapped err·빈 줄 검증은 캐시 히트보다 먼저 한다: 캐시가 #766 오류를 가리지 않는다.
+                let law_obj: &Obj = if wrapped {
+                    let w = Wrapped { law: None, err: o.get("err").cloned() };
+                    if let Some(msg) = w.err_message() {
+                        return Err(format!("wrapped law error: {msg}"));
+                    }
+                    match o.get("law") {
+                        None | Some(Value::Null) => {
+                            return Err(
+                                "laws: wrapped 줄에 err 도 law 도 없다(상류가 빈 줄을 만든 것으로 본다)"
+                                    .to_string(),
+                            )
+                        }
+                        Some(Value::Object(lo)) => lo,
+                        Some(v) => {
+                            return Err(format!("laws: law 칸: dict 가 아니다: {v}"))
+                        }
+                    }
+                } else {
+                    &o
+                };
+                let parse_law = |law_obj: &Obj| -> R<LawIn> {
+                    serde_json::from_value::<LawIn>(Value::Object(law_obj.clone())).map_err(|e| {
+                        if wrapped {
+                            format!("laws: law 칸: {e}")
+                        } else {
+                            format!("laws: {e}")
+                        }
+                    })
+                };
+                if let Some(cdir) = compact_cache.as_deref() {
+                    let flags = [wrapped as u8, want_amend as u8];
+                    let key = hex_sha256(&[date.as_bytes(), &flags, line.as_bytes()]);
+                    let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
+                    if let Ok(cbytes) = fs::read(&cpath) {
+                        if let Ok(Some(cached)) = serde_json::from_slice::<Option<CachedLaw>>(&cbytes) {
+                            return Ok((Some(Law::from_cached(cached)), true, None));
+                        }
+                    }
+                    let built = compact_law(parse_law(law_obj)?, &date, want_amend)?;
+                    let to_store = serde_json::to_vec(&Some(built.to_cached()))
+                        .ok()
+                        .map(|bytes| (cpath, bytes));
+                    return Ok((Some(built), false, to_store));
+                }
+                Ok((Some(compact_law(parse_law(law_obj)?, &date, want_amend)?), false, None))
+            })
+            .collect();
+        for g in got {
+            match g {
+                Ok((opt_l, hit, store_job)) => {
+                    if let Some((dst, bytes)) = store_job {
+                        write_cache_bytes(&dst, &bytes);
+                    }
+                    if hit {
+                        cstats.compact_hits += 1;
+                    } else {
+                        cstats.compact_misses += 1;
+                    }
+                    if let Some(l) = opt_l {
+                        laws.push(l);
+                    }
+                }
+                Err(e) => {
+                    if detail_err.is_none() {
+                        detail_err = Some(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(e) = detail_err {
+        return Err(e);
+    }
+    if laws.is_empty() {
+        return Err(format!(
+            "laws: 법령이 0건이다 — 검사할 대상이 없는 것인지 상류가 산출물을 만들지 못한 것인지 구분되지 않는다: {}",
+            a.laws.display()
+        ));
+    }
+    let ck = Checker::new(laws, date);
+    if !ck.dup_ids.is_empty() {
+        let sample: Vec<&str> = ck.dup_ids.iter().take(5).map(|s| s.as_str()).collect();
+        eprintln!(
+            "klaw-check: 경고: 법령 ID 가 중복됐다 {}건(예: {}) — 하나로 접었다",
+            ck.dup_ids.len(),
+            sample.join(", ")
+        );
+    }
+    let nlaws = ck.laws.len();
+    let mut fo = Sink::create(&a.faults_out, "--faults-out")?;
+    let mut nfaults = 0usize;
+
+    // 2. 없는 별표·별지 — 같은 위치·같은 별표를 가리키는 중복 행은 한 결함으로 접는다 (#846).
+    let mut annex_seen: HashSet<String> = HashSet::new();
+    if let Some(p) = &a.annex {
+        windows(p, 4096, |buf| {
+            let got: Vec<R<Option<Obj>>> = buf
+                .par_iter()
+                .map(|l| {
+                    check_dup_keys(l, "annex")?;
+                    ck.annex_fault(&parse_obj(l, "annex")?)
+                })
+                .collect();
+            for g in got {
+                if let Some(f) = g? {
+                    let key = format!(
+                        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                        f.get("law"), f.get("art"), f.get("para"), f.get("item"),
+                        f.get("annex_kind"), f.get("annex_code")
+                    );
+                    if annex_seen.insert(key) {
+                        fo.obj(&f, "--faults-out")?;
+                        nfaults += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    // 3. 중복 조문번호
+    for f in ck.duplicate_faults()? {
+        fo.obj(&f, "--faults-out")?;
+        nfaults += 1;
+    }
+    // 3b. 문언 신호 (signal_faults, #142)
+    for l in &ck.laws {
+        for f in &l.signals {
+            fo.obj(f, "--faults-out")?;
+            nfaults += 1;
+        }
+    }
+    // 3c. 시행일·유효기간 (period_faults, #221)
+    for l in &ck.laws {
+        for f in &l.periods {
+            fo.obj(f, "--faults-out")?;
+            nfaults += 1;
+        }
+    }
+    // 3d. 조항별 효력 기한 (expiry_faults, #214)
+    for l in &ck.laws {
+        for f in &l.expiries {
+            fo.obj(f, "--faults-out")?;
+            nfaults += 1;
+        }
+    }
+    // 4. 인용
+    let mut jidx_dups = 0usize;
+    let jidx: Option<Vec<usize>> = match &a.junyong_idx {
+        None => None,
+        Some(p) => {
+            let mut v: Vec<usize> = vec![];
+            let mut seen_idx: HashSet<usize> = HashSet::new();
+            windows(p, 1 << 16, |buf| {
+                for l in buf {
+                    let t = l.trim();
+                    let n = t
+                        .parse::<usize>()
+                        .map_err(|_| format!("junyong-idx: 정수가 아닌 값: {t}"))?;
+                    if !seen_idx.insert(n) {
+                        jidx_dups += 1;
+                        continue;
+                    }
+                    v.push(n);
+                }
+                Ok(())
+            })?;
+            Some(v)
+        }
+    };
+    if jidx_dups > 0 {
+        eprintln!(
+            "klaw-check: 경고: --junyong-idx 에 같은 번호가 {}번 다시 나왔다 — 한 번만 센다",
+            jidx_dups
+        );
+    }
+    let need: HashSet<usize> = jidx.iter().flatten().copied().collect();
+    let mut jun_at: HashMap<usize, (klaw_check::Node, klaw_check::Node)> = HashMap::new();
+    let mut ids = Interner::default();
+    let mut received: HashSet<(u32, u32, Code)> = HashSet::new();
+    let mut ro = match &a.refs_out {
+        Some(p) => Some(Sink::create(p, "--refs-out")?),
+        None => None,
+    };
+    let mut oo = match &a.ok_out {
+        Some(p) => Some(Sink::create(p, "--ok-out")?),
+        None => None,
+    };
+    let (mut nrefs, mut nok, mut next) = (0usize, 0usize, 0usize);
+    let (mut nref_fault, mut nref_unver, mut nref_ambig) = (0usize, 0usize, 0usize);
+    windows(&a.refs, 8192, |buf| {
+        let base = nrefs;
+        let got: Vec<R<(String, Option<String>, klaw_check::RefOut, bool, String)>> = buf
+            .par_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                check_dup_keys(line, "refs")?;
+                let mut r = parse_obj(line, "refs")?;
+                let ext = matches!(r.get("dst"), Some(Value::Null));
+                let out = ck.check_ref(&mut r, need.contains(&(base + i)))?;
+                let fl = out.fault.as_ref().map(line_of);
+                let st = r.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let ambig = r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                let st = if ambig && st == "ok" { format!("{st}:ambig") } else { st };
+                Ok((line_of(&r), fl, out, ext, st))
+            })
+            .collect();
+        for (i, g) in got.into_iter().enumerate() {
+            let (rl, fl, out, ext, st) = g.map_err(|e| format!("refs[{}]: {e}", base + i))?;
+            if let Some(w) = ro.as_mut() {
+                w.bytes(rl.as_bytes(), "--refs-out")?;
+            }
+            if out.ok {
+                nok += 1;
+                if st == "ok:ambig" {
+                    nref_ambig += 1;
+                }
+                if let Some(w) = oo.as_mut() {
+                    w.bytes(rl.as_bytes(), "--ok-out")?;
+                }
+            }
+            if st == "fault" {
+                nref_fault += 1;
+            } else if st == "unverifiable" {
+                nref_unver += 1;
+            }
+            next += ext as usize;
+            if let Some(fl) = fl {
+                fo.bytes(fl.as_bytes(), "--faults-out")?;
+                nfaults += 1;
+            }
+            if let Some((src, dst, art)) = out.recv {
+                let k = (ids.id(src)?, ids.id(dst)?, art);
+                received.insert(k);
+            }
+            if let Some(j) = out.jun {
+                jun_at.insert(base + i, j);
+            }
+        }
+        nrefs += buf.len();
+        Ok(())
+    })?;
+    // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
+    // 시행령 부재·문맥 전용·수신 완료·미수신을 통계로 나눠 남기고, 같은 조·항의 중복 위임은 한 결함으로 접는다 (#846).
+    let (mut deleg_rows, mut deleg_decree, mut deleg_received, mut deleg_unreceived) = (0usize, 0usize, 0usize, 0usize);
+    let (mut deleg_no_child, mut deleg_child_ctx, mut deleg_other) = (0usize, 0usize, 0usize);
+    let mut deleg_seen: HashSet<String> = HashSet::new();
+    windows(&a.deleg, 4096, |buf| {
+        let is_recv = |s: &str, d: &str, art: &Code| match (ids.get(s), ids.get(d)) {
+            (Some(x), Some(y)) => received.contains(&(x, y, art.clone())),
+            _ => false,
+        };
+        for l in buf {
+            check_dup_keys(&l, "deleg")?;
+            let row = parse_obj(&l, "deleg")?;
+            deleg_rows += 1;
+            match ck.deleg_check(&row, is_recv)? {
+                DelegOutcome::NonDecree => deleg_other += 1,
+                DelegOutcome::NoChildLaw => {
+                    deleg_decree += 1;
+                    deleg_no_child += 1;
+                }
+                DelegOutcome::ChildContext => {
+                    deleg_decree += 1;
+                    deleg_no_child += 1;
+                    deleg_child_ctx += 1;
+                }
+                DelegOutcome::Received => {
+                    deleg_decree += 1;
+                    deleg_received += 1;
+                }
+                DelegOutcome::Unreceived(f) => {
+                    deleg_decree += 1;
+                    // 통계는 행 수 기준이다: decree == received + unreceived + no_child
+                    // (child_context 는 no_child 의 부분집합). 결함만 중복을 접는다 (#846 리뷰).
+                    deleg_unreceived += 1;
+                    let key = format!("{:?}|{:?}|{:?}", f.get("law"), f.get("art"), f.get("para"));
+                    if deleg_seen.insert(key) {
+                        fo.obj(&f, "--faults-out")?;
+                        nfaults += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    // 6. 부칙
+    for f in ck.addendum_faults() {
+        fo.obj(&f, "--faults-out")?;
+        nfaults += 1;
+    }
+    // 7. 준용 순환
+    let mut edges: Vec<(klaw_check::Node, klaw_check::Node)> = vec![];
+    if let Some(ix) = &jidx {
+        for i in ix {
+            edges.push(
+                jun_at
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("junyong-idx {i} 가 refs 밖"))?,
+            );
+        }
+    } else if let Some(p) = &a.junyong {
+        windows(p, 4096, |buf| {
+            for l in buf {
+                check_dup_keys(&l, "junyong")?;
+                edges.push(jun_nodes(&parse_obj(&l, "junyong")?)?);
+            }
+            Ok(())
+        })?;
+    }
+    drop(jun_at);
+    let njun = edges.len();
+    for f in ck.junyong_faults(&edges) {
+        fo.obj(&f, "--faults-out")?;
+        nfaults += 1;
+    }
+    // 8. 헌재결정례 (stage_check 처럼 결함 목록 뒤에 붙인다)
+    let mut seen = 0usize;
+    let mut ndetc = 0usize;
+    let mut unreadable = 0usize;
+    let mut skipped = 0usize;
+    let mut skip_samples: Vec<String> = Vec::new();
+    let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
+    for d in &detc_dirs {
+        let ds = d
+            .to_str()
+            .ok_or_else(|| format!("--detc 경로가 UTF-8 이 아니다: {}", d.display()))?;
+        let g = glob_xml(ds)?;
+        skipped += g.skipped.len();
+        for s in &g.skipped {
+            if skip_samples.len() < 8 {
+                skip_samples.push(s.clone());
+            }
+        }
+        for chunk in g.files.chunks(256) {
+            let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, Vec<u8>)>)>> = chunk
+                .par_iter()
+                .map(|f| {
+                    if let Some(cdir) = detc_cache.as_deref() {
+                        // FIFO 등을 읽으면 무기한 멈출 수 있다: detc_file 과 같은 가드를 먼저 건다 (#766).
+                        let skip_out = |skip: String| {
+                            Ok((DetcFileOut { seen: false, skip: Some(skip), faults: vec![] }, false, None))
+                        };
+                        match fs::metadata(f) {
+                            Ok(m) if m.is_file() => {}
+                            Ok(_) => return skip_out("일반 파일이 아님".into()),
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        }
+                        let raw = match fs::read(f) {
+                            Ok(r) => r,
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        };
+                        let base_nm = Path::new(f)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(f.as_str());
+                        let key = hex_sha256(&[snapshot.as_bytes(), base_nm.as_bytes(), &raw]);
+                        let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
+                        if let Ok(cbytes) = fs::read(&cpath) {
+                            if let Ok(entry) = serde_json::from_slice::<CachedDetcEntry>(&cbytes) {
+                                if entry.witness.is_valid(&ck) {
+                                    return Ok((
+                                        DetcFileOut { seen: entry.read, skip: entry.skip, faults: entry.faults },
+                                        true,
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        let (out, wit_opt) = detc_bytes_tracked(&ck, f, &raw, &snapshot)?;
+                        let store_job = wit_opt.and_then(|witness| {
+                            serde_json::to_vec(&CachedDetcEntry {
+                                witness,
+                                read: out.seen,
+                                skip: out.skip.clone(),
+                                faults: out.faults.clone(),
+                            })
+                            .ok()
+                            .map(|bytes| (cpath, bytes))
+                        });
+                        return Ok((out, false, store_job));
+                    }
+                    Ok((detc_file(&ck, f, &snapshot)?, false, None))
+                })
+                .collect();
+            for (g, f) in got.into_iter().zip(chunk) {
+                let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some((dst, bytes)) = store_job {
+                    write_cache_bytes(&dst, &bytes);
+                }
+                if hit {
+                    cstats.detc_hits += 1;
+                } else {
+                    cstats.detc_misses += 1;
+                }
+                if o.seen {
+                    seen += 1;
+                } else {
+                    unreadable += 1;
+                    if skip_samples.len() < 8 {
+                        skip_samples.push(format!(
+                            "{} ({})",
+                            f,
+                            o.skip.as_deref().unwrap_or("까닭 없음")
+                        ));
+                    }
+                }
+                for x in o.faults {
+                    fo.obj(&x, "--faults-out")?;
+                    ndetc += 1;
+                    nfaults += 1;
+                }
+            }
+        }
+    }
+    if unreadable > 0 || skipped > 0 {
+        eprintln!(
+            "klaw-check: 경고: 헌재결정례 파일 {}개를 읽지 못했고 {}개를 건너뛰었다(예: {})",
+            unreadable,
+            skipped,
+            skip_samples.join(" / ")
+        );
+    }
+    // check_faults 는 klaw-check 가 결함 파일에 쓴 모든 줄(헌재결정례 결함 포함)이다 (#846).
+    let ncheck = nfaults;
+    let deleg_stats = format!(
+        "{{\"rows\": {deleg_rows}, \"decree\": {deleg_decree}, \"received\": {deleg_received}, \"unreceived\": {deleg_unreceived}, \"no_child\": {deleg_no_child}, \"child_context\": {deleg_child_ctx}, \"other\": {deleg_other}}}"
+    );
+    let stats = format!(
+        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"laws_duplicate_ids\": {}, \"deleg\": {deleg_stats}}}\n",
+        ck.dup_ids.len()
+    );
+    // 산출물은 모두 성공한 뒤에야 제자리로 옮긴다 (실패하면 이전 산출물이 그대로 남는다).
+    // 통계 임시 파일도 확정 전에 만들어, 통계 자리를 쓸 수 없으면 아무것도 옮기지 않는다.
+    let mut sinks = vec![fo];
+    if let Some(w) = ro {
+        sinks.push(w);
+    }
+    if let Some(w) = oo {
+        sinks.push(w);
+    }
+    if let Some(p) = &a.stats_out {
+        let mut s = Sink::create(p, "--stats-out")?;
+        s.bytes(stats.as_bytes(), "--stats-out")?;
+        sinks.push(s);
+    }
+    commit_all(sinks)?;
+    Ok(cstats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_check_cache_preserves_11_section_order_deleg_1hop_and_detc_witness_zero_diff() {
+        let root = std::env::temp_dir().join(format!("klaw_check_incr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let detc_dir = root.join("detc");
+        fs::create_dir_all(&detc_dir).unwrap();
+
+        let detc_xml1 = r#"<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>"#;
+        let detc_xml2 = r#"<결정례><사건번호>2024헌가2</사건번호><종국일자>20250201</종국일자><주문>독립법 제1조는 헌법에 위반된다.</주문></결정례>"#;
+        fs::write(detc_dir.join("d1.xml"), detc_xml1).unwrap();
+        fs::write(detc_dir.join("d2.xml"), detc_xml2).unwrap();
+
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let law_base = r#"{"id":"000100","name":"기본법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 본문이다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조 대통령령으로 정한다.","paras":[]}],"annexes":[],"addendum":"이 법은 공포한 날부터 시행한다. 제99조의 개정규정은 2025년 1월 1일부터 시행한다.","addendum_date":"20240101"}"#;
+        let law_decree_unrecv = r#"{"id":"000200","name":"기본법 시행령","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let law_indep = r#"{"id":"000300","name":"독립법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 독립 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+
+        fs::write(&laws_p, format!("{law_base}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        // refs: 0번은 없는 조 인용(fault), 시행령이 기본법 제2조를 아직 인용하지 않음 -> delegationUnreceived 발생
+        fs::write(
+            &refs_p,
+            "{\"src\":\"000200\",\"src_name\":\"기본법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":9000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"기본법 제9조\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &deleg_p,
+            "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":2000,\"para\":0,\"to\":\"대통령령\",\"quote\":\"대통령령으로 정한다\"}\n",
+        )
+        .unwrap();
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: vec![detc_dir.clone()],
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(|p| p.to_path_buf()),
+                jobs: 2,
+            };
+            (d, a)
+        };
+
+        let (d_c1, a_c1) = mk_args("clean1", None);
+        run_check(&a_c1).unwrap();
+        let (_, a_w1) = mk_args("warm1", Some(&cache_dir));
+        let st_w1 = run_check(&a_w1).unwrap();
+        assert_eq!((st_w1.compact_hits, st_w1.compact_misses), (0, 3));
+        assert_eq!((st_w1.detc_hits, st_w1.detc_misses), (0, 2));
+
+        let (d_h1, a_h1) = mk_args("hit1", Some(&cache_dir));
+        let st_h1 = run_check(&a_h1).unwrap();
+        assert_eq!((st_h1.compact_hits, st_h1.compact_misses), (3, 0));
+        assert_eq!((st_h1.detc_hits, st_h1.detc_misses), (2, 0));
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(fs::read(d_c1.join(f)).unwrap(), fs::read(d_h1.join(f)).unwrap(), "mismatch on {f}");
+        }
+
+        // 변이: 기본법 제1조에 개정 표지 추가(<개정 2026. 1. 1.>) + 시행령이 기본법 제2조를 인용하도록 refs 갱신
+        // -> 기본법만 compact 재계산(시행령·독립법 2건 compact 히트), d1.xml 은 증인 무효화로 재계산·d2.xml 은 증인 유효로 히트,
+        // -> delegationUnreceived 해소 및 unconstitutionalAmendedAfter 전환까지 클린 실행과 바이트 0-Diff!
+        let law_base_v2 = r#"{"id":"000100","name":"기본법","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 개정 본문이다. <개정 2026. 1. 1.>","paras":[]},{"code":2000,"deleted":false,"text":"제2조 대통령령으로 정한다.","paras":[]}],"annexes":[],"addendum":"이 법은 공포한 날부터 시행한다. 제99조의 개정규정은 2025년 1월 1일부터 시행한다.","addendum_date":"20240101"}"#;
+        fs::write(&laws_p, format!("{law_base_v2}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        fs::write(
+            &refs_p,
+            "{\"src\":\"000200\",\"src_name\":\"기본법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":2000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"법 제2조\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+
+        let (d_c2, a_c2) = mk_args("clean2", None);
+        run_check(&a_c2).unwrap();
+        let (d_i2, a_i2) = mk_args("inc2", Some(&cache_dir));
+        let st_i2 = run_check(&a_i2).unwrap();
+        assert_eq!((st_i2.compact_hits, st_i2.compact_misses), (2, 1));
+        assert_eq!((st_i2.detc_hits, st_i2.detc_misses), (1, 1));
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(fs::read(d_c2.join(f)).unwrap(), fs::read(d_i2.join(f)).unwrap(), "0-Diff violated on {f}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+fn main() {
+    let code = match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("klaw-check: {e}");
+            2
+        }
+    };
+    temp_cleanup();
+    std::process::exit(code);
+}

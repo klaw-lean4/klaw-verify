@@ -1,0 +1,640 @@
+//! ksemcheck.quantities_ex / quantities / mask_nonbounds / qual_template / qual_window 포팅.
+use crate::py::{py_int, pyre, strip_all_ws};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One, Signed, Zero};
+use regex::Regex;
+use std::sync::OnceLock;
+
+pub struct Rx {
+    pub qty: Regex,
+    ratio: Regex,
+    date: Regex,
+    rate: Regex,
+    period_after: Regex,
+    period_before: Regex,
+    ym: Regex,
+    hm: Regex,
+    comp_krw: Regex,
+    frac: Regex,
+}
+
+const NUM: &str = r"(\d+(?:,\d{3})*(?:\.\d+)?)";
+
+pub fn rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx {
+        qty: pyre(&format!(
+            r"{NUM}\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|인|퍼센트|%)\s*(이내|이상|이하|미만|(?:[을를]\s*)?초과|부터|까지|전까지)?"
+        )),
+        ratio: pyre(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
+        date: pyre(concat!(
+            r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|",
+            r"\d{1,2}\s*월\s*(?:말일?|초|중|분)|(?:매년|매월|매분기)\s*\d{1,2}\s*(?:월|일)"
+        )),
+        rate: pyre(concat!(
+            r"\d+\s*(?:(?:주일|주|일|개월|월|년)\s*(?:에|당|마다)?|시간\s*(?:에|당|마다))\s*[\d,.]+\s*(?:시간|분|일|회|명|원|만원)|",
+            r"\d+\s*시간\s*[\d,.]+\s*(?:회|명|원|만원)"
+        )),
+        // PERIOD_AFTER.match(text, pos): 자리에 붙여 맞춘다
+        period_after: pyre(r"^\s*(?:이내|이상|이하)?\s*마다"),
+        // PERIOD_BEFORE.search(text, 0, end): '매\s*$' 는 끝(또는 끝 줄바꿈 앞)에서 맞는다. \s 가 줄바꿈을 먹으므로 \z 와 같다
+        period_before: pyre(r"매\s*\z"),
+        ym: pyre(r"(\d+)\s*년\s*(\d+)\s*개월"),
+        hm: pyre(r"(\d+)\s*시간\s*(\d+)\s*분"),
+        comp_krw: pyre(r"(\d[\d,.]*(?:\s*(?:조|억|천만|백만|십만|만|천|백)\s*(?:\d[\d,.]*)?)+)\s*원"),
+        frac: pyre(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
+    })
+}
+
+/// `\([^()]*\)` 를 변화 없을 때까지 " " 로 바꾸는 것과 같은 결과를 한 번의 선형 훑기로 낸다 (#910).
+/// 가장 바깥의 짝지어진 괄호 덩어리(안에 든 것은 통째로)가 바뀌고, 짝이 없는 괄호는 남는다.
+fn strip_nested_parens(text: &str) -> String {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    // 짝지어진 열림 위치 표시. 해시 집합 대신 위치 배열을 써서 괄호가
+    // 몰린 입력에서도 해싱 비용과 항목당 메모리 없이 선형으로 끝난다 (#910).
+    let mut matched = vec![false; text.len()];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'(' {
+            stack.push(i);
+        } else if b == b')' {
+            if let Some(open) = stack.pop() {
+                pairs.push((open, i + 1, stack.last().copied()));
+                matched[open] = true;
+            }
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = pairs
+        .into_iter()
+        .filter(|(_, _, parent)| parent.map_or(true, |p| !matched[p]))
+        .map(|(a, b, _)| (a, b))
+        .collect();
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (a, e) in spans {
+        out.push_str(&text[last..a]);
+        out.push(' ');
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+pub fn mask_nonbounds(text: &str) -> String {
+    let r = rx();
+    let mut text = r.date.replace_all(text, " ").into_owned();
+    text = r.rate.replace_all(&text, " ").into_owned();
+    strip_nested_parens(&text)
+}
+
+/// (lo, hi, lo_open, hi_open), hi None = 열림
+pub type Iv = (BigRational, Option<BigRational>, bool, bool);
+
+fn unit(u: &str) -> Option<(&'static str, Option<u64>)> {
+    Some(match u {
+        "년" => ("month", Some(12)),
+        "개월" | "월" => ("month", Some(1)),
+        "주" => ("day", Some(7)),
+        "일" => ("day", Some(1)),
+        "시간" => ("minute", Some(60)),
+        "분" => ("minute", Some(1)),
+        "억원" => ("won", Some(100_000_000)),
+        "천만원" => ("won", Some(10_000_000)),
+        "백만원" => ("won", Some(1_000_000)),
+        "만원" => ("won", Some(10_000)),
+        "천원" => ("won", Some(1000)),
+        "원" => ("won", Some(1)),
+        "명" | "인" => ("person", Some(1)),
+        "퍼센트" | "%" => ("ratio", None),
+        _ => return None,
+    })
+}
+
+/// Fraction("123.45") (쉼표는 지운 뒤)
+fn frac_of(s: &str) -> BigRational {
+    match s.split_once('.') {
+        None => BigRational::from_integer(py_int(s)),
+        Some((a, b)) => {
+            let num = py_int(&format!("{a}{b}"));
+            let den = num_traits::pow(BigInt::from(10), b.chars().count());
+            BigRational::new(num, den)
+        }
+    }
+}
+
+fn put(
+    out: &mut Vec<(&'static str, Iv)>,
+    kind: &'static str,
+    lo: BigRational,
+    hi: Option<BigRational>,
+    lo_o: bool,
+    hi_o: bool,
+) {
+    let (mut lo, mut hi, mut lo_o, mut hi_o) = (lo, hi, lo_o, hi_o);
+    if let Some(pos) = out.iter().position(|(k, _)| *k == kind) {
+        let (plo, phi, plo_o, phi_o) = out[pos].1.clone();
+        if lo > plo {
+        } else if plo > lo {
+            lo = plo;
+            lo_o = plo_o;
+        } else {
+            lo_o = lo_o || plo_o;
+        }
+        match (&phi, &hi) {
+            (None, _) => {}
+            (Some(_), None) => {
+                hi = phi;
+                hi_o = phi_o;
+            }
+            (Some(p), Some(h)) => {
+                if h < p {
+                } else if p < h {
+                    hi = phi;
+                    hi_o = phi_o;
+                } else {
+                    hi_o = hi_o || phi_o;
+                }
+            }
+        }
+        out[pos].1 = (lo, hi, lo_o, hi_o);
+    } else {
+        out.push((kind, (lo, hi, lo_o, hi_o)));
+    }
+}
+
+fn parse_small_krw(t: &str) -> Option<BigRational> {
+    let mut v = BigRational::zero();
+    let mut num = String::new();
+    let mut last_u: Option<i64> = None;
+    for ch in t.chars() {
+        if klaw_xml::py::is_decimal(ch) || ch == '.' {
+            num.push(ch);
+        } else {
+            let u = match ch {
+                '천' => 1000i64,
+                '백' => 100,
+                '십' => 10,
+                _ => return None,
+            };
+            if last_u.is_some_and(|prev| u >= prev) {
+                return None;
+            }
+            let f = if num.is_empty() {
+                BigRational::one()
+            } else {
+                if num.matches('.').count() > 1 {
+                    return None;
+                }
+                frac_of(&num)
+            };
+            v += f * BigRational::from_integer(BigInt::from(u));
+            num.clear();
+            last_u = Some(u);
+        }
+    }
+    if !num.is_empty() {
+        if num.matches('.').count() > 1 {
+            return None;
+        }
+        let f = frac_of(&num);
+        if let Some(prev) = last_u {
+            if f >= BigRational::from_integer(BigInt::from(prev)) {
+                return None;
+            }
+        }
+        v += f;
+    }
+    Some(v)
+}
+
+fn parse_krw_amount(raw: &str) -> Option<BigInt> {
+    let mut s: String = raw
+        .chars()
+        .filter(|&c| !(klaw_xml::py::is_space(c) || c == ','))
+        .collect();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total = BigRational::zero();
+    let mut had_higher = false;
+    for (u, pow10) in [("조", 12usize), ("억", 8), ("만", 4)] {
+        if let Some(pos) = s.find(u) {
+            let head = &s[..pos];
+            let rest = &s[pos + u.len()..];
+            if rest.contains(u) {
+                return None;
+            }
+            let h = if head.is_empty() {
+                BigRational::one()
+            } else {
+                parse_small_krw(head)?
+            };
+            if had_higher && h >= BigRational::from_integer(BigInt::from(10_000)) {
+                return None;
+            }
+            let scale = BigRational::from_integer(num_traits::pow(BigInt::from(10), pow10));
+            total += h * scale;
+            s = rest.to_string();
+            had_higher = true;
+        }
+    }
+    if !s.is_empty() {
+        let rem = parse_small_krw(&s)?;
+        if had_higher && rem >= BigRational::from_integer(BigInt::from(10_000)) {
+            return None;
+        }
+        total += rem;
+    }
+    if total.denom().is_one() {
+        Some(total.to_integer())
+    } else {
+        None
+    }
+}
+
+pub fn normalize_compound_units(text: &str) -> String {
+    let r = rx();
+    let t =
+        r.ym.replace_all(text, |c: &regex::Captures| {
+            format!("{}개월", py_int(&c[1]) * 12 + py_int(&c[2]))
+        })
+        .into_owned();
+    let t =
+        r.hm.replace_all(&t, |c: &regex::Captures| {
+            format!("{}분", py_int(&c[1]) * 60 + py_int(&c[2]))
+        })
+        .into_owned();
+    let mut out = String::with_capacity(t.len());
+    let mut last = 0usize;
+    for m in r.comp_krw.captures_iter(&t) {
+        let m0 = m.get(0).unwrap();
+        out.push_str(&t[last..m0.start()]);
+        let amt = &m[1];
+        let preceded_by_je = t[..m0.start()]
+            .trim_end_matches(klaw_xml::py::is_space)
+            .ends_with('제');
+        let replaced = if preceded_by_je && amt.contains('조') {
+            if let Some(jpos) = amt.find('조') {
+                let after_jo = &amt[jpos + '조'.len_utf8()..];
+                let ws_len =
+                    after_jo.len() - after_jo.trim_start_matches(klaw_xml::py::is_space).len();
+                let keep_prefix = &amt[..jpos + '조'.len_utf8() + ws_len];
+                let rem = &after_jo[ws_len..];
+                parse_krw_amount(rem).map(|w| format!("{keep_prefix}{w}원"))
+            } else {
+                None
+            }
+        } else {
+            parse_krw_amount(amt).map(|w| format!("{w}원"))
+        };
+        match replaced {
+            Some(rep) => out.push_str(&rep),
+            None => out.push_str(m0.as_str()),
+        }
+        last = m0.end();
+    }
+    out.push_str(&t[last..]);
+    out
+}
+
+fn norm_rel(rel: Option<&str>) -> Option<&'static str> {
+    match rel {
+        None => None,
+        Some("이내") => Some("이내"),
+        Some("이상") => Some("이상"),
+        Some("이하") => Some("이하"),
+        Some("미만") => Some("미만"),
+        Some("부터") => Some("부터"),
+        Some("까지") => Some("까지"),
+        Some("전까지") => Some("전까지"),
+        Some(s) if s.ends_with("초과") => Some("초과"),
+        Some(_) => None,
+    }
+}
+
+pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
+    let r = rx();
+    let text = r
+        .ratio
+        .replace_all(text, |c: &regex::Captures| c[0].replace("분의", "⁄"))
+        .into_owned();
+    let text = mask_nonbounds(&text);
+    let text = normalize_compound_units(&text);
+    let mut out: Vec<(&'static str, Iv)> = Vec::new();
+    let mut exact: Vec<(&'static str, u32)> = Vec::new();
+    let zero = || BigRational::zero();
+    for m in r.qty.captures_iter(&text) {
+        let all = m.get(0).unwrap();
+        let u_match = m.get(2).unwrap();
+        let u = strip_all_ws(u_match.as_str());
+        if u == "인"
+            && text[u_match.end()..]
+                .trim_start_matches(klaw_xml::py::is_space)
+                .starts_with('당')
+        {
+            continue;
+        }
+        if r.period_after.is_match(&text[all.end()..])
+            || r.period_before.is_match(&text[..all.start()])
+        {
+            continue;
+        }
+        let mut v = frac_of(&m[1].replace(',', ""));
+        let (kind, mul) = unit(&u).expect("UNIT 표에 없는 단위");
+        v = match mul {
+            None => v / BigRational::from_integer(BigInt::from(100)),
+            Some(k) => v * BigRational::from_integer(BigInt::from(k)),
+        };
+        let rel = norm_rel(m.get(3).map(|x| x.as_str()));
+        let (mut lo, mut hi) = match rel {
+            None => (v.clone(), Some(v.clone())),
+            Some("이상") | Some("초과") | Some("부터") => (v.clone(), None),
+            _ => (zero(), Some(v.clone())),
+        };
+        let (mut lo_o, mut hi_o) = (rel == Some("초과"), rel == Some("미만"));
+        if matches!(rel, Some("미만") | Some("초과")) && kind == "person" && v.denom().is_one()
+        {
+            if rel == Some("미만") {
+                if v.is_positive() {
+                    hi = hi.map(|h| h - BigRational::one());
+                    hi_o = false;
+                }
+                // "0명 미만" 등은 [0, 0) 으로 유지해 음수 경계(-1) 방출을 막는다 (#535).
+            } else {
+                lo = lo + BigRational::one();
+                lo_o = false;
+            }
+        }
+        if rel.is_none() {
+            match exact.iter_mut().find(|(k, _)| *k == kind) {
+                Some(e) => e.1 += 1,
+                None => exact.push((kind, 1)),
+            }
+        }
+        put(&mut out, kind, lo, hi, lo_o, hi_o);
+    }
+    for m in r.frac.captures_iter(&text) {
+        let den = py_int(&m[1]);
+        let num = py_int(&m[2]);
+        let rel = norm_rel(m.get(3).map(|x| x.as_str()));
+        if den.is_zero() {
+            continue;
+        }
+        let v = BigRational::new(num, den);
+        let (lo, hi) = match rel {
+            None => (v.clone(), Some(v.clone())),
+            Some("이상") | Some("초과") | Some("부터") => (v.clone(), None),
+            _ => (zero(), Some(v.clone())),
+        };
+        put(
+            &mut out,
+            "ratio",
+            lo,
+            hi,
+            rel == Some("초과"),
+            rel == Some("미만"),
+        );
+    }
+    out.into_iter()
+        .filter(|(k, (lo, hi, lo_o, hi_o))| {
+            let ex = exact.iter().find(|(e, _)| e == k).map_or(0, |e| e.1);
+            ex < 2
+                && match hi {
+                    None => true,
+                    Some(h) => lo < h || (lo == h && !lo_o && !hi_o),
+                }
+        })
+        .collect()
+}
+
+/// quantities(): 닫힌 구간만
+pub fn quantities(text: &str) -> Vec<(&'static str, (BigRational, Option<BigRational>))> {
+    quantities_ex(text)
+        .into_iter()
+        .filter(|(_, (_, _, lo_o, hi_o))| !lo_o && !hi_o)
+        .map(|(k, (lo, hi, _, _))| (k, (lo, hi)))
+        .collect()
+}
+
+pub fn qual_template(q: &str) -> String {
+    let norm_q = normalize_compound_units(q);
+    rx().qty.replace_all(&norm_q, "#").into_owned()
+}
+
+pub type Win = (BigInt, Option<BigInt>);
+
+pub fn iv_is_empty(iv: &Iv) -> bool {
+    let (lo, hi, lo_o, hi_o) = iv;
+    hi.as_ref()
+        .is_some_and(|h| lo > h || (lo == h && (*lo_o || *hi_o)))
+}
+
+pub fn iv_intersect(a: &Iv, b: &Iv) -> Iv {
+    let (la, ha, la_o, ha_o) = a;
+    let (lb, hb, lb_o, hb_o) = b;
+    let (lo, lo_o) = if la > lb {
+        (la.clone(), *la_o)
+    } else if lb > la {
+        (lb.clone(), *lb_o)
+    } else {
+        (la.clone(), *la_o || *lb_o)
+    };
+    let (hi, hi_o) = match (ha, hb) {
+        (None, None) => (None, false),
+        (None, Some(h)) => (Some(h.clone()), *hb_o),
+        (Some(h), None) => (Some(h.clone()), *ha_o),
+        (Some(ha), Some(hb)) => {
+            if ha < hb {
+                (Some(ha.clone()), *ha_o)
+            } else if hb < ha {
+                (Some(hb.clone()), *hb_o)
+            } else {
+                (Some(ha.clone()), *ha_o || *hb_o)
+            }
+        }
+    };
+    (lo, hi, lo_o, hi_o)
+}
+
+pub fn iv_sub(a: &Iv, b: &Iv) -> bool {
+    if iv_is_empty(a) {
+        return true;
+    }
+    if iv_is_empty(b) {
+        return false;
+    }
+    let lo_ok = a.0 > b.0 || (a.0 == b.0 && (a.2 || !b.2));
+    let hi_ok = match (&a.1, &b.1) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(ha), Some(hb)) => ha < hb || (ha == hb && (a.3 || !b.3)),
+    };
+    lo_ok && hi_ok
+}
+
+pub fn iv_witness_nat(a: &Iv, b: &Iv) -> Option<(BigInt, Win, Win)> {
+    if iv_is_empty(a) {
+        return None;
+    }
+    let int_bounds = |(lo, hi, lo_o, hi_o): &Iv| -> (BigInt, Option<BigInt>) {
+        let ilo = if lo.is_integer() {
+            if *lo_o {
+                lo.to_integer() + 1
+            } else {
+                lo.to_integer()
+            }
+        } else {
+            lo.ceil().to_integer()
+        }
+        .max(BigInt::zero());
+        let ihi = hi.as_ref().map(|h| {
+            if h.is_integer() {
+                if *hi_o {
+                    h.to_integer() - 1
+                } else {
+                    h.to_integer()
+                }
+            } else {
+                h.floor().to_integer()
+            }
+        });
+        (ilo, ihi)
+    };
+    let (la, ha) = int_bounds(a);
+    if ha.as_ref().is_some_and(|h| h < &la) {
+        return None;
+    }
+    let wa = (la, ha);
+    let (lb, hb) = int_bounds(b);
+    let wb = if hb.as_ref().is_some_and(|h| h < &lb) {
+        (BigInt::one(), Some(BigInt::zero()))
+    } else {
+        (lb, hb)
+    };
+    let t = window_witness(&wa, &wb)?;
+    Some((t, wa, wb))
+}
+
+/// qual_window: 정수 구간만, 하나라도 정수가 아니면 빈 것
+#[allow(dead_code)]
+pub fn qual_window(q: &str) -> Vec<(&'static str, Win)> {
+    let mut out = Vec::new();
+    for (kind, (lo, hi)) in quantities(q) {
+        if !lo.denom().is_one() || hi.as_ref().is_some_and(|h| !h.denom().is_one()) {
+            return Vec::new();
+        }
+        out.push((kind, (lo.to_integer(), hi.map(|h| h.to_integer()))));
+    }
+    out
+}
+
+pub fn window_witness(wa: &Win, wb: &Win) -> Option<BigInt> {
+    let ((la, ha), (lb, hb)) = (wa, wb);
+    if la < lb {
+        return Some(la.clone());
+    }
+    if let Some(hb) = hb {
+        if ha.as_ref().is_none_or(|ha| ha > hb) {
+            let t = std::cmp::max(la.clone(), hb + 1);
+            return if ha.as_ref().is_none_or(|ha| &t <= ha) {
+                Some(t)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_person_under_does_not_produce_negative_bound() {
+        // "0명 미만" 은 [0, 0) 으로 유지해 음수 상한(-1)을 만들지 않아야 한다 (#535).
+        assert!(quantities("0명 미만인 경우").is_empty());
+        // "5명 미만" 은 기존과 같이 [0, 4] 로 정규화한다.
+        let qs = quantities("5명 미만인 경우");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].0, "person");
+        assert_eq!((qs[0].1).0, BigRational::zero());
+        assert_eq!(
+            (qs[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(4)))
+        );
+    }
+
+    #[test]
+    fn compound_units_person_in_ranges_and_krw_intervals_work() {
+        let hm = quantities_ex("회의는 1시간 30분 이내로 한다");
+        assert_eq!(hm.len(), 1);
+        assert_eq!(hm[0].0, "minute");
+        assert_eq!((hm[0].1).0, BigRational::zero());
+        assert_eq!(
+            (hm[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(90)))
+        );
+
+        let ps = quantities_ex("위원은 15인 이내로 한다");
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].0, "person");
+        assert_eq!((ps[0].1).0, BigRational::zero());
+        assert_eq!(
+            (ps[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(15)))
+        );
+
+        let rng = quantities_ex("15일부터25일까지");
+        assert_eq!(rng.len(), 1);
+        assert_eq!((rng[0].1).0, BigRational::from_integer(BigInt::from(15)));
+        assert_eq!(
+            (rng[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(25)))
+        );
+        assert!(!(rng[0].1).2 && !(rng[0].1).3);
+
+        let exc = quantities_ex("30일을초과하여");
+        assert_eq!(exc.len(), 1);
+        assert_eq!((exc[0].1).0, BigRational::from_integer(BigInt::from(30)));
+        assert_eq!((exc[0].1).1, None);
+        assert!((exc[0].1).2);
+
+        for (txt, expected) in [
+            ("1억 5,000만원으로", 150_000_000i64),
+            ("2억 5,000만원으로", 250_000_000),
+            ("1억 500만원으로", 105_000_000),
+            ("1억 2천5백만원으로", 125_000_000),
+            ("1만 5,000원으로", 15_000),
+            ("1만 500원으로", 10_500),
+        ] {
+            let qs = quantities_ex(txt);
+            assert_eq!(qs.len(), 1, "{txt}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(
+                (qs[0].1).0,
+                BigRational::from_integer(BigInt::from(expected)),
+                "{txt}"
+            );
+            assert_eq!(qual_template(txt), "#으로", "{txt}");
+        }
+    }
+
+    #[test]
+    fn mask_nonbounds_handles_deep_and_unmatched_parens_linearly() {
+        assert_eq!(mask_nonbounds("a(b(c)d)e"), "a e");
+        assert_eq!(mask_nonbounds("a(b)c(d)"), "a c ");
+        assert_eq!(mask_nonbounds("(a"), "(a");
+        assert_eq!(mask_nonbounds("((a)"), "( ");
+        let deep = format!("{}가{} 10일 이내", "(".repeat(40_000), ")".repeat(40_000));
+        let t = std::time::Instant::now();
+        let masked = mask_nonbounds(&deep);
+        assert_eq!(masked, "  10일 이내");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "mask_nonbounds too slow: {:?}", t.elapsed());
+    }
+}

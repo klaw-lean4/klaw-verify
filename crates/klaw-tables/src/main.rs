@@ -1,0 +1,1355 @@
+//! klaw-tables: 빌드 tables 단계(ksem/klawc.py stage_tables) 가운데 ktax·kequiv·kmirror 를 Rust 로.
+//! kcap(위임 한도)은 klaw-num 몫이라 여기서 돌리지 않는다.
+//!
+//! klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+//!   LAWS.jsonl: 한 줄에 법령 dict 하나(b.laws 순서) 또는 klaw-xml 의 {"file","law","err"}
+//!   OUT 에 brackets.jsonl, equiv.jsonl, number_roles.jsonl, mirrors.jsonl 과 (--no-lean 이 아니면)
+//!   lean/KLawC/{Brackets/*.lean, Equivs/P*.lean, Mirrors.lean} 을 쓰고, 표준 출력에 통계 JSON 한 줄.
+//! klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+//!   kamend_impact.run (src/kamend.rs): amend_impact.jsonl, lean/KLawC/AmendImpact.lean
+//!
+//! 실행 경계 규칙 (#765): 인자 값 누락·흡수·중복, 범위 밖 `--jobs`, 잘못된 날짜·목록 파일,
+//! 깨진 법령 줄·래퍼 `err`, 법령 0건, 입력=출력 경로는 모두 표준오류 + 종료 코드 2 로 멈춘다.
+//! 산출물은 `out` 안 임시 디렉터리에 모아 **모든 단계가 성공한 뒤에만** `out` 으로 옮기므로,
+//! 어느 단계가 실패해도 이전 산출물과 섞이지 않는다 (#822).
+
+mod cli;
+mod frac;
+mod json;
+mod kamend;
+mod kdeleg;
+mod kequiv;
+mod khours;
+mod klimit;
+mod kmirror;
+mod kquorum;
+mod ksurch;
+mod ktax;
+mod ktrty;
+mod law;
+mod lean;
+mod probe;
+mod py;
+#[allow(dead_code)]
+mod pytables;
+mod re;
+mod specs;
+
+use json::J;
+use law::{InputStats, Law, Line};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const WINDOW: usize = 256;
+
+/// 이 단계가 `--out` 아래에 쓰는 산출물. 입력 경로와 겹치면 실행 전에 멈춘다(#765).
+const ARTIFACTS: [&str; 11] = [
+    "brackets.jsonl",
+    "equiv.jsonl",
+    "number_roles.jsonl",
+    "mirrors.jsonl",
+    "deleg.jsonl",
+    "limitation.jsonl",
+    "quorum.jsonl",
+    "surcharges.jsonl",
+    "hours.jsonl",
+    "amend_impact.jsonl",
+    "treaty_cites.jsonl",
+];
+
+/// `--no-lean` 으로 다시 돌 때 갱신되지 않고 남는 Lean 모듈(`emit` 이 쓰는 자리)과 모듈 이름.
+const LEAN_MODULE_SPECS: [(&str, &str); 7] = [
+    ("lean/KLawC/Mirrors.lean", "KLawC.Mirrors"),
+    ("lean/KLawC/Delegs.lean", "KLawC.Delegs"),
+    ("lean/KLawC/AmendImpact.lean", "KLawC.AmendImpact"),
+    ("lean/KLawC/HoursChecks.lean", "KLawC.HoursChecks"),
+    ("lean/KLawC/Limitations.lean", "KLawC.Limitations"),
+    ("lean/KLawC/Quorums.lean", "KLawC.Quorums"),
+    ("lean/KLawC/Surcharges.lean", "KLawC.Surcharges"),
+];
+
+/// 실패로 끝날 때 지울 임시 산출물. `process::exit` 는 `Drop` 을 부르지 않으므로 `die_msg` 가 직접 지운다.
+fn temps() -> &'static Mutex<Vec<PathBuf>> {
+    static T: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 아직 `out` 으로 옮기지 않은 이번 실행의 임시 디렉터리(하나).
+fn stage_slot() -> &'static Mutex<Option<PathBuf>> {
+    static S: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(None))
+}
+
+/// 사유를 표준오류에 찍고 2 로 끝난다. 남은 임시 산출물은 지운다.
+fn die_msg(msg: &str) -> ! {
+    for p in temps().lock().expect("임시 파일 목록").drain(..) {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(d) = stage_slot().lock().expect("임시 디렉터리").take() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    eprintln!("{msg}");
+    std::process::exit(2);
+}
+
+fn die(e: frac::ValueError) -> ! {
+    die_msg(&format!("ValueError: {}", e.0))
+}
+
+/// 이번 실행이 `out` 에 내놓을 파일을 모으는 임시 디렉터리 (#822).
+///
+/// 예전에는 단계마다 산출물을 곧바로 `out` 에서 바꿔 달았다. 그래서 뒤 단계(`surch`·`amend`·
+/// `deleg`·`limit`·`quorum`·`hours`)가 실패하면 새 산출물과 옛 산출물이 섞인 채 끝났고,
+/// Lean 모듈은 JSONL 을 바꾸기 전에 먼저 바뀌었다. 모든 계산을 이 디렉터리에서 끝낸 뒤에만
+/// `out` 으로 옮기면, 어느 단계가 실패해도 `out` 은 이전 실행 그대로 남는다.
+struct Stage {
+    dir: PathBuf,
+}
+
+impl Stage {
+    fn new(out: &Path) -> Stage {
+        let pid = std::process::id();
+        for n in 0..10_000u32 {
+            let dir = out.join(format!(".klaw-tables-stage.{pid}.{n}"));
+            // `create_dir` 는 이미 있는 파일·디렉터리·심볼릭 링크를 지우거나 따라가지 않고 원자적으로 거절한다 (#822).
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    *stage_slot().lock().expect("임시 디렉터리") = Some(dir.clone());
+                    return Stage { dir };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => die_msg(&format!("{} 를 만들지 못했습니다: {e}", dir.display())),
+            }
+        }
+        die_msg(&format!(
+            "{} 에 임시 작업 디렉터리를 만들지 못했습니다",
+            out.display()
+        ))
+    }
+
+    /// 성공했을 때만 부른다. 내용이 달라진 파일만 `out` 으로 옮긴다(같은 파일은 건드리지 않는다).
+    fn commit(self, out: &Path) {
+        if let Err(e) = commit_tree(&self.dir, out) {
+            die_msg(&format!(
+                "{} 의 산출물을 {} 로 옮기지 못했습니다: {e}",
+                self.dir.display(),
+                out.display()
+            ));
+        }
+        *stage_slot().lock().expect("임시 디렉터리") = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// 두 파일의 바이트가 같은지 조각 단위로 비교한다. 통째로 읽으면 큰 산출물만큼 메모리를 쓴다.
+fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let (ma, mb) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// 임시 디렉터리의 파일을 `out` 의 같은 자리로 옮긴다. 바이트가 같으면 옮기지 않고 지운다
+/// (증분 실행이 바뀌지 않은 산출물의 시각을 그대로 쓰도록).
+///
+/// 파일별 `rename` 이라 교체 단계 자체가 중간에 실패하면 이미 옮긴 파일은 되돌아가지 않는다.
+/// 그 경우 오류에 실패 지점과 이미 교체된 파일 목록을 드러내, 섞인 상태를 침묵으로 넘기지 않는다.
+fn commit_tree(stage: &Path, out: &Path) -> std::io::Result<()> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                stack.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    files.sort();
+    let mut replaced: Vec<String> = Vec::new();
+    for p in &files {
+        let rel = match p.strip_prefix(stage) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => return Err(std::io::Error::other("임시 디렉터리 밖의 경로")),
+        };
+        let target = out.join(&rel);
+        let step = (|| -> std::io::Result<bool> {
+            match files_equal(&target, p) {
+                Ok(true) => {
+                    let _ = std::fs::remove_file(p);
+                    Ok(false)
+                }
+                Ok(false) => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(p, &target)?;
+                    Ok(true)
+                }
+                // 대상이 아직 없으면 교체로 진행하고, 그 밖의 읽기 실패는 드러낸다.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::rename(p, &target)?;
+                    Ok(true)
+                }
+                Err(e) => Err(e),
+            }
+        })();
+        match step {
+            Ok(true) => replaced.push(rel.display().to_string()),
+            Ok(false) => {}
+            Err(e) => {
+                return Err(std::io::Error::other(format!(
+                    "{} 교체 실패: {e} (이미 교체된 파일 {}건: {})",
+                    rel.display(),
+                    replaced.len(),
+                    if replaced.is_empty() {
+                        "없음".to_string()
+                    } else {
+                        replaced.join(", ")
+                    }
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 산출물을 고유한 `.이름.<pid>.<n>.tmp` 에 새로 만들고(`create_new`), 다 쓴 뒤에만 제자리로 바꿔 단다.
+struct TempArtifact {
+    tmp: PathBuf,
+}
+
+impl TempArtifact {
+    fn create(out: &Path, name: &str) -> (BufWriter<File>, TempArtifact) {
+        let pid = std::process::id();
+        for n in 0..10_000u32 {
+            let tmp = out.join(format!(".{name}.{pid}.{n}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => {
+                    temps().lock().expect("임시 파일 목록").push(tmp.clone());
+                    return (BufWriter::new(f), TempArtifact { tmp });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => die_msg(&format!("{}/{} 를 쓰지 못했습니다: {e}", out.display(), name)),
+            }
+        }
+        die_msg(&format!(
+            "{}/{} 의 임시 파일을 만들지 못했습니다",
+            out.display(),
+            name
+        ))
+    }
+
+    fn commit(mut w: BufWriter<File>, a: TempArtifact, out: &Path, name: &str) {
+        if let Err(e) = w.flush() {
+            die_msg(&format!(
+                "{}/{} 를 쓰지 못했습니다: {e}",
+                out.display(),
+                name
+            ));
+        }
+        drop(w);
+        if let Err(e) = std::fs::rename(&a.tmp, out.join(name)) {
+            die_msg(&format!(
+                "{}/{} 를 바꿔 달지 못했습니다: {e}",
+                out.display(),
+                name
+            ));
+        }
+        temps()
+            .lock()
+            .expect("임시 파일 목록")
+            .retain(|p| p != &a.tmp);
+    }
+}
+
+/// 계산이 모두 끝난 뒤 한 번에 바꿔 달 임시 산출물. 실패할 수 있는 계산보다 먼저 교체하면
+/// 새 산출물과 옛 산출물이 섞인다 (#765 리뷰 후속).
+type PendingArtifact = (BufWriter<File>, TempArtifact, &'static str);
+
+fn commit_pending(out: &Path, pending: Vec<PendingArtifact>) {
+    for (w, tmp, name) in pending {
+        TempArtifact::commit(w, tmp, out, name);
+    }
+}
+
+fn write_or_die(w: &mut impl Write, body: &[u8], out: &Path, name: &str) {
+    if let Err(e) = w.write_all(body) {
+        die_msg(&format!(
+            "{}/{} 를 쓰지 못했습니다: {e}",
+            out.display(),
+            name
+        ));
+    }
+}
+
+/// 입력 파일이 이번 실행이 덮어쓸 산출물과 같은 파일이면 멈춘다(예전에는 입력이 절삭됐다, #765).
+///
+/// Lean 모듈 자리(`lean/` 아래, `--no-lean` 이 아닐 때 생성기가 쓰거나 지우는 곳)도 대상이다.
+/// 임시 파일은 이제 `out` 이 아니라 임시 디렉터리에 생기므로 입력과 겹치지 않는다 (#822).
+fn check_input_is_not_output(laws_path: &str, out: &Path) -> Result<(), String> {
+    if laws_path == "-" {
+        return Ok(());
+    }
+    let input = std::fs::canonicalize(laws_path)
+        .map_err(|e| format!("--laws {laws_path} 를 열지 못했습니다: {e}"))?;
+    for name in ARTIFACTS
+        .iter()
+        .copied()
+        .chain(LEAN_MODULE_SPECS.iter().map(|(rel, _)| *rel))
+    {
+        let target = out.join(name);
+        let same = std::fs::canonicalize(&target)
+            .map(|c| c == input)
+            .unwrap_or(false);
+        if same {
+            return Err(format!(
+                "입력 파일이 출력 파일과 같습니다: {laws_path} = {}/{name} (출력이 입력을 절삭하므로 실행하지 않습니다)",
+                out.display()
+            ));
+        }
+    }
+    // 생성기가 낡은 모듈을 지우는 디렉터리(`ktax::emit`·`kequiv::emit`) 안의 파일은 이름과 상관없이 덮어써질 수 있다.
+    for dir in ["lean/KLawC/Brackets", "lean/KLawC/Equivs"] {
+        let Ok(d) = std::fs::canonicalize(out.join(dir)) else {
+            continue;
+        };
+        if input.starts_with(&d) {
+            return Err(format!(
+                "입력 파일이 생성기가 관리하는 Lean 디렉터리 안에 있습니다: {laws_path} ({}/{dir})",
+                out.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 단독 하위 명령(`deleg`·`limit`·`quorum`·`surch`·`hours`·`amend`·`trty`) 입구의 겹침 검사.
+///
+/// 각 하위 명령이 인자를 따로 읽으므로, 넘기기 전에 마지막 `--laws`·`--out` 값만 훑어
+/// `run`·`all` 과 같은 검사를 적용한다. 값이 없거나 입력이 아직 없으면 하위 명령의
+/// 기존 인자·파일 오류 처리에 맡긴다.
+fn check_subcommand_input_is_not_output(args: &[String]) {
+    let mut laws_path: Option<&str> = None;
+    let mut refs_path: Option<&str> = None;
+    let mut out: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        // 값을 받는 인자는 값까지 건너뛴다. 값 자리에 온 `--laws` 같은 문자열을 인자로 오인하지 않는다.
+        let takes_value = matches!(
+            args[i].as_str(),
+            "--laws" | "--out" | "--date" | "--jobs" | "--files-list" | "--trty" | "--refs"
+        );
+        if takes_value && i + 1 < args.len() {
+            match args[i].as_str() {
+                "--laws" => laws_path = Some(args[i + 1].as_str()),
+                "--refs" => refs_path = Some(args[i + 1].as_str()),
+                "--out" => out = Some(args[i + 1].as_str()),
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(out) = out else {
+        return;
+    };
+    for inp in [laws_path, refs_path].into_iter().flatten() {
+        if inp == "-" || std::fs::canonicalize(inp).is_err() {
+            continue;
+        }
+        if let Err(e) = check_input_is_not_output(inp, Path::new(out)) {
+            die_msg(&e);
+        }
+    }
+}
+
+/// `--no-lean` 일 때 갱신되지 않는 Lean 모듈 수.
+fn count_stale_lean(out: &Path) -> usize {
+    let mut n = 0usize;
+    for (dir, prefix) in [("lean/KLawC/Brackets", "L"), ("lean/KLawC/Equivs", "P")] {
+        if let Ok(rd) = std::fs::read_dir(out.join(dir)) {
+            n += rd
+                .flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.starts_with(prefix) && name.ends_with(".lean")
+                })
+                .count();
+        }
+    }
+    n + LEAN_MODULE_SPECS
+        .iter()
+        .filter(|(m, _)| out.join(m).is_file())
+        .count()
+}
+
+/// 같은 이름·id 가 두 번 나오는 줄을 경고하고 수를 센다(예전에는 마지막이 조용히 이겼다, #765).
+#[derive(Default)]
+struct Seen {
+    names: HashMap<String, (String, bool)>,
+    ids: HashMap<String, String>,
+    warned: HashSet<String>,
+    printed: usize,
+    err_printed: usize,
+    stats: InputStats,
+}
+
+const DUP_PRINT_LIMIT: usize = 20;
+
+impl Seen {
+    fn warn(&mut self, msg: String) {
+        self.printed += 1;
+        if self.printed <= DUP_PRINT_LIMIT {
+            eprintln!("경고: {msg}");
+        } else if self.printed == DUP_PRINT_LIMIT + 1 {
+            eprintln!(
+                "경고: 같은 이름·id 경고가 더 있습니다 (앞 {DUP_PRINT_LIMIT}개만 알렸습니다)"
+            );
+        }
+    }
+
+    /// 처리한 줄 하나(법령)를 센다. 같은 이름·id 가 다시 나오면 처음 한 번만 경고한다.
+    fn note(&mut self, lname: &str, id: &str, ctx: bool) {
+        self.stats.lines += 1;
+        self.stats.laws += 1;
+        if ctx {
+            self.stats.context += 1;
+        }
+        match self.names.get(lname) {
+            Some((prev_id, prev_ctx)) => {
+                let dup = prev_id != id || (!*prev_ctx && !ctx);
+                if dup {
+                    self.stats.dup_name += 1;
+                    if self.warned.insert(format!("name:{lname}")) {
+                        self.warn(format!(
+                            "같은 이름의 법령이 두 번 나옵니다: 「{lname}」 id {prev_id} → {id} (마지막 것을 씁니다)"
+                        ));
+                    }
+                }
+                self.names.insert(lname.to_string(), (id.to_string(), ctx));
+            }
+            None => {
+                self.names.insert(lname.to_string(), (id.to_string(), ctx));
+            }
+        }
+        match self.ids.get(id) {
+            Some(prev) if prev != lname => {
+                self.stats.dup_id += 1;
+                if self.warned.insert(format!("id:{id}")) {
+                    self.warn(format!(
+                        "같은 법령 id 가 두 이름으로 나옵니다: id {id} — 「{prev}」, 「{lname}」 (각각 따로 셉니다)"
+                    ));
+                }
+            }
+            _ => {
+                self.ids
+                    .entry(id.to_string())
+                    .or_insert_with(|| lname.to_string());
+            }
+        }
+    }
+
+    /// 문맥 골격으로 의도적으로 건너뛴 줄.
+    fn note_context_skip(&mut self) {
+        self.stats.lines += 1;
+        self.stats.laws += 1;
+        self.stats.context += 1;
+    }
+
+    /// 래퍼가 `err` 를 실은 줄(앞 단계가 그 법령을 읽지 못했다). 조용히 지우지 않고 남기고 센다.
+    fn note_err(&mut self, linen: usize, file: &str, err: &str) {
+        self.stats.lines += 1;
+        self.stats.err += 1;
+        self.err_printed += 1;
+        let where_ = if file.is_empty() {
+            format!("입력 {linen}번째 줄: klaw-xml 이 남긴 err — {err}")
+        } else {
+            format!("입력 {linen}번째 줄: klaw-xml 이 남긴 err ({file}) — {err}")
+        };
+        if self.err_printed <= DUP_PRINT_LIMIT {
+            eprintln!("경고: {where_} (이 법령은 표·대응 검사에서 빠집니다)");
+        } else if self.err_printed == DUP_PRINT_LIMIT + 1 {
+            eprintln!(
+                "경고: klaw-xml 이 남긴 err 가 더 있습니다 (앞 {DUP_PRINT_LIMIT}개만 알렸습니다)"
+            );
+        }
+    }
+}
+
+/// 한 줄을 읽는다. 래퍼 `err`·스키마 위반은 그 줄 번호와 사유를 붙여 멈춘다 (#765).
+/// 한 줄을 읽는다. 래퍼 `err`·스키마 위반은 사유 문자열로 돌려주고, 부르는 쪽이 **입력 차례대로**
+/// 첫 실패에서 멈춘다(병렬 처리 중에 프로세스를 죽이면 어느 줄이 보고될지 정해지지 않는다).
+fn read_line_checked(line: &str, linen: usize, compact: bool) -> Result<Line, String> {
+    Law::read_line(line, compact).map_err(|e| format!("입력 {linen}번째 줄: {e}"))
+}
+
+/// 창 단위로 읽어 병렬 처리한다. `map` 은 줄과 1부터 세는 번호를 받는다.
+fn for_each_window<T, M, C>(input: &mut dyn BufRead, laws_path: &str, map: M, mut consume: C)
+where
+    T: Send,
+    M: Fn(&str, usize) -> Result<T, String> + Sync,
+    C: FnMut(T),
+{
+    let mut lines = input.lines();
+    let mut seq = 0usize;
+    loop {
+        let mut win: Vec<(usize, String)> = Vec::with_capacity(WINDOW);
+        while win.len() < WINDOW {
+            match lines.next() {
+                Some(Ok(l)) => {
+                    seq += 1;
+                    if l.trim().is_empty() {
+                        continue;
+                    }
+                    win.push((seq, l));
+                }
+                Some(Err(e)) => die_msg(&format!("--laws {laws_path} 를 읽지 못했습니다: {e}")),
+                None => break,
+            }
+        }
+        if win.is_empty() {
+            break;
+        }
+        let res: Vec<Result<T, String>> = win.par_iter().map(|(n, l)| map(l, *n)).collect();
+        drop(win);
+        for r in res {
+            match r {
+                Ok(v) => consume(v),
+                Err(e) => die_msg(&e),
+            }
+        }
+    }
+}
+
+struct Done {
+    law: Option<Law>, // 대응 검사에 쓸 법령이면 남긴다
+    lname: String,
+    id: String,
+    ctx: bool,
+    tables: Vec<ktax::Table>,
+    brackets: String,
+    roles: String,
+}
+
+enum Item {
+    Done(Done),
+    /// 문맥 골격이라 표·대응 검사에서 뺀 줄
+    ContextSkip,
+    /// 래퍼가 `err` 를 실은 줄 — 건너뛰되 경고와 통계로 드러낸다
+    ErrSkip {
+        file: String,
+        err: String,
+        linen: usize,
+    },
+}
+
+fn work(line: &str, linen: usize) -> Result<Item, String> {
+    let l = match read_line_checked(line, linen, false)? {
+        Line::Law(l) => *l,
+        Line::ErrLine { file, err } => return Ok(Item::ErrSkip { file, err, linen }),
+    };
+    if l.is_context() {
+        // `--part K/N` 의 지방세특례제한법 샤드에서 조문 본문이 보존된 국세 대응법은 mirror 용으로만 유지한다 (#561).
+        let lname = l.lname();
+        if kmirror::NATIONAL.contains(&lname.as_str())
+            && l.articles
+                .iter()
+                .any(|a| !a.text.is_empty() || a.paras.iter().any(|p| !p.text.is_empty()))
+        {
+            return Ok(Item::Done(Done {
+                id: l.id_str(),
+                lname,
+                ctx: true,
+                law: Some(l),
+                tables: Vec::new(),
+                brackets: String::new(),
+                roles: String::new(),
+            }));
+        }
+        return Ok(Item::ContextSkip);
+    }
+    let tables =
+        ktax::scan_law(&l).map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?;
+    let mut brackets = String::new();
+    for t in &tables {
+        ktax::table_json(t).write(&mut brackets);
+        brackets.push('\n');
+    }
+    let id_j = l.id_json();
+    let mut roles = String::new();
+    for n in kmirror::law_numbers(&l, false)
+        .map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?
+    {
+        kmirror::number_role_line(&id_j, &n, &mut roles);
+    }
+    let lname = l.lname();
+    let keep = lname == kmirror::LOCAL || kmirror::NATIONAL.contains(&lname.as_str());
+    Ok(Item::Done(Done {
+        id: l.id_str(),
+        lname,
+        ctx: false,
+        law: if keep { Some(l) } else { None },
+        tables,
+        brackets,
+        roles,
+    }))
+}
+
+struct AllDone {
+    law: Law,
+    mirror_track: bool,
+    mirror_keep: bool,
+    lname: String,
+    id: String,
+    tables: Vec<ktax::Table>,
+    brackets: String,
+    roles: String,
+}
+
+enum AllItem {
+    Done(AllDone),
+    ErrSkip {
+        file: String,
+        err: String,
+        linen: usize,
+    },
+}
+
+fn work_all(line: &str, linen: usize) -> Result<AllItem, String> {
+    let l = match read_line_checked(line, linen, true)? {
+        Line::Law(l) => *l,
+        Line::ErrLine { file, err } => return Ok(AllItem::ErrSkip { file, err, linen }),
+    };
+    let lname = l.lname();
+    let id = l.id_str();
+    if l.is_context() {
+        let preserved_nat = kmirror::NATIONAL.contains(&lname.as_str())
+            && l.articles
+                .iter()
+                .any(|a| !a.text.is_empty() || a.paras.iter().any(|p| !p.text.is_empty()));
+        return Ok(AllItem::Done(AllDone {
+            law: l,
+            mirror_track: preserved_nat,
+            mirror_keep: preserved_nat,
+            lname,
+            id,
+            tables: Vec::new(),
+            brackets: String::new(),
+            roles: String::new(),
+        }));
+    }
+    let tables =
+        ktax::scan_law(&l).map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?;
+    let mut brackets = String::new();
+    for t in &tables {
+        ktax::table_json(t).write(&mut brackets);
+        brackets.push('\n');
+    }
+    let id_j = l.id_json();
+    let mut roles = String::new();
+    for n in kmirror::law_numbers(&l, false)
+        .map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?
+    {
+        kmirror::number_role_line(&id_j, &n, &mut roles);
+    }
+    let mirror_keep = lname == kmirror::LOCAL || kmirror::NATIONAL.contains(&lname.as_str());
+    Ok(AllItem::Done(AllDone {
+        law: l,
+        mirror_track: true,
+        mirror_keep,
+        lname,
+        id,
+        tables,
+        brackets,
+        roles,
+    }))
+}
+
+fn finish_run_summary(
+    tables: &[ktax::Table],
+    by_first: &HashMap<String, (usize, String)>,
+    keep: &HashMap<String, Law>,
+    n_roles: i64,
+    stage: &Path,
+    out: &Path,
+    no_lean: bool,
+    input: &InputStats,
+) -> (J, Vec<PendingArtifact>, Vec<String>) {
+    // 실패할 수 있는 계산(equiv·mirror)을 모두 끝내기 전에는 어떤 산출물도 교체하지 않는다.
+    // equiv·mirrors 는 임시 파일로만 쓰고, 부르는 쪽이 brackets·number_roles 와 함께 한 번에 교체한다.
+    let mut grades: BTreeMap<String, i64> = BTreeMap::new();
+    for t in tables {
+        for f in &t.faults {
+            *grades
+                .entry(format!("{}/{}", f.grade.unwrap(), f.kind))
+                .or_default() += 1;
+        }
+    }
+    let read = tables
+        .iter()
+        .filter(|t| !t.rows.is_empty() && t.failed.is_empty())
+        .count();
+    let tax = J::Obj(vec![
+        ("tables", J::I(tables.len() as i64)),
+        ("read", J::I(read as i64)),
+        (
+            "rows",
+            J::I(tables.iter().map(|t| t.rows.len() as i64).sum()),
+        ),
+        (
+            "row_failed",
+            J::I(tables.iter().map(|t| t.failed.len() as i64).sum()),
+        ),
+        (
+            "faults",
+            J::I(tables.iter().map(|t| t.faults.len() as i64).sum()),
+        ),
+        // 닫히지 않았거나 겹친 상자로 잃은 표 조각 수 (#822).
+        ("box_problems", J::I(ktax::box_problem_count())),
+    ]);
+
+    let eqs = kequiv::scan(tables);
+    let cnt = |s: &str| J::I(eqs.iter().filter(|e| e.status == s).count() as i64);
+    let equiv = J::Obj(vec![
+        ("pairs", J::I(eqs.len() as i64)),
+        ("ok", cnt("ok")),
+        ("counterexample", cnt("counterexample")),
+        ("hold", cnt("hold")),
+    ]);
+
+    let names = [kmirror::LOCAL, kmirror::NATIONAL[0], kmirror::NATIONAL[1]];
+    let have = names.iter().all(|n| keep.contains_key(*n))
+        && keep.get(kmirror::LOCAL).is_some_and(|l| !l.is_context());
+    let numbers: Vec<Vec<kmirror::Num>> = if have {
+        names
+            .iter()
+            .map(|n| kmirror::law_numbers(&keep[*n], true).unwrap_or_else(|e| die(e)))
+            .collect()
+    } else {
+        vec![]
+    };
+    if have {
+        for n in names {
+            let id = &by_first[n].1;
+            let winner = by_first
+                .iter()
+                .filter(|(_, v)| &v.1 == id)
+                .max_by_key(|(_, v)| v.0)
+                .unwrap()
+                .0;
+            if winner != n {
+                die_msg(&format!(
+                    "지원하지 않는 입력: 「{n}」과 「{winner}」이 같은 법령 id {id} 를 쓴다"
+                ));
+            }
+        }
+    }
+    let pack = if have {
+        let mut it = numbers.into_iter();
+        let ls = [&keep[names[0]], &keep[names[1]], &keep[names[2]]];
+        Some(kmirror::Pack {
+            laws: ls,
+            ids: [ls[0].id_json(), ls[1].id_json(), ls[2].id_json()],
+            numbers: [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()],
+        })
+    } else {
+        None
+    };
+    let (mjs, mitems, mut mst) = kmirror::scan(pack.as_ref()).unwrap_or_else(|e| die(e));
+    mst.insert("numberRoles".into(), n_roles);
+
+    // 계산이 끝난 뒤에야 임시 산출물을 쓰고 Lean 모듈을 낸다. 교체는 부르는 쪽 몫이다.
+    let mut pending: Vec<PendingArtifact> = Vec::new();
+    {
+        let (mut f, tmp) = TempArtifact::create(stage, "equiv.jsonl");
+        for e in &eqs {
+            write_or_die(
+                &mut f,
+                (e.json.dumps() + "\n").as_bytes(),
+                stage,
+                "equiv.jsonl",
+            );
+        }
+        pending.push((f, tmp, "equiv.jsonl"));
+    }
+    {
+        let (mut f, tmp) = TempArtifact::create(stage, "mirrors.jsonl");
+        for j in &mjs {
+            write_or_die(&mut f, (j.dumps() + "\n").as_bytes(), stage, "mirrors.jsonl");
+        }
+        pending.push((f, tmp, "mirrors.jsonl"));
+    }
+    let tmods = if no_lean {
+        vec![]
+    } else {
+        ktax::emit(tables, stage)
+    };
+    let emods = if no_lean {
+        vec![]
+    } else {
+        kequiv::emit(&eqs, tables, stage)
+    };
+    let mmods = if no_lean {
+        vec![]
+    } else {
+        kmirror::emit(&mitems, stage)
+    };
+
+    let stale = if no_lean { count_stale_lean(out) } else { 0 };
+    if stale > 0 {
+        eprintln!(
+            "경고: 이전 Lean 모듈 {stale}개가 --no-lean 이라 갱신되지 않았습니다 ({} 의 lean/ 이 지금 산출물과 다를 수 있습니다)",
+            out.display()
+        );
+    }
+
+    let strs = |v: &[String]| J::Arr(v.iter().map(|s| J::s(s)).collect());
+    let summary = J::Obj(vec![
+        ("tax", tax),
+        (
+            "tax_grades",
+            J::Arr(
+                grades
+                    .iter()
+                    .map(|(k, v)| J::Arr(vec![J::s(k), J::I(*v)]))
+                    .collect(),
+            ),
+        ),
+        ("equiv", equiv),
+        (
+            "mirror",
+            J::Obj(
+                mst.iter()
+                    .map(|(k, v)| {
+                        (
+                            Box::leak(k.clone().into_boxed_str()) as &'static str,
+                            J::I(*v),
+                        )
+                    })
+                    .collect(),
+            ),
+        ),
+        ("tmods", strs(&tmods)),
+        ("emods", strs(&emods)),
+        ("mmods", strs(&mmods)),
+        (
+            "input",
+            J::Obj(vec![
+                ("lines", J::I(input.lines)),
+                ("laws", J::I(input.laws)),
+                ("err", J::I(input.err)),
+                ("context", J::I(input.context)),
+                ("empty", J::Bool(input.laws == 0)),
+                ("dup_name", J::I(input.dup_name)),
+                ("dup_id", J::I(input.dup_id)),
+                ("unknown_keys", J::I(law::unknown_key_count())),
+                // 음수·중복 코드와 조문 0건 법령: 조용히 지나가던 입력 모양 문제 (#822).
+                ("code_problems", J::I(law::code_problem_count())),
+                ("empty_law", J::I(law::empty_law_count())),
+            ]),
+        ),
+        ("lean_stale", J::I(stale as i64)),
+    ]);
+    let mut mods = tmods;
+    mods.extend(emods);
+    mods.extend(mmods);
+    (summary, pending, mods)
+}
+
+/// 요약 한 줄을 표준출력에 쓴다. 닫힌 파이프(`| head` 등)에서 패닉하지 않고 명시 오류로 끝난다 (#822).
+pub(crate) fn print_summary(j: &J) {
+    use std::io::Write;
+    let mut o = std::io::stdout().lock();
+    if let Err(e) = writeln!(o, "{}", j.dumps()).and_then(|_| o.flush()) {
+        die_msg(&format!("표준 출력에 요약을 쓰지 못했습니다: {e}"));
+    }
+}
+
+fn push_json_mods(dst: &mut Vec<String>, obj: &J, key: &str) {
+    if let J::Obj(kv) = obj {
+        for (k, v) in kv {
+            if *k == key {
+                if let J::Arr(items) = v {
+                    for it in items {
+                        if let J::Str(s) = it {
+                            dst.push(s.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `out` 에 남은 낡은 Lean 모듈을 이번에 낸 모듈 목록으로 정리한다(임시 디렉터리 밖이라 따로 한다).
+/// 디렉터리형(`Brackets/`·`Equivs/`)뿐 아니라 이번에 0건이 되어 생성되지 않은 단일 파일 모듈
+/// (`Mirrors.lean`·`Delegs.lean` 등)도 함께 지운다 (#822).
+fn prune_lean_out(out: &Path, mods: &[String], singles: &[(&str, &str)]) {
+    let dirs = [
+        ("lean/KLawC/Brackets", "KLawC.Brackets."),
+        ("lean/KLawC/Equivs", "KLawC.Equivs."),
+    ];
+    for (dir, prefix) in dirs {
+        let keep: HashSet<String> = mods
+            .iter()
+            .filter(|m| m.starts_with(prefix))
+            .filter_map(|m| m.rsplit('.').next().map(|s| format!("{s}.lean")))
+            .collect();
+        lean::prune_stale_lean_checked(&out.join(dir), &keep);
+    }
+    let keep_mods: HashSet<&str> = mods.iter().map(String::as_str).collect();
+    for (rel, mod_name) in singles {
+        if !keep_mods.contains(mod_name) {
+            lean::remove_stale_lean_file_checked(&out.join(rel));
+        }
+    }
+}
+
+/// `run`(단독 입구)은 쓸 수 있는 법령이 하나도 없으면 멈춘다 (#765).
+fn no_laws_msg(laws_path: &str, stats: &InputStats) -> ! {
+    die_msg(&format!(
+        "입력에 법령이 없습니다: {laws_path} (줄 {}건 가운데 err {}건, 읽은 법령 0건)",
+        stats.lines, stats.err
+    ))
+}
+
+/// `all`(파이프라인 입구)은 0건을 오류로 멈추지 않고 드러낸다.
+///
+/// 드라이버(`klaw-build`)는 `--part K/N` 셔드나 원문을 하나도 읽지 못한 코퍼스를 이 단계에 그대로 넣고,
+/// 0이 아닌 종료 코드는 곧 그 코퍼스 전체의 빌드 실패다. 드라이버는 이미 못 읽은 파일을 따로 세므로
+/// 여기서는 표준오류 경고와 `input` 통계(`laws`·`err`·`empty`)로 "검사했는데 비어 있음"을 구분해 남긴다.
+fn warn_no_laws(laws_path: &str, stats: &InputStats) {
+    let what = if stats.lines == 0 {
+        "입력이 비어 있습니다"
+    } else if stats.err == stats.lines {
+        "입력이 전부 klaw-xml err 입니다"
+    } else {
+        "읽은 법령이 0건입니다"
+    };
+    eprintln!(
+        "경고: {what}: {laws_path} (줄 {}건, err {}건) — 표·대응 검사 산출물이 비어 있습니다",
+        stats.lines, stats.err
+    );
+}
+
+/// `stage_tables` 의 7개 `klaw-tables` 서브패스(`run`, `deleg`, `surch`, `limit`, `amend`, `quorum`, `hours`)를
+/// 단일 JSONL 스트리밍 적재 1회로 통합 실행해 중복 파싱과 동시 프로세스 힙 중첩을 없앤다 (#576).
+fn run_all(args: &[String]) {
+    let (mut laws_path, mut out, mut date, mut hours_date, mut files_list, mut jobs) = (
+        None::<String>,
+        None::<PathBuf>,
+        None::<String>,
+        None::<String>,
+        None::<String>,
+        None::<usize>,
+    );
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--laws" => {
+                let v = cli::value(args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
+            }
+            "--out" => {
+                let v = cli::value(args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", PathBuf::from(v));
+            }
+            "--date" => {
+                let v = cli::value(args, &mut i, "--date");
+                cli::set_once(&mut date, "--date", cli::date(&v, "--date"));
+            }
+            "--hours-date" => {
+                let v = cli::value(args, &mut i, "--hours-date");
+                cli::set_once(
+                    &mut hours_date,
+                    "--hours-date",
+                    cli::date(&v, "--hours-date"),
+                );
+            }
+            "--files-list" => {
+                let v = cli::value(args, &mut i, "--files-list");
+                cli::set_once(&mut files_list, "--files-list", v);
+            }
+            "--jobs" => {
+                let v = cli::value(args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
+            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
+        }
+        i += 1;
+    }
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    let date = date.unwrap_or_default();
+    let eff_hours_date = hours_date.unwrap_or_else(|| date.clone());
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    if let Err(e) = check_input_is_not_output(&laws_path, &out) {
+        die_msg(&e);
+    }
+    // 목록 파일은 어떤 산출물도 교체하기 전에 읽는다. 뒤 단계에서 읽으면 목록이 없을 때
+    // 이미 바뀐 산출물과 옛 산출물이 섞인 채 종료한다 (#765 리뷰 후속).
+    let files = match files_list.as_deref() {
+        Some(p) => cli::read_files_list(p).unwrap_or_else(|e| die_msg(&e)),
+        None => Vec::new(),
+    };
+    // 이 아래 모든 단계는 임시 디렉터리에 쓴다. 끝까지 성공해야 `out` 을 바꿔 단다 (#822).
+    let stage = Stage::new(&out);
+
+    let mut input: Box<dyn BufRead> = if laws_path == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let f = File::open(&laws_path)
+            .unwrap_or_else(|e| die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
+        Box::new(BufReader::with_capacity(1 << 20, f))
+    };
+    let (fb, fb_tmp) = TempArtifact::create(&stage.dir, "brackets.jsonl");
+    let (fr, fr_tmp) = TempArtifact::create(&stage.dir, "number_roles.jsonl");
+    let mut fb = fb;
+    let mut fr = fr;
+    let mut tables: Vec<ktax::Table> = Vec::new();
+    let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
+    let mut keep: HashMap<String, Law> = HashMap::new();
+    let mut amend_kept: Vec<Law> = Vec::new();
+    let mut laws: Vec<Law> = Vec::new();
+    let mut seen = Seen::default();
+    let mut n_roles = 0i64;
+    let mut order = 0usize;
+    for_each_window(&mut *input, &laws_path, work_all, |item| {
+        let d = match item {
+            AllItem::Done(d) => d,
+            AllItem::ErrSkip { file, err, linen } => {
+                seen.note_err(linen, &file, &err);
+                return;
+            }
+        };
+        seen.note(&d.lname, &d.id, d.law.is_context());
+        write_or_die(&mut fb, d.brackets.as_bytes(), &out, "brackets.jsonl");
+        write_or_die(&mut fr, d.roles.as_bytes(), &out, "number_roles.jsonl");
+        n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
+        tables.extend(d.tables);
+        if d.mirror_track {
+            let e = by_first
+                .entry(d.lname.clone())
+                .or_insert((order, String::new()));
+            e.1 = d.id.clone();
+        }
+        order += 1;
+        if d.mirror_keep {
+            keep.insert(d.lname.clone(), d.law.clone());
+        }
+        if kamend::is_kept_law(&d.law) {
+            amend_kept.push(d.law.clone());
+        }
+        laws.push(d.law);
+    });
+    if seen.stats.laws == 0 {
+        warn_no_laws(&laws_path, &seen.stats);
+    }
+    // equiv·mirror 계산이 실패할 수 있으므로 네 산출물은 계산이 끝난 뒤 한 번에 교체한다.
+    let (sres, pending, mods) = finish_run_summary(
+        &tables,
+        &by_first,
+        &keep,
+        n_roles,
+        &stage.dir,
+        &out,
+        no_lean,
+        &seen.stats,
+    );
+    commit_pending(
+        &stage.dir,
+        vec![
+            (fb, fb_tmp, "brackets.jsonl"),
+            (fr, fr_tmp, "number_roles.jsonl"),
+        ]
+        .into_iter()
+        .chain(pending)
+        .collect(),
+    );
+    drop(tables);
+    drop(by_first);
+    drop(keep);
+
+    // 아래 단계가 실패하면 여기서 끝나고 `out` 은 이전 실행 그대로 남는다 (#822).
+    let surch = ksurch::run(&laws, &stage.dir, no_lean).unwrap_or_else(|e| die_msg(&e));
+    // `ksurch` 이후 단계(`amend`, `deleg`, `limit`, `quorum`, `hours`)는 `annexes` 를 읽지 않으므로 즉시 해제한다.
+    for l in &mut laws {
+        l.annexes = Vec::new();
+    }
+
+    let amend =
+        kamend::run_with_kept(&amend_kept, &stage.dir, no_lean).unwrap_or_else(|e| die(e));
+    drop(amend_kept);
+    for l in &mut laws {
+        l.amendment = String::new();
+    }
+
+    let deleg = kdeleg::run(&laws, &stage.dir, &date, no_lean);
+    let limit = klimit::run(&laws, &stage.dir, no_lean);
+    let quorum = kquorum::run(&laws, &stage.dir, no_lean);
+
+    let hours = khours::run(&laws, &stage.dir, no_lean, &eff_hours_date, &files)
+        .unwrap_or_else(|e| die_msg(&e));
+
+    // 여기까지 왔으면 모든 단계가 성공했다. 이제 산출물을 `out` 으로 옮기고 낡은 Lean 모듈을 정리한다.
+    stage.commit(&out);
+    if !no_lean {
+        let mut all_mods = mods;
+        push_json_mods(&mut all_mods, &deleg, "mods");
+        push_json_mods(&mut all_mods, &surch, "mods");
+        push_json_mods(&mut all_mods, &limit, "mods");
+        push_json_mods(&mut all_mods, &amend, "amods");
+        push_json_mods(&mut all_mods, &quorum, "mods");
+        push_json_mods(&mut all_mods, &hours, "mods");
+        prune_lean_out(&out, &all_mods, &LEAN_MODULE_SPECS);
+    }
+
+    let all_summary = J::Obj(vec![
+        ("run", sres),
+        ("deleg", deleg),
+        ("surch", surch),
+        ("limit", limit),
+        ("amend", amend),
+        ("quorum", quorum),
+        ("hours", hours),
+    ]);
+    print_summary(&all_summary);
+}
+
+fn main() {
+    // `std::env::args()` 는 UTF-8 이 아닌 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#822).
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args_os() {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(v) => cli::usage(&format!("인자가 UTF-8 이 아닙니다: {v:?}")),
+        }
+    }
+    if args.len() >= 2 && args[1] == "all" {
+        run_all(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "probe" {
+        probe::run(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "amend" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        kamend::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "deleg" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        kdeleg::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "quorum" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        kquorum::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "hours" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        khours::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "surch" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        ksurch::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "limit" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        klimit::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "trty" {
+        check_subcommand_input_is_not_output(&args[2..]);
+        ktrty::main(&args[2..]);
+        return;
+    }
+    if args.len() < 2 || args[1] != "run" {
+        cli::usage("하위 명령이 없습니다");
+    }
+    let (mut laws_path, mut out, mut jobs) = (None::<String>, None::<PathBuf>, None::<usize>);
+    let mut no_lean = false;
+    let mut no_lean_seen = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--laws" => {
+                let v = cli::value(&args, &mut i, "--laws");
+                cli::set_once(&mut laws_path, "--laws", v);
+            }
+            "--out" => {
+                let v = cli::value(&args, &mut i, "--out");
+                cli::set_once(&mut out, "--out", PathBuf::from(v));
+            }
+            "--jobs" => {
+                let v = cli::value(&args, &mut i, "--jobs");
+                cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
+            }
+            "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
+            a => cli::usage(&format!("모르는 인자 {a}")),
+        }
+        i += 1;
+    }
+    let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
+    cli::init_pool(jobs.unwrap_or(0));
+    std::fs::create_dir_all(&out)
+        .unwrap_or_else(|e| die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    if let Err(e) = check_input_is_not_output(&laws_path, &out) {
+        die_msg(&e);
+    }
+    let stage = Stage::new(&out);
+    let mut input: Box<dyn BufRead> = if laws_path == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let f = File::open(&laws_path)
+            .unwrap_or_else(|e| die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
+        Box::new(BufReader::with_capacity(1 << 20, f))
+    };
+    let (fb, fb_tmp) = TempArtifact::create(&stage.dir, "brackets.jsonl");
+    let (fr, fr_tmp) = TempArtifact::create(&stage.dir, "number_roles.jsonl");
+    let mut fb = fb;
+    let mut fr = fr;
+    let mut tables: Vec<ktax::Table> = Vec::new();
+    // by = {lname: law}: 마지막 법령이 남고, 순서는 lname 이 처음 나온 자리
+    let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
+    let mut keep: HashMap<String, Law> = HashMap::new();
+    let mut seen = Seen::default();
+    let mut n_roles = 0i64;
+    let mut order = 0usize;
+    for_each_window(&mut *input, &laws_path, work, |item| match item {
+        Item::ContextSkip => seen.note_context_skip(),
+        Item::ErrSkip { file, err, linen } => seen.note_err(linen, &file, &err),
+        Item::Done(d) => {
+            seen.note(&d.lname, &d.id, d.ctx);
+            write_or_die(&mut fb, d.brackets.as_bytes(), &out, "brackets.jsonl");
+            write_or_die(&mut fr, d.roles.as_bytes(), &out, "number_roles.jsonl");
+            n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
+            tables.extend(d.tables);
+            let e = by_first
+                .entry(d.lname.clone())
+                .or_insert((order, String::new()));
+            e.1 = d.id.clone();
+            order += 1;
+            if let Some(l) = d.law {
+                keep.insert(d.lname, l);
+            }
+        }
+    });
+    if seen.stats.laws == 0 {
+        no_laws_msg(&laws_path, &seen.stats);
+    }
+    let (summary, pending, mods) = finish_run_summary(
+        &tables,
+        &by_first,
+        &keep,
+        n_roles,
+        &stage.dir,
+        &out,
+        no_lean,
+        &seen.stats,
+    );
+    commit_pending(
+        &stage.dir,
+        vec![
+            (fb, fb_tmp, "brackets.jsonl"),
+            (fr, fr_tmp, "number_roles.jsonl"),
+        ]
+        .into_iter()
+        .chain(pending)
+        .collect(),
+    );
+    // JSONL 과 Lean 모듈을 함께 옮긴다. 예전에는 Lean 을 먼저 `out` 에 쓴 뒤 JSONL 을 바꿔,
+    // 교체가 실패하면 Lean 만 새것이 됐다 (#822).
+    stage.commit(&out);
+    if !no_lean {
+        prune_lean_out(&out, &mods, &[LEAN_MODULE_SPECS[0]]);
+    }
+    print_summary(&summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_new_does_not_delete_or_follow_preexisting_symlink_at_slot_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-tables-stage-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "원본").unwrap();
+
+        let slot0 = out.join(format!(".klaw-tables-stage.{}.0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &slot0).unwrap();
+
+        let stage = Stage::new(&out);
+        assert_ne!(stage.dir, slot0);
+        assert!(stage.dir.ends_with(format!(".klaw-tables-stage.{}.1", std::process::id())));
+        std::fs::write(stage.dir.join("brackets.jsonl"), "{}\n").unwrap();
+        stage.commit(&out);
+
+        assert_eq!(std::fs::read_to_string(victim.join("keep.txt")).unwrap(), "원본");
+        assert!(!victim.join("brackets.jsonl").exists(), "심볼릭 링크 대상 디렉터리에 파일이 쓰이면 안 됨");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_tree_partial_failure_names_replaced_files() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-tables-commit-partial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (stage, out) = (root.join("stage"), root.join("out"));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(out.join("b.txt")).unwrap();
+        std::fs::write(out.join("b.txt/keep"), "x").unwrap();
+        std::fs::write(stage.join("a.txt"), "새것").unwrap();
+        std::fs::write(stage.join("b.txt"), "새것").unwrap();
+        std::fs::write(out.join("a.txt"), "옛것").unwrap();
+        let e = commit_tree(&stage, &out).unwrap_err().to_string();
+        assert!(e.contains("b.txt 교체 실패"), "{e}");
+        assert!(e.contains("이미 교체된 파일 1건: a.txt"), "{e}");
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "새것");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

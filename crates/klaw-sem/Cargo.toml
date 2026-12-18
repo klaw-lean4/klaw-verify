@@ -1,0 +1,27 @@
+[package]
+name = "klaw-sem"
+version = "0.1.0"
+edition = "2021"
+description = "문장층 단계의 이음(ksemcheck.py sem_law·_worker 캐시·run_sem 합계·coverage·delegation_chains·propagate_junyong, klawc.py penalty_targets 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_sem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-sem"
+path = "src/main.rs"
+
+[dependencies]
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+klaw-rec = { path = "../klaw-rec" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = "1"
+indexmap = "2"
+num-bigint = "0.4"
+num-traits = "0.2"
+rayon = "1"
+sha2 = "0.10"

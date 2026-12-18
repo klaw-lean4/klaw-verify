@@ -1,0 +1,29 @@
+[package]
+name = "klaw-rec"
+version = "0.1.0"
+edition = "2021"
+description = "문장층 IR → 검사 레코드와 통계 (ksem/ksemcheck.py law_records·_stats·run_sem.absorb 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_rec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-rec"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+fancy-regex = "0.14"
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = "2"
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+aho-corasick = "1"
+md-5 = "0.10"
+rayon = "1"
+sha2 = "0.10"

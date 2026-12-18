@@ -1,0 +1,11 @@
+name: False Positive
+description: Report a false positive in legal verification findings
+labels: ["false-positive"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Finding & Statute Reference
+      placeholder: Provide the statute/article reference and why the finding is a false positive.
+    validations:
+      required: true

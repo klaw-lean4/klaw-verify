@@ -1,0 +1,10 @@
+name: Finding Review
+description: Request human or domain review of a verification finding
+labels: ["finding-review"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Finding Details
+    validations:
+      required: true
