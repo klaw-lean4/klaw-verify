@@ -899,9 +899,10 @@ fn issue867_9_input_location_range_validation() {
             "articles": [{"code": bad, "title": "", "deleted": false, "text": "", "paras": []}],
             "annexes": []
         });
+        let law = Law::from_value(&j);
         assert!(
-            catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_err(),
-            "조 code {bad} 를 범위 검사 없이 받아들임"
+            law.articles.is_empty(),
+            "조 code {bad} 가 스킵되지 않고 적재됨"
         );
     }
     let para0_text = json!({
@@ -910,9 +911,10 @@ fn issue867_9_input_location_range_validation() {
             "paras": [{"no": 0, "text": "본문", "deleted": false, "items": []}]}],
         "annexes": []
     });
+    let law_p0 = Law::from_value(&para0_text);
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&para0_text))).is_err(),
-        "항 no 0(본문 있음)을 받아들임"
+        law_p0.articles[0].paras.is_empty(),
+        "항 no 0(본문 있음)이 스킵되지 않고 적재됨"
     );
     let item0 = json!({
         "id": "X", "name": "시험법", "kind": "법률", "context": false,
@@ -921,9 +923,10 @@ fn issue867_9_input_location_range_validation() {
                 "items": [{"no": 0, "text": "1. 내용", "subs": []}]}]}],
         "annexes": []
     });
+    let law_i0 = Law::from_value(&item0);
     assert!(
-        catch_unwind(AssertUnwindSafe(|| Law::from_value(&item0))).is_err(),
-        "호 no 0 을 받아들임"
+        law_i0.articles[0].paras[0].items.is_empty(),
+        "호 no 0 이 스킵되지 않고 적재됨"
     );
     // klaw-xml 의 의사 항(본문 없는 항 없이 바로 호): no 0 + 빈 text + items 는 허용한다.
     let pseudo = json!({

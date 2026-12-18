@@ -358,9 +358,10 @@ fn issue897_6_annex_kind_and_code_range_checked() {
     };
     for (kind, code) in [(1, -1), (1, 0), (1, 999), (0, 1000), (3, 1000), (-1, 1000)] {
         let j = law(kind, code);
+        let l = Law::from_value(&j);
         assert!(
-            catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_err(),
-            "별표 kind {kind} code {code} 를 범위 검사 없이 받아들임"
+            l.annexes.is_empty(),
+            "별표 kind {kind} code {code} 가 스킵되지 않고 적재됨"
         );
     }
     for (kind, code) in [(1, 1000), (2, 1002)] {
@@ -436,13 +437,22 @@ fn issue897_6_fine_text_shape_validated() {
     for (what, ft) in [
         ("all 누락", json!({"paras": [[1, "100만원 이하의 과태료를 부과한다."]]})),
         ("paras 여분 원소", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[1, "본문", "여분"]]})),
-        ("항 번호 음수", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[-1, "본문"]]})),
-        ("의사 항 없는 0", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[0, "본문"]]})),
     ] {
         let j = law(ft, normal_paras.clone());
         assert!(
             catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_err(),
             "fine_text {what} 를 검사 없이 받아들임"
+        );
+    }
+    for (what, ft) in [
+        ("항 번호 음수", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[-1, "본문"]]})),
+        ("의사 항 없는 0", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[0, "본문"]]})),
+    ] {
+        let j = law(ft, normal_paras.clone());
+        let l = Law::from_value(&j);
+        assert!(
+            l.articles[0].fine_text.as_ref().unwrap().1.is_empty(),
+            "fine_text {what} 가 스킵되지 않고 적재됨"
         );
     }
     // 의사 항(no 0, 빈 본문, 호 있음)이 있는 조의 [0, 본문] 은 허용한다.
