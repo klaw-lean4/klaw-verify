@@ -86,8 +86,57 @@ fn period_after(text: &str, pos: usize) -> bool {
 }
 
 /// `PERIOD_BEFORE.search(text, 0, end)`: `매\s*$` (endpos 가 끝)
+/// `매` 가 다른 낱말의 끝 글자일 때(`판매 100만원`, `구매 3일`)는 주기 표현이 아니다 (#821).
 fn period_before(text: &str, end: usize) -> bool {
-    text[..end].trim_end_matches(klaw_xml::py::is_space).ends_with('매')
+    let t = text[..end].trim_end_matches(klaw_xml::py::is_space);
+    match t.strip_suffix('매') {
+        Some(rest) => rest
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(('\u{ac00}'..='\u{d7a3}').contains(&c) || c.is_alphanumeric())),
+        None => false,
+    }
+}
+
+/// 단위 바로 뒤에 붙은 한글이 조사·꾸밈말이 아니면 다른 낱말의 일부로 본다(`3원칙`·`3주식회사`·`3시간표`·`3명칭`) (#821).
+/// 접미 접두 일치만 보면 `3일전망`(`전`)·`3명만세`(`만`)·`3년간격`(`간`)이 통과하고, 반대로
+/// `3일내에`·`3일째에`·`3년차에`·`3개월분`·`3일사이에` 같은 진짜 수량이 사라진다 (#22 리뷰).
+/// 가장 긴 접미를 고른 뒤 그 뒤가 조사·어미로 이어지는지까지 본다.
+const UNIT_SUFFIXES: &[&str] = &[
+    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "동안", "이내", "이상", "이하", "미만", "초과", "전까지",
+    "이나", "짜리", "가량", "정도", "대로", "안에", "사이", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도",
+    "만", "전", "후", "간", "씩", "반", "당", "쯤", "내", "째", "차", "분", "인",
+];
+/// 접미 뒤에 이어질 수 있는 조사·어미 (`3일전까지`·`3개월분을`·`3년간의`·`3일이고`).
+const UNIT_SUFFIX_TAILS: &[&str] = &[
+    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "이나", "라도", "조차", "마저", "밖에", "처럼", "보다",
+    "든지", "지만", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도", "만", "면", "나", "든", "와", "과",
+    "뿐", "인", "고", "다", "며",
+];
+
+fn unit_boundary_ok(t: &str, unit_end: usize, u: &str) -> bool {
+    // 맨 `월` 은 달력의 달(`3월에 시행`)로 읽힐 수 있어 구간 수량으로 보지 않는다. 기간은 `개월` 로 쓴다.
+    if u == "월" {
+        return false;
+    }
+    let rest = &t[unit_end..];
+    let Some(c) = rest.chars().next() else { return true };
+    if !('\u{ac00}'..='\u{d7a3}').contains(&c) {
+        return true;
+    }
+    let Some(suf) = UNIT_SUFFIXES.iter().filter(|s| rest.starts_with(**s)).max_by_key(|s| s.len()) else {
+        return false;
+    };
+    // `분` 은 기간·금액의 몫(`3개월분`·`3일분`)만 살리고 인원(`3인분`)·분 단위 자체(`3분분`)는 살리지 않는다.
+    if *suf == "분" && matches!(u, "명" | "인" | "분") {
+        return false;
+    }
+    let tail = &rest[suf.len()..];
+    match tail.chars().next() {
+        None => true,
+        Some(c) if !('\u{ac00}'..='\u{d7a3}').contains(&c) => true,
+        Some(_) => UNIT_SUFFIX_TAILS.iter().any(|s| tail.starts_with(s)),
+    }
 }
 
 fn unit(u: &str) -> Option<(&'static str, Option<i64>)> {
@@ -283,12 +332,15 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
     let t = r.ratio.sub_with(text, |m| m.get(0).unwrap().as_str().replace("분의", "⁄"));
     let t = mask_nonbounds(&t);
     let t = normalize_compound_units(&t);
-    let mut exact: IndexMap<&'static str, i64> = IndexMap::new();
+    let mut exact: IndexMap<&'static str, Vec<Q>> = IndexMap::new();
     let zero = Q::zero();
     for m in r.qty.captures_all(&t) {
         let m0 = m.get(0).unwrap();
         let u_match = m.get(2).unwrap();
         let u = norm(u_match.as_str());
+        if !unit_boundary_ok(&t, u_match.end(), &u) {
+            continue;
+        }
         if u == "인" && t[u_match.end()..].trim_start_matches(klaw_xml::py::is_space).starts_with('당') {
             continue;
         }
@@ -320,7 +372,10 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
             }
         }
         if rel.is_none() {
-            *exact.entry(kind).or_insert(0) += 1;
+            let ex = exact.entry(kind).or_default();
+            if !ex.contains(&v) {
+                ex.push(v.clone());
+            }
         }
         put(&mut out, kind, Iv { lo, hi, lo_o, hi_o });
     }
@@ -343,7 +398,8 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
     let kept: Vec<(&'static str, Iv)> = out
         .into_iter()
         .filter(|(k, v)| {
-            exact.get(k).copied().unwrap_or(0) < 2
+            // 같은 종류의 정확한 값이 서로 다를 때만 충돌로 버린다. 같은 값이 두 번 나오면 살린다 (#821).
+            exact.get(k).map(|vs| vs.len() < 2).unwrap_or(true)
                 && match &v.hi {
                     None => true,
                     Some(h) => v.lo < *h || (v.lo == *h && !v.lo_o && !v.hi_o),

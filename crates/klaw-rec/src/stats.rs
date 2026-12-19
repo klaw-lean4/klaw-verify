@@ -245,7 +245,7 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
     o.insert("local_reserve".into(), Value::Object(local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
     // 만료 표지가 붙은 레코드(규범·수치·정의·기한·법률유보). klaw-sem `shard_lines` 의 만료 집계와 같은 이름을 쓴다.
     let mut expired = Counter::default();
-    let count = |rows: &[Value]| rows.iter().filter(|x| truthy(x.get("expired"))).count() as i64;
+    let count = |rows: &[Value]| rows.iter().filter(|x| flag_on(x.get("expired"))).count() as i64;
     for (k, n) in [
         ("norm", count(&recs.norms)),
         ("qty", count(&recs.qtys)),

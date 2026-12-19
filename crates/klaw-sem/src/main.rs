@@ -22,7 +22,6 @@ use klaw_sem::total::{coverage, Counter, Total};
 use klaw_sem::{junyong, penalty};
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -780,95 +779,16 @@ fn exit_ord_deleg_errors(errs: &[(String, String)]) -> ! {
 /// 파일 하나(또는 디렉터리 전체)의 내용을 해시에 넣는다. 없는 경로는 이름만 넣되,
 /// 있는 경로를 읽지 못하면 오류다: 읽기 실패를 빼면 내용 교체가 서명에 반영되지 않아
 /// 낡은 레코드 캐시를 재사용한다 (#760 리뷰).
-fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
-    h.update(p.as_bytes());
-    let md = match std::fs::metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // 깨진 심볼릭 링크는 "없음"이 아니라 읽을 수 없는 입력이다
-            if std::fs::symlink_metadata(p).is_ok() {
-                return Err(format!("{p}: {e}"));
-            }
-            return Ok(());
-        }
-        Err(e) => return Err(format!("{p}: {e}")),
-    };
-    if md.is_dir() {
-        let mut files: Vec<PathBuf> = vec![];
-        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
-        let mut stack = vec![PathBuf::from(p)];
-        while let Some(d) = stack.pop() {
-            let canon = std::fs::canonicalize(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            if !seen.insert(canon) {
-                continue; // 링크 순환
-            }
-            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            for e in rd {
-                let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
-                let path = e.path();
-                let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                if m.is_dir() {
-                    stack.push(path);
-                } else if m.is_file() {
-                    files.push(path);
-                } else {
-                    // FIFO·장치 파일은 fs::read가 막힐 수 있어 읽지 않고 오류로 돌린다 (#760 리뷰)
-                    return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
-                }
-            }
-        }
-        files.sort();
-        for f in files {
-            h.update(f.to_string_lossy().as_bytes());
-            let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-            h.update(Sha256::digest(&bytes));
-        }
-    } else if md.is_file() {
-        let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
-        h.update(Sha256::digest(&bytes));
-    } else {
-        return Err(format!("{p}: 정규 파일이 아닙니다"));
-    }
-    Ok(())
-}
-
-/// 레코드 캐시 옵션 서명. 경로 문자열만이 아니라 파일 내용까지 해시한다 (#760).
+/// 레코드 캐시 옵션 서명. 계산은 `klaw-rec` 와 같은 해시를 쓴다(단독 `--rec-dir` 색인과 호환, #22).
 fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
-    let mut h = Sha256::new();
-    h.update(b"ver=");
-    h.update(version.as_bytes());
-    h.update(b"\nknp=");
-    if let Some(p) = o.get("knp") {
-        h.update(p.as_bytes());
-        match std::fs::read(p) {
-            Ok(bytes) => {
-                h.update(b":");
-                h.update(Sha256::digest(&bytes));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("knp {p}: {e}")),
-        }
-    }
-    h.update(b"\nkiwi-model=");
-    if let Some(p) = o.get("kiwi-model") {
-        hash_path_into(&mut h, p)?;
-    }
-    h.update(b"\nkiwi-lib=");
-    if let Some(p) = o.get("kiwi-lib") {
-        hash_path_into(&mut h, p)?;
-    }
-    h.update(b"\nknp-collect=");
-    h.update(if o.contains_key("knp-collect") { b"1" } else { b"0" });
-    h.update(b"\nord-deleg=");
-    if let Some(extra) = o.get("ord-deleg") {
-        for p in extra.split(',') {
-            if !p.is_empty() {
-                hash_path_into(&mut h, p)?;
-            }
-        }
-    }
-    let d = h.finalize();
-    Ok(d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string())
+    klaw_rec::recpkl::opt_sig(
+        version,
+        o.get("knp").map(String::as_str),
+        o.get("kiwi-model").map(String::as_str),
+        o.get("kiwi-lib").map(String::as_str),
+        o.contains_key("knp-collect"),
+        o.get("ord-deleg").map(String::as_str),
+    )
 }
 
 /// 이번에 만들지 않은 산출물의 옛 파일을 지운다(소비자가 낡은 결과를 읽지 않게, #760).
@@ -1034,7 +954,13 @@ fn cmd_run(o: Opts) {
         if old.exists() && !o.contains_key("knp-collect") {
             std::fs::remove_file(&old).unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
         }
-        let idx = klaw_rec::recpkl::Index::load(&rec_index_path, ver);
+        let idx = match klaw_rec::recpkl::Index::try_load(&rec_index_path, ver) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("klaw-sem: rec index 경고: {e} — 손상된 색인을 빈 색인으로 보고 다시 분석합니다");
+                klaw_rec::recpkl::Index { ver: ver.clone(), map: Default::default() }
+            }
+        };
         let given: Option<HashSet<String>> = o.get("rec-todo").map(|p| {
             serde_json::from_reader(BufReader::new(
                 File::open(p).unwrap_or_else(|e| die(&format!("rec-todo: {e}"))),
@@ -1214,8 +1140,12 @@ fn cmd_run(o: Opts) {
         }
         let w = sem::worker(&l, &env);
         let exp_opt = if need_dst.contains(&lid) {
-            let exp = klaw_rec::rec::parse_expired(l.get("expired"));
-            if exp.is_empty() { None } else { Some(exp) }
+            match klaw_rec::rec::parse_expired(l.get("expired")) {
+                Ok(v) if v.is_empty() => None,
+                Ok(v) => Some(v),
+                // 만료 표 모양 오류는 법령 오류로 드러낸다 (#821).
+                Err(e) => return Some((lid, None, None, None, Some(e), true)),
+            }
         } else {
             None
         };
@@ -1354,7 +1284,13 @@ fn cmd_run(o: Opts) {
             .unwrap_or(false);
         if !drops.is_empty() || !inserts.is_empty() || !shared_sem {
             let _index_lock = lock_rec_index(&sem_dir);
-            let mut idx = klaw_rec::recpkl::Index::load(&rec_index_path, &idx0.ver);
+            let mut idx = match klaw_rec::recpkl::Index::try_load(&rec_index_path, &idx0.ver) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("klaw-sem: rec index 경고: {e} — 색인을 새로 씁니다");
+                    klaw_rec::recpkl::Index { ver: idx0.ver.clone(), map: Default::default() }
+                }
+            };
             let mut dirty = false;
             for lid in &drops {
                 if idx.map.shift_remove(lid).is_some() {

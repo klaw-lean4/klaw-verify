@@ -176,32 +176,10 @@ fn analyze_item_cached(cleaned: &str) -> R<Arc<(bool, Value)>> {
     Ok(NORM_ITEM_CACHE.insert(cleaned.to_string(), Arc::new((ok, v_to_json(r)?))))
 }
 
-/// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300)
+/// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300).
+/// 단독 `klaw-rec` 캐시 검사도 같은 서명을 쓰므로 구현은 `klaw_rec::util::law_input_sig` 에 있다.
 pub fn law_input_sig(law: &Value) -> String {
-    // 객체가 아닌 법령을 빈 객체로 해시하면 서로 다른 입력이 같은 서명이 된다 (#760).
-    let b = match law.as_object() {
-        Some(o) => {
-            let mut m = Map::new();
-            for (k, v) in o {
-                if k != "file" && k != "expired" {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
-            pyjson::sorted_std_bytes(&Value::Object(m))
-        }
-        None => {
-            let mut b = b"non-object:".to_vec();
-            b.extend(pyjson::sorted_std_bytes(law));
-            b
-        }
-    };
-    let d = Sha256::digest(&b);
-    let mut hex = String::with_capacity(16);
-    for byte in &d[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    klaw_rec::util::law_input_sig(law)
 }
 
 /// ksem-front 의 값(삽입 순서 dict) → serde 값. orjson 은 64비트(부호 있는 i64 와 u64)를 넘는 정수에서

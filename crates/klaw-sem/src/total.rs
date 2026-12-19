@@ -94,9 +94,10 @@ impl Total {
             self.c[i].update(st.get(*k).ok_or("st key")?)?;
         }
         // 정수 아닌 집계값·객체 아닌 칸을 0/무시로 넘기지 않는다 (#760)
+        // 없어진 스칼라·객체를 0·건너뜀으로 접지 않는다: 옛 모양 st 가 섞이면 해당 집계가 조용히 사라진다 (#22).
         let gi = |k: &str| -> R<i64> {
             match st.get(k) {
-                None => Ok(0),
+                None => Err(format!("st 에 {k} 칸이 없습니다")),
                 Some(v) => {
                     let n = v.as_i64().ok_or_else(|| format!("st.{k} 는 정수여야 합니다: {v}"))?;
                     if n < 0 {
@@ -112,7 +113,7 @@ impl Total {
         self.use_before_def += gi("use_before_def")?;
         self.qty_drop += gi("qty_drop")?;
         match st.get("local_reserve") {
-            None => {}
+            None => return Err("st 에 local_reserve 칸이 없습니다".into()),
             Some(Value::Object(lr)) => {
                 for (k, v) in lr {
                     let n = v.as_i64().ok_or_else(|| format!("st.local_reserve.{k} 는 정수여야 합니다: {v}"))?;
@@ -125,7 +126,7 @@ impl Total {
             Some(v) => return Err(format!("st.local_reserve 는 객체여야 합니다: {v}")),
         }
         match st.get("examples") {
-            None => {}
+            None => return Err("st 에 examples 칸이 없습니다".into()),
             Some(Value::Object(ex)) => {
                 for (k, v) in ex {
                     let a = v.as_array().ok_or_else(|| format!("st.examples.{k} 는 목록이어야 합니다: {v}"))?;
@@ -356,6 +357,25 @@ mod tests {
         bad2["local_reserve"] = json!({"x": -1});
         assert!(t.absorb(&bad2).is_err(), "음수 local_reserve 는 오류여야 함");
         assert_eq!(t.local_reserve.get("x"), Some(&2));
+    }
+
+    /// #22: absorb 는 없어진 스칼라·local_reserve·examples 칸을 0·건너뜀으로 접지 않고 오류로 낸다.
+    #[test]
+    fn issue_22_absorb_requires_scalar_and_object_fields() {
+        let mut t = Total::default();
+        let base = json!({
+            "unit": [], "level": [], "mod": [], "rule": [], "fail": [], "tail": [], "at": [], "tags": [],
+            "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 2,
+            "local_reserve": {"x": 1}, "examples": {}
+        });
+        assert!(t.absorb(&base).is_ok());
+        assert_eq!(t.qty_drop, 2);
+        for key in ["ambiguous", "trunc", "unused_defs", "use_before_def", "qty_drop", "local_reserve", "examples"] {
+            let mut bad = base.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(t.absorb(&bad).is_err(), "{key} 가 없는 st 는 오류여야 함");
+        }
+        assert_eq!(t.qty_drop, 2, "오류 시 이전 값이 바뀌면 안 됨");
     }
 
     #[test]
