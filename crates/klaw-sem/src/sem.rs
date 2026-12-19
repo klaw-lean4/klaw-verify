@@ -18,6 +18,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub static CACHE_IO_NS: AtomicU64 = AtomicU64::new(0);
 pub static NORM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 pub static NORM_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+pub static UNIT_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static UNIT_CAS_HITS: AtomicU64 = AtomicU64::new(0);
+pub static UNIT_CAS_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// 문장층 6개 세부 구간 누적 시간(나노초) 및 정규화 문장 캐시 집계 (`#456` Track `GPU-A`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -68,6 +71,9 @@ pub fn reset_phase_stats() {
     CACHE_IO_NS.store(0, Ordering::Relaxed);
     NORM_CACHE_HITS.store(0, Ordering::Relaxed);
     NORM_CACHE_MISSES.store(0, Ordering::Relaxed);
+    UNIT_PARSE_CALLS.store(0, Ordering::Relaxed);
+    UNIT_CAS_HITS.store(0, Ordering::Relaxed);
+    UNIT_CAS_MISSES.store(0, Ordering::Relaxed);
 }
 
 const NORM_SHARDS: usize = 64;
@@ -127,53 +133,495 @@ impl<V> ShardedNormCache<V> {
     }
 
     fn insert(&self, k: String, v: Arc<V>) -> Arc<V> {
-        self.shards[Self::shard_idx(&k)].lock().unwrap().insert(k, v)
+        self.shards[Self::shard_idx(&k)]
+            .lock()
+            .unwrap()
+            .insert(k, v)
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            let mut g = s.lock().unwrap();
+            g.map.clear();
+            g.order.clear();
+        }
     }
 }
 
-static NORM_TEXT_CACHE: LazyLock<ShardedNormCache<Vec<Value>>> = LazyLock::new(ShardedNormCache::new);
-static NORM_ITEM_CACHE: LazyLock<ShardedNormCache<(bool, Value)>> = LazyLock::new(ShardedNormCache::new);
+pub fn clear_in_memory_norm_caches() {
+    NORM_TEXT_CACHE.clear();
+    NORM_ITEM_CACHE.clear();
+}
+
+pub fn begin_unit_cas_batch(sem_dir: &Path) -> crate::unit_cas::UnitCasBatchGuard {
+    crate::unit_cas::begin_batch(sem_dir)
+}
+
+/// 실행 컨텍스트별 격리 계측 카운터 (병렬 테스트·다중 워커 간 전역 원자 카운터 간섭 방지, `#37`).
+#[derive(Default, Debug)]
+pub struct SemExecStats {
+    pub parse_calls: AtomicU64,
+    pub cas_hits: AtomicU64,
+    pub cas_misses: AtomicU64,
+}
+
+/// 문장층 실행 컨텍스트 (`#37`): 커스텀 `TermTable`, `DeltaRuleFilter`, `CodeDeltaSpec`, 영속 256-샤드 `UnitCas` 연동.
+pub struct SemExecCtx<'a> {
+    pub version: &'a str,
+    pub term_table: Option<&'a ksem_front::kterm::TermTable>,
+    pub delta_filter: Option<&'a ksem_front::DeltaRuleFilter>,
+    pub code_delta: Option<crate::unit_cas::CodeDeltaSpec>,
+    pub unit_cas: Option<&'a crate::unit_cas::UnitCas>,
+    pub stats: Option<&'a SemExecStats>,
+}
+
+static NORM_TEXT_CACHE: LazyLock<ShardedNormCache<Vec<Value>>> =
+    LazyLock::new(ShardedNormCache::new);
+static NORM_ITEM_CACHE: LazyLock<ShardedNormCache<(bool, Value)>> =
+    LazyLock::new(ShardedNormCache::new);
 
 #[inline]
 fn norm_unit_cache_enabled() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("KLAW_SEM_UNIT_CACHE").ok().as_deref() != Some("0")
-    });
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("KLAW_SEM_UNIT_CACHE").ok().as_deref() != Some("0"));
     *ENABLED
 }
 
-fn analyze_text_cached(cleaned: &str) -> R<Arc<Vec<Value>>> {
-    if !norm_unit_cache_enabled() {
-        let vals = ksem_front::analyze_cleaned_text(cleaned)
-            .into_iter()
-            .map(v_to_json)
-            .collect::<R<Vec<_>>>()?;
-        return Ok(Arc::new(vals));
-    }
-    if let Some(hit) = NORM_TEXT_CACHE.get(cleaned) {
-        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(hit);
-    }
-    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    let vals = ksem_front::analyze_cleaned_text(cleaned)
-        .into_iter()
-        .map(v_to_json)
-        .collect::<R<Vec<_>>>()?;
-    Ok(NORM_TEXT_CACHE.insert(cleaned.to_string(), Arc::new(vals)))
+#[inline]
+fn disk_unit_cas_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("KLAW_SEM_UNIT_CAS").ok().as_deref() != Some("0"));
+    *ENABLED
 }
 
-fn analyze_item_cached(cleaned: &str) -> R<Arc<(bool, Value)>> {
-    if !norm_unit_cache_enabled() {
-        let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
-        return Ok(Arc::new((ok, v_to_json(r)?)));
+/// 단일 정규화 텍스트 유닛(원문·절·`knorm` 적용 결과)이 `ΔR` 리터럴 어간에 매칭될 가능성이 있는지 판정한다 (`0-FN`).
+pub fn unit_may_be_affected_by_delta(text: &str, filter: &ksem_front::DeltaRuleFilter) -> bool {
+    if filter.is_empty() || text.is_empty() {
+        return false;
     }
-    if let Some(hit) = NORM_ITEM_CACHE.get(cleaned) {
-        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(hit);
+    if filter.may_affect(text) {
+        return true;
     }
-    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
-    Ok(NORM_ITEM_CACHE.insert(cleaned.to_string(), Arc::new((ok, v_to_json(r)?))))
+    let (normed, _) = ksem_front::knorm::TABLE.apply(text);
+    if normed != text && filter.may_affect(&normed) {
+        return true;
+    }
+    for sent in ksem_front::lexer::sentences(text) {
+        let body = ksem_front::lexer::strip_proviso(&sent).unwrap_or(sent.as_str());
+        for cl in ksem_front::lexer::clauses(body) {
+            if filter.may_affect(&cl) {
+                return true;
+            }
+            let (ncl, _) = ksem_front::knorm::TABLE.apply(&cl);
+            if ncl != cl && filter.may_affect(&ncl) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 조문 전체(조 본문·항·호·목 및 `clean(..., true/false)`·`knorm` 표면)에 대해 `ΔR` 매칭 가능성을 보수적으로 검사한다 (`0-FN`).
+pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaRuleFilter) -> bool {
+    if flag_on(art.get("deleted")) || art_future(art) {
+        return false;
+    }
+    if filter.is_empty() {
+        return false;
+    }
+    let Some(at) = art.get("text").and_then(|v| v.as_str()) else {
+        return true;
+    };
+    if !truthy(art.get("no_sem")) {
+        if unit_may_be_affected_by_delta(at, filter) {
+            return true;
+        }
+        let ct = ksem_front::clean(at, true);
+        if unit_may_be_affected_by_delta(&ct, filter) {
+            return true;
+        }
+    }
+    let Some(paras) = art.get("paras").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    for para in paras {
+        if flag_on(para.get("deleted")) {
+            continue;
+        }
+        let Some(pt) = para.get("text").and_then(|v| v.as_str()) else {
+            return true;
+        };
+        if !pt.is_empty() {
+            if unit_may_be_affected_by_delta(pt, filter) {
+                return true;
+            }
+            let ct = ksem_front::clean(pt, false);
+            if unit_may_be_affected_by_delta(&ct, filter) {
+                return true;
+            }
+        }
+        let Some(items) = para.get("items").and_then(|v| v.as_array()) else {
+            return true;
+        };
+        for it in items {
+            let Some(itext) = it.get("text").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            let t = ksem_front::clean(itext, false);
+            let ideleted = flag_on(it.get("deleted")) || t == "삭제";
+            if !ideleted && !t.is_empty() {
+                if unit_may_be_affected_by_delta(itext, filter)
+                    || unit_may_be_affected_by_delta(&t, filter)
+                {
+                    return true;
+                }
+            }
+            if ideleted {
+                continue;
+            }
+            match it.get("subs") {
+                None => {}
+                Some(Value::Array(subs)) => {
+                    for sub in subs {
+                        let Some(stext) = sub.get("text").and_then(|v| v.as_str()) else {
+                            return true;
+                        };
+                        let st = ksem_front::clean(stext, false);
+                        if !flag_on(sub.get("deleted"))
+                            && !st.is_empty()
+                            && st != "삭제"
+                            && (unit_may_be_affected_by_delta(stext, filter)
+                                || unit_may_be_affected_by_delta(&st, filter))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Some(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+fn mem_cache_key(ctx: Option<&SemExecCtx<'_>>, cleaned: &str) -> String {
+    match ctx {
+        None => format!("default\0{cleaned}"),
+        Some(c) => {
+            let tag = if c.term_table.is_some() {
+                "custom"
+            } else {
+                "global"
+            };
+            format!("{}\0{tag}\0{cleaned}", c.version)
+        }
+    }
+}
+
+fn parse_text_raw_with_prov(
+    cleaned: &str,
+    term_table: Option<&ksem_front::kterm::TermTable>,
+) -> R<(Vec<Value>, Vec<ksem_front::Provenance12>)> {
+    UNIT_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let pairs: Vec<(V, ksem_front::Provenance12)> = match term_table {
+        Some(tbl) => ksem_front::analyze_text_with_prov_table(cleaned, false, tbl),
+        None => ksem_front::analyze_cleaned_text(cleaned)
+            .into_iter()
+            .map(|v| {
+                let p = ksem_front::prov::provenance_of_result(&v, "", None, false);
+                (v, p)
+            })
+            .collect(),
+    };
+    let mut vals = Vec::with_capacity(pairs.len());
+    let mut provs = Vec::with_capacity(pairs.len());
+    for (v, p) in pairs {
+        vals.push(v_to_json(v)?);
+        provs.push(p);
+    }
+    Ok((vals, provs))
+}
+
+fn parse_item_raw_with_prov(
+    cleaned: &str,
+    term_table: Option<&ksem_front::kterm::TermTable>,
+) -> R<(bool, Value, ksem_front::Provenance12)> {
+    UNIT_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let (ok, r, p) = match term_table {
+        Some(tbl) => ksem_front::analyze_item_with_prov_table(cleaned, tbl),
+        None => {
+            let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+            let p = ksem_front::prov::provenance_of_result(&r, cleaned, Some(ok), true);
+            (ok, r, p)
+        }
+    };
+    Ok((ok, v_to_json(r)?, p))
+}
+
+fn analyze_text_cached_with_ctx(cleaned: &str, ctx: Option<&SemExecCtx<'_>>) -> R<Arc<Vec<Value>>> {
+    let use_mem = norm_unit_cache_enabled();
+    let mkey = if use_mem {
+        let k = mem_cache_key(ctx, cleaned);
+        if let Some(hit) = NORM_TEXT_CACHE.get(&k) {
+            NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
+        Some(k)
+    } else {
+        None
+    };
+
+    if let Some(c) = ctx {
+        if let Some(cas) = c.unit_cas {
+            let (want_code, want_rules) = split_version_axes(c.version);
+            if !want_code.is_empty() {
+                if let Some(rows) = cas.lookup_text(
+                    cleaned,
+                    want_code,
+                    want_rules,
+                    c.delta_filter,
+                    c.code_delta.as_ref(),
+                    unit_may_be_affected_by_delta,
+                ) {
+                    UNIT_CAS_HITS.fetch_add(1, Ordering::Relaxed);
+                    if let Some(st) = c.stats {
+                        st.cas_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    let arc = Arc::new(rows);
+                    return Ok(match mkey {
+                        Some(k) => NORM_TEXT_CACHE.insert(k, arc),
+                        None => arc,
+                    });
+                }
+                UNIT_CAS_MISSES.fetch_add(1, Ordering::Relaxed);
+                if let Some(st) = c.stats {
+                    st.cas_misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    if use_mem {
+        NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(st) = ctx.and_then(|c| c.stats) {
+        st.parse_calls.fetch_add(1, Ordering::Relaxed);
+    }
+    let (vals, provs) = parse_text_raw_with_prov(cleaned, ctx.and_then(|c| c.term_table))?;
+    if let Some(c) = ctx {
+        if let Some(cas) = c.unit_cas {
+            let (code_ver, rules_ver) = split_version_axes(c.version);
+            if !code_ver.is_empty() {
+                cas.store_text(cleaned, code_ver, rules_ver, &provs, &vals);
+            }
+        }
+    }
+    let arc = Arc::new(vals);
+    Ok(match mkey {
+        Some(k) => NORM_TEXT_CACHE.insert(k, arc),
+        None => arc,
+    })
+}
+
+fn analyze_item_cached_with_ctx(
+    cleaned: &str,
+    ctx: Option<&SemExecCtx<'_>>,
+) -> R<Arc<(bool, Value)>> {
+    let use_mem = norm_unit_cache_enabled();
+    let mkey = if use_mem {
+        let k = mem_cache_key(ctx, cleaned);
+        if let Some(hit) = NORM_ITEM_CACHE.get(&k) {
+            NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
+        Some(k)
+    } else {
+        None
+    };
+
+    if let Some(c) = ctx {
+        if let Some(cas) = c.unit_cas {
+            let (want_code, want_rules) = split_version_axes(c.version);
+            if !want_code.is_empty() {
+                if let Some(pair) = cas.lookup_item(
+                    cleaned,
+                    want_code,
+                    want_rules,
+                    c.delta_filter,
+                    c.code_delta.as_ref(),
+                    unit_may_be_affected_by_delta,
+                ) {
+                    UNIT_CAS_HITS.fetch_add(1, Ordering::Relaxed);
+                    if let Some(st) = c.stats {
+                        st.cas_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    let arc = Arc::new(pair);
+                    return Ok(match mkey {
+                        Some(k) => NORM_ITEM_CACHE.insert(k, arc),
+                        None => arc,
+                    });
+                }
+                UNIT_CAS_MISSES.fetch_add(1, Ordering::Relaxed);
+                if let Some(st) = c.stats {
+                    st.cas_misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    if use_mem {
+        NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(st) = ctx.and_then(|c| c.stats) {
+        st.parse_calls.fetch_add(1, Ordering::Relaxed);
+    }
+    let (ok, val, prov) = parse_item_raw_with_prov(cleaned, ctx.and_then(|c| c.term_table))?;
+    if let Some(c) = ctx {
+        if let Some(cas) = c.unit_cas {
+            let (code_ver, rules_ver) = split_version_axes(c.version);
+            if !code_ver.is_empty() {
+                cas.store_item(cleaned, code_ver, rules_ver, prov, ok, &val);
+            }
+        }
+    }
+    let arc = Arc::new((ok, val));
+    Ok(match mkey {
+        Some(k) => NORM_ITEM_CACHE.insert(k, arc),
+        None => arc,
+    })
+}
+
+pub fn rules_snapshot_path(sem_dir: &Path, rules_ver: &str) -> Option<std::path::PathBuf> {
+    if !crate::unit_cas::is_safe_ver_token(rules_ver) {
+        return None;
+    }
+    Some(sem_dir.join(format!("_rules_snap_{rules_ver}.json")))
+}
+
+/// 지정한 `rules_ver` 의 규칙표 원문(`norm_json`, `kb_json`)을 원자적으로 `sem_dir/_rules_snap_<rules_ver>.json` 에 영속화한다 (#37).
+pub fn persist_rules_snapshot(
+    sem_dir: &Path,
+    rules_ver: &str,
+    norm_json: Option<&str>,
+    kb_json: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let _ = ksem_front::RuleTableSnapshot::from_json_pair(norm_json, kb_json)?;
+    let dst = rules_snapshot_path(sem_dir, rules_ver)
+        .ok_or_else(|| format!("유효하지 않은 rules_ver 토큰: {rules_ver:?}"))?;
+    if dst.is_file() {
+        return Ok(dst);
+    }
+    let payload = serde_json::to_vec(&json!({
+        "schema": 1,
+        "rules_ver": rules_ver,
+        "norm_json": norm_json,
+        "kb_json": kb_json,
+    }))
+    .map_err(|e| e.to_string())?;
+    crate::unit_cas::atomic_write_bytes(&dst, &payload)?;
+    Ok(dst)
+}
+
+/// 현재 프로세스의 활성 지식베이스 규칙(`kterm::active_rules_bytes()`) 해시가 `version` 의 `rules_ver` 와 일치할 때만
+/// 스냅샷을 자동 기록한다 (#37).
+pub fn persist_active_rules_snapshot(sem_dir: &Path, version: &str) {
+    let Some((_, want_rules_ver)) = split_version_axes_checked(version) else {
+        return;
+    };
+    if want_rules_ver.is_empty() {
+        return;
+    }
+    let Some(kb_bytes) = ksem_front::kterm::active_rules_bytes() else {
+        return;
+    };
+    if crate::rules_ver_from_kb_bytes(&kb_bytes) != want_rules_ver {
+        return;
+    }
+    let Ok(kb_str) = std::str::from_utf8(&kb_bytes) else {
+        return;
+    };
+    if let Err(e) = persist_rules_snapshot(sem_dir, want_rules_ver, None, Some(kb_str)) {
+        eprintln!(
+            "klaw-sem: 경고: 규칙 스냅샷 기록 실패({}): {e}",
+            sem_dir.display()
+        );
+    }
+}
+
+pub fn load_rules_snapshot(
+    sem_dir: &Path,
+    rules_ver: &str,
+) -> Option<ksem_front::RuleTableSnapshot> {
+    let p = rules_snapshot_path(sem_dir, rules_ver)?;
+    let bytes = std::fs::read(&p).ok()?;
+    let parsed = (|| -> Result<ksem_front::RuleTableSnapshot, String> {
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "snapshot must be JSON object".to_string())?;
+        if obj.get("schema").and_then(|x| x.as_u64()) != Some(1) {
+            return Err("snapshot schema != 1".into());
+        }
+        if obj.get("rules_ver").and_then(|x| x.as_str()) != Some(rules_ver) {
+            return Err("snapshot rules_ver mismatch".into());
+        }
+        let norm_opt = match obj.get("norm_json") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err("norm_json must be string or null".into()),
+        };
+        let kb_opt = match obj.get("kb_json") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err("kb_json must be string or null".into()),
+        };
+        ksem_front::RuleTableSnapshot::from_json_pair(norm_opt, kb_opt)
+    })();
+    match parsed {
+        Ok(snap) => Some(snap),
+        Err(why) => {
+            eprintln!(
+                "klaw-sem: 경고: 규칙 스냅샷 손상({}) — 폐기 후 비-A 조문 전체 재파싱으로 폴백합니다: {why}",
+                p.display()
+            );
+            let _ = std::fs::remove_file(&p);
+            None
+        }
+    }
+}
+
+type FilterCacheKey = (std::path::PathBuf, String, String);
+static DELTA_FILTER_CACHE: LazyLock<Mutex<BoundedMap<ksem_front::DeltaRuleFilter>>> =
+    LazyLock::new(|| Mutex::new(BoundedMap::new()));
+
+pub fn resolve_delta_filter_for_sem_dir(
+    sem_dir: &Path,
+    old_rules_ver: &str,
+    new_rules_ver: &str,
+) -> Option<Arc<ksem_front::DeltaRuleFilter>> {
+    if old_rules_ver.is_empty() || new_rules_ver.is_empty() || old_rules_ver == new_rules_ver {
+        return None;
+    }
+    let key_tuple: FilterCacheKey = (
+        sem_dir.to_path_buf(),
+        old_rules_ver.to_string(),
+        new_rules_ver.to_string(),
+    );
+    let cache_key = format!(
+        "{}\0{}\0{}",
+        key_tuple.0.display(),
+        key_tuple.1,
+        key_tuple.2
+    );
+    if let Some(hit) = DELTA_FILTER_CACHE.lock().unwrap().get(&cache_key) {
+        return Some(hit);
+    }
+    let old_snap = load_rules_snapshot(sem_dir, old_rules_ver)?;
+    let new_snap = load_rules_snapshot(sem_dir, new_rules_ver)?;
+    let filter = Arc::new(ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap));
+    Some(DELTA_FILTER_CACHE.lock().unwrap().insert(cache_key, filter))
 }
 
 /// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300).
@@ -194,7 +642,9 @@ const MAX_JSON_DEPTH: usize = 200;
 
 fn v_to_json_at(v: V, depth: usize) -> R<Value> {
     if depth > MAX_JSON_DEPTH {
-        return Err(format!("RecursionError: 중첩이 {MAX_JSON_DEPTH}단을 넘습니다"));
+        return Err(format!(
+            "RecursionError: 중첩이 {MAX_JSON_DEPTH}단을 넘습니다"
+        ));
     }
     Ok(match v {
         V::Null => Value::Null,
@@ -209,7 +659,11 @@ fn v_to_json_at(v: V, depth: usize) -> R<Value> {
             }
         }
         V::Str(s) => Value::String(s),
-        V::List(xs) => Value::Array(xs.into_iter().map(|x| v_to_json_at(x, depth + 1)).collect::<R<Vec<_>>>()?),
+        V::List(xs) => Value::Array(
+            xs.into_iter()
+                .map(|x| v_to_json_at(x, depth + 1))
+                .collect::<R<Vec<_>>>()?,
+        ),
         V::Dict(es) => {
             let mut m = Map::with_capacity(es.len());
             for (k, x) in es {
@@ -228,16 +682,29 @@ fn key<'a>(d: &'a Value, k: &str) -> R<&'a Value> {
 }
 
 fn text_of(d: &Value) -> R<&str> {
-    key(d, "text")?.as_str().ok_or_else(|| "TypeError: text is not a str".to_string())
+    key(d, "text")?
+        .as_str()
+        .ok_or_else(|| "TypeError: text is not a str".to_string())
 }
 
 fn list_of<'a>(d: &'a Value, k: &str) -> R<&'a Vec<Value>> {
-    key(d, k)?.as_array().ok_or_else(|| format!("TypeError: {k} is not a list"))
+    key(d, k)?
+        .as_array()
+        .ok_or_else(|| format!("TypeError: {k} is not a list"))
 }
 
 #[cfg(test)]
 /// `put(res, a, p, i, m, unit)`: `res.update({"law", "art", "para", "item", "mok", "unit"})`
-fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &Value, m: &Value, unit: &str) -> R<()> {
+fn put(
+    out: &mut Vec<Value>,
+    res: V,
+    law_id: &Value,
+    a: &Value,
+    p: &Value,
+    i: &Value,
+    m: &Value,
+    unit: &str,
+) -> R<()> {
     let mut r = v_to_json(res)?;
     let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
     o.insert("law".into(), law_id.clone());
@@ -305,6 +772,14 @@ fn put_json(
 /// 삭제·미래 판정은 develop 의 `flag_on`(`"false"` 문자열 거부, #760)을 쓰고,
 /// 분석 자체는 정규화 문장 캐시(`analyze_*_cached`)를 거친다.
 pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
+    sem_article_with_ctx(id, art, None)
+}
+
+pub fn sem_article_with_ctx(
+    id: &Value,
+    art: &Value,
+    ctx: Option<&SemExecCtx<'_>>,
+) -> R<Vec<Value>> {
     let mut out = vec![];
     if flag_on(art.get("deleted")) || art_future(art) {
         return Ok(out);
@@ -315,7 +790,7 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
     if !truthy(art.get("no_sem")) {
         let ct = ksem_front::clean(at, true);
         if !ct.is_empty() {
-            let rows = analyze_text_cached(&ct)?;
+            let rows = analyze_text_cached_with_ctx(&ct, ctx)?;
             for r in rows.iter() {
                 put_json(&mut out, r.clone(), id, a, &zero, &zero, &zero, "article")?;
             }
@@ -330,7 +805,7 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
         if !pt.is_empty() {
             let ct = ksem_front::clean(pt, false);
             if !ct.is_empty() {
-                let rows = analyze_text_cached(&ct)?;
+                let rows = analyze_text_cached_with_ctx(&ct, ctx)?;
                 for r in rows.iter() {
                     put_json(&mut out, r.clone(), id, a, pno, &zero, &zero, "para")?;
                 }
@@ -342,7 +817,7 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
             // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
             let ideleted = flag_on(it.get("deleted")) || t == "삭제";
             if !ideleted && !t.is_empty() {
-                let cached = analyze_item_cached(&t)?;
+                let cached = analyze_item_cached_with_ctx(&t, ctx)?;
                 let mut r = cached.1.clone();
                 if let Some(o) = r.as_object_mut() {
                     o.insert("ok".into(), Value::Bool(cached.0));
@@ -362,13 +837,22 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
                 let stext = text_of(sub)?;
                 let t = ksem_front::clean(stext, false);
                 if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
-                    let cached = analyze_item_cached(&t)?;
+                    let cached = analyze_item_cached_with_ctx(&t, ctx)?;
                     let mut r = cached.1.clone();
                     if let Some(o) = r.as_object_mut() {
                         o.insert("ok".into(), Value::Bool(cached.0));
                         o.insert("text".into(), Value::String(t));
                     }
-                    put_json(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
+                    put_json(
+                        &mut out,
+                        r,
+                        id,
+                        a,
+                        pno,
+                        key(it, "no")?,
+                        key(sub, "no")?,
+                        "mok",
+                    )?;
                 }
             }
         }
@@ -510,6 +994,14 @@ pub fn sem_law_incremental(
     law: &Value,
     prev_arts: Option<&HashMap<String, Vec<Value>>>,
 ) -> R<(Vec<Value>, Vec<Value>, usize, usize)> {
+    sem_law_incremental_with_ctx(law, prev_arts, None)
+}
+
+pub fn sem_law_incremental_with_ctx(
+    law: &Value,
+    prev_arts: Option<&HashMap<String, Vec<Value>>>,
+    ctx: Option<&SemExecCtx<'_>>,
+) -> R<(Vec<Value>, Vec<Value>, usize, usize)> {
     let mut out = vec![];
     let id = key(law, "id")?;
     let arts = list_of(law, "articles")?;
@@ -522,23 +1014,26 @@ pub fn sem_law_incremental(
         let ssig = art_input_sig(id, pos, art);
         let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
         let fut = art_future(art);
-        let (n_rows, dep_flags, used_hash) = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
-            reused_arts += 1;
-            let df = classify_art_dep_flags(cached_rows);
-            let uh = compute_art_used_rules_hash(cached_rows, df);
-            out.extend(cached_rows.iter().cloned());
-            (cached_rows.len(), df, uh)
-        } else {
-            parsed_arts += 1;
-            let rows = sem_article(id, art)?;
-            let df = classify_art_dep_flags(&rows);
-            let uh = compute_art_used_rules_hash(&rows, df);
-            let len = rows.len();
-            out.extend(rows);
-            (len, df, uh)
-        };
+        let (n_rows, dep_flags, used_hash) =
+            if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
+                reused_arts += 1;
+                let df = classify_art_dep_flags(cached_rows);
+                let uh = compute_art_used_rules_hash(cached_rows, df);
+                out.extend(cached_rows.iter().cloned());
+                (cached_rows.len(), df, uh)
+            } else {
+                parsed_arts += 1;
+                let rows = sem_article_with_ctx(id, art, ctx)?;
+                let df = classify_art_dep_flags(&rows);
+                let uh = compute_art_used_rules_hash(&rows, df);
+                let len = rows.len();
+                out.extend(rows);
+                (len, df, uh)
+            };
         // 8-튜플: [pos, code, csig, ssig, fut, n_rows, art_dep_flags, art_used_rules_hash]
-        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows, dep_flags, used_hash]));
+        arts_meta.push(json!([
+            pos, code, csig, ssig, fut, n_rows, dep_flags, used_hash
+        ]));
     }
     Ok((out, arts_meta, reused_arts, parsed_arts))
 }
@@ -563,7 +1058,18 @@ enum SemCacheState {
 ///
 /// `_meta` 는 참 거짓이 아니라 **리터럴 `true`** 여야 하고(`"false"` 문자열 거부), 쓰인 행 수(`rows`)와
 /// 마지막 줄바꿈으로 절단을 가른다 (#760). 조문 색인(`arts`)이 없는 옛 `volatile` 캐시는 받지 않는다.
+#[cfg(test)]
 fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<SemCacheState> {
+    read_cache_state_with_filter(path, law, version, sig, None)
+}
+
+fn read_cache_state_with_filter(
+    path: &Path,
+    law: &Value,
+    version: &str,
+    sig: &str,
+    explicit_filter: Option<&ksem_front::DeltaRuleFilter>,
+) -> R<SemCacheState> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SemCacheState::Miss),
@@ -571,7 +1077,8 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
     };
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
-    rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+    rd.read_until(b'\n', &mut line)
+        .map_err(|e| format!("OSError: {e}"))?;
     if line.last() != Some(&b'\n') {
         return Ok(SemCacheState::Miss); // 메타 줄도 끝나지 않은 잘린 파일
     }
@@ -627,7 +1134,9 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
     let mut truncated = false;
     loop {
         line.clear();
-        let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+        let n = rd
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("OSError: {e}"))?;
         if n == 0 {
             break;
         }
@@ -702,14 +1211,42 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
             cursor += cnt;
         }
         if valid_index && cursor == rows.len() {
+            let auto_filter = if rules_only_diff && explicit_filter.is_none() {
+                path.parent()
+                    .and_then(|sd| resolve_delta_filter_for_sem_dir(sd, ver_rules, want_rules_ver))
+            } else {
+                None
+            };
+            let active_filter = explicit_filter.or_else(|| auto_filter.as_deref());
+            let mut curr_arts_by_csig: HashMap<String, &Value> = HashMap::new();
+            if rules_only_diff && active_filter.is_some() {
+                if let (Ok(law_id), Ok(curr_arts)) = (key(law, "id"), list_of(law, "articles")) {
+                    for cart in curr_arts {
+                        curr_arts_by_csig
+                            .entry(art_content_sig(law_id, cart))
+                            .or_insert(cart);
+                    }
+                }
+            }
+
             let mut by_csig = HashMap::with_capacity(slices.len());
             for (csig, start, cnt, dep_flags, used_hash) in slices {
-                if rules_only_diff
-                    && (dep_flags != Some(ART_DEP_CLASS_A as u64)
-                        || used_hash.as_deref() != Some(ART_USED_RULES_NONE))
-                {
-                    // rules_ver 단독 변경 시 부류 B/C, 구 6-튜플, 미봉인("") 조문은 모두 재파싱한다 (#37)
-                    continue;
+                if rules_only_diff {
+                    let is_sealed_class_a = dep_flags == Some(ART_DEP_CLASS_A as u64)
+                        && used_hash.as_deref() == Some(ART_USED_RULES_NONE);
+                    if !is_sealed_class_a {
+                        let has_valid_8tuple = dep_flags.is_some()
+                            && used_hash.as_deref().is_some_and(|u| !u.is_empty());
+                        let reusable_via_delta = has_valid_8tuple
+                            && active_filter.is_some_and(|flt| {
+                                curr_arts_by_csig.get(&csig).is_some_and(|cart| {
+                                    !article_may_be_affected_by_delta(cart, flt)
+                                })
+                            });
+                        if !reusable_via_delta {
+                            continue;
+                        }
+                    }
                 }
                 by_csig
                     .entry(csig)
@@ -737,7 +1274,10 @@ pub struct WorkOut {
 
 /// `absorb` 의 샤드 줄: norms → qtys → defs → dls.
 /// 효력 기한이 지난 조항(#214, #643): 규범은 표지를 단 채 보내고, 수치·정의·기한·법률유보(typing)는 여기서 빼고 집계한다.
-pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 5])> {
+pub fn shard_lines(
+    r: &klaw_rec::rec::Records,
+    style: Style,
+) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 5])> {
     let g = |v: &Value, k: &str| -> R<String> { Ok(klaw_rec::text::py_str(key(v, k)?)) };
     // `expired: false`·`null` 은 만료가 아니다: 키의 존재가 아니라 참값으로 가른다 (#760)
     let is_exp = |x: &Value| flag_on(x.get("expired"));
@@ -751,21 +1291,48 @@ pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static
     ];
     let mut out = Vec::with_capacity(r.norms.len() + r.qtys.len() + r.defs.len() + r.dls.len());
     for n in &r.norms {
-        out.push(("norm", klaw_rec::shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), pyjson::line(n, style)));
+        out.push((
+            "norm",
+            klaw_rec::shard_of(&format!(
+                "{}|{}|{}",
+                g(n, "fam")?,
+                g(n, "subj")?,
+                g(n, "act")?
+            )),
+            pyjson::line(n, style),
+        ));
     }
     for q in &r.qtys {
         if !is_exp(q) {
-            out.push(("qty", klaw_rec::shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), pyjson::line(q, style)));
+            out.push((
+                "qty",
+                klaw_rec::shard_of(&format!(
+                    "{}|{}|{}|{}",
+                    g(q, "fam")?,
+                    g(q, "subj")?,
+                    g(q, "act")?,
+                    g(q, "kind")?
+                )),
+                pyjson::line(q, style),
+            ));
         }
     }
     for d in &r.defs {
         if !is_exp(d) {
-            out.push(("def", klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), pyjson::line(d, style)));
+            out.push((
+                "def",
+                klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)),
+                pyjson::line(d, style),
+            ));
         }
     }
     for d in &r.dls {
         if !is_exp(d) {
-            out.push(("dl", klaw_rec::shard_of(&g(d, "fam")?), pyjson::line(d, style)));
+            out.push((
+                "dl",
+                klaw_rec::shard_of(&g(d, "fam")?),
+                pyjson::line(d, style),
+            ));
         }
     }
     Ok((out, exp))
@@ -797,7 +1364,11 @@ fn normalized_law_name(law: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
+fn work_inner_with_ctx(
+    law: &Value,
+    env: &Env,
+    explicit_ctx: Option<&SemExecCtx<'_>>,
+) -> R<WorkOut> {
     let id = klaw_rec::text::py_str(key(law, "id")?);
     // id 는 캐시 파일 이름이 된다: 경로를 벗어나는 id 는 법령 오류로 돌려준다 (#760)
     crate::check_law_id(&id)?;
@@ -811,9 +1382,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
                 match crate::manifest::hash_sem_file(&id, &path) {
                     Ok(sm) => {
-                        if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                        if let Some((st, recs)) =
+                            klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)?
+                        {
                             let (lines, exp) = shard_lines(&recs, env.style)?;
-                            CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            CACHE_IO_NS
+                                .fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
                             let active_typing = recs
                                 .typing
@@ -844,8 +1418,15 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         }
     }
     let t_rd = std::time::Instant::now();
+    persist_active_rules_snapshot(env.sem_dir, env.version);
     let sig = law_input_sig(law);
-    let cache_state = read_cache_state(&path, law, env.version, &sig)?;
+    let cache_state = read_cache_state_with_filter(
+        &path,
+        law,
+        env.version,
+        &sig,
+        explicit_ctx.and_then(|c| c.delta_filter),
+    )?;
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
@@ -899,7 +1480,42 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 SemCacheState::Partial(m) => Some(m),
                 _ => None,
             };
-            let (res, arts_meta, _, _) = sem_law_incremental(law, prev_map)?;
+            let batch_cas =
+                if explicit_ctx.and_then(|c| c.unit_cas).is_none() && disk_unit_cas_enabled() {
+                    crate::unit_cas::lookup_active_batch(env.sem_dir)
+                } else {
+                    None
+                };
+            let owned_cas = if explicit_ctx.and_then(|c| c.unit_cas).is_none()
+                && batch_cas.is_none()
+                && disk_unit_cas_enabled()
+            {
+                Some(crate::unit_cas::UnitCas::open(env.sem_dir))
+            } else {
+                None
+            };
+            let eff_cas = explicit_ctx
+                .and_then(|c| c.unit_cas)
+                .or(batch_cas.as_deref())
+                .or(owned_cas.as_ref());
+            let run_ctx = SemExecCtx {
+                version: explicit_ctx.map(|c| c.version).unwrap_or(env.version),
+                term_table: explicit_ctx.and_then(|c| c.term_table),
+                delta_filter: explicit_ctx.and_then(|c| c.delta_filter),
+                code_delta: explicit_ctx.and_then(|c| c.code_delta),
+                unit_cas: eff_cas,
+                stats: explicit_ctx.and_then(|c| c.stats),
+            };
+            let (res, arts_meta, _, _) =
+                sem_law_incremental_with_ctx(law, prev_map, Some(&run_ctx))?;
+            if let Some(cas) = owned_cas.as_ref() {
+                if let Err(e) = cas.flush_dirty() {
+                    eprintln!(
+                        "klaw-sem: 경고: unit_cas 샤드 플러시 실패({}): {e}",
+                        cas.cas_dir().display()
+                    );
+                }
+            }
             let t_wr = std::time::Instant::now();
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
@@ -930,8 +1546,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 let meta_line = pyjson::line(&Value::Object(meta), env.style);
                 hasher.update(&meta_line);
                 byte_len += meta_line.len() as u64;
-                f.write_all(&meta_line)
-                    .map_err(|e| e.to_string())?;
+                f.write_all(&meta_line).map_err(|e| e.to_string())?;
                 let mut buf = Vec::with_capacity(512);
                 for r in &res {
                     buf.clear();
@@ -983,7 +1598,16 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, penalty: pre_penalty, sem_meta, err: None })
+    Ok(WorkOut {
+        st: Some(st),
+        shard_lines: lines,
+        typing: active_typing,
+        expired: exp,
+        cached,
+        penalty: pre_penalty,
+        sem_meta,
+        err: None,
+    })
 }
 
 /// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
@@ -997,7 +1621,11 @@ fn next_tmp_seq() -> u64 {
 ///
 /// 캐시 삭제는 데이터 오류일 때만 한다. 일시적인 입출력 오류로 캐시를 잃지 않게 하기 위해서다 (#760).
 pub fn worker(law: &Value, env: &Env) -> WorkOut {
-    match work_inner(law, env) {
+    worker_with_ctx(law, env, None)
+}
+
+pub fn worker_with_ctx(law: &Value, env: &Env, ctx: Option<&SemExecCtx<'_>>) -> WorkOut {
+    match work_inner_with_ctx(law, env, ctx) {
         Ok(w) => w,
         Err(e) => {
             if let Ok(id_v) = key(law, "id") {
@@ -1013,7 +1641,13 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
                 st: None,
                 shard_lines: vec![],
                 typing: vec![],
-                expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
+                expired: [
+                    ("norm", 0),
+                    ("qty", 0),
+                    ("def", 0),
+                    ("deadline", 0),
+                    ("typing", 0),
+                ],
                 cached: false,
                 penalty: None,
                 sem_meta: None,
@@ -1033,7 +1667,10 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "klaw_sem_760_{tag}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sem")).unwrap();
@@ -1051,7 +1688,16 @@ mod tests {
     }
 
     fn env_of<'a>(sem_dir: &'a Path, version: &'a str) -> Env<'a> {
-        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None, compute_penalty: false }
+        Env {
+            sem_dir,
+            version,
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: false,
+        }
     }
 
     /// #760: 캐시 메타의 `_meta` 가 `"false"` 문자열이여도 참으로 읽혔다.
@@ -1087,7 +1733,11 @@ mod tests {
         let mut lines: Vec<&str> = body.lines().collect();
         assert!(lines.len() > 1, "캐시에 데이터 줄이 있어야 함: {body}");
         let meta: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(meta["rows"], json!((lines.len() - 1) as u64), "메타에 행 수가 적혀야 함: {body}");
+        assert_eq!(
+            meta["rows"],
+            json!((lines.len() - 1) as u64),
+            "메타에 행 수가 적혀야 함: {body}"
+        );
 
         let hit = worker(&law, &env_of(&sem, "v1"));
         assert!(hit.err.is_none(), "{:?}", hit.err);
@@ -1133,7 +1783,10 @@ mod tests {
             .filter(|r| r.get("unit").and_then(|v| v.as_str()) == Some("mok"))
             .map(|r| r.get("item").and_then(|v| v.as_i64()).unwrap_or(-1))
             .collect();
-        assert!(items.is_empty(), "삭제된 호의 목이 분석되면 안 됨: {rows:?}");
+        assert!(
+            items.is_empty(),
+            "삭제된 호의 목이 분석되면 안 됨: {rows:?}"
+        );
     }
 
     /// #760: 샤드 단계는 `expired` 키의 존재만으로 만료를 판정해 `expired: false` 행을 뺐다.
@@ -1154,12 +1807,20 @@ mod tests {
         };
         let (lines, exp) = shard_lines(&recs, Style::Std).unwrap();
         let qty = lines.iter().filter(|(k, _, _)| *k == "qty").count();
-        assert_eq!(qty, 2, "`expired: false`·`null` 행은 샤드로 나가야 함: {lines:?}");
-        let exp_qty = exp.iter().find(|(k, _)| *k == "qty").map(|(_, n)| *n).unwrap_or(0);
+        assert_eq!(
+            qty, 2,
+            "`expired: false`·`null` 행은 샤드로 나가야 함: {lines:?}"
+        );
+        let exp_qty = exp
+            .iter()
+            .find(|(k, _)| *k == "qty")
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
         assert_eq!(exp_qty, 1, "실제로 만료된 행만 집계해야 함");
     }
 
     /// #760: 캐시 임시 파일 이름이 고정이라 미리 놓은 심볼릭 링크를 따라 밖 파일을 절삭할 수 있었다.
+    #[cfg(unix)]
     #[test]
     fn issue_760_cache_write_does_not_follow_preexisting_tmp_symlink() {
         let d = tmp_dir("symlink");
@@ -1169,12 +1830,17 @@ mod tests {
         std::os::unix::fs::symlink(&outside, sem.join("C760.jsonl.tmp")).unwrap();
         let w = worker(&good_law(), &env_of(&sem, "v1"));
         assert!(w.err.is_none(), "{:?}", w.err);
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "보존되어야 하는 내용\n", "심볼릭 링크 너머 파일이 절삭됨");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "보존되어야 하는 내용\n",
+            "심볼릭 링크 너머 파일이 절삭됨"
+        );
         assert!(sem.join("C760.jsonl").is_file(), "캐시가 쓰이지 않음");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// #760: 워커 오류 시 sem 캐시를 무조건 지워 일시적 입출력 오류에도 캐시가 사라졌다.
+    #[cfg(unix)]
     #[test]
     fn issue_760_transient_io_error_keeps_existing_cache() {
         let d = tmp_dir("ioerr");
@@ -1206,14 +1872,21 @@ mod tests {
     /// #760: `v_to_json` 이 중복 dict 열쇠를 덮어썼다.
     #[test]
     fn issue_760_v_to_json_rejects_duplicate_dict_keys() {
-        let v = V::Dict(vec![("a".into(), V::Int(1.into())), ("a".into(), V::Int(2.into()))]);
+        let v = V::Dict(vec![
+            ("a".into(), V::Int(1.into())),
+            ("a".into(), V::Int(2.into())),
+        ]);
         assert!(v_to_json(v).is_err(), "중복 dict 열쇠는 오류여야 함");
     }
 
     /// #760: `law_input_sig` 가 객체 아닌 법령을 빈 객체로 해시해 서로 다른 입력이 같은 서명이 되었다.
     #[test]
     fn issue_760_law_input_sig_distinguishes_non_object() {
-        assert_ne!(law_input_sig(&json!("x")), law_input_sig(&json!({})), "비객체 입력이 빈 객체와 같은 서명");
+        assert_ne!(
+            law_input_sig(&json!("x")),
+            law_input_sig(&json!({})),
+            "비객체 입력이 빈 객체와 같은 서명"
+        );
         assert_ne!(law_input_sig(&json!([])), law_input_sig(&json!({})));
     }
 
@@ -1261,16 +1934,30 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
-            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+            rec: Some(RecOut {
+                dir: &rec_dir,
+                ver: &rec_ver,
+                todo: &todo_all,
+            }),
             compute_penalty: false,
         };
         let w1 = worker(&law, &env_fresh);
         assert!(w1.err.is_none(), "fresh err: {:?}", w1.err);
-        assert_eq!(w1.typing.len(), 1, "만료 조문은 typing에서 제외돼야 함: {:?}", w1.typing);
+        assert_eq!(
+            w1.typing.len(),
+            1,
+            "만료 조문은 typing에서 제외돼야 함: {:?}",
+            w1.typing
+        );
         assert_eq!(w1.typing[0]["art"], json!(2000));
         assert!(w1.typing[0].get("expired").is_none());
         let exp1: HashMap<&str, i64> = w1.expired.into_iter().collect();
-        assert_eq!(exp1.get("typing"), Some(&1), "expired_records[typing] 누락: {:?}", exp1);
+        assert_eq!(
+            exp1.get("typing"),
+            Some(&1),
+            "expired_records[typing] 누락: {:?}",
+            exp1
+        );
 
         // 2차 실행: recpkl 캐시 히트 경로에서도 동일하게 만료 typing 제외·집계
         let empty_todo = HashSet::new();
@@ -1281,13 +1968,22 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
-            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+            rec: Some(RecOut {
+                dir: &rec_dir,
+                ver: &rec_ver,
+                todo: &empty_todo,
+            }),
             compute_penalty: false,
         };
         let w2 = worker(&law, &env_cached);
         assert!(w2.err.is_none(), "cached err: {:?}", w2.err);
         assert!(w2.cached, "recpkl 캐시 히트 기대");
-        assert_eq!(w2.typing.len(), 1, "캐시 히트에서도 만료 typing 제외돼야 함: {:?}", w2.typing);
+        assert_eq!(
+            w2.typing.len(),
+            1,
+            "캐시 히트에서도 만료 typing 제외돼야 함: {:?}",
+            w2.typing
+        );
         assert_eq!(w2.typing[0]["art"], json!(2000));
         let exp2: HashMap<&str, i64> = w2.expired.into_iter().collect();
         assert_eq!(exp2.get("typing"), Some(&1));
@@ -1330,21 +2026,45 @@ mod tests {
             ]
         });
         let rows = sem_law(&law).expect("sem_law");
-        let (_st, recs) = klaw_rec::process_rows(&law, &rows, None, None, None).expect("process_rows");
+        let (_st, recs) =
+            klaw_rec::process_rows(&law, &rows, None, None, None).expect("process_rows");
         let by_term: HashMap<String, (&str, &str)> = recs
             .defs
             .iter()
             .map(|d| {
                 (
                     d["term"].as_str().unwrap().to_string(),
-                    (d["scope"].as_str().unwrap(), d["scope_key"].as_str().unwrap()),
+                    (
+                        d["scope"].as_str().unwrap(),
+                        d["scope_key"].as_str().unwrap(),
+                    ),
                 )
             })
             .collect();
-        assert_eq!(by_term.get("전용구역"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
-        assert_eq!(by_term.get("단서시설"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
-        assert_eq!(by_term.get("전역용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
-        assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(
+            by_term.get("전용구역"),
+            Some(&("항", "L640:2000:1")),
+            "defs: {:?}",
+            recs.defs
+        );
+        assert_eq!(
+            by_term.get("단서시설"),
+            Some(&("항", "L640:2000:1")),
+            "defs: {:?}",
+            recs.defs
+        );
+        assert_eq!(
+            by_term.get("전역용어"),
+            Some(&("법", "")),
+            "defs: {:?}",
+            recs.defs
+        );
+        assert_eq!(
+            by_term.get("무인용어"),
+            Some(&("법", "")),
+            "defs: {:?}",
+            recs.defs
+        );
     }
 
     fn sample_law(sha: &str, art2_text: &str, art3_future: bool) -> Value {
@@ -1408,7 +2128,11 @@ mod tests {
             compute_penalty: false,
         };
 
-        let l1 = sample_law("sha_v1", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let l1 = sample_law(
+            "sha_v1",
+            "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.",
+            false,
+        );
         let w1 = worker(&l1, &env);
         assert!(w1.err.is_none());
         assert!(!w1.cached);
@@ -1419,7 +2143,11 @@ mod tests {
         assert_eq!(w1.shard_lines, w1_hit.shard_lines);
 
         // 제2조만 수정: 제1조·제3조는 캐시 슬라이스 재사용, 제2조만 재분석 → 클린 sem_law 와 바이트 0-Diff
-        let l2 = sample_law("sha_v2", "① 관리자는 다음 각 호의 서류를 5년간 보존하여야 한다.", false);
+        let l2 = sample_law(
+            "sha_v2",
+            "① 관리자는 다음 각 호의 서류를 5년간 보존하여야 한다.",
+            false,
+        );
         let sig2 = law_input_sig(&l2);
         let state = read_cache_state(&dir.join("007777.jsonl"), &l2, "v-art-test", &sig2).unwrap();
         let SemCacheState::Partial(ref pmap) = state else {
@@ -1460,7 +2188,8 @@ mod tests {
 
     #[test]
     fn future_article_law_hits_exact_cache_and_parses_only_flipped_article_on_date_advance() {
-        let dir = std::env::temp_dir().join(format!("klaw_sem_future_cache_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_sem_future_cache_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1476,7 +2205,11 @@ mod tests {
         };
 
         // 제3조가 future=true 인 volatile 법령
-        let l_before = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", true);
+        let l_before = sample_law(
+            "sha_same",
+            "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.",
+            true,
+        );
         assert!(volatile(&l_before));
         let w_first = worker(&l_before, &env);
         assert!(!w_first.cached);
@@ -1487,9 +2220,19 @@ mod tests {
         assert_eq!(w_first.shard_lines, w_second.shard_lines);
 
         // 기준일(--date) 경과로 sha256 은 그대로인 채 제3조 future 만 false 로 전환
-        let l_after = sample_law("sha_same", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
+        let l_after = sample_law(
+            "sha_same",
+            "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.",
+            false,
+        );
         let sig_after = law_input_sig(&l_after);
-        let st = read_cache_state(&dir.join("007777.jsonl"), &l_after, "v-fut-test", &sig_after).unwrap();
+        let st = read_cache_state(
+            &dir.join("007777.jsonl"),
+            &l_after,
+            "v-fut-test",
+            &sig_after,
+        )
+        .unwrap();
         let SemCacheState::Partial(ref pmap) = st else {
             panic!("expected Partial cache hit when future flag flips");
         };
@@ -1534,29 +2277,69 @@ mod tests {
         law_b["id"] = json!("009002");
         law_b["sha256"] = json!("sha_b");
         law_b["articles"][0]["code"] = json!(1500);
-        law_b["articles"][0]["text"] = json!("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.");
+        law_b["articles"][0]["text"] =
+            json!("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.");
 
         let rows_a = sem_law(&law_a).unwrap();
         let hits_before = NORM_CACHE_HITS.load(Ordering::Relaxed);
         let rows_b = sem_law(&law_b).unwrap();
         let hits_after = NORM_CACHE_HITS.load(Ordering::Relaxed);
-        assert!(hits_after >= hits_before + 3, "상용 구문 캐시 히트 누락: {hits_before} -> {hits_after}");
+        assert!(
+            hits_after >= hits_before + 3,
+            "상용 구문 캐시 히트 누락: {hits_before} -> {hits_after}"
+        );
 
         // 비캐시 직접 ksem_front 호출과 바이트(Value) 100% 동치 확인 (특히 "1. 2. ..." 비멱등 clean 포함)
         let mut direct_b = Vec::new();
         let zero = Value::from(0);
-        for r in ksem_front::analyze_text("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.", true) {
-            put(&mut direct_b, r, &json!("009002"), &json!(1500), &zero, &zero, &zero, "article").unwrap();
+        for r in ksem_front::analyze_text(
+            "제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.",
+            true,
+        ) {
+            put(
+                &mut direct_b,
+                r,
+                &json!("009002"),
+                &json!(1500),
+                &zero,
+                &zero,
+                &zero,
+                "article",
+            )
+            .unwrap();
         }
-        for r in ksem_front::analyze_text("① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.", false) {
-            put(&mut direct_b, r, &json!("009002"), &json!(1500), &json!(1), &zero, &zero, "para").unwrap();
+        for r in ksem_front::analyze_text(
+            "① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.",
+            false,
+        ) {
+            put(
+                &mut direct_b,
+                r,
+                &json!("009002"),
+                &json!(1500),
+                &json!(1),
+                &zero,
+                &zero,
+                "para",
+            )
+            .unwrap();
         }
         let it_raw = "1. 2. 안전점검 기록부";
         let it_clean = ksem_front::clean(it_raw, false);
         let (ok, mut ir) = ksem_front::analyze_item(it_raw);
         ir.set("ok", V::Bool(ok));
         ir.set("text", V::Str(it_clean));
-        put(&mut direct_b, ir, &json!("009002"), &json!(1500), &json!(1), &json!(1), &zero, "item").unwrap();
+        put(
+            &mut direct_b,
+            ir,
+            &json!("009002"),
+            &json!(1500),
+            &json!(1),
+            &json!(1),
+            &zero,
+            "item",
+        )
+        .unwrap();
 
         assert_eq!(rows_b, direct_b);
         assert_eq!(rows_a.len(), rows_b.len());
@@ -1604,14 +2387,20 @@ mod tests {
     fn issue_760_string_false_flags_are_not_true() {
         assert!(!flag_on(Some(&json!("false"))));
         assert!(flag_on(Some(&json!(true))));
-        assert!(flag_on(Some(&json!([2020, 1, 1]))), "만료 날짜 배열은 참이어야 함");
+        assert!(
+            flag_on(Some(&json!([2020, 1, 1]))),
+            "만료 날짜 배열은 참이어야 함"
+        );
         let law = json!({
             "id": "F760", "sha256": "x",
             "articles": [{"code": 1000, "deleted": "false", "future": "false",
                 "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []}]
         });
         let rows = sem_law(&law).expect("sem_law");
-        assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
+        assert!(
+            !rows.is_empty(),
+            "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨"
+        );
         assert!(!volatile(&law));
     }
 
@@ -1647,10 +2436,22 @@ mod tests {
 
         match read_cache_state(&path, &law, "c1::r2", "ast1").unwrap() {
             SemCacheState::Partial(map) => {
-                assert!(map.contains_key("csig_a"), "봉인된 부류 A 조문만 rules_ver 변경 시 재사용되어야 함");
-                assert!(!map.contains_key("csig_b"), "부류 B 조문은 rules_ver 변경 시 재파싱되어야 함");
-                assert!(!map.contains_key("csig_c"), "부류 C 조문은 rules_ver 변경 시 재파싱되어야 함");
-                assert!(!map.contains_key("csig_unsealed"), "미봉인 빈 해시('') 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert!(
+                    map.contains_key("csig_a"),
+                    "봉인된 부류 A 조문만 rules_ver 변경 시 재사용되어야 함"
+                );
+                assert!(
+                    !map.contains_key("csig_b"),
+                    "부류 B 조문은 rules_ver 변경 시 재파싱되어야 함"
+                );
+                assert!(
+                    !map.contains_key("csig_c"),
+                    "부류 C 조문은 rules_ver 변경 시 재파싱되어야 함"
+                );
+                assert!(
+                    !map.contains_key("csig_unsealed"),
+                    "미봉인 빈 해시('') 조문은 rules_ver 변경 시 재파싱되어야 함"
+                );
                 assert_eq!(map.len(), 1);
             }
             _ => panic!("rules_ver 단독 변경 시 Partial 반환이어야 함"),
@@ -1744,7 +2545,11 @@ mod tests {
             "rows": 1,
             "arts": [[0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ART_USED_RULES_NONE]]
         });
-        std::fs::write(&path, format!("{}\n{}\n", inconsistent_meta, json!({"ok": true}))).unwrap();
+        std::fs::write(
+            &path,
+            format!("{}\n{}\n", inconsistent_meta, json!({"ok": true})),
+        )
+        .unwrap();
         assert!(matches!(
             read_cache_state(&path, &law, "c1::r2", "ast1").unwrap(),
             SemCacheState::Miss
@@ -1771,7 +2576,9 @@ mod tests {
         let prod_ver = crate::version_from_dir(&ksem_dir).expect("version_from_dir");
         if ksem_front::kterm::active_rules_bytes().is_some() {
             assert!(
-                split_version_axes_checked(&prod_ver).map(|(c, r)| !c.is_empty() && !r.is_empty()).unwrap_or(false),
+                split_version_axes_checked(&prod_ver)
+                    .map(|(c, r)| !c.is_empty() && !r.is_empty())
+                    .unwrap_or(false),
                 "active KB rules must emit validated `code_ver::rules_ver`: {prod_ver}"
             );
         }
@@ -1835,7 +2642,11 @@ mod tests {
         assert_eq!(arts_v.len(), 3);
         assert_eq!(arts_v[0][6].as_u64(), Some(ART_DEP_CLASS_A as u64));
         assert_eq!(arts_v[0][7].as_str(), Some(ART_USED_RULES_NONE));
-        assert_eq!(arts_v[1][6].as_u64(), Some(ART_DEP_FALLBACK_HIT as u64), "실제 ksem-front norm 폴백 조문이 부류 C로 기록돼야 함");
+        assert_eq!(
+            arts_v[1][6].as_u64(),
+            Some(ART_DEP_FALLBACK_HIT as u64),
+            "실제 ksem-front norm 폴백 조문이 부류 C로 기록돼야 함"
+        );
         assert!(arts_v[1][7].as_str().unwrap_or("").starts_with("sha256:"));
         assert_eq!(arts_v[2][6].as_u64(), Some(ART_DEP_HAS_FAIL as u64));
 
@@ -1915,7 +2726,10 @@ mod tests {
         assert!(w.err.is_none(), "worker err: {:?}", w.err);
         assert!(!w.cached);
         let (pre_rows, pre_cnt) = w.penalty.expect("precomputed penalty must be Some");
-        assert!(!pre_rows.is_empty(), "비공허(INV-03): 실제 penalty 후보 행이 방출돼야 함");
+        assert!(
+            !pre_rows.is_empty(),
+            "비공허(INV-03): 실제 penalty 후보 행이 방출돼야 함"
+        );
         assert_eq!(pre_rows[0]["law_name"], json!("벌칙정규화시험법"));
         let sem_file = sem_dir.join("P001.jsonl");
         let (disk_rows, disk_cnt) =
@@ -1933,7 +2747,11 @@ mod tests {
         let (null_norm_rows, null_norm_cnt) =
             crate::penalty::law_targets(&sem_file, &json!("P001"), &norm_name)
                 .expect("norm law_targets null");
-        assert_eq!(null_norm_rows[0]["law_name"], Value::Null, "비문자열 name 은 null 로 정규화돼야 함");
+        assert_eq!(
+            null_norm_rows[0]["law_name"],
+            Value::Null,
+            "비문자열 name 은 null 로 정규화돼야 함"
+        );
         assert_eq!(null_norm_rows, null_disk_rows);
         assert_eq!(null_norm_cnt.m, null_disk_cnt.m);
 
@@ -1967,10 +2785,17 @@ mod tests {
         );
         std::fs::write(&sem_file, mutated).unwrap();
         let w_bad = worker(&law, &env);
-        assert!(w_bad.err.is_none(), "오염 캐시 재분석 오류: {:?}", w_bad.err);
+        assert!(
+            w_bad.err.is_none(),
+            "오염 캐시 재분석 오류: {:?}",
+            w_bad.err
+        );
         assert!(!w_bad.cached, "오염된 Exact 캐시는 폐기 후 재분석돼야 함");
         let healed = std::fs::read_to_string(&sem_file).unwrap();
-        assert!(!healed.contains("999"), "재분석된 캐시에 오염 값이 남아 있으면 안 됨");
+        assert!(
+            !healed.contains("999"),
+            "재분석된 캐시에 오염 값이 남아 있으면 안 됨"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2006,7 +2831,11 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
-            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+            rec: Some(RecOut {
+                dir: &rec_dir,
+                ver: &rec_ver,
+                todo: &todo_all,
+            }),
             compute_penalty: false,
         };
         let w1 = worker(&law, &env_fresh);
@@ -2023,7 +2852,11 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
-            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+            rec: Some(RecOut {
+                dir: &rec_dir,
+                ver: &rec_ver,
+                todo: &empty_todo,
+            }),
             compute_penalty: false,
         };
         let w2 = worker(&law, &env_cached);
@@ -2035,15 +2868,447 @@ mod tests {
         assert!(sem_dir.join("M001.jsonl").is_file());
 
         // INV-10 음성 대조: 100% rec 캐시 히트 재실행 시 매니페스트 바이트가 콜드 실행과 100% 동일해야 함
-        let m_after_regen = crate::manifest::write_sem_manifest(&sem_dir, vec![w2.sem_meta.clone().unwrap()]).unwrap();
+        let m_after_regen =
+            crate::manifest::write_sem_manifest(&sem_dir, vec![w2.sem_meta.clone().unwrap()])
+                .unwrap();
         let bytes_cold = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
         let w3 = worker(&law, &env_cached);
-        assert!(w3.cached, "100% rec cache hit expected when sem/M001.jsonl is intact");
-        let m_hit = crate::manifest::write_sem_manifest(&sem_dir, vec![w3.sem_meta.unwrap()]).unwrap();
+        assert!(
+            w3.cached,
+            "100% rec cache hit expected when sem/M001.jsonl is intact"
+        );
+        let m_hit =
+            crate::manifest::write_sem_manifest(&sem_dir, vec![w3.sem_meta.unwrap()]).unwrap();
         let bytes_hit = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(m_after_regen, m_hit);
-        assert_eq!(bytes_cold, bytes_hit, "100% cache-hit rerun must emit byte-identical sem/_manifest.jsonl");
+        assert_eq!(
+            bytes_cold, bytes_hit,
+            "100% cache-hit rerun must emit byte-identical sem/_manifest.jsonl"
+        );
+    }
+
+    #[test]
+    fn inv10_issue37_delta_rule_filter_scenarios_a_b_c_and_negative_controls_zero_diff() {
+        let dir = tmp_dir("inv10_37_abc");
+        let inc_sem = dir.join("inc_sem");
+        std::fs::create_dir_all(&inc_sem).unwrap();
+
+        let law = json!({
+            "id": "L37ABC",
+            "sha256": "sha_37_abc",
+            "name": "폴백차집합검증법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {"code": 2000, "text": "제2조(금지) 사업자는 폐기물을 투기하여서는 아니 된다.", "paras": []},
+                {
+                    "code": 3000,
+                    "text": "제3조(등기)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 등기하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 회사의 쪼개거나 또는 변경"}]
+                    }]
+                },
+                {
+                    "code": 4000,
+                    "text": "제4조(미결)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 신고하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 자본의 줄이거나 또는 증액"}]
+                    }]
+                },
+                {
+                    "code": 5000,
+                    "text": "제5조(주식)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 공고하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 주식의 나누거나 또는 병합"}]
+                    }]
+                },
+                {
+                    "code": 6000,
+                    "text": "제6조(특칙)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 통지하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 회사의 특별 쪼개거나 또는 변경"}]
+                    }]
+                }
+            ]
+        });
+
+        let kb_v0 = r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"}]}"#;
+        let kb_v1 = r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"},{"find":"쪼개거나","to":"명칭"}]}"#;
+        let kb_v2 = r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"},{"find":"쪼개거나","to":"명칭"},{"find":"특별 쪼개거나","to":"목적의 이전"}]}"#;
+        let kb_v3 = r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"},{"find":"쪼개거나","to":"소재지"},{"find":"특별 쪼개거나","to":"목적의 이전"}]}"#;
+        let kb_v4 = r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"},{"find":"쪼개거나","to":"소재지"},{"find":"특별 쪼개거나","to":"목적의 이전"},{"find":"합치거나","to":"합병"}]}"#;
+
+        let run_step = |tag: &str,
+                        prev_kb: Option<(&str, &str)>,
+                        rv: &str,
+                        kb_raw: &str|
+         -> (usize, usize, u64) {
+            let ver = format!("code37abc::{rv}");
+            let tbl = ksem_front::kterm::TermTable::from_json(kb_raw).unwrap();
+            persist_rules_snapshot(&inc_sem, rv, None, Some(kb_raw)).unwrap();
+            if let Some((prv, pkb)) = prev_kb {
+                persist_rules_snapshot(&inc_sem, prv, None, Some(pkb)).unwrap();
+            }
+
+            let sig = law_input_sig(&law);
+            let cached_file = inc_sem.join("L37ABC.jsonl");
+            let state = read_cache_state(&cached_file, &law, &ver, &sig).unwrap();
+            let prev_map = match &state {
+                SemCacheState::Partial(m) => Some(m),
+                _ => None,
+            };
+            let flt =
+                prev_kb.and_then(|(prv, _)| resolve_delta_filter_for_sem_dir(&inc_sem, prv, rv));
+            let step_stats = SemExecStats::default();
+            let probe_ver = format!("code37abc_probe::{rv}");
+            let probe_ctx = SemExecCtx {
+                version: &probe_ver,
+                term_table: Some(&tbl),
+                delta_filter: flt.as_deref(),
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&step_stats),
+            };
+            let (_, _, reused, parsed) =
+                sem_law_incremental_with_ctx(&law, prev_map, Some(&probe_ctx)).unwrap();
+            let parse_calls = step_stats.parse_calls.load(Ordering::Relaxed);
+
+            let cas = crate::unit_cas::UnitCas::open(&inc_sem);
+            let ctx = SemExecCtx {
+                version: &ver,
+                term_table: Some(&tbl),
+                delta_filter: flt.as_deref(),
+                code_delta: None,
+                unit_cas: Some(&cas),
+                stats: None,
+            };
+            let env_inc = Env {
+                sem_dir: &inc_sem,
+                version: &ver,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            };
+            let w_inc = worker_with_ctx(&law, &env_inc, Some(&ctx));
+            assert!(w_inc.err.is_none(), "{tag} inc err: {:?}", w_inc.err);
+            cas.flush_dirty().unwrap();
+
+            let cold_sem = dir.join(format!("cold_{tag}"));
+            std::fs::create_dir_all(&cold_sem).unwrap();
+            let cold_cas = crate::unit_cas::UnitCas::open(&cold_sem);
+            let cold_ver = format!("code37abc_cold::{rv}");
+            let cold_ctx = SemExecCtx {
+                version: &cold_ver,
+                term_table: Some(&tbl),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cold_cas),
+                stats: None,
+            };
+            let env_cold = Env {
+                sem_dir: &cold_sem,
+                version: &ver,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            };
+            let w_cold = worker_with_ctx(&law, &env_cold, Some(&cold_ctx));
+            assert!(w_cold.err.is_none(), "{tag} cold err: {:?}", w_cold.err);
+            assert_eq!(
+                std::fs::read(inc_sem.join("L37ABC.jsonl")).unwrap(),
+                std::fs::read(cold_sem.join("L37ABC.jsonl")).unwrap(),
+                "INV-10 0-Diff 위반 ({tag})"
+            );
+            assert_eq!(
+                w_inc.shard_lines, w_cold.shard_lines,
+                "샤드 출력 불일치 ({tag})"
+            );
+            (reused, parsed, parse_calls)
+        };
+
+        let read_art_flags = |p: &Path| -> Vec<u64> {
+            let line1 = std::fs::read_to_string(p)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_string();
+            let mv: Value = serde_json::from_str(&line1).unwrap();
+            mv["arts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a[6].as_u64().unwrap())
+                .collect()
+        };
+
+        let (r0, p0, c0) = run_step("v0_init", None, "rv0", kb_v0);
+        assert_eq!((r0, p0, c0), (0, 6, 10));
+        // INV-03 비공허 확인: v0 에서는 제1·2조=A(0), 제3·4·6조=B(2, 실패), 제5조=C(1, 폴백 구제)
+        assert_eq!(
+            read_art_flags(&inc_sem.join("L37ABC.jsonl")),
+            vec![
+                ART_DEP_CLASS_A as u64,
+                ART_DEP_CLASS_A as u64,
+                ART_DEP_HAS_FAIL as u64,
+                ART_DEP_HAS_FAIL as u64,
+                ART_DEP_FALLBACK_HIT as u64,
+                ART_DEP_HAS_FAIL as u64,
+            ]
+        );
+
+        let (ra, pa, ca) = run_step("scen_a_new_rescue", Some(("rv0", kb_v0)), "rv1", kb_v1);
+        assert_eq!((ra, pa, ca), (4, 2, 4));
+        // 시나리오 (a) 구제 후 제3조·제6조가 실제로 부류 B(2) -> 부류 C(1) 로 승격되었는지 확인
+        assert_eq!(
+            read_art_flags(&inc_sem.join("L37ABC.jsonl")),
+            vec![
+                ART_DEP_CLASS_A as u64,
+                ART_DEP_CLASS_A as u64,
+                ART_DEP_FALLBACK_HIT as u64,
+                ART_DEP_HAS_FAIL as u64,
+                ART_DEP_FALLBACK_HIT as u64,
+                ART_DEP_FALLBACK_HIT as u64,
+            ]
+        );
+
+        let (rc, pc, cc) = run_step("scen_c_longer_preempt", Some(("rv1", kb_v1)), "rv2", kb_v2);
+        assert_eq!((rc, pc, cc), (5, 1, 2));
+
+        let (rb, pb, cb) = run_step("scen_b_modify_rule", Some(("rv2", kb_v2)), "rv3", kb_v3);
+        assert_eq!((rb, pb, cb), (4, 2, 4));
+
+        let (rn, pn, cn) = run_step("neg_unmatched_rule", Some(("rv3", kb_v3)), "rv4", kb_v4);
+        assert_eq!(
+            (rn, pn, cn),
+            (6, 0, 0),
+            "음성 대조: 미매칭 규칙 변경 시 parsed_arts == 0 & Earley/파서 호출 0회"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue37_scenario_d_persistent_256_shard_unit_cas_l1_l2_l3_and_corruption() {
+        let dir = tmp_dir("inv10_37_unit_cas");
+        let sem_dir = dir.join("sem");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+
+        let law = json!({
+            "id": "L37CAS",
+            "sha256": "sha_37_cas",
+            "name": "유닛캐시검증법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {"code": 2000, "text": "제2조(금지) 사업자는 폐기물을 투기하여서는 아니 된다.", "paras": []},
+                {"code": 3000, "text": "제3조(지원) 도지사는 경비를 지원할 수 있다.", "paras": []}
+            ]
+        });
+
+        let st1 = SemExecStats::default();
+        let env_v1 = Env {
+            sem_dir: &sem_dir,
+            version: "cas_code_v1::cas_rules_v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: false,
+        };
+        let ctx1 = SemExecCtx {
+            version: env_v1.version,
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: Some(&st1),
+        };
+        let w1 = worker_with_ctx(&law, &env_v1, Some(&ctx1));
+        assert!(w1.err.is_none());
+        assert_eq!(st1.parse_calls.load(Ordering::Relaxed), 3);
+
+        let cas_dir = sem_dir.join("_unit_cas");
+        assert!(cas_dir.is_dir());
+        let pack_files: Vec<_> = std::fs::read_dir(&cas_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pack"))
+            .collect();
+        assert!(!pack_files.is_empty());
+
+        let cleaned_art2 = ksem_front::clean(
+            "제2조(금지) 사업자는 폐기물을 투기하여서는 아니 된다.",
+            true,
+        );
+        let art2_provs = ksem_front::analyze_text_with_prov(&cleaned_art2, false);
+        let proh_rule_idx = art2_provs[0].1.pred_rule_id();
+        assert!(proh_rule_idx > 0);
+
+        let delta_proh = crate::unit_cas::CodeDeltaSpec::for_pred_rule(proh_rule_idx, false);
+        crate::unit_cas::persist_code_delta_spec(
+            &sem_dir,
+            "cas_code_v1",
+            "cas_code_v2",
+            &delta_proh,
+        )
+        .unwrap();
+
+        let st2 = SemExecStats::default();
+        let env_v2 = Env {
+            sem_dir: &sem_dir,
+            version: "cas_code_v2::cas_rules_v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: false,
+        };
+        let ctx2 = SemExecCtx {
+            version: env_v2.version,
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: Some(&st2),
+        };
+        let w2 = worker_with_ctx(&law, &env_v2, Some(&ctx2));
+        assert!(w2.err.is_none());
+        assert_eq!(st2.cas_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(st2.cas_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(st2.parse_calls.load(Ordering::Relaxed), 1);
+
+        let cold_sem = dir.join("cold_v2");
+        std::fs::create_dir_all(&cold_sem).unwrap();
+        let cold_ctx2 = SemExecCtx {
+            version: "cas_code_v2_cold::cas_rules_v1",
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: None,
+        };
+        let w2_cold = worker_with_ctx(
+            &law,
+            &Env {
+                sem_dir: &cold_sem,
+                version: "cas_code_v2::cas_rules_v1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&cold_ctx2),
+        );
+        assert!(w2_cold.err.is_none());
+        assert_eq!(
+            std::fs::read(sem_dir.join("L37CAS.jsonl")).unwrap(),
+            std::fs::read(cold_sem.join("L37CAS.jsonl")).unwrap()
+        );
+
+        let unused_cfg = crate::unit_cas::CodeDeltaSpec::for_cfg_terminals(1u32 << 30, false);
+        assert_eq!(unused_cfg.changed_cfg_terminals_mask, 1u32 << 30);
+        crate::unit_cas::persist_code_delta_spec(
+            &sem_dir,
+            "cas_code_v2",
+            "cas_code_v3",
+            &crate::unit_cas::CodeDeltaSpec::tagger_only(),
+        )
+        .unwrap();
+        let st3 = SemExecStats::default();
+        let ctx3 = SemExecCtx {
+            version: "cas_code_v3::cas_rules_v1",
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: Some(&st3),
+        };
+        let w3 = worker_with_ctx(
+            &law,
+            &Env {
+                sem_dir: &sem_dir,
+                version: "cas_code_v3::cas_rules_v1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&ctx3),
+        );
+        assert!(w3.err.is_none());
+        assert_eq!(st3.cas_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            st3.parse_calls.load(Ordering::Relaxed),
+            0,
+            "음성 대조: Earley/파서 호출 0회"
+        );
+
+        // 손상 샤드 감지·폐기 후 복구 검증 (인메모리 캐시 비적중을 위해 새 버전 축 사용)
+        let victim_pack = pack_files[0].clone();
+        let mut corrupt_bytes = std::fs::read(&victim_pack).unwrap();
+        let last_idx = corrupt_bytes.len() - 1;
+        corrupt_bytes[last_idx] ^= 0xff;
+        std::fs::write(&victim_pack, &corrupt_bytes).unwrap();
+
+        crate::unit_cas::persist_code_delta_spec(
+            &sem_dir,
+            "cas_code_v3",
+            "cas_code_v4",
+            &crate::unit_cas::CodeDeltaSpec::tagger_only(),
+        )
+        .unwrap();
+        let st4 = SemExecStats::default();
+        let ctx4 = SemExecCtx {
+            version: "cas_code_v4::cas_rules_v1",
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: Some(&st4),
+        };
+        let w_recov = worker_with_ctx(
+            &law,
+            &Env {
+                sem_dir: &sem_dir,
+                version: "cas_code_v4::cas_rules_v1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&ctx4),
+        );
+        assert!(w_recov.err.is_none());
+        assert!(st4.parse_calls.load(Ordering::Relaxed) >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
