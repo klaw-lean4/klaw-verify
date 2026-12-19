@@ -391,8 +391,121 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
     Ok(rows)
 }
 
+/// 조문 의존성 비트 플래그 (`#37` 8-튜플 `_meta`).
+/// - `0`: 부류 A (1차 파싱 직접 성공 유닛만 포함 — `rules_ver` 단독 변경 시 `O(1)` 슬라이스 재사용 가능)
+/// - `1`: 부류 C (폴백 `norm`/`kb_term` 구제 규칙 의존 유닛 포함)
+/// - `2`: 부류 B (미해결 실패 `!ok`, `ok` 미표지, 또는 0행 조문)
+pub const ART_DEP_CLASS_A: u8 = 0;
+pub const ART_DEP_FALLBACK_HIT: u8 = 1;
+pub const ART_DEP_HAS_FAIL: u8 = 2;
+pub const ART_DEP_KNOWN_MASK: u8 = ART_DEP_FALLBACK_HIT | ART_DEP_HAS_FAIL;
+
+/// 8-튜플 8번째 원소(`art_used_rules_hash`) 봉인 표식.
+/// - `"none"`: 1개 이상의 행이 모두 명시적 `ok: true` 이고 `norm`/`kb_term` 폴백 표지가 전혀 없는 검증된 부류 A.
+/// - `"sha256:<16hex>"`: 사용된 `norm`/`kb_term` 규칙 라벨 집합의 정렬 SHA-256 요약.
+/// - `"unsealed"`: `!ok` 행 포함 또는 규칙 목록이 없는 비-A 조문(구 플레이스홀더 `""` 도 미봉인으로 취급해 재파싱).
+pub const ART_USED_RULES_NONE: &str = "none";
+pub const ART_USED_RULES_UNSEALED: &str = "unsealed";
+
+fn has_producer_fallback_marker(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        // 스키마 밖 비배열 타입은 보수적으로 폴백 의존(비-A)으로 판정해 과소 무효화를 차단한다.
+        Some(_) => true,
+    }
+}
+
+/// 조문 행들에서 보수적 의존성 비트 플래그를 계산한다 (`#37`).
+/// 실제 `ksem-front` 생산자가 방출하는 `"norm"` / `"kb_term"` 폴백 배열을 우선 검사하고,
+/// 빈 행 집합이나 명시적 `"ok": true` 가 없는 행은 모두 `ART_DEP_HAS_FAIL` 로 분류한다.
+pub fn classify_art_dep_flags(rows: &[Value]) -> u8 {
+    if rows.is_empty() {
+        return ART_DEP_HAS_FAIL;
+    }
+    let mut flags = ART_DEP_CLASS_A;
+    for r in rows {
+        if r.get("ok") != Some(&Value::Bool(true)) {
+            flags |= ART_DEP_HAS_FAIL;
+        }
+        if has_producer_fallback_marker(r.get("norm"))
+            || has_producer_fallback_marker(r.get("kb_term"))
+            || flag_on(r.get("via_fallback"))
+            || flag_on(r.get("kb_rule"))
+            || flag_on(r.get("rescued"))
+        {
+            flags |= ART_DEP_FALLBACK_HIT;
+        }
+    }
+    flags
+}
+
+/// 조문 행들에 기록된 실제 폴백 규칙(`norm`, `kb_term`) 집합의 결정적 해시 표식을 계산한다 (`#37`).
+pub fn compute_art_used_rules_hash(rows: &[Value], dep_flags: u8) -> String {
+    let mut used: Vec<String> = Vec::new();
+    for r in rows {
+        for (field, tag) in [("norm", "norm"), ("kb_term", "kb_term")] {
+            if let Some(Value::Array(arr)) = r.get(field) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        used.push(format!("{tag}:{s}"));
+                    } else {
+                        used.push(format!("{tag}:{item}"));
+                    }
+                }
+            }
+        }
+        if let Some(s) = r.get("kb_rule").and_then(|v| v.as_str()) {
+            if !s.is_empty() && s != "false" {
+                used.push(format!("kb_rule:{s}"));
+            }
+        }
+    }
+    if !used.is_empty() {
+        used.sort();
+        used.dedup();
+        let mut h = Sha256::new();
+        h.update(b"klaw-art-used-rules-v1\n");
+        for u in &used {
+            h.update(u.as_bytes());
+            h.update(b"\n");
+        }
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        return format!("sha256:{}", &hex[..16]);
+    }
+    if dep_flags == ART_DEP_CLASS_A {
+        ART_USED_RULES_NONE.to_string()
+    } else {
+        ART_USED_RULES_UNSEALED.to_string()
+    }
+}
+
+/// `version` 문자열을 `(code_ver, rules_ver)` 2축으로 검증·분리한다 (`#37`).
+/// 빈 문자열이나 한쪽 축이 빈 `"::r1"` / `"c1::"` / 다중 `"::"` 형식은 `None` 으로 거부한다.
+pub fn split_version_axes_checked(version: &str) -> Option<(&str, &str)> {
+    if version.is_empty() {
+        return None;
+    }
+    match version.split_once("::") {
+        Some((c, r)) => {
+            if c.is_empty() || r.is_empty() || r.contains("::") {
+                None
+            } else {
+                Some((c, r))
+            }
+        }
+        None => Some((version, "")),
+    }
+}
+
+/// 단일 `version` 문자열을 `(code_ver, rules_ver)` 2축으로 분리한다 (`#37`).
+/// 유효하지 않은 빈 축 형식은 `("", "")` 를 돌려줘 우연한 축 일치를 막는다.
+pub fn split_version_axes(version: &str) -> (&str, &str) {
+    split_version_axes_checked(version).unwrap_or(("", ""))
+}
+
 /// 이전 `sem/<id>.jsonl` 의 조문별 캐시 슬라이스(`prev_arts`)가 있으면 미변경 조문을 재사용하고
-/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3).
+/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3, `#37` 8-튜플 메타 확장).
 pub fn sem_law_incremental(
     law: &Value,
     prev_arts: Option<&HashMap<String, Vec<Value>>>,
@@ -409,18 +522,23 @@ pub fn sem_law_incremental(
         let ssig = art_input_sig(id, pos, art);
         let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
         let fut = art_future(art);
-        let n_rows = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
+        let (n_rows, dep_flags, used_hash) = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
             reused_arts += 1;
+            let df = classify_art_dep_flags(cached_rows);
+            let uh = compute_art_used_rules_hash(cached_rows, df);
             out.extend(cached_rows.iter().cloned());
-            cached_rows.len()
+            (cached_rows.len(), df, uh)
         } else {
             parsed_arts += 1;
             let rows = sem_article(id, art)?;
+            let df = classify_art_dep_flags(&rows);
+            let uh = compute_art_used_rules_hash(&rows, df);
             let len = rows.len();
             out.extend(rows);
-            len
+            (len, df, uh)
         };
-        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows]));
+        // 8-튜플: [pos, code, csig, ssig, fut, n_rows, art_dep_flags, art_used_rules_hash]
+        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows, dep_flags, used_hash]));
     }
     Ok((out, arts_meta, reused_arts, parsed_arts))
 }
@@ -464,9 +582,37 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
     let Some(mo) = meta.as_object() else {
         return Ok(SemCacheState::Miss);
     };
-    if mo.get("_meta") != Some(&Value::Bool(true))
-        || mo.get("version").and_then(|v| v.as_str()) != Some(version)
-    {
+    let Some((want_code_ver, want_rules_ver)) = split_version_axes_checked(version) else {
+        return Ok(SemCacheState::Miss);
+    };
+    if mo.get("_meta") != Some(&Value::Bool(true)) {
+        return Ok(SemCacheState::Miss);
+    }
+    let Some(meta_ver_str) = mo.get("version").and_then(|v| v.as_str()) else {
+        return Ok(SemCacheState::Miss);
+    };
+    let Some((ver_code, ver_rules)) = split_version_axes_checked(meta_ver_str) else {
+        return Ok(SemCacheState::Miss);
+    };
+    // `_meta` 의 `code_ver` / `rules_ver` 필드가 있을 때는 `version` 문자열에서 분리한 축과 반드시 일치해야 한다.
+    if let Some(cv) = mo.get("code_ver") {
+        if cv.as_str() != Some(ver_code) {
+            return Ok(SemCacheState::Miss);
+        }
+    }
+    if let Some(rv) = mo.get("rules_ver") {
+        if rv.as_str() != Some(ver_rules) {
+            return Ok(SemCacheState::Miss);
+        }
+    }
+    let exact_ver = meta_ver_str == version;
+    let rules_only_diff = !exact_ver
+        && !want_rules_ver.is_empty()
+        && !ver_rules.is_empty()
+        && ver_code == want_code_ver
+        && ver_rules != want_rules_ver;
+
+    if !exact_ver && !rules_only_diff {
         return Ok(SemCacheState::Miss);
     }
     let has_arts_index = mo.get("arts").and_then(|v| v.as_array()).is_some();
@@ -499,20 +645,24 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
         return Ok(SemCacheState::Miss);
     }
     let sha = key(law, "sha256")?;
-    if mo.get("sha256") == Some(sha) && mo.get("ast").and_then(|v| v.as_str()) == Some(sig) {
+    if exact_ver
+        && mo.get("sha256") == Some(sha)
+        && mo.get("ast").and_then(|v| v.as_str()) == Some(sig)
+    {
         return Ok(SemCacheState::Exact(rows));
     }
 
     if let Some(arts_arr) = mo.get("arts").and_then(|v| v.as_array()) {
         let mut cursor = 0usize;
-        let mut slices: Vec<(String, usize, usize)> = Vec::with_capacity(arts_arr.len());
+        let mut slices: Vec<(String, usize, usize, Option<u64>, Option<String>)> =
+            Vec::with_capacity(arts_arr.len());
         let mut valid_index = true;
         for entry in arts_arr {
             let Some(arr) = entry.as_array() else {
                 valid_index = false;
                 break;
             };
-            if arr.len() < 6 {
+            if arr.len() != 6 && arr.len() != 8 {
                 valid_index = false;
                 break;
             }
@@ -529,17 +679,45 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
                 valid_index = false;
                 break;
             }
-            slices.push((csig.to_string(), cursor, cnt));
+            // 8-튜플이면 dep_flags(arr[6]) 범위와 art_used_rules_hash(arr[7]) 문자열 타입을 엄격히 검증하고,
+            // 구버전 6-튜플은 (None, None) 으로 보수적 폴백 처리한다 (#37).
+            let (dep_flags, used_hash) = if arr.len() == 8 {
+                let Some(df) = arr[6].as_u64() else {
+                    valid_index = false;
+                    break;
+                };
+                if df > ART_DEP_KNOWN_MASK as u64 {
+                    valid_index = false;
+                    break;
+                }
+                let Some(uh) = arr[7].as_str() else {
+                    valid_index = false;
+                    break;
+                };
+                (Some(df), Some(uh.to_string()))
+            } else {
+                (None, None)
+            };
+            slices.push((csig.to_string(), cursor, cnt, dep_flags, used_hash));
             cursor += cnt;
         }
         if valid_index && cursor == rows.len() {
             let mut by_csig = HashMap::with_capacity(slices.len());
-            for (csig, start, cnt) in slices {
+            for (csig, start, cnt, dep_flags, used_hash) in slices {
+                if rules_only_diff
+                    && (dep_flags != Some(ART_DEP_CLASS_A as u64)
+                        || used_hash.as_deref() != Some(ART_USED_RULES_NONE))
+                {
+                    // rules_ver 단독 변경 시 부류 B/C, 구 6-튜플, 미봉인("") 조문은 모두 재파싱한다 (#37)
+                    continue;
+                }
                 by_csig
                     .entry(csig)
                     .or_insert_with(|| rows[start..start + cnt].to_vec());
             }
-            return Ok(SemCacheState::Partial(by_csig));
+            if !by_csig.is_empty() {
+                return Ok(SemCacheState::Partial(by_csig));
+            }
         }
     }
     Ok(SemCacheState::Miss)
@@ -680,7 +858,10 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
             meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            let (code_ver, rules_ver) = split_version_axes(env.version);
             meta.insert("version".into(), Value::String(env.version.into()));
+            meta.insert("code_ver".into(), Value::String(code_ver.into()));
+            meta.insert("rules_ver".into(), Value::String(rules_ver.into()));
             meta.insert("ast".into(), Value::String(sig));
             // 행 수를 적어 두면 줄 경계에서 잘린 캐시를 다음 실행이 알아챈다 (#760)
             meta.insert("rows".into(), Value::from(res.len() as u64));
@@ -1359,6 +1540,259 @@ mod tests {
         let rows = sem_law(&law).expect("sem_law");
         assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
         assert!(!volatile(&law));
+    }
+
+    #[test]
+    fn inv10_two_axis_rules_ver_change_reuses_only_class_a_articles() {
+        let dir = tmp_dir("inv10_two_axis_pos");
+        let path = dir.join("sem").join("L1.jsonl");
+        let law = json!({"id": "L1", "sha256": "s1", "articles": []});
+        let meta = json!({
+            "_meta": true,
+            "sha256": "s1",
+            "version": "c1::r1",
+            "code_ver": "c1",
+            "rules_ver": "r1",
+            "ast": "ast1",
+            "rows": 4,
+            "arts": [
+                [0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ART_USED_RULES_NONE],
+                [1, 2000, "csig_b", "ssig_b", false, 1, ART_DEP_HAS_FAIL, ART_USED_RULES_UNSEALED],
+                [2, 3000, "csig_c", "ssig_c", false, 1, ART_DEP_FALLBACK_HIT, "sha256:0123456789abcdef"],
+                [3, 4000, "csig_unsealed", "ssig_unsealed", false, 1, ART_DEP_CLASS_A, ""]
+            ]
+        });
+        let body = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            meta,
+            json!({"art": "a", "ok": true}),
+            json!({"art": "b", "ok": false}),
+            json!({"art": "c", "ok": true, "kb_term": ["N:상호"]}),
+            json!({"art": "d", "ok": true})
+        );
+        std::fs::write(&path, body).unwrap();
+
+        match read_cache_state(&path, &law, "c1::r2", "ast1").unwrap() {
+            SemCacheState::Partial(map) => {
+                assert!(map.contains_key("csig_a"), "봉인된 부류 A 조문만 rules_ver 변경 시 재사용되어야 함");
+                assert!(!map.contains_key("csig_b"), "부류 B 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert!(!map.contains_key("csig_c"), "부류 C 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert!(!map.contains_key("csig_unsealed"), "미봉인 빈 해시('') 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert_eq!(map.len(), 1);
+            }
+            _ => panic!("rules_ver 단독 변경 시 Partial 반환이어야 함"),
+        }
+        // code_ver 변경 시 전면 Miss
+        assert!(matches!(
+            read_cache_state(&path, &law, "c2::r1", "ast1").unwrap(),
+            SemCacheState::Miss
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_two_axis_legacy_six_tuple_meta_falls_back_on_rules_change() {
+        let dir = tmp_dir("inv10_two_axis_leg");
+        let path = dir.join("sem").join("L2.jsonl");
+        let law = json!({"id": "L2", "sha256": "s2", "articles": []});
+        let meta = json!({
+            "_meta": true,
+            "sha256": "s2",
+            "version": "c1::r1",
+            "ast": "ast2",
+            "rows": 1,
+            "arts": [
+                [0, 1000, "csig_legacy", "ssig_legacy", false, 1]
+            ]
+        });
+        let body = format!("{}\n{}\n", meta, json!({"art": "legacy", "ok": true}));
+        std::fs::write(&path, body).unwrap();
+
+        // 동일 version이면 구버전 6-튜플도 Exact/Partial 로 정상 호환
+        assert!(matches!(
+            read_cache_state(&path, &law, "c1::r1", "ast2").unwrap(),
+            SemCacheState::Exact(_)
+        ));
+        // rules_ver가 바뀌면 dep_flags가 없는 구버전 6-튜플은 보수적으로 재파싱(Miss)
+        assert!(matches!(
+            read_cache_state(&path, &law, "c1::r2", "ast2").unwrap(),
+            SemCacheState::Miss
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage0_repro_real_producer_fallback_markers_and_empty_axis_rejection() {
+        // 반례 1: 실제 ksem-front(v0.1.0/develop)가 폴백 구제 시 방출하는 `"norm": [...]`, `"kb_term": [...]` 행이
+        // ART_DEP_CLASS_A(0)로 오분류되면 rules_ver 변경 시 구제 행이 stale 재사용됨.
+        let kb_rescued_row = json!({
+            "ok": true,
+            "kb_term": ["N:임차자->임차인"],
+            "text": "임차자는 차임을 지급하여야 한다."
+        });
+        let df_kb = classify_art_dep_flags(std::slice::from_ref(&kb_rescued_row));
+        assert_eq!(df_kb, ART_DEP_FALLBACK_HIT);
+        assert!(compute_art_used_rules_hash(&[kb_rescued_row], df_kb).starts_with("sha256:"));
+
+        let knorm_rescued_row = json!({
+            "ok": true,
+            "norm": ["S:할수있다->할 수 있다"],
+            "text": "시장은 지원할 수 있다."
+        });
+        let df_norm = classify_art_dep_flags(std::slice::from_ref(&knorm_rescued_row));
+        assert_eq!(df_norm, ART_DEP_FALLBACK_HIT);
+        assert!(compute_art_used_rules_hash(&[knorm_rescued_row], df_norm).starts_with("sha256:"));
+
+        // 반례 2: `ok` 필드가 빠진 행이나 빈 조문은 성공(부류 A)으로 침묵 간주하지 말고 보수적으로 비-A 판정해야 함
+        assert_ne!(
+            classify_art_dep_flags(&[json!({"text": "missing ok field"})]),
+            ART_DEP_CLASS_A,
+            "row without explicit `ok: true` must not be trusted as Class A"
+        );
+        assert_ne!(classify_art_dep_flags(&[]), ART_DEP_CLASS_A);
+
+        // 반례 3: 빈 축(`"::r2"`, `"c1::"`, `"c1::r1::x"`)이나 `_meta.version` 과 `code_ver`/`rules_ver` 불일치 메타는 거부(Miss)해야 함
+        assert!(split_version_axes_checked("::r2").is_none());
+        assert!(split_version_axes_checked("c1::").is_none());
+        assert!(split_version_axes_checked("c1::r1::x").is_none());
+        assert!(crate::two_axis_version("", "r1").is_err());
+        assert!(crate::two_axis_version("c1", "r1::r2").is_err());
+
+        let dir = tmp_dir("stage0_inconsistent_meta");
+        let path = dir.join("sem").join("L_inconsistent.jsonl");
+        let law = json!({"id": "L_inconsistent", "sha256": "s_inc", "articles": []});
+        let inconsistent_meta = json!({
+            "_meta": true,
+            "sha256": "s_inc",
+            "version": "cOLD::r1",
+            "code_ver": "c1",
+            "rules_ver": "r1",
+            "ast": "ast1",
+            "rows": 1,
+            "arts": [[0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ART_USED_RULES_NONE]]
+        });
+        std::fs::write(&path, format!("{}\n{}\n", inconsistent_meta, json!({"ok": true}))).unwrap();
+        assert!(matches!(
+            read_cache_state(&path, &law, "c1::r2", "ast1").unwrap(),
+            SemCacheState::Miss
+        ));
+        assert!(matches!(
+            read_cache_state(&path, &law, "::r2", "ast1").unwrap(),
+            SemCacheState::Miss
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_two_axis_worker_cold_vs_incremental_zero_diff_and_real_fallback() {
+        let dir = tmp_dir("inv10_two_axis_e2e");
+        let inc_sem = dir.join("inc_sem");
+        let cold_sem = dir.join("cold_sem");
+        std::fs::create_dir_all(&inc_sem).unwrap();
+        std::fs::create_dir_all(&cold_sem).unwrap();
+
+        // 실제 version_from_dir 2축 방출 확인
+        let ksem_dir = dir.join("ksem_stub");
+        std::fs::create_dir_all(&ksem_dir).unwrap();
+        std::fs::write(ksem_dir.join("ksem.py"), "# stub ksem\n").unwrap();
+        let prod_ver = crate::version_from_dir(&ksem_dir).expect("version_from_dir");
+        if ksem_front::kterm::active_rules_bytes().is_some() {
+            assert!(
+                split_version_axes_checked(&prod_ver).map(|(c, r)| !c.is_empty() && !r.is_empty()).unwrap_or(false),
+                "active KB rules must emit validated `code_ver::rules_ver`: {prod_ver}"
+            );
+        }
+
+        // 실제 ksem-front 파서를 통과하는 3개 조문:
+        // - 제1조: 1차 파싱 직접 성공(부류 A)
+        // - 제2조: 실제 norm_rules.json(`기재사항외에` -> `기재사항 외에`) 폴백 구제(부류 C, `norm` 필드 방출)
+        // - 제3조: 미해결 비문(부류 B, `ok: false`)
+        let law = json!({
+            "id": "LE2E",
+            "sha256": "sha_le2e",
+            "name": "이축검증법",
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(의무) 사업자는 안전기준을 준수하여야 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(신고) 경찰공무원은 휴무일 또는 근무시간외에 2시간 이내에 직무에 복귀하기 어려운 지역으로 여행을 하고자 할 때에는 소속 경찰기관의 장에게 신고를 하여야 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 3000,
+                    "text": format!("제3조(미결) {}준수하여야 한다.", "기준 ".repeat(130)),
+                    "paras": []
+                }
+            ]
+        });
+
+        fn mk_env<'a>(sd: &'a Path, ver: &'a str) -> Env<'a> {
+            Env {
+                sem_dir: sd,
+                version: ver,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+            }
+        }
+
+        // 1) 초기 `c1::r1` 실행
+        let w1 = worker(&law, &mk_env(&inc_sem, "c1::r1"));
+        assert!(w1.err.is_none(), "w1 err: {:?}", w1.err);
+        assert!(!w1.cached);
+
+        // 기록된 실제 `_meta` 의 부류 플래그와 봉인 해시 확인
+        let cached_file = inc_sem.join("LE2E.jsonl");
+        let first_line = std::fs::read_to_string(&cached_file)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        let meta_v: Value = serde_json::from_str(&first_line).unwrap();
+        let arts_v = meta_v["arts"].as_array().unwrap();
+        assert_eq!(arts_v.len(), 3);
+        assert_eq!(arts_v[0][6].as_u64(), Some(ART_DEP_CLASS_A as u64));
+        assert_eq!(arts_v[0][7].as_str(), Some(ART_USED_RULES_NONE));
+        assert_eq!(arts_v[1][6].as_u64(), Some(ART_DEP_FALLBACK_HIT as u64), "실제 ksem-front norm 폴백 조문이 부류 C로 기록돼야 함");
+        assert!(arts_v[1][7].as_str().unwrap_or("").starts_with("sha256:"));
+        assert_eq!(arts_v[2][6].as_u64(), Some(ART_DEP_HAS_FAIL as u64));
+
+        // 2) 동일 버전(`c1::r1`) 재실행: Exact 히트 (재파싱 0건)
+        let w_exact = worker(&law, &mk_env(&inc_sem, "c1::r1"));
+        assert!(w_exact.err.is_none());
+        assert!(w_exact.cached);
+
+        // 3) `rules_ver` 단독 변경(`c1::r2`): 제1조(부류 A)만 슬라이스 재사용(`reused_arts == 1`, `parsed_arts == 2`)되고
+        //    제2조(부류 C)·제3조(부류 B)는 재파싱되며, 콜드 빌드 산출물과 바이트 단위로 0-Diff 일치해야 함.
+        let sig = law_input_sig(&law);
+        match read_cache_state(&cached_file, &law, "c1::r2", &sig).unwrap() {
+            SemCacheState::Partial(map) => {
+                assert_eq!(map.len(), 1, "부류 A 인 제1조만 재사용 맵에 남아야 함");
+                let (_, _, reused, parsed) = sem_law_incremental(&law, Some(&map)).unwrap();
+                assert_eq!(reused, 1);
+                assert_eq!(parsed, 2);
+            }
+            _ => panic!("rules_ver 단독 변경 시 Partial 이어야 함"),
+        }
+
+        let w_inc = worker(&law, &mk_env(&inc_sem, "c1::r2"));
+        let w_cold = worker(&law, &mk_env(&cold_sem, "c1::r2"));
+        assert!(w_inc.err.is_none() && w_cold.err.is_none());
+        assert!(!w_inc.cached);
+        assert_eq!(
+            std::fs::read(inc_sem.join("LE2E.jsonl")).unwrap(),
+            std::fs::read(cold_sem.join("LE2E.jsonl")).unwrap(),
+            "INV-10: rules_ver 변경 증분 빌드와 콜드 빌드 산출물이 바이트 단위로 0-Diff 일치해야 함"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
