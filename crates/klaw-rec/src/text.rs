@@ -86,7 +86,7 @@ pub fn rx() -> &'static Rx {
         norm_np_det: PyRe::anchored(r"(?:그|이|해당|당해|각)\s+"),
         canon_tail: PyRe::new(r"(?:하지|되지|지|하는|되는|한|된|하|인|이|가|는|은|하면|되면|면)$"),
         cond_tail: PyRe::new(r"\s*(?:경우|때)$"),
-        lemma_tail: PyRe::new(r"(?:하|되|시키|받)$"),
+        lemma_tail: PyRe::new(r"(?:한다|된다|하|되|시키|받)$"),
         neg: PyRe::new(r"(?:이|가)?\s*(?:아닌|아니한|않은|없는|아니하는|않는)\s*(경우|때)$"),
         inline_exc: PyRe::new(r"(?:아니하고는|않고는|아니하고서는|제외하고는|제외하고|제외하며|외에는|외에도|외에|아니면)$"),
         exc_tail: PyRe::new(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$"),
@@ -163,7 +163,7 @@ pub fn rx() -> &'static Rx {
         label_subj: PyRe::anchored(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$"),
         basis_ref: PyRe::anchored(r"^(?:「|법\s*제|영\s*제|같은\s?법)"),
         rel_basis_ref: PyRe::anchored(r"^(?:「|(?:같은\s*)?(?:법|영|시행령|규칙|시행규칙|조례)\s*제|같은\s?(?:법|영|시행령|규칙|시행규칙|조례))"),
-        term_word: PyRe::new(r"용어|정의|뜻"),
+        term_word: PyRe::new(r"용어|정의|뜻(?!밖)"),
         def_qt: PyRe::anchored(r#"^\s*(?:\d+\.\s*)?(?:(?:이|같은)\s*(?:법|영|규칙|조례|편|장|절|관|조|항)(?:\s*(?:및|과|와)\s*(?:이|같은)?\s*(?:법|영|규칙|조례|편|장|절|관|조|항))?\s*에서\s*(?:사용하는\s*)?)?["“]([^"”]{1,60})["”]"#),
         def_body_strip: PyRe::new(r#"[\s"'“”]"#),
         def_multi: PyRe::new(r#"["“][^"”]{1,60}["”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)"#),
@@ -171,7 +171,7 @@ pub fn rx() -> &'static Rx {
         next_items: PyRe::new(r"다음\s?각\s?(?:호|목)"),
         qqual_num: PyRe::new(r"\d[\d,.]*\s*[가-힣%]{0,2}"),
         qsubj_word: PyRe::new(r"위원|임기|정원|의장"),
-        skip_title: PyRe::new(r"목적|정의|시행일|적용\s*범위"),
+        skip_title: PyRe::new(r"^\s*(?:목적|정의|시행일|적용\s*범위)\s*$"),
     })
 }
 
@@ -330,7 +330,10 @@ pub fn family_key(name: &str) -> String {
     let n = norm(name);
     for suf in ["시행규칙", "시행령"] {
         if let Some(x) = n.strip_suffix(suf) {
-            return x.to_string();
+            // `시행령`·`시행규칙` 단독 이름을 빼면 빈 글자가 된다: 가족 열쇠는 이름 그대로 둔다 (#821).
+            if !x.is_empty() {
+                return x.to_string();
+            }
         }
     }
     n
@@ -371,6 +374,13 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
             return v;
         }
     }
+    // 종류에 `시행규칙` 이 들어가도 그냥 `규칙` 부분열이 먼저 걸려 자치규칙(6)으로 떨어지지 않게 한다 (#821).
+    if kd.contains("시행규칙") {
+        return if name.unwrap_or("").contains("조례") { 6 } else { 3 };
+    }
+    if kd.contains("시행령") {
+        return if name.unwrap_or("").contains("조례") { 6 } else { 2 };
+    }
     for k in LEVEL_LONGEST_FIRST {
         if kd.contains(k) {
             return level_get(k).unwrap();
@@ -378,10 +388,10 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
     }
     let n = name.unwrap_or("");
     if n.ends_with("시행령") {
-        return 2;
+        return if n.contains("조례") { 6 } else { 2 };
     }
     if n.ends_with("시행규칙") {
-        return 3;
+        return if n.contains("조례") { 6 } else { 3 };
     }
     if n.ends_with("조례") {
         return 5;

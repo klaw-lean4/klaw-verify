@@ -42,12 +42,20 @@ pub struct LawOut {
 }
 
 impl LawOut {
+    /// 오류 행은 `recs` 를 `null` 로 낸다: 정상 0건 법령(`[[],[],[],[],[]]`)과 모양으로 구분된다 (#22).
+    /// `qty_dropped`·`local_reserve` 는 `st` 안에만 있으면 `recs` 만 읽는 소비자가 잃으므로 줄에도 싣는다.
     pub fn to_json(&self) -> Value {
-        let recs = match &self.recs {
-            Some(r) => json!([r.norms, r.qtys, r.defs, r.typing, r.dls]),
-            None => json!([[], [], [], [], []]),
-        };
-        json!({"id": self.id, "st": self.st, "recs": recs, "err": self.err})
+        match &self.recs {
+            Some(r) => json!({
+                "id": self.id,
+                "st": self.st,
+                "recs": [r.norms, r.qtys, r.defs, r.typing, r.dls],
+                "qty_dropped": r.qty_dropped,
+                "local_reserve": Value::Object(r.local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()),
+                "err": self.err
+            }),
+            None => json!({"id": self.id, "st": self.st, "recs": Value::Null, "qty_dropped": Value::Null, "local_reserve": Value::Null, "err": self.err}),
+        }
     }
 }
 
@@ -61,19 +69,25 @@ pub fn safe_law_id(id: &str) -> bool {
         && id != ".."
 }
 
-/// sem 캐시 읽기. 다음이 하나라도 어긋나면 오류다(#742).
+/// sem 캐시 읽기. 다음이 하나라도 어긋나면 오류다(#742·#22).
 /// - 첫 줄 `_meta` 가 `true` (참값 `1`·`"x"` 는 받지 않는다)
 /// - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같다 (없는 법령은 다른 법령의 캐시를 받아들이지 않는다)
 /// - `_meta.version` 이 `--sem-version` 과 같다
+/// - `_meta.rows` 가 정수이고 줄 경계로 끝난 본문 줄 수와 같다 (잘린 캐시를 거부한다, klaw-sem `read_cache_state` 와 같은 기준)
+/// - `_meta.ast` 가 `law_input_sig(law)` 와 같다 (다른 입력의 캐시를 거부한다)
+/// - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아니다
 pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
     let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
-    let mut line = String::new();
-    let n = rd.read_line(&mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    let mut line = Vec::new();
+    let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     if n == 0 {
         return Err(format!("sem cache {}: 비어 있습니다", path.display()));
     }
-    let meta: Value = serde_json::from_str(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
+    if line.last() != Some(&b'\n') {
+        return Err(format!("sem cache {}: 메타 줄이 줄 경계에서 끝나지 않은 잘린 파일입니다", path.display()));
+    }
+    let meta: Value = serde_json::from_slice(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
     match meta.get("_meta") {
         Some(Value::Bool(true)) => {}
         _ => return Err(format!("sem cache {}: 첫 줄 _meta 가 true 가 아닙니다", path.display())),
@@ -93,10 +107,34 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
         Some(_) => return Err("sem cache: version 이 문자열이 아닙니다".into()),
         None => return Err(format!("sem cache {}: _meta 에 version 이 없습니다", path.display())),
     }
+    let expect_rows = match meta.get("rows").and_then(|v| v.as_u64()) {
+        Some(n) => n,
+        None => return Err(format!("sem cache {}: _meta 에 rows(행 수)가 없거나 음이 아닌 정수가 아닙니다", path.display())),
+    };
+    let sig = util::law_input_sig(law);
+    match meta.get("ast") {
+        Some(Value::String(a)) if *a == sig => {}
+        Some(Value::String(a)) => return Err(format!("sem cache: ast mismatch ({a} != {sig})")),
+        Some(_) => return Err("sem cache: _meta.ast 가 문자열이 아닙니다".into()),
+        None => return Err(format!("sem cache {}: _meta 에 ast 가 없습니다", path.display())),
+    }
+    if util::flag_on(meta.get("volatile")) && meta.get("arts").and_then(|v| v.as_array()).is_none() {
+        return Err(format!("sem cache {}: volatile 캐시이며 조문 색인(arts)이 없어 재사용할 수 없습니다", path.display()));
+    }
     let mut res = vec![];
-    for (i, l) in rd.lines().enumerate() {
-        let l = l.map_err(|e| format!("sem cache {}:{}: {e}", path.display(), i + 2))?;
-        res.push(serde_json::from_str(&l).map_err(|e| format!("sem row {}:{}: {e}", path.display(), i + 2))?);
+    loop {
+        line.clear();
+        let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            return Err(format!("sem cache {}:{}: 줄 경계에서 잘린 캐시입니다", path.display(), res.len() + 2));
+        }
+        res.push(serde_json::from_slice(&line).map_err(|e| format!("sem row {}:{}: {e}", path.display(), res.len() + 2))?);
+    }
+    if res.len() as u64 != expect_rows {
+        return Err(format!("sem cache {}: 행 수 불일치 (_meta.rows={expect_rows}, 실제={})", path.display(), res.len()));
     }
     Ok(res)
 }
@@ -151,17 +189,17 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     }
     // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
     for q in &r.qtys {
-        if !truthy(q.get("expired")) {
+        if !flag_on(q.get("expired")) {
             out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
         }
     }
     for d in &r.defs {
-        if !truthy(d.get("expired")) {
+        if !flag_on(d.get("expired")) {
             out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
         }
     }
     for d in &r.dls {
-        if !truthy(d.get("expired")) {
+        if !flag_on(d.get("expired")) {
             out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
         }
     }
@@ -287,26 +325,38 @@ mod tests {
         assert!(!safe_law_id(&"a".repeat(121)));
     }
 
+    fn sem_meta(law: &Value, version: &str, rows: u64) -> Value {
+        json!({"_meta": true, "sha256": law.get("sha256").cloned().unwrap_or(Value::Null), "version": version,
+               "ast": util::law_input_sig(law), "rows": rows})
+    }
+
     #[test]
     fn read_sem_requires_true_meta_and_matching_sha_and_version() {
         let d = tmp("read_sem");
         let law = law_with_sha();
         // `1` 은 참값이지만 `_meta` 로는 받지 않는다
-        let p = sem_file(&d, &json!({"_meta": 1, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        let mut m = sem_meta(&law, "v1", 1);
+        m["_meta"] = json!(1);
+        let p = sem_file(&d, &m, &[sem_row()]);
         assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
-        let p = sem_file(&d, &json!({"_meta": "x", "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        m["_meta"] = json!("x");
+        let p = sem_file(&d, &m, &[sem_row()]);
         assert!(read_sem(&p, &law, "v1").unwrap_err().contains("_meta"));
         // 해시가 다르면 오류
-        let p = sem_file(&d, &json!({"_meta": true, "sha256": "zzz", "version": "v1"}), &[sem_row()]);
+        let mut m = sem_meta(&law, "v1", 1);
+        m["sha256"] = json!("zzz");
+        let p = sem_file(&d, &m, &[sem_row()]);
         assert!(read_sem(&p, &law, "v1").unwrap_err().contains("sha256"));
         // 버전이 다르면 오류
-        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v2"}), &[sem_row()]);
+        let p = sem_file(&d, &sem_meta(&law, "v2", 1), &[sem_row()]);
         assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
         // 버전이 없어도 오류
-        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc"}), &[sem_row()]);
+        let mut m = sem_meta(&law, "v1", 1);
+        m.as_object_mut().unwrap().remove("version");
+        let p = sem_file(&d, &m, &[sem_row()]);
         assert!(read_sem(&p, &law, "v1").unwrap_err().contains("version"));
         // 해시가 없는 법령은 다른 법령의 캐시를 받아들이지 않는다
-        let p = sem_file(&d, &json!({"_meta": true, "sha256": "abc", "version": "v1"}), &[sem_row()]);
+        let p = sem_file(&d, &sem_meta(&law, "v1", 1), &[sem_row()]);
         let no_sha = json!({"id": "L1", "name": "시험법", "kind": "법률"});
         assert!(read_sem(&p, &no_sha, "v1").unwrap_err().contains("sha256"));
         // 빈 파일
@@ -314,6 +364,63 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(read_sem(&empty, &law, "v1").unwrap_err().contains("비어"));
         // 맞는 캐시
+        assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_sem_rejects_truncated_volatile_and_other_input_caches() {
+        let d = tmp("read_sem_strict");
+        let law = law_with_sha();
+        let good = sem_meta(&law, "v1", 1);
+        // 양성: rows·ast 가 맞는 캐시는 읽는다
+        let p = sem_file(&d, &good, &[sem_row()]);
+        assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+
+        // 음성: rows 가 없다
+        let mut m = good.clone();
+        m.as_object_mut().unwrap().remove("rows");
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("rows"));
+        let mut m = good.clone();
+        m["rows"] = json!("1");
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("rows"));
+
+        // 음성: rows: 100 인데 2줄만 남은 캐시
+        let p = sem_file(&d, &sem_meta(&law, "v1", 100), &[sem_row(), sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("행 수"));
+
+        // 음성: 마지막 줄이 줄 경계에서 잘린 캐시
+        let p = d.join("trunc.jsonl");
+        let body = format!(
+            "{}\n{}",
+            serde_json::to_string(&good).unwrap(),
+            &serde_json::to_string(&sem_row()).unwrap()[..20]
+        );
+        std::fs::write(&p, body).unwrap();
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("잘린"));
+
+        // 음성: ast 가 다른(다른 입력의) 캐시
+        let mut m = good.clone();
+        m["ast"] = json!("0000000000000000");
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("ast"));
+        let mut m = good.clone();
+        m.as_object_mut().unwrap().remove("ast");
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("ast"));
+
+        // 음성: volatile 표지가 켜졌는데 arts 색인이 없는 옛 캐시
+        let mut m = good.clone();
+        m["volatile"] = json!(true);
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("volatile"));
+        // 양성: volatile 이어도 ast·arts 색인이 있는 현행 캐시는 읽는다
+        let mut m = good.clone();
+        m["volatile"] = json!(true);
+        m["arts"] = json!([]);
+        let p = sem_file(&d, &m, &[sem_row()]);
         assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -404,6 +511,13 @@ mod tests {
             json!({"fam": "f", "expired": 0}),
         );
         assert_eq!(shard_lines(&r).unwrap().len(), 4, "규범 1 + 수치·정의·기한 3");
+        // 문자열 `"false"` 는 klaw-sem `flag_on` 처럼 만료가 아니다(단독 경로 `truthy` 는 참으로 읽어 샤드에서 뺐다)
+        let r = recs(
+            json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": "false"}),
+            json!({"fam": "f", "term": "t", "expired": "false"}),
+            json!({"fam": "f", "expired": "false"}),
+        );
+        assert_eq!(shard_lines(&r).unwrap().len(), 4, "문자열 false 는 만료가 아니다");
         let r = recs(
             json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
             json!({"fam": "f", "term": "t", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),

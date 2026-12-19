@@ -25,12 +25,16 @@ fn sem_row() -> Value {
            "ir": [{"mod": "OBL", "subj": "법무부장관", "act": "제출", "obj": "신고서", "verb": "제출", "args": [], "conds": [], "excs": []}]})
 }
 
-/// `sem/L1.jsonl`(맞는 캐시)을 써 둔다.
+/// `sem/L1.jsonl`(맞는 캐시)을 써 둔다. `_meta.rows`·`_meta.ast` 는 생산자(klaw-sem)와 같은 기준을 싣는다(#22).
 fn write_sem(dir: &Path, id: &str, sha: &str, version: &str) {
     std::fs::create_dir_all(dir.join("sem")).unwrap();
+    let mut l = law(id);
+    l["sha256"] = json!(sha);
     let body = format!(
         "{}\n{}\n",
-        serde_json::to_string(&json!({"_meta": true, "sha256": sha, "version": version})).unwrap(),
+        serde_json::to_string(&json!({"_meta": true, "sha256": sha, "version": version,
+                "ast": klaw_rec::util::law_input_sig(&l), "rows": 1}))
+            .unwrap(),
         serde_json::to_string(&sem_row()).unwrap()
     );
     std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
@@ -120,18 +124,23 @@ fn every_law_failing_is_a_nonzero_exit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #22: 부분 실패(일부 법령 오류)는 종료 코드 1 이고, 오류 행은 `recs: null` 로 정상 0건 법령과 구분된다.
 #[test]
-fn partial_failure_stays_zero_and_reports_errors() {
+fn partial_failure_is_nonzero_and_marks_error_rows() {
     let d = tmp("partial");
     write_sem(&d, "L1", "abc", "v1");
     let laws = write_laws(&d, &[law("L1"), law("NOPE")]);
     let o = run(&d, &laws, &[]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let l = lines(&o);
     assert_eq!(l.len(), 2);
     assert!(l[0]["err"].is_null());
     assert_eq!(l[0]["id"], json!("L1"));
+    assert!(l[0]["recs"].is_array(), "정상 법령은 recs 배열: {}", l[0]);
+    assert!(l[0]["qty_dropped"].is_number(), "qty_dropped 를 줄에도 싣는다: {}", l[0]);
+    assert!(l[0]["local_reserve"].is_object(), "local_reserve 를 줄에도 싣는다: {}", l[0]);
     assert!(l[1]["err"].as_str().unwrap().contains("sem cache"));
+    assert!(l[1]["recs"].is_null(), "오류 행은 recs 가 null: {}", l[1]);
     assert!(stderr(&o).contains("laws=2 errors=1"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -143,18 +152,12 @@ fn duplicate_law_id_is_an_error_line() {
     let laws = write_laws(&d, &[law("L1"), law("L1")]);
     let shards = d.join("shards");
     let o = run(&d, &laws, &["--shards", shards.to_str().unwrap()]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    // 중복 줄은 오류 행이므로 부분 실패(종료 코드 1)이고, 샤드는 바꾸지 않는다.
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let l = lines(&o);
     assert_eq!(l.len(), 2);
     assert!(l[0]["err"].is_null());
     assert!(l[1]["err"].as_str().unwrap().contains("중복된 법령 id"), "{}", stderr(&o));
-    // 두 번 들어가지 않는다: 샤드 줄은 한 벌만 나온다
-    let mut n = 0;
-    for e in std::fs::read_dir(&shards).unwrap() {
-        let p = e.unwrap().path();
-        n += std::fs::read_to_string(p).unwrap().lines().count();
-    }
-    assert_eq!(n, 1, "샤드 줄 수");
     assert!(stderr(&o).contains("duplicates=1"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -171,8 +174,15 @@ fn wrapper_error_lines_are_skipped_and_counted() {
     );
     std::fs::write(&p, body).unwrap();
     let o = run(&d, &p, &[]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(lines(&o).len(), 1);
+    // #22: 건너뛴 줄도 출력에 행으로 남기고, 건너뛴 것이 있으면 부분 실패(종료 코드 1)다.
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let l = lines(&o);
+    assert_eq!(l.len(), 2, "입력 줄 수만큼 행이 나온다: {l:?}");
+    assert!(l[0]["id"].is_null());
+    assert!(l[0]["err"].as_str().unwrap().contains("건너뛰"), "{}", l[0]);
+    assert!(l[0]["recs"].is_null());
+    assert_eq!(l[1]["id"], json!("L1"));
+    assert!(l[1]["err"].is_null());
     assert!(stderr(&o).contains("skipped=1 (err=1, null=0)"), "{}", stderr(&o));
     // 오류 줄만 있으면 처리한 법령이 없으므로 0 이 아니다
     std::fs::write(&p, format!("{}\n", serde_json::to_string(&json!({"file": "bad.xml", "law": null, "err": "boom"})).unwrap())).unwrap();
@@ -350,7 +360,7 @@ fn output_same_file_as_other_inputs_is_rejected() {
     std::fs::write(&chains, b"{}").unwrap();
     let deleg = d.join("deleg.jsonl");
     std::fs::write(&deleg, b"").unwrap();
-    let deleg_csv = format!("{},{}", d.join("none.jsonl").display(), deleg.display());
+    let deleg_csv = format!("{}", deleg.display());
     let ids = d.join("ids.json");
     std::fs::write(&ids, b"[\"L1\"]").unwrap();
     let knp = d.join("knp.jsonl");
@@ -552,5 +562,155 @@ fn empty_or_all_failing_laws_and_dir_out_preserve_existing_out_904() {
     let ok_laws = write_laws(&d, &[law("L1")]);
     let o = run(&d, &ok_laws, &["--out", out_dir.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `sem/<id>.jsonl` 을 주어진 법령과 맞는 `_meta`(ast·rows 포함)로 쓴다.
+fn write_sem_for(dir: &Path, l: &Value, version: &str) {
+    std::fs::create_dir_all(dir.join("sem")).unwrap();
+    let id = l["id"].as_str().unwrap();
+    let rows: Vec<String> = vec![serde_json::to_string(&sem_row()).unwrap()];
+    let body = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"_meta": true, "sha256": l["sha256"], "version": version,
+                "ast": klaw_rec::util::law_input_sig(l), "rows": rows.len()})).unwrap(),
+        rows.join("\n")
+    );
+    std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
+}
+
+/// #22: 부분 오류에서 기존 샤드(완전한 이전 결과)를 부분 결과로 덮지 않고, 오류 행은 `--out` 에 남긴다.
+#[test]
+fn partial_failure_keeps_old_shards_and_commits_error_rows() {
+    let d = tmp("partial_shards");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1"), law("NOPE")]);
+    let shards = d.join("shards");
+    std::fs::create_dir_all(&shards).unwrap();
+    std::fs::write(shards.join("norm-00.jsonl"), b"OLD-SHARD\n").unwrap();
+    let out = d.join("recs.jsonl");
+    let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"OLD-SHARD\n", "부분 결과가 완전한 샤드를 덮으면 안 된다");
+    let body = std::fs::read_to_string(&out).unwrap();
+    let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 2, "{body}");
+    assert!(rows[0]["err"].is_null());
+    assert!(rows[1]["err"].as_str().unwrap().contains("sem cache"));
+    assert!(rows[1]["recs"].is_null());
+    // 임시 샤드 폴더가 남지 않는다
+    let leftovers: Vec<String> = std::fs::read_dir(&shards)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("klaw-rec-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // 양성 대조: 오류가 없으면 새 샤드가 바뀌어 들어간다
+    let ok_laws = write_laws(&d, &[law("L1")]);
+    let o = run(&d, &ok_laws, &["--shards", shards.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!shards.join("norm-00.jsonl").exists() || std::fs::read(shards.join("norm-00.jsonl")).unwrap() != b"OLD-SHARD\n");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #22: `--rec-dir` 단독 실행이 `_rec_index.pkl` 까지 갱신해 본 경로(klaw-sem) 계약 `(sha, cs, sig)` 와 맞춘다.
+#[test]
+fn rec_dir_writes_index_with_klaw_sem_signature() {
+    use klaw_rec::recpkl::{self, P};
+    let d = tmp("rec_index");
+    let l = law("L1");
+    write_sem_for(&d, &l, "v1");
+    let laws = write_laws(&d, &[l.clone()]);
+    let rec_dir = d.join("sem").join("_rec");
+    let rec_ver_json = r#"["V1","REC1",true]"#;
+    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(rec_dir.join("L1.pkl").exists(), "레코드 캐시 파일");
+    let ver = recpkl::ver_of(rec_ver_json).unwrap();
+    let idx = recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver).expect("index");
+    let opt = recpkl::opt_sig("v1", None, None, None, false, None).unwrap();
+    let cs = recpkl::ctx_sig(&l, None, None).unwrap();
+    let sig = P::Str(format!("{}|opt:{}", klaw_rec::util::law_input_sig(&l), opt));
+    assert_eq!(idx.map.get("L1"), Some(&P::Tuple(vec![P::Str("abc".into()), cs, sig])), "klaw-sem rec_hit 와 같은 항목");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #22: 손상된 색인은 빈 색인과 구분해 경고하고 새로 쓴다. 양성: 깨진 색인이 없으면 경고가 없다.
+#[test]
+fn corrupt_rec_index_is_reported_and_rebuilt() {
+    let d = tmp("rec_index_corrupt");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1")]);
+    let rec_dir = d.join("sem").join("_rec");
+    let rec_ver_json = r#"["V1","REC1",true]"#;
+    let idx_path = d.join("sem").join("_rec_index.pkl");
+    std::fs::write(&idx_path, b"not a pickle").unwrap();
+    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stderr(&o).contains("rec index 경고"), "{}", stderr(&o));
+    let ver = klaw_rec::recpkl::ver_of(rec_ver_json).unwrap();
+    let idx = klaw_rec::recpkl::Index::try_load(&idx_path, &ver).expect("rebuilt index parses");
+    assert!(idx.map.contains_key("L1"), "색인이 새로 쓰여야 한다");
+    // 양성: 이제 색인이 정상이므로 경고가 없다
+    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("rec index 경고"), "{}", stderr(&o));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #22: 시행 전(future) 조문이 있는 volatile 법령은 레코드 캐시·색인에 쓰지 않는다.
+#[test]
+fn volatile_law_is_not_written_to_rec_cache_or_index() {
+    let d = tmp("rec_index_volatile");
+    let mut l = law("L1");
+    l["articles"][0]["future"] = json!(true);
+    write_sem_for(&d, &l, "v1");
+    let laws = write_laws(&d, &[l]);
+    let rec_dir = d.join("sem").join("_rec");
+    let rec_ver_json = r#"["V1","REC1",true]"#;
+    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!rec_dir.join("L1.pkl").exists(), "volatile 법령은 레코드 캐시를 쓰지 않는다");
+    let ver = klaw_rec::recpkl::ver_of(rec_ver_json).unwrap();
+    let idx = klaw_rec::recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver).unwrap_or_else(|_| {
+        klaw_rec::recpkl::Index { ver: ver.clone(), map: Default::default() }
+    });
+    assert!(!idx.map.contains_key("L1"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #22: sem 캐시의 rows·ast 가 어긋나면 단독 경로는 부분 결과를 내지 않고 법령 오류로 끝난다.
+#[test]
+fn stale_sem_meta_rows_or_ast_is_an_error() {
+    let d = tmp("sem_stale_meta");
+    let l = law("L1");
+    let sem = d.join("sem");
+    std::fs::create_dir_all(&sem).unwrap();
+    let write = |meta: Value| {
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&meta).unwrap(),
+            serde_json::to_string(&sem_row()).unwrap()
+        );
+        std::fs::write(sem.join("L1.jsonl"), body).unwrap();
+    };
+    let laws = write_laws(&d, &[l.clone()]);
+    let sig = klaw_rec::util::law_input_sig(&l);
+    // 음성: rows 가 실제 줄 수와 다르다
+    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 5}));
+    let o = run(&d, &laws, &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("행 수"), "{}", lines(&o)[0]);
+    // 음성: ast 가 다른 입력의 서명이다
+    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": "0000000000000000", "rows": 1}));
+    let o = run(&d, &laws, &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("ast"), "{}", lines(&o)[0]);
+    // 양성: rows·ast 가 맞으면 처리한다
+    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1}));
+    let o = run(&d, &laws, &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(lines(&o)[0]["err"].is_null());
     let _ = std::fs::remove_dir_all(&d);
 }

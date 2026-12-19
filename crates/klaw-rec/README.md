@@ -41,14 +41,18 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
 - `--laws`: 한 줄에 법령 dict 하나(`parse_law_xml` 결과, `klaw-xml parse` 의 `{"file","law","err"}` 줄도 받음).
   `run_sem(laws, …)` 에 넘기는 목록 그대로입니다(부르는 쪽이 `context` 법령을 뺍니다). 쓰는 키는
   `id`, `name`, `kind`, `org`, `sha256`, `articles[].code`, `articles[].title`.
-  - `err` 가 실린 줄은 처리하지 않고 건너뛰며, `law` 가 `null` 인 줄도 건너뜁니다. 건너뛴 수는 마지막 줄의
-    `skipped=N (err=A, null=B)` 로 보고합니다(예전에는 조용히 사라졌습니다).
+  - `err` 가 실린 줄은 처리하지 않고 건너뛰며, `law` 가 `null` 인 줄도 건너뜁니다. 건너뛴 줄도 출력에
+    `id: null`, `recs: null`, `err: "laws …: 건너뛰었습니다"` 행으로 남기고(입력 줄 수와 출력 행 수를 맞춤),
+    마지막 줄의 `skipped=N (err=A, null=B)` 로도 보고합니다. 건너뛴 줄이 있으면 종료 코드 1입니다.
   - 같은 `id` 가 두 번 나오면 두 번째부터는 그 줄을 `err` 로 내고 처리하지 않습니다(샤드 중복과 레코드 캐시 병렬 쓰기 방지).
   - `id` 는 파일 이름으로 쓸 수 있어야 합니다(`[A-Za-z0-9_.-]`, 120자 이하, `.` 으로 시작하지 않음). 아니면 그 법령은 오류입니다.
-- `--sem-dir`: `OUT/sem/<id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩). 다음이 모두 맞아야 그 법령을 처리합니다.
+- `--sem-dir`: `OUT/sem/<id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩). 다음이 모두 맞아야 그 법령을 처리합니다(klaw-sem `read_cache_state` 와 같은 기준).
   - `_meta` 가 `true` (참값 `1`·`"x"` 는 받지 않음)
   - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같음 — 해시가 없는 법령은 다른 법령의 캐시를 받아들이지 않고 오류입니다.
   - `_meta.version` 이 `--sem-version` 과 같음(`--sem-version` 은 필수)
+  - `_meta.rows` 가 음이 아닌 정수이고, 줄 경계(마지막 `\n`)로 끝난 본문 줄 수와 같음 — 잘린 캐시를 거부합니다.
+  - `_meta.ast` 가 `law_input_sig(law)` 와 같음 — 다른 입력의 캐시를 거부합니다.
+  - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아님.
 - `--chains`: `delegation_chains(laws, refs)` 의 dict (`{id: [이름, …]}`) JSON. 없으면 모든 사슬이 None.
 - `--knp`: 명사구 층 표. 줄마다 `{"text": 주어 원문, "ok", "truncated", "heads": [[…]], "keys": [...]}`,
   `keys = sorted({knp.np_key(x) for x in analyze(text)["readings"]})`. 주면 `_knp.available()` 이 True 인 것과 같고,
@@ -63,26 +67,33 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
 
 출력
 
-- `--out`: 법령마다 한 줄, 입력 순서대로 `{"id", "st", "recs": [norms, qtys, defs, typing, dls], "err"}`.
+- `--out`: 법령마다 한 줄, 입력 순서대로 `{"id", "st", "recs": [norms, qtys, defs, typing, dls], "qty_dropped", "local_reserve", "err"}`.
+  오류 행은 `recs`·`qty_dropped`·`local_reserve` 가 `null` 이라 정상 0건 법령(`recs: [[],[],[],[],[]]`)과 모양으로 구분됩니다.
+  `qty_dropped`·`local_reserve` 는 `st` 안(`qty_drop`·`local_reserve`)에도 있고 줄에도 실려 `recs` 만 읽는 소비자가 잃지 않습니다.
   `st` 는 `_stats` 결과에 `qty_drop` 을 넣고 `examples` 를 dict 로 바꾼 것(`_worker` 가 돌려주는 것)이며,
   Counter 는 `[[열쇠, 수], …]`(처음 센 순서, 튜플 열쇠는 배열)입니다. 열쇠의 같음은 파이썬 dict 를 따릅니다
   (`1`·`1.0`·`true` 는 같은 열쇠). `st.expired` 는 만료 표지가 붙은 레코드 수입니다(`norm`·`qty`·`def`·`deadline`·`typing`).
   파이썬 Counter 로 되돌리려면
   `Counter({tuple(k) if isinstance(k, list) else k: n for k, n in pairs})`. 레코드 안의 튜플(`conds` 의
   `(원자, 부정)`)은 JSON 배열입니다(orjson 샤드와 같음).
-- `--shards`: `run_sem` 처럼 폴더의 `*.jsonl`(확장자 대소문자 무시)을 지우고 `{norm,qty,def,dl}-NN.jsonl` 을 씁니다.
-  오류 난 법령은 쓰지 않습니다(파이썬 `errors[lid]`). 이름이 `*.jsonl` 인 폴더가 있으면 일부를 지운 뒤 멈추지 않고,
-  지우기 전에 확인해 종료 코드 2로 끝납니다.
+- `--rec-dir DIR --rec-ver JSON`: 레코드 캐시(`DIR/<id>.pkl`)를 쓰고, 색인 `DIR` 의 부모 폴더 `_rec_index.pkl` 에
+  `(ver_key, {id: (sha, csig, sig)})` 항목을 갱신합니다. `sig` 는 klaw-sem 과 같은 계산(`law_input_sig` + `|opt:` + 옵션 서명)이라
+  단독 실행이 쓴 레코드 파일을 본 경로가 재사용합니다. 시행 전(`future`) 조문이 있는 volatile 법령은 캐시·색인에 쓰지 않습니다.
+  색인이 손상되면 "rec index 경고"를 찍고 새로 씁니다. `--rec-ids` 로 일부만 쓸 때도 쓴 항목만 색인에 올립니다.
+- `--shards`: 임시 폴더에 모아 두었다가 전부 성공했을 때만 기존 `*.jsonl`(확장자 대소문자 무시)을 지우고 바꿔 끼웁니다.
+  오류·건너뛴 줄이 하나라도 있으면 샤드는 건드리지 않습니다(부분 결과로 완전한 샤드를 덮지 않음). 이름이 `*.jsonl` 인 폴더가 있으면
+  처리 전에 확인해 종료 코드 2로 끝납니다.
 - 법령 단위 병렬(rayon, `--jobs`), `--window`(기본 jobs×4) 개씩 읽고 바로 내보내므로 말뭉치 전체를 들지 않습니다.
   sem 파일이 큰 법령(수십 MB)이 있어 창을 작게 둡니다. 창 크기만큼 미리 할당하지는 않습니다.
-- 산출물을 지우는 순서: 입력(`--laws`·`--chains`·`--knp`·`--rec-ids`)을 모두 연 뒤에 `--shards` 를 정리하고
-  `--out` 을 자릅니다. 입력 경로 오타로 기존 산출물이 먼저 사라지지 않습니다. 다만 `--knp-templates`·`--knp-collect` 는
+- 산출물을 지우는 순서: 입력(`--laws`·`--chains`·`--knp`·`--rec-ids`)을 모두 연 뒤에 처리합니다. `--shards` 는 임시 폴더에 모아 두고 전부 성공했을 때만 기존 `*.jsonl` 을 지우고 바꿔 끼우며, `--out` 은 임시 파일에 써서 성공(또는 부분 성공)에만 rename 합니다.
+  입력 경로 오타로 기존 산출물이 먼저 사라지지 않습니다. 다만 `--knp-templates`·`--knp-collect` 는
   본 출력을 다 쓴 뒤에 쓰므로, 그 쓰기가 실패하면 본 출력과 함께 종료 코드 2가 나갑니다.
 
 종료 코드
 
-- `0`: 적어도 한 법령을 처리했습니다(법령별 오류가 일부 있어도 0 — `errors=` 로 보고).
-- `1`: 처리한 법령 수와 오류 수가 같거나(전건 실패), 입력이 모두 건너뛴 줄뿐이라 산출물이 비었습니다.
+- `0`: 모든 입력 법령을 오류·건너뛴 줄 없이 처리했습니다.
+- `1`: 일부 또는 전부 실패. 법령별 오류가 있거나(`errors=`), 건너뛴 줄이 있거나(`skipped=`), 쓸 수 있는 법령이 없습니다.
+  전부 실패(`n_laws == 0` 또는 `n_err == n_laws`)면 옛 `--out` 을 덮지 않고, 부분 성공이면 오류 행이 담긴 `--out` 을 남기고 샤드는 바꾸지 않습니다.
 - `2`: 인자·입력·출력 파일 오류(패닉 대신 메시지).
 
 

@@ -10,33 +10,66 @@ use std::collections::{HashMap, HashSet};
 /// `(art, para, item, [y, m, d], passed)` — `klawc.mark_expired` (#214)
 pub type ExpRow = (i64, i64, i64, [i64; 3], bool);
 
-pub fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
+fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    if !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    d <= dim
+}
+
+/// `expired` 표 행렬을 읽는다. 모양 오류(목록 아님·원소 모자람·정수 아님·없는 날짜·`passed` 가 참거짓 아님)는
+/// 건너뛰지 않고 오류로 낸다 (#821).
+pub fn parse_expired(v: Option<&Value>) -> R<Vec<ExpRow>> {
     let mut out = Vec::new();
-    let Some(Value::Array(arr)) = v else { return out };
+    let v = match v {
+        None | Some(Value::Null) => return Ok(out),
+        Some(v) => v,
+    };
+    let arr = v.as_array().ok_or_else(|| format!("TypeError: expired 가 목록이 아닙니다: {}", type_name(v)))?;
     for r in arr {
-        let Some(a) = r.as_array() else { continue };
+        let a = r.as_array().ok_or_else(|| format!("TypeError: expired 행이 목록이 아닙니다: {}", type_name(r)))?;
         if a.len() < 5 {
-            continue;
+            return Err(format!("ValueError: expired 행의 원소가 {}개뿐입니다", a.len()));
         }
-        let Some(art) = a[0].as_i64() else { continue };
-        let Some(para) = a[1].as_i64() else { continue };
-        let Some(item) = a[2].as_i64() else { continue };
-        let Some(da) = a[3].as_array() else { continue };
+        let int = |i: usize| -> R<i64> {
+            a[i].as_i64().ok_or_else(|| format!("TypeError: expired 행[{i}] 가 정수가 아닙니다: {}", a[i]))
+        };
+        let (art, para, item) = (int(0)?, int(1)?, int(2)?);
+        let da = a[3].as_array().ok_or("TypeError: expired 날짜가 목록이 아닙니다")?;
         if da.len() != 3 {
-            continue;
+            return Err(format!("ValueError: expired 날짜 원소가 {}개입니다", da.len()));
         }
-        let (Some(y), Some(m), Some(d)) = (da[0].as_i64(), da[1].as_i64(), da[2].as_i64()) else { continue };
-        let passed = a[4].as_bool().unwrap_or(false);
+        let g = |i: usize| -> R<i64> {
+            da[i].as_i64().ok_or_else(|| format!("TypeError: expired 날짜[{i}] 가 정수가 아닙니다: {}", da[i]))
+        };
+        let (y, m, d) = (g(0)?, g(1)?, g(2)?);
+        if !valid_date(y, m, d) {
+            return Err(format!("ValueError: expired 날짜가 달력에 없습니다: {y}-{m}-{d}"));
+        }
+        let passed = a[4].as_bool().ok_or_else(|| format!("TypeError: expired passed 가 참거짓이 아닙니다: {}", a[4]))?;
         out.push((art, para, item, [y, m, d], passed));
     }
-    out
+    Ok(out)
 }
 
 /// 그 조·항·호를 덮는 효력 기한(`mark_expired`)이 모두 기준일 전에 지났으면 가장 늦은 기한 `[연, 월, 일]`, 아니면 `None` (#214).
+/// 행의 항이 0 이면 그 조의 모든 항에, 호가 0 이면 그 항의 모든 호에 걸친다(호만 지정한 행도 닿는다, #821).
 pub fn expiry_of(rows: &[ExpRow], art: i64, para: i64, item: i64) -> Option<[i64; 3]> {
     let mut max_d: Option<[i64; 3]> = None;
     for &(a, p, it, d, passed) in rows {
-        if a == art && ((p == 0 && it == 0) || p == para) && (it == 0 || it == item) {
+        if a == art && (p == 0 || p == para) && (it == 0 || it == item) {
             if !passed {
                 return None;
             }
@@ -87,9 +120,7 @@ pub fn load_ord_deleg(paths_csv: &str) -> R<Option<OrdDeleg>> {
             continue;
         }
         let path = std::path::Path::new(p);
-        if !path.exists() {
-            continue;
-        }
+        // 없는 위임 목록 파일을 조용히 건너뛰지 않는다 (#821).
         let f = std::fs::File::open(path).map_err(|e| format!("ord-deleg {}: {e}", path.display()))?;
         for ln in BufReader::new(f).lines() {
             let ln = ln.map_err(|e| e.to_string())?;
@@ -98,11 +129,15 @@ pub fn load_ord_deleg(paths_csv: &str) -> R<Option<OrdDeleg>> {
                 continue;
             }
             let v: Value = serde_json::from_str(t).map_err(|e| format!("ord-deleg json: {e}"))?;
-            if let Some(nm) = v.get("law_name").and_then(|x| x.as_str()) {
-                let k = norm_law_name(nm);
-                if !k.is_empty() {
-                    names.insert(k);
+            match v.get("law_name") {
+                Some(nm) => {
+                    let nm = nm.as_str().ok_or_else(|| format!("ord-deleg: law_name 이 글이 아닙니다: {}", type_name(nm)))?;
+                    let k = norm_law_name(nm);
+                    if !k.is_empty() {
+                        names.insert(k);
+                    }
                 }
+                None => return Err("ord-deleg: law_name 이 없는 줄이 있습니다".into()),
             }
         }
     }
@@ -116,14 +151,31 @@ fn ord_deleg_rx() -> &'static fancy_regex::Regex {
         // 표준 조례 위임 표현과 그 금지 문장을 가른다 (#587): '조례에서/조례로/조례가 … 정하는·정한·정할 수 있다·정한다'는
         // 위임이고, '조례로 정하여서는 아니 된다'·'조례로 정할 수 없다'·'조례로 정하지 못한다' 같은 금지는 위임이 아니다.
         // `조례에서 정하는`(#579) 도 포함한다.
-        fancy_regex::Regex::new(r"조례(?:에서는|에서|로|가|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
+        // `조례에서 정하는`(#579), `조례로써 정하는`·`조례에 의하여 정하는`(#821) 도 포함한다.
+        fancy_regex::Regex::new(r"조례(?:에서는|에서|로써|로|가|에\s*의하여|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
     })
 }
 
-fn ord_snippet(t: &str) -> String {
+/// 정규식 적중 가운데 뒤에 금지 표지가 붙은 것(`조례로 정하는 것을 금지한다`)을 뺀 첫 적중의 시작 위치 (#821).
+fn ord_deleg_match(rx: &fancy_regex::Regex, t: &str) -> Option<usize> {
+    for m in rx.captures_iter(t).flatten() {
+        let m0 = m.get(0).unwrap();
+        let after: String = t[m0.end()..].chars().take(30).collect();
+        let a = after.trim_start();
+        let prohibited = ["금지", "아니 된다", "아니된다", "못한다", "수 없다", "수없다", "않는다", "않된다", "불가"]
+            .iter()
+            .any(|w| a.contains(w));
+        if !prohibited {
+            return Some(m0.start());
+        }
+    }
+    None
+}
+
+fn ord_snippet_at(t: &str, start: usize) -> String {
     let mut out = String::new();
     let mut first = true;
-    for w in t.split_whitespace() {
+    for w in t[start..].split_whitespace() {
         if !first {
             out.push(' ');
         }
@@ -162,12 +214,12 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
         }
         let code = gi(art, "code")?;
         let t0 = gs_or(art, "text")?;
-        if rx.is_match(t0).unwrap_or(false) {
+        if let Some(pos) = ord_deleg_match(rx, t0) {
             out.push((
                 lid.clone(),
                 code,
                 0,
-                json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": 0, "snippet": ord_snippet(t0)}),
+                json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": 0, "snippet": ord_snippet_at(t0, pos)}),
             ));
         }
         for p in ga(art, "paras")? {
@@ -198,33 +250,39 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                     }
                 }
             }
-            let mut hit: Option<&str> = None;
+            let mut hit: Option<(&str, usize)> = None;
             let pt = gs_or(p, "text")?;
-            if rx.is_match(pt).unwrap_or(false) {
-                hit = Some(pt);
+            if let Some(pos) = ord_deleg_match(rx, pt) {
+                hit = Some((pt, pos));
             } else {
                 'outer: for it in ga(p, "items")? {
+                    if truthy(it.get("deleted")) {
+                        continue;
+                    }
                     let itt = gs_or(it, "text")?;
-                    if rx.is_match(itt).unwrap_or(false) {
-                        hit = Some(itt);
+                    if let Some(pos) = ord_deleg_match(rx, itt) {
+                        hit = Some((itt, pos));
                         break 'outer;
                     }
                     for sub in ga(it, "subs")? {
+                        if truthy(sub.get("deleted")) {
+                            continue;
+                        }
                         let st = gs_or(sub, "text")?;
-                        if rx.is_match(st).unwrap_or(false) {
-                            hit = Some(st);
+                        if let Some(pos) = ord_deleg_match(rx, st) {
+                            hit = Some((st, pos));
                             break 'outer;
                         }
                     }
                 }
             }
-            if let Some(h) = hit {
+            if let Some((h, pos)) = hit {
                 let pno = gi(p, "no")?;
                 out.push((
                     lid.clone(),
                     code,
                     pno,
-                    json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
+                    json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet_at(h, pos)}),
                 ));
             }
         }
@@ -318,7 +376,7 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
     if truthy(l.get("org")) && !fam.contains('@') {
         fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
     }
-    let expired = parse_expired(l.get("expired"));
+    let expired = parse_expired(l.get("expired"))?;
     let od = if level >= 5 { ord_deleg.cloned() } else { None };
     Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: doc_name, case_atom: None, fams: None, ord_deleg: od })
 }
@@ -595,11 +653,16 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
             let xi = &ir_list(it)[0];
             let irefs = gl(it, "refs")?;
             let mut ir2 = ir0.as_object().ok_or("ir is not a dict")?.clone();
+            let mut applied = false;
+            // 조건과 명사구가 둘 다 있으면 둘 다 적용한다: 예전 `else if` 는 조건을 적용한 뒤
+            // 명사구 쪽을 건너뛰어 대상에 `다음 각 호` 가 남았다 (#821).
             if truthy(xi.get("cond")) && !in_cond.is_empty() {
                 let cv = unref(as_s(req(xi, "cond")?)?, &irefs);
                 let conds: Vec<Value> = conds0.iter().enumerate().map(|(i, c)| if in_cond.contains(&i) { s(&cv) } else { s(c) }).collect();
                 ir2.insert("conds".into(), Value::Array(conds));
-            } else if truthy(xi.get("np")) && (in_obj || in_subj) {
+                applied = true;
+            }
+            if truthy(xi.get("np")) && (in_obj || in_subj) {
                 let nv = unref(as_s(req(xi, "np")?)?, &irefs);
                 if in_obj {
                     ir2.insert("obj".into(), s(&nv));
@@ -607,7 +670,9 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
                 if in_subj {
                     ir2.insert("subj".into(), s(&nv));
                 }
-            } else {
+                applied = true;
+            }
+            if !applied {
                 continue;
             }
             let mut o = r.as_object().unwrap().clone();
@@ -661,6 +726,10 @@ fn deadlines(law: &Value, fam: &str, ext: bool, res: &[Cow<Value>]) -> R<Vec<Val
                 let e1 = m.name("e1").unwrap().as_str();
                 let e2 = m.name("e2").unwrap().as_str();
                 let d = py_int_small(m.name("d").unwrap().as_str()).ok_or("integer exceeds 64-bit range")?;
+                if d == 0 {
+                    // `0일 전까지` 같은 0 기한은 기한이 아니다 (#821).
+                    continue;
+                }
                 let (a, b, w) = match which {
                     0 => (e1, e2, -d),
                     1 => (e2, e1, d),
@@ -684,6 +753,9 @@ fn deadlines(law: &Value, fam: &str, ext: bool, res: &[Cow<Value>]) -> R<Vec<Val
             }
         }
     }
+    // 호·목 행이 같은 기한을 두 번 내지 않게 정확히 같은 레코드는 하나만 남긴다 (#821).
+    let mut seen = HashSet::new();
+    out.retain(|v| seen.insert(v.to_string()));
     Ok(out)
 }
 
@@ -1111,9 +1183,20 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     lab += &format!("의{}", art.rem_euclid(1000));
                 }
                 lab += &format!("제{}호", item.div_euclid(1000));
+                if item.rem_euclid(1000) != 0 {
+                    // `제1호의1` 같은 가지 번호를 라벨에서 잃지 않는다 (#821).
+                    lab += &format!("의{}", item.rem_euclid(1000));
+                }
                 let term = norm(qt.get(1).unwrap().as_str());
+                // 같은 호 라벨에 두 용어가 붙으면 먼저 용어를 유지하고 두 번째 용어를 같은 묶음으로 잇지 않는다 (#821).
+                if let Some(prev) = lab2term.get(&lab) {
+                    if prev != &term {
+                        continue;
+                    }
+                } else {
+                    lab2term.insert(lab.clone(), term.clone());
+                }
                 uf.union(&lab, &term);
-                lab2term.insert(lab, term);
             }
         }
     }
@@ -1301,6 +1384,11 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 }
                 let anaph = x.anaph.is_match(gs_or(ir, "subj")?) || x.anaph.is_match(obj) || ["이", "그", "이를", "그것"].contains(&strip(obj));
                 let qqual = if text.matches('(').count() != text.matches(')').count() {
+                    // 괄호 짝이 안 맞는 문장은 수량을 내지 않되, 버린 수에는 센다 (#821).
+                    if !klaw_xml::kdocs::is_case_kind(&ctx.doc) {
+                        let (_ivs, dr) = quantities_ex(text)?;
+                        dropped += dr;
+                    }
                     None
                 } else {
                     Some(sorted_set(
@@ -1370,7 +1458,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             deleg_src.extend(args.iter().copied());
             deleg_src.extend(conds_raw.iter().copied());
             deleg_src.extend(excs.iter().copied());
-            let deleg = if POS.contains(&mds) { deleg_atoms(&deleg_src, &refs_r) } else { vec![] };
+            let deleg = if POS.contains(&mds) || mds == "PROH" { deleg_atoms(&deleg_src, &refs_r) } else { vec![] };
             let ar = sorted_set(art_refs.get(&art).cloned().unwrap_or_default());
             let pr = sorted_set(para_refs.get(&(art, as_i(para_v)?)).cloned().unwrap_or_default());
             for sv in &variants {

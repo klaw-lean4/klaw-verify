@@ -117,6 +117,9 @@ pub fn st_from_pickle(p: &P) -> R<Value> {
         let P::Str(ks) = k else {
             return Err("recpkl: st key is not a str".into());
         };
+        if m.contains_key(ks) {
+            return Err(format!("recpkl: st 에 중복 열쇠가 있습니다: {ks:?}"));
+        }
         let jv = if COUNTER_STATS.contains(&ks.as_str()) {
             match v {
                 P::Counter(entries) | P::Dict(entries) => Value::Array(
@@ -693,7 +696,14 @@ pub fn loads(data: &[u8]) -> R<P> {
                 take(&mut i, 8)?;
             } // FRAME
             b'.' => {
+                // 종료 표지 앞 스택에 여분 값이 남거나 표지 뒤에 잉여 바이트가 붙은 피클은 거부한다 (#22).
+                if st.len() != 1 {
+                    return Err("pickle: 종료 표지 앞 스택에 여분 값이 남았습니다".into());
+                }
                 let root = pop_v(&mut st)?;
+                if i != data.len() {
+                    return Err(format!("pickle: 종료 표지 뒤 잉여 바이트 {}개", data.len() - i));
+                }
                 return snap(&root);
             }
             b'N' => {
@@ -902,34 +912,162 @@ pub fn loads(data: &[u8]) -> R<P> {
 
 /// 색인: 법령 → (sha, csig). 판(ver_key)이 다르거나 읽지 못하면 빈 색인(파이썬 run_sem 과 같음).
 /// 값이 MEMOIZE 로 공유되어도 여기서는 복사한다(색인은 작다: 법령 수만큼의 짧은 튜플).
+#[derive(Debug)]
 pub struct Index {
     pub ver: P,
     pub map: indexmap::IndexMap<String, P>,
 }
 
 impl Index {
-    pub fn load(path: &Path, ver: &P) -> Index {
+    /// 엄격한 읽기: 파일이 없으면 빈 색인, 손상·판 불일치·모양 오류·중복 열쇠는 오류로 돌려준다 (#22).
+    pub fn try_load(path: &Path, ver: &P) -> R<Index> {
         let mut map = indexmap::IndexMap::new();
-        if let Ok(data) = read_capped(path) {
-            if let Ok(P::Tuple(t)) = loads(&data) {
-                if t.len() == 2 && &t[0] == ver {
-                    if let P::Dict(d) = &t[1] {
-                        for (k, v) in d {
-                            if let P::Str(k) = k {
-                                map.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
-            }
+        let data = match read_capped(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Index { ver: ver.clone(), map }),
+            Err(e) => return Err(format!("rec index {}: {e}", path.display())),
+        };
+        let p = loads(&data).map_err(|e| format!("rec index {}: {e}", path.display()))?;
+        let P::Tuple(t) = p else {
+            return Err(format!("rec index {}: 튜플이 아닙니다", path.display()));
+        };
+        if t.len() != 2 {
+            return Err(format!("rec index {}: 원소 {}개 (2개여야 합니다)", path.display(), t.len()));
         }
-        Index { ver: ver.clone(), map }
+        if &t[0] != ver {
+            return Err(format!("rec index {}: 판(ver_key)이 다릅니다", path.display()));
+        }
+        let P::Dict(d) = &t[1] else {
+            return Err(format!("rec index {}: 두 번째 값이 딕셔너리가 아닙니다", path.display()));
+        };
+        for (k, v) in d {
+            let P::Str(k) = k else {
+                return Err(format!("rec index {}: 열쇠가 문자열이 아닙니다", path.display()));
+            };
+            if map.contains_key(k) {
+                return Err(format!("rec index {}: 중복 열쇠 {k:?}", path.display()));
+            }
+            match v {
+                P::Tuple(a) if a.len() == 3 => {}
+                _ => return Err(format!("rec index {}: {k:?} 값이 3-튜플이 아닙니다", path.display())),
+            }
+            map.insert(k.clone(), v.clone());
+        }
+        Ok(Index { ver: ver.clone(), map })
+    }
+
+    /// 예전 읽기: 읽지 못하면 빈 색인. 손상 사실이 필요한 곳은 `try_load` 을 쓴다.
+    pub fn load(path: &Path, ver: &P) -> Index {
+        Self::try_load(path, ver).unwrap_or_else(|_| Index { ver: ver.clone(), map: indexmap::IndexMap::new() })
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
         let d = P::Dict(self.map.iter().map(|(k, v)| (P::Str(k.clone()), v.clone())).collect());
         write_atomic(path, &dumps(&P::Tuple(vec![self.ver.clone(), d])))
     }
+}
+
+fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
+    h.update(p.as_bytes());
+    let md = match std::fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(p).is_ok() {
+                return Err(format!("{p}: {e}"));
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{p}: {e}")),
+    };
+    if md.is_dir() {
+        let mut files: Vec<PathBuf> = vec![];
+        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
+        let mut stack = vec![PathBuf::from(p)];
+        while let Some(d) = stack.pop() {
+            let canon = std::fs::canonicalize(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            if !seen.insert(canon) {
+                continue;
+            }
+            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            for e in rd {
+                let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+                let path = e.path();
+                let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if m.is_dir() {
+                    stack.push(path);
+                } else if m.is_file() {
+                    files.push(path);
+                } else {
+                    return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
+                }
+            }
+        }
+        files.sort();
+        for f in files {
+            h.update(f.to_string_lossy().as_bytes());
+            let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            h.update(Sha256::digest(&bytes));
+        }
+    } else if md.is_file() {
+        let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        h.update(Sha256::digest(&bytes));
+    } else {
+        return Err(format!("{p}: 정규 파일이 아닙니다"));
+    }
+    Ok(())
+}
+
+/// 레코드 캐시 옵션 서명(앞 16자). `klaw-sem` `rec_opt_sig` 와 같은 해시를 내야 단독 `--rec-dir` 이
+/// 쓴 색인 항목을 본 경로가 캐시 히트로 본다 (#22).
+#[allow(clippy::too_many_arguments)]
+pub fn opt_sig(
+    version: &str,
+    knp: Option<&str>,
+    kiwi_model: Option<&str>,
+    kiwi_lib: Option<&str>,
+    knp_collect: bool,
+    ord_deleg: Option<&str>,
+) -> R<String> {
+    let mut h = Sha256::new();
+    h.update(b"ver=");
+    h.update(version.as_bytes());
+    h.update(b"\nknp=");
+    if let Some(p) = knp {
+        h.update(p.as_bytes());
+        match std::fs::read(p) {
+            Ok(bytes) => {
+                h.update(b":");
+                h.update(Sha256::digest(&bytes));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("knp {p}: {e}")),
+        }
+    }
+    h.update(b"\nkiwi-model=");
+    if let Some(p) = kiwi_model {
+        hash_path_into(&mut h, p)?;
+    }
+    h.update(b"\nkiwi-lib=");
+    if let Some(p) = kiwi_lib {
+        hash_path_into(&mut h, p)?;
+    }
+    h.update(b"\nknp-collect=");
+    h.update(if knp_collect { b"1" } else { b"0" });
+    h.update(b"\nord-deleg=");
+    if let Some(extra) = ord_deleg {
+        for p in extra.split(',') {
+            if !p.is_empty() {
+                hash_path_into(&mut h, p)?;
+            }
+        }
+    }
+    let d = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &d[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 /// ver_key JSON(`["VERSION", "REC_VERSION", true]`) → 튜플
@@ -1012,6 +1150,70 @@ mod tests {
         let wrong_csig = P::Tuple(vec![P::Str("fam".into()), P::Int(3)]);
         assert!(read_rec(&dir, &ver, &law, &wrong_csig).unwrap().is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #22: 종료 표지 뒤 잉여 바이트와 스택에 남은 여분 값이 있는 피클은 거부한다.
+    #[test]
+    fn loads_rejects_trailing_bytes_and_leftover_stack() {
+        let good = dumps(&P::Int(7));
+        assert_eq!(loads(&good).unwrap(), P::Int(7));
+        // 양성: 표준 피클은 통과
+        assert_eq!(loads(&dumps(&P::Tuple(vec![P::Str("a".into()), P::List(vec![P::None])]))).unwrap(),
+            P::Tuple(vec![P::Str("a".into()), P::List(vec![P::None])]));
+        // 음성: 종료 표지 뒤 쓰레기
+        let mut junk = good.clone();
+        junk.extend_from_slice(b"junk");
+        assert!(loads(&junk).unwrap_err().contains("잉여"));
+        // 음성: 피클 두 개를 붙인 파일
+        let mut two = good.clone();
+        two.extend_from_slice(&good);
+        assert!(loads(&two).unwrap_err().contains("잉여"));
+        // 음성: `.` 앞에 값이 둘 남은 스택
+        let mut stacked = vec![0x80, 4, b'K', 1, b'K', 2];
+        stacked.push(b'.');
+        assert!(loads(&stacked).unwrap_err().contains("여분"));
+    }
+
+    /// #22: st 복원에서 중복 열쇠는 뒤엣것이 덮지 않고 오류다.
+    #[test]
+    fn st_from_pickle_rejects_duplicate_and_non_string_keys() {
+        let good = P::Dict(vec![(P::Str("a".into()), P::Int(1)), (P::Str("b".into()), P::Int(2))]);
+        assert_eq!(st_from_pickle(&good).unwrap(), serde_json::json!({"a": 1, "b": 2}));
+        let dup = P::Dict(vec![(P::Str("a".into()), P::Int(1)), (P::Str("a".into()), P::Int(2))]);
+        assert!(st_from_pickle(&dup).unwrap_err().contains("중복"));
+        let int_key = P::Dict(vec![(P::Int(1), P::Int(1)), (P::Str("1".into()), P::Int(2))]);
+        assert!(st_from_pickle(&int_key).unwrap_err().contains("str"));
+    }
+
+    /// #22: 색인 읽기는 손상·판 불일치·모양 오류를 빈 색인과 구분해 오류로 낸다.
+    #[test]
+    fn index_try_load_reports_corruption_and_version_mismatch() {
+        let dir = std::env::temp_dir().join(format!("klaw_recpkl_idx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ver = ver_of(r#"["v1","rec",true]"#).unwrap();
+        let other = ver_of(r#"["v2","rec",true]"#).unwrap();
+        let path = dir.join("_rec_index.pkl");
+        // 양성: 파일이 없으면 빈 색인
+        let empty = Index::try_load(&path, &ver).unwrap();
+        assert!(empty.map.is_empty());
+        // 양성: 저장한 색인 재읽기
+        let mut idx = Index { ver: ver.clone(), map: indexmap::IndexMap::new() };
+        idx.map.insert("L1".into(), P::Tuple(vec![P::Str("sha".into()), P::Str("cs".into()), P::Str("sig".into())]));
+        idx.save(&path).unwrap();
+        assert_eq!(Index::try_load(&path, &ver).unwrap().map.get("L1"), idx.map.get("L1"));
+        // 음성: 판 불일치
+        assert!(Index::try_load(&path, &other).unwrap_err().contains("판"));
+        // 음성: 모양 오류(값이 3-튜플 아님)
+        let bad_shape = Index { ver: ver.clone(), map: { let mut m = indexmap::IndexMap::new(); m.insert("L1".into(), P::Str("x".into())); m } };
+        bad_shape.save(&path).unwrap();
+        assert!(Index::try_load(&path, &ver).unwrap_err().contains("3-튜플"));
+        // 음성: 손상 파일
+        std::fs::write(&path, b"garbage").unwrap();
+        assert!(Index::try_load(&path, &ver).is_err());
+        // 예전 읽기는 빈 색인으로 폴백한다
+        assert!(Index::load(&path, &ver).map.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,11 +23,18 @@ const OPTIONS: &[&str] = &[
 
 /// `--out` 임시 파일. 실패로 끝날 때(process::exit 는 Drop 을 부르지 않는다) 남기지 않도록 지운다.
 static TMP_OUT_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// 샤드 임시 폴더. 실패로 끝날 때 지운다.
+static TMP_SHARD_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 fn die(msg: &str) -> ! {
     if let Ok(mut g) = TMP_OUT_PATH.lock() {
         if let Some(p) = g.take() {
             let _ = std::fs::remove_file(p);
+        }
+    }
+    if let Ok(mut g) = TMP_SHARD_DIR.lock() {
+        if let Some(p) = g.take() {
+            let _ = std::fs::remove_dir_all(p);
         }
     }
     eprintln!("klaw-rec: {msg}");
@@ -198,9 +205,9 @@ fn read_string_list(p: &str, what: &str) -> HashSet<String> {
     }
 }
 
-/// 샤드 폴더의 낡은 `*.jsonl`(대소문자 무시)을 지운다. 지우기 전에 전부 확인한다(#742).
-/// 읽기 오류를 건너뛰거나(`flatten`) 이름이 `*.jsonl` 인 폴더에서 일부만 지운 뒤 패닉하지 않는다.
-fn clean_shards(d: &Path) {
+/// 샤드 폴더를 확인하고 낡은 `*.jsonl`(대소문자 무시) 목록을 돌려준다. 지우지는 않는다.
+/// 읽기 오류를 건너뛰거나(`flatten`) 이름이 `*.jsonl` 인 폴더를 일부 지운 뒤 패닉하지 않는다.
+fn stale_shards(d: &Path) -> Vec<PathBuf> {
     std::fs::create_dir_all(d).unwrap_or_else(|e| die(&format!("shards {}: {e}", d.display())));
     let rd = std::fs::read_dir(d).unwrap_or_else(|e| die(&format!("shards {}: {e}", d.display())));
     let mut stale: Vec<PathBuf> = vec![];
@@ -218,6 +225,12 @@ fn clean_shards(d: &Path) {
             Err(e) => die(&format!("shards: {}: {e}", p.display())),
         }
     }
+    stale
+}
+
+/// 샤드 폴더의 낡은 `*.jsonl` 을 지운다. 성공한 실행에서만 부른다(#22).
+fn clean_shards(d: &Path) {
+    let stale = stale_shards(d);
     for p in &stale {
         std::fs::remove_file(p).unwrap_or_else(|e| die(&format!("shards: {}: {e}", p.display())));
     }
@@ -448,8 +461,19 @@ fn main() {
             Some(f)
         }
     };
+    // 샤드 폴더를 먼저 확인만 해 둔다(파일명 `*.jsonl` 폴더 등은 여기서 멈춘다).
+    // 샤드는 임시 폴더에 모아 두고 전부 성공(n_err == 0 && n_skip == 0)했을 때만 바꿔 끼운다 (#22):
+    // 부분 오류 결과가 완전한 샤드를 덮어쓰지 않게 한다.
+    let mut staging: Option<PathBuf> = None;
     if let Some(d) = &cfg.shards {
-        clean_shards(d);
+        let _ = stale_shards(d);
+        let st = d.join(format!(".klaw-rec-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&st);
+        std::fs::create_dir_all(&st).unwrap_or_else(|e| die(&format!("shards {}: {e}", st.display())));
+        if let Ok(mut g) = TMP_SHARD_DIR.lock() {
+            *g = Some(st.clone());
+        }
+        staging = Some(st);
     }
     let mut out: Box<dyn Write> = match out_file {
         Some(f) => Box::new(BufWriter::new(f)),
@@ -461,19 +485,42 @@ fn main() {
 
     let sem_dir = &cfg.sem_dir;
     let version = cfg.version.as_str();
-    let shard_dir = &cfg.shards;
+    let shard_dir = &staging;
     let rec_dir = &cfg.rec_dir;
     let window = cfg.window;
+    // 레코드 캐시 색인 항목의 입력 서명: `klaw-sem` 의 `law_input_sig + "|opt:" + rec_opt_sig` 와 같아야
+    // 단독 실행이 쓴 색인 항목을 본 경로가 재사용한다 (#22).
+    let rec_opt: Option<String> = match (&cfg.rec_dir, &rec_ver) {
+        (Some(_), Some(_)) => Some(
+            recpkl::opt_sig(
+                &cfg.version,
+                cfg.knp.as_deref(),
+                cfg.kiwi_model.as_deref(),
+                cfg.kiwi_lib.as_deref(),
+                cfg.knp_collect.is_some(),
+                cfg.ord_deleg.as_deref(),
+            )
+            .unwrap_or_else(|e| die(&format!("rec-opt: {e}"))),
+        ),
+        _ => None,
+    };
     let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
     let rd = BufReader::new(laws_file);
     let mut lines = rd.lines();
     let (mut n_laws, mut n_err, mut n_dup, mut n_skip_err, mut n_skip_null) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut seen: HashSet<String> = HashSet::new();
+    let mut rec_index_entries: Vec<(String, recpkl::P)> = Vec::new();
     let mut lineno = 0usize;
+
+    enum Job {
+        Law(Value, Option<String>),
+        Skipped(String),
+    }
+
     loop {
         // 창 크기: 한 번에 들고 있는 법령 수. 큰 법령 하나의 sem 줄이 수십 MB 라 작게 둔다.
         // 창이 커도 선할당하지 않는다(거대한 `--window` 로 메모리를 잡아 죽지 않게).
-        let mut batch: Vec<(Value, Option<String>)> = Vec::with_capacity(window.min(4096));
+        let mut batch: Vec<Job> = Vec::with_capacity(window.min(4096));
         for l in lines.by_ref() {
             let l = match l {
                 Ok(l) => l,
@@ -487,13 +534,21 @@ fn main() {
             // klaw-xml parse 의 줄({"file","law","err"})이면 law 를 꺼낸다
             let law = if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
                 if klaw_rec::util::truthy(v.get("err")) {
-                    // 파싱 실패 줄은 처리하지 않고, 건너뛴 수를 마지막에 보고한다(#742).
+                    // 파싱 실패 줄도 출력에 행으로 남긴다(입력 줄 수와 출력 행 수를 맞추고 건너뛴 사실을 산출물에 적는다, #22).
                     n_skip_err += 1;
+                    batch.push(Job::Skipped(format!("laws {}:{lineno}: 파싱 오류(err) 줄을 건너뛰었습니다", cfg.laws)));
+                    if batch.len() >= window {
+                        break;
+                    }
                     continue;
                 }
                 match v.get("law") {
                     Some(Value::Null) | None => {
                         n_skip_null += 1;
+                        batch.push(Job::Skipped(format!("laws {}:{lineno}: law 가 null 인 줄을 건너뛰었습니다", cfg.laws)));
+                        if batch.len() >= window {
+                            break;
+                        }
                         continue;
                     }
                     Some(x) => x.clone(),
@@ -510,7 +565,7 @@ fn main() {
                 seen.insert(lid);
                 None
             };
-            batch.push((law, dup));
+            batch.push(Job::Law(law, dup));
             if batch.len() >= window {
                 break;
             }
@@ -518,26 +573,53 @@ fn main() {
         if batch.is_empty() {
             break;
         }
-        let res: Vec<(LawOut, Result<Vec<(&'static str, u32, Vec<u8>)>, String>)> = batch
+        type Sl = Result<Vec<(&'static str, u32, Vec<u8>)>, String>;
+        let res: Vec<(LawOut, Sl, Option<(String, recpkl::P)>, bool)> = batch
             .par_iter()
-            .map(|(law, dup)| {
+            .map(|job| {
+                let (law, dup) = match job {
+                    Job::Skipped(msg) => {
+                        let o = LawOut { id: Value::Null, st: None, recs: None, err: Some(msg.clone()) };
+                        return (o, Ok(vec![]), None, true);
+                    }
+                    Job::Law(law, dup) => (law, dup),
+                };
                 if let Some(e) = dup {
                     let o = LawOut { id: law.get("id").cloned().unwrap_or(Value::Null), st: None, recs: None, err: Some(e.clone()) };
-                    return (o, Ok(vec![]));
+                    return (o, Ok(vec![]), None, false);
                 }
                 let mut o = process_law(law, sem_dir, version, chains.as_ref(), knp.as_ref(), ord_deleg.as_ref());
+                let mut idx_entry = None;
                 if let (Some(rd), Some(ver), Some(st), Some(recs)) = (rec_dir, &rec_ver, &o.st, &o.recs) {
                     let lid = text::py_str(&o.id);
-                    if rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
-                        let w = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(|cs| recpkl::write_rec(rd, ver, law, cs, st, recs));
-                        if let Err(e) = w {
-                            o.err = Some(e);
-                            o.st = None;
-                            o.recs = None;
+                    // volatile(시행 전 조문 있음) 법령은 본 경로처럼 레코드 캐시를 쓰지 않는다.
+                    let vol = law
+                        .get("articles")
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.iter().any(|x| klaw_rec::util::flag_on(x.get("future"))))
+                        .unwrap_or(false);
+                    if !vol && rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
+                        let r = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(|cs| {
+                            recpkl::write_rec(rd, ver, law, cs.clone(), st, recs)?;
+                            let sha = recpkl::P::from_json(law.get("sha256").unwrap_or(&Value::Null));
+                            let sig = recpkl::P::Str(format!(
+                                "{}{}",
+                                klaw_rec::util::law_input_sig(law),
+                                format!("|opt:{}", rec_opt.as_deref().unwrap_or(""))
+                            ));
+                            Ok(recpkl::P::Tuple(vec![sha, cs, sig]))
+                        });
+                        match r {
+                            Ok(v) => idx_entry = Some((lid, v)),
+                            Err(e) => {
+                                o.err = Some(e);
+                                o.st = None;
+                                o.recs = None;
+                            }
                         }
                     }
                 }
-                let sl = match &o.recs {
+                let mut sl = match &o.recs {
                     Some(r) if shard_dir.is_some() => shard_lines(r),
                     _ => Ok(vec![]),
                 };
@@ -545,15 +627,25 @@ fn main() {
                     o.err = Some(e.clone());
                     o.st = None;
                     o.recs = None;
+                    idx_entry = None;
+                    sl = Ok(vec![]);
                 }
-                (o, sl)
+                if o.err.is_some() {
+                    idx_entry = None;
+                }
+                (o, sl, idx_entry, false)
             })
             .collect();
         drop(batch);
-        for (o, sl) in res {
-            n_laws += 1;
-            if o.err.is_some() {
-                n_err += 1;
+        for (o, sl, idx_entry, skipped) in res {
+            if !skipped {
+                n_laws += 1;
+                if o.err.is_some() {
+                    n_err += 1;
+                }
+            }
+            if let Some(e) = idx_entry {
+                rec_index_entries.push(e);
             }
             if let Err(e) = serde_json::to_writer(&mut out, &o.to_json()) {
                 die(&format!("out write: {e}"));
@@ -562,7 +654,7 @@ fn main() {
                 die(&format!("out write: {e}"));
             }
             if let (Some(d), Ok(sl)) = (shard_dir, sl) {
-                if o.err.is_none() {
+                if o.err.is_none() && !skipped {
                     for (kind, n, b) in sl {
                         let f = match files.entry((kind, n)) {
                             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -589,6 +681,34 @@ fn main() {
     }
     if let Err(e) = out.flush() {
         die(&format!("out flush: {e}"));
+    }
+    // 레코드 캐시 색인 갱신: 단독 실행이 쓴 레코드 파일도 색인에 올려야 본 경로가 재사용한다 (#22).
+    if let (Some(rd), Some(ver)) = (&cfg.rec_dir, &rec_ver) {
+        if !rec_index_entries.is_empty() {
+            let idx_path = rd
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("_rec_index.pkl");
+            let mut idx = match recpkl::Index::try_load(&idx_path, ver) {
+                Ok(i) => i,
+                Err(e) => {
+                    eprintln!("klaw-rec: rec index 경고: {e} — 손상된 색인을 새로 씁니다");
+                    recpkl::Index { ver: ver.clone(), map: Default::default() }
+                }
+            };
+            let mut dirty = false;
+            for (lid, v) in rec_index_entries.drain(..) {
+                if idx.map.get(&lid) != Some(&v) {
+                    idx.map.insert(lid, v);
+                    dirty = true;
+                }
+            }
+            if dirty {
+                idx.save(&idx_path).unwrap_or_else(|e| die(&format!("rec index {}: {e}", idx_path.display())));
+            }
+        }
     }
     if let (Some(f), Some(k)) = (templates_file, knp.as_ref()) {
         f.set_len(0).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
@@ -619,14 +739,20 @@ fn main() {
     } else {
         eprintln!("klaw-rec: laws={n_laws} errors={n_err} duplicates={n_dup} skipped={n_skip} (err={n_skip_err}, null={n_skip_null})");
     }
-    // 산출물이 하나도 없는 실행은 성공이 아니다: 부르는 쪽이 종료 코드만 보고 빈 결과를 받지 않게 한다(#742).
-    // 빈 파일·공백 줄만 있는 입력(`n_laws == 0`, 건너뛴 줄도 없음)도 마찬가지다(#751).
-    // 실패로 끝날 때는 임시 파일을 지우고 기존 `--out` 산출물을 덮어쓰지 않는다(#904).
-    if n_laws == 0 || n_err == n_laws {
+    // 부분 오류도 성공(0)으로 접지 않는다 (#22): 오류·건너뛴 줄이 하나라도 있으면 1 로 끝난다.
+    // 다만 쓸 수 있는 법령이 하나도 없으면(n_laws == 0 || n_err == n_laws) 옛 `--out` 을 덮지 않고,
+    // 부분 성공이면 오류 행이 담긴 `--out` 을 남기고 샤드는 바꾸지 않는다.
+    let nothing_usable = n_laws == 0 || n_err == n_laws;
+    if nothing_usable {
         drop(out);
         if let Ok(mut g) = TMP_OUT_PATH.lock() {
             if let Some(p) = g.take() {
                 let _ = std::fs::remove_file(p);
+            }
+        }
+        if let Ok(mut g) = TMP_SHARD_DIR.lock() {
+            if let Some(p) = g.take() {
+                let _ = std::fs::remove_dir_all(p);
             }
         }
         eprintln!("klaw-rec: 쓸 수 있는 법령이 하나도 없습니다");
@@ -640,6 +766,34 @@ fn main() {
         if let Ok(mut g) = TMP_OUT_PATH.lock() {
             *g = None;
         }
+    }
+    let partial = n_err > 0 || n_skip > 0;
+    match (&staging, &cfg.shards) {
+        (Some(st), Some(d)) if !partial => {
+            clean_shards(d);
+            let rd = std::fs::read_dir(st).unwrap_or_else(|e| die(&format!("shards {}: {e}", st.display())));
+            for e in rd {
+                let e = e.unwrap_or_else(|err| die(&format!("shards {}: {err}", st.display())));
+                let p = e.path();
+                let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+                std::fs::rename(&p, d.join(&name)).unwrap_or_else(|err| die(&format!("shard {}: {err}", d.join(&name).display())));
+            }
+            let _ = std::fs::remove_dir_all(st);
+            if let Ok(mut g) = TMP_SHARD_DIR.lock() {
+                *g = None;
+            }
+        }
+        (Some(st), _) => {
+            let _ = std::fs::remove_dir_all(st);
+            if let Ok(mut g) = TMP_SHARD_DIR.lock() {
+                *g = None;
+            }
+        }
+        _ => {}
+    }
+    if partial {
+        eprintln!("klaw-rec: 일부 법령이 오류({n_err})이거나 건너뛰어({n_skip}) 종료 코드 1 로 끝냅니다 (샤드는 바꾸지 않았습니다)");
+        std::process::exit(1);
     }
 }
 
