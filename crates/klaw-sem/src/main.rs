@@ -583,6 +583,17 @@ fn init_pool(nthreads: usize) {
     }
 }
 
+#[cfg(test)]
+fn run_penalty(
+    briefs: &[LawBrief],
+    sem_dir: &Path,
+    window: usize,
+    rows_out: Option<&str>,
+    stats_out: Option<&str>,
+) -> Result<(usize, Value), String> {
+    run_penalty_with_cache(briefs, sem_dir, window, rows_out, stats_out, None)
+}
+
 /// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다.
 /// `precomputed` 에 이미 워커가 계산한 법령 결과가 있으면 디스크 재열람을 생략한다 (#36).
 fn run_penalty_with_cache(
