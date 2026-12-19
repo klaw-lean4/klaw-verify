@@ -252,4 +252,87 @@ mod tests {
         assert_eq!(st.hits, 0, "corrupt cache file without valid integrity envelope must miss");
         assert!(out.starts_with(b"valid_00\n"), "corrupt bucket 0 must be recomputed");
     }
+
+    #[test]
+    fn inv10_norm_bucket_cache_all_key_fields_legit_empty_corruption_and_path_guards() {
+        let base = bucket_key("src1", false, "n", "q", "d", "l");
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, bucket_key("src2", false, "n", "q", "d", "l"));
+        assert_ne!(base, bucket_key("src1", true, "n", "q", "d", "l"));
+        assert_ne!(base, bucket_key("src1", false, "n2", "q", "d", "l"));
+        assert_ne!(base, bucket_key("src1", false, "n", "q2", "d", "l"));
+        assert_ne!(base, bucket_key("src1", false, "n", "q", "d2", "l"));
+        assert_ne!(base, bucket_key("src1", false, "n", "q", "d", "l2"));
+        assert_ne!(
+            bucket_key("src", false, "ab", "c", "d", "l"),
+            bucket_key("src", false, "a", "bc", "d", "l"),
+            "length-framed fields must prevent boundary shift collisions"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_inv10_mut_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+
+        let mut bad_keys: Vec<String> = (0..63).map(|b| bucket_key("s", false, &b.to_string(), "q", "d", "l")).collect();
+        assert!(run_buckets_cached(&dir, &bad_keys, |_| Ok(Vec::new())).is_err());
+        bad_keys.push("../evil".into());
+        assert!(run_buckets_cached(&dir, &bad_keys, |_| Ok(Vec::new())).is_err());
+        assert!(store_bucket(&dir, 64, &base, b"x").is_err());
+        assert!(store_bucket(&dir, 0, "../evil", b"x").is_err());
+
+        let keys: Vec<String> = (0..64)
+            .map(|b| bucket_key("src_empty_vs_corrupt", true, &format!("n{b}"), "q", "d", "l"))
+            .collect();
+        let (out1, st1) = run_buckets_cached(&dir, &keys, |b| {
+            if b % 2 == 0 {
+                Ok(Vec::new())
+            } else {
+                Ok(format!("odd_{b:02}\n").into_bytes())
+            }
+        })
+        .unwrap();
+        assert_eq!(st1, BucketStats { hits: 0, misses: 64 });
+        let (_, st_hit) = run_buckets_cached(&dir, &keys, |_| panic!("valid empty payload must hit cache")).unwrap();
+        assert_eq!(st_hit, BucketStats { hits: 64, misses: 0 });
+
+        let p1 = bucket_path(&dir, 1, &keys[1]);
+        let mut bytes1 = fs::read(&p1).unwrap();
+        *bytes1.last_mut().unwrap() ^= 0x01;
+        fs::write(&p1, &bytes1).unwrap();
+
+        let p2 = bucket_path(&dir, 2, &keys[2]);
+        fs::write(&p2, &fs::read(&p2).unwrap()[..10]).unwrap();
+
+        let p3_src = bucket_path(&dir, 3, &keys[3]);
+        let p5_dst = bucket_path(&dir, 5, &keys[5]);
+        fs::copy(&p3_src, &p5_dst).unwrap();
+
+        let (healed, st_heal) = run_buckets_cached(&dir, &keys, |b| {
+            if b % 2 == 0 {
+                Ok(Vec::new())
+            } else {
+                Ok(format!("odd_{b:02}\n").into_bytes())
+            }
+        })
+        .unwrap();
+        assert_eq!(st_heal, BucketStats { hits: 61, misses: 3 });
+        assert_eq!(healed, out1);
+
+        let err_keys: Vec<String> = (0..64)
+            .map(|b| bucket_key("src_err", false, &format!("e{b}"), "q", "d", "l"))
+            .collect();
+        let err_res = run_buckets_cached(&dir, &err_keys, |b| {
+            if b == 0 {
+                Err("boom".into())
+            } else {
+                Ok(b"ok".to_vec())
+            }
+        });
+        assert!(err_res.is_err());
+        assert!(!bucket_path(&dir, 0, &err_keys[0]).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

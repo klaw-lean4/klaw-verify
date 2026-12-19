@@ -266,4 +266,110 @@ mod tests {
         assert_eq!(st.hits, 0, "0-byte unsealed cache file must miss");
         assert_eq!(rows[0].1, format!("REAL:{}", keys[0].0).into_bytes());
     }
+
+    #[test]
+    fn inv10_subpasses_declaration_matches_main_rs_and_handles_mutations() {
+        let main_src = include_str!("main.rs");
+        let mut declared: Vec<&str> = main_src
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim();
+                let name = t.strip_prefix("mod ")?.strip_suffix(";")?;
+                if name.starts_with("k") { Some(name) } else { None }
+            })
+            .collect();
+        declared.sort_unstable();
+        let mut listed: Vec<&str> = SUBPASSES.to_vec();
+        listed.sort_unstable();
+        assert_eq!(
+            listed, declared,
+            "SUBPASSES must match `mod k*;` declarations in crates/klaw-tables/src/main.rs 1:1"
+        );
+
+        let k_base = subpass_key("ktax", "code1", "in1");
+        assert_eq!(k_base.len(), 64);
+        assert_ne!(k_base, subpass_key("kequiv", "code1", "in1"));
+        assert_ne!(k_base, subpass_key("ktax", "code2", "in1"));
+        assert_ne!(k_base, subpass_key("ktax", "code1", "in2"));
+        assert_ne!(
+            subpass_key("ktax", "ab", "c"),
+            subpass_key("ktax", "a", "bc"),
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_tbl_inv10_mut_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+
+        let valid_keys: Vec<(&'static str, String)> = SUBPASSES
+            .iter()
+            .map(|&n| (n, subpass_key(n, "c1", "in1")))
+            .collect();
+        assert!(run_subpasses_cached(&dir, &valid_keys[..9], |_| Ok(Vec::new())).is_err());
+        let mut dup_keys = valid_keys.clone();
+        dup_keys[1].0 = dup_keys[0].0;
+        assert!(run_subpasses_cached(&dir, &dup_keys, |_| Ok(Vec::new())).is_err());
+        let mut unknown_keys = valid_keys.clone();
+        unknown_keys[0].0 = "kcap";
+        assert!(run_subpasses_cached(&dir, &unknown_keys, |_| Ok(Vec::new())).is_err());
+        let mut bad_sig_keys = valid_keys.clone();
+        bad_sig_keys[0].1 = "../escape".into();
+        assert!(run_subpasses_cached(&dir, &bad_sig_keys, |_| Ok(Vec::new())).is_err());
+
+        let cold_dir = dir.join("cold");
+        let inc_dir = dir.join("inc");
+        let (cold_rows, st_cold) = run_subpasses_cached(&cold_dir, &valid_keys, |n| {
+            if n == "ktrty" {
+                Ok(Vec::new())
+            } else {
+                Ok(format!("payload:{n}\n").into_bytes())
+            }
+        })
+        .unwrap();
+        assert_eq!(st_cold, SubpassStats { hits: 0, misses: 10 });
+
+        let (_, _) = run_subpasses_cached(&inc_dir, &valid_keys, |n| {
+            if n == "ktrty" {
+                Ok(Vec::new())
+            } else {
+                Ok(format!("payload:{n}\n").into_bytes())
+            }
+        })
+        .unwrap();
+
+        let (_, st_warm) = run_subpasses_cached(&inc_dir, &valid_keys, |_| {
+            panic!("all 10 subpasses including empty ktrty payload must hit cache")
+        })
+        .unwrap();
+        assert_eq!(st_warm, SubpassStats { hits: 10, misses: 0 });
+
+        let p_tax = subpass_path(&inc_dir, valid_keys[0].0, &valid_keys[0].1);
+        let mut b_tax = fs::read(&p_tax).unwrap();
+        *b_tax.last_mut().unwrap() ^= 0xff;
+        fs::write(&p_tax, &b_tax).unwrap();
+
+        let p_deleg = subpass_path(&inc_dir, valid_keys[3].0, &valid_keys[3].1);
+        fs::write(&p_deleg, b"KLWTS01\0short").unwrap();
+
+        let (healed_rows, st_healed) = run_subpasses_cached(&inc_dir, &valid_keys, |n| {
+            if n == "ktrty" {
+                Ok(Vec::new())
+            } else {
+                Ok(format!("payload:{n}\n").into_bytes())
+            }
+        })
+        .unwrap();
+        assert_eq!(st_healed, SubpassStats { hits: 8, misses: 2 });
+        assert_eq!(healed_rows, cold_rows);
+
+        let err_keys: Vec<(&'static str, String)> = SUBPASSES
+            .iter()
+            .map(|&n| (n, subpass_key(n, "c_err", "in_err")))
+            .collect();
+        assert!(run_subpasses_cached(&inc_dir, &err_keys, |_| Err("subpass fail".into())).is_err());
+        assert!(!subpass_path(&inc_dir, err_keys[0].0, &err_keys[0].1).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
