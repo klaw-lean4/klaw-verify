@@ -126,4 +126,38 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_tables_subpasses_list_and_corrupt_cache_rejection() {
+        // 반례 1: SUBPASSES 목록은 존재하지 않는 kcap 이 아니라 실제 모듈 ktrty 를 포함해야 함
+        assert!(
+            SUBPASSES.contains(&"ktrty"),
+            "SUBPASSES must include actual module `ktrty`"
+        );
+        assert!(
+            !SUBPASSES.contains(&"kcap"),
+            "SUBPASSES must not include non-existent `kcap` (owned by klaw-num)"
+        );
+
+        let dir = std::env::temp_dir().join(format!("klaw_tbl_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 반례 2 (INV-03): 빈 키 목록 공허 통과 금지
+        assert!(
+            run_subpasses_cached(&dir, &[], |_| Ok(Vec::new())).is_err(),
+            "empty subpass list must not vacuously succeed"
+        );
+
+        // 반례 3: 무결성 봉투 없는 손상/0바이트 파일 무조건 히트 금지
+        let keys: Vec<(&'static str, String)> = SUBPASSES
+            .iter()
+            .map(|&n| (n, subpass_key(n, "v1", "in1")))
+            .collect();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(subpass_path(&dir, keys[0].0, &keys[0].1), b"").unwrap();
+        let (rows, st) = run_subpasses_cached(&dir, &keys, |n| Ok(format!("REAL:{n}").into_bytes())).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(st.hits, 0, "0-byte unsealed cache file must miss");
+        assert_eq!(rows[0].1, format!("REAL:{}", keys[0].0).into_bytes());
+    }
 }

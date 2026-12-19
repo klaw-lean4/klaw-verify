@@ -139,4 +139,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cold_dir);
     }
+
+    #[test]
+    fn stage0_repro_norm_bucket_cache_rejects_empty_keys_and_corrupt_entries() {
+        let dir = std::env::temp_dir().join(format!("klaw_norm_stage0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 반례 1 (INV-03): 빈 키 목록(또는 64개가 아닌 키 목록)은 공허 Ok 대신 오류여야 함
+        let empty_res = run_buckets_cached(&dir, &[], |_| Ok(Vec::new()));
+        assert!(empty_res.is_err(), "empty bucket keys must not vacuously succeed");
+
+        // 반례 2 (INV-02/05): 손상·무봉투 캐시 파일이 무조건 히트되어 쓰레기 바이트를 병합하면 안 됨
+        let keys: Vec<String> = (0..64)
+            .map(|b| bucket_key("src_v1", false, &format!("n{b}"), "q", "d", "l"))
+            .collect();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(bucket_path(&dir, 0, &keys[0]), b"CORRUPT_RAW_WITHOUT_ENVELOPE").unwrap();
+        let (out, st) = run_buckets_cached(&dir, &keys, |b| Ok(format!("valid_{b:02}\n").into_bytes())).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(st.hits, 0, "corrupt cache file without valid integrity envelope must miss");
+        assert!(out.starts_with(b"valid_00\n"), "corrupt bucket 0 must be recomputed");
+    }
 }
