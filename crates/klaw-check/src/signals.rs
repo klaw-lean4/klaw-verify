@@ -254,6 +254,8 @@ fn f0(n: &Code) -> String {
 pub struct SArt<'a> {
     pub code: Code,
     pub deleted: bool,
+    /// 별표·관계 문서·영문법령 조의 자리 표지(#841). 본문 자리가 제목·영문이라 신호를 세지 않는다.
+    pub no_sem: bool,
     pub text: &'a str,
     pub paras: Vec<SPara<'a>>,
 }
@@ -291,7 +293,7 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
     };
     // units(l)
     for a in arts {
-        if a.deleted {
+        if a.deleted || a.no_sem {
             continue;
         }
         let head = heading_rx().find(a.text).map_or(0, |m| m.end());
@@ -457,5 +459,22 @@ mod tests {
         // 음성 대조: 적법한 윤년·평년 날짜, 4단 점 번호(2023.2.29.1), 어절 접두('그 그라운드', '이 이유')는 오탐하지 않음
         let clean = text_signals("2000년 2월 29일 2400.2.29 2023.2.29.1 그 그라운드 이 이유 [및 및x] {그 그라운드}");
         assert!(clean.is_empty(), "unexpected signals: {:?}", clean.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>());
+    }
+
+    /// #841: no_sem 조(별표 제목·영문 본문 자리)는 문언 신호를 세지 않는다.
+    #[test]
+    fn issue_841_no_sem_article_is_not_scanned() {
+        let code = Code::S(1000);
+        let art = |no_sem: bool| SArt {
+            code: code.clone(),
+            deleted: false,
+            no_sem,
+            text: "별표 제목 2023년 2월 29일 및 및",
+            paras: vec![],
+        };
+        let out = signal_faults("L1", "시험법", &[art(false)], &Value::Null).unwrap();
+        assert!(!out.is_empty(), "no_sem 이 아니면 신호를 낸다");
+        let none = signal_faults("L1", "시험법", &[art(true)], &Value::Null).unwrap();
+        assert!(none.is_empty(), "no_sem 조는 신호를 내지 않는다: {none:?}");
     }
 }
