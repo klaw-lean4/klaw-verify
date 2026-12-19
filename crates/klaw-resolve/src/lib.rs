@@ -14,6 +14,76 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+/// 빌드 시점의 `klaw-resolve` 소스 해시(캐시 버전 디렉터리 이름에 포함).
+pub const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
+
+/// 실제 `klaw-resolve`가 사용하는 버전별 캐시 디렉터리 이름 (`resolve_v_<hash>`).
+pub fn resolve_cache_version_dir() -> String {
+    format!("resolve_v_{RESOLVE_SRC_HASH}")
+}
+
+/// 실제 `klaw-resolve`와 동일한 증분 캐시 키 (`sha256([wrapped, annex] || line)`).
+pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update([wrapped as u8, annex as u8]);
+    h.update(line.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 캐시 파일 경로 (`<version_dir>/<ckey[0..2]>/<ckey>.json`).
+pub fn resolve_cache_entry_path(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    annex: bool,
+    line: &str,
+) -> std::path::PathBuf {
+    let ckey = cache_key_hex(wrapped, annex, line);
+    version_dir.join(&ckey[0..2]).join(format!("{ckey}.json"))
+}
+
+/// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedResolveLaw {
+    pub witness: ResolveWitness,
+    pub r: String,
+    pub d: String,
+    pub j: String,
+    pub a: String,
+    pub counts: [usize; 4],
+}
+
+/// 임시 파일 작성 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
+pub fn write_resolve_cache_atomic(
+    dst: &std::path::Path,
+    entry: &CachedResolveLaw,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("resolve cache path has no parent: {}", dst.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("resolve cache mkdir: {e}"))?;
+    let bytes = serde_json::to_vec(entry).map_err(|e| format!("resolve cache encode: {e}"))?;
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("resolve cache write tmp: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("resolve cache atomic rename: {e}"));
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------ 입력 (parse_law_xml 의 dict 에서 쓰는 칸만)
 
 /// 법령 dict 의 정수. 파이썬 int 는 크기 제한이 없으므로 i64 를 넘으면 10진 문자열을 함께 든다.

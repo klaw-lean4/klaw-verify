@@ -14,8 +14,9 @@ use indexmap::IndexMap;
 use klaw_check::py::{dumps as check_dumps, Code};
 use klaw_check::{compact_law, CachedLaw, Checker, Law as CheckLaw, LawIn, Node};
 use klaw_resolve::{
-    annex_one, resolve_one, resolve_one_tracked, write_annex, write_deleg, write_ref,
-    Ctx as ResolveCtx, Law as ResolveLaw, LawHead, ResolveWitness,
+    annex_one, resolve_cache_entry_path, resolve_cache_version_dir, resolve_one,
+    resolve_one_tracked, write_annex, write_deleg, write_ref, write_resolve_cache_atomic,
+    CachedResolveLaw, Ctx as ResolveCtx, Law as ResolveLaw, LawHead,
 };
 use klaw_sem::chains::{delegation_chains, LawBrief};
 use klaw_sem::junyong::{self, JunyongEnv};
@@ -87,15 +88,6 @@ pub fn speedup_milli(clean_elapsed_us: u64, incremental_elapsed_us: u64) -> u64 
     }
     let milli = (clean_elapsed_us as u128 * 1000) / incremental_elapsed_us as u128;
     milli.min(u64::MAX as u128) as u64
-}
-
-#[derive(Serialize, Deserialize)]
-struct CachedResolveEntry {
-    witness: ResolveWitness,
-    r: String,
-    d: String,
-    j: String,
-    a: String,
 }
 
 fn sha256_hex(parts: &[&[u8]]) -> String {
@@ -196,6 +188,16 @@ pub fn run_pipeline_snapshot(
     out_dir: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters), String> {
+    run_pipeline_snapshot_opts(raw_laws, date, out_dir, cache_dir, true)
+}
+
+fn run_pipeline_snapshot_opts(
+    raw_laws: &[Value],
+    date: &str,
+    out_dir: &Path,
+    cache_dir: Option<&Path>,
+    check_witness: bool,
+) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters), String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut counters = StageCacheCounters::default();
     let laws = apply_date_marks(raw_laws.to_vec(), date)?;
@@ -211,7 +213,9 @@ pub fn run_pipeline_snapshot(
     }
     rctx.finish();
 
-    let res_cache_dir = cache_dir.map(|c| c.join("resolve"));
+    // klaw-build 는 `<cache_dir>/resolve` 를 `--cache-dir` 로 넘기고 klaw-resolve 가 그 아래
+    // `resolve_v_<hash>` 를 만든다. 게이트도 같은 디렉터리를 보도록 `resolve` 단계를 거친다.
+    let res_cache_dir = cache_dir.map(|c| c.join("resolve").join(resolve_cache_version_dir()));
     if let Some(d) = &res_cache_dir {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -224,11 +228,11 @@ pub fn run_pipeline_snapshot(
             continue;
         }
         if let Some(rcd) = &res_cache_dir {
-            let key = sha256_hex(&[b"res.v1", line.as_bytes()]);
-            let cp = rcd.join(format!("{key}.json"));
+            // G1 게이트는 항상 annex_one 결과를 함께 기록하므로 annex=true 키와 2자리 샤딩 경로를 공유한다.
+            let cp = resolve_cache_entry_path(rcd, false, true, line);
             if let Ok(cb) = fs::read(&cp) {
-                if let Ok(ent) = serde_json::from_slice::<CachedResolveEntry>(&cb) {
-                    if ent.witness.is_valid(&rctx) {
+                if let Ok(ent) = serde_json::from_slice::<CachedResolveLaw>(&cb) {
+                    if !check_witness || ent.witness.is_valid(&rctx) {
                         counters.resolve_hits += 1;
                         refs_buf.push_str(&ent.r);
                         deleg_buf.push_str(&ent.d);
@@ -251,18 +255,19 @@ pub fn run_pipeline_snapshot(
             for &x in &o.junyong {
                 write_ref(&mut j, &rlaw.id, &rlaw.name, &o.refs[x]);
             }
-            for x in &annex_one(&rlaw)? {
+            let annexes = annex_one(&rlaw)?;
+            for x in &annexes {
                 write_annex(&mut a, &rlaw.id, &rlaw.name, x);
             }
-            let ent = CachedResolveEntry {
+            let ent = CachedResolveLaw {
                 witness: wit,
                 r: r.clone(),
                 d: d.clone(),
                 j: j.clone(),
                 a: a.clone(),
+                counts: [o.refs.len(), o.deleg.len(), o.junyong.len(), annexes.len()],
             };
-            let eb = serde_json::to_vec(&ent).map_err(|e| format!("resolve cache encode: {e}"))?;
-            fs::write(&cp, eb).map_err(|e| format!("resolve cache write: {e}"))?;
+            write_resolve_cache_atomic(&cp, &ent)?;
             refs_buf.push_str(&r);
             deleg_buf.push_str(&d);
             jun_buf.push_str(&j);
@@ -1176,6 +1181,32 @@ mod tests {
         }
         assert!(total_cache_hits > 0, "expected incremental cache hits across G1 suite");
         assert!(rep.all_zero_diff);
+        for sc in &rep.scenarios {
+            let sc_hits = sc.cache_hits.resolve_hits
+                + sc.cache_hits.check_compact_hits
+                + sc.cache_hits.sem_law_hits
+                + sc.cache_hits.junyong_edge_hits;
+            assert!(
+                sc_hits > 0,
+                "expected incremental cache hits in scenario {} (got 0)",
+                sc.id
+            );
+            if sc.id != "S8_ordin_multishard_merge" {
+                assert!(
+                    sc.cache_hits.resolve_hits > 0 && sc.cache_hits.sem_law_hits > 0,
+                    "scenario {} expected resolve and sem cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            } else {
+                assert!(
+                    sc.cache_hits.check_compact_hits > 0,
+                    "scenario {} expected check compact cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            }
+        }
 
         // 증분 배수 리포트: 측정값이 있고 배수가 시간 비율과 일치해야 한다.
         // 합성 소형 코퍼스라 배수 자체의 하한(1배 초과 등)은 단언하지 않는다.
@@ -1241,5 +1272,132 @@ mod tests {
         assert_eq!(rep.scenarios[0].incremental_elapsed_us, 0);
         assert_eq!(rep.scenarios[0].clean_elapsed_us, 0);
         assert_eq!(rep.scenarios[0].speedup_milli, 0);
+    }
+
+    #[test]
+    fn disabling_resolve_witness_check_fails_on_target_mutation_956() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempClean(PathBuf);
+        impl Drop for TempClean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_g1_wit_neg_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _guard = TempClean(dir.clone());
+        let cache = dir.join("cache");
+
+        // v1: 갑법이 을법 제1조~제2조를 범위 인용하고, 을법에는 제1조와 제2조만 존재한다.
+        // v2: 을법 중간에 제1조의2(code=1002)가 신설되면 범위 인용 전개 결과가 바뀌어야 한다.
+        let law_a = make_law(
+            "100001",
+            "sha_a_v1",
+            "갑법",
+            "법률",
+            "",
+            "20250101",
+            vec![art(1000, "인용", "제1조 「을법」 제1조부터 제2조까지에 따른다.")],
+            false,
+        );
+        let law_b_v1 = make_law(
+            "100002",
+            "sha_b_v1",
+            "을법",
+            "법률",
+            "",
+            "20250101",
+            vec![
+                art(1000, "정의", "제1조(정의) 정의."),
+                art(2000, "보존", "제2조(보존) 보존."),
+            ],
+            false,
+        );
+        let law_b_v2 = make_law(
+            "100002",
+            "sha_b_v2",
+            "을법",
+            "법률",
+            "",
+            "20250101",
+            vec![
+                art(1000, "정의", "제1조(정의) 정의."),
+                art(1002, "추가", "제1조의2(추가) 중간 신설 조항."),
+                art(2000, "보존", "제2조(보존) 보존."),
+            ],
+            false,
+        );
+
+        let v1 = vec![law_a.clone(), law_b_v1];
+        let v2 = vec![law_a, law_b_v2];
+
+        // 1) 캐시 워밍업 (v1)
+        run_pipeline_snapshot_opts(&v1, "20260601", &dir.join("warm"), Some(&cache), true)
+            .expect("warmup");
+        // 버전 디렉터리(`<cache>/resolve/resolve_v_<hash>`), 2자리 샤딩 경로, annex=true 키,
+        // CachedResolveLaw(counts 포함) 스키마가 실제 klaw-build·klaw-resolve 프로덕션 계약과
+        // 100% 일치하는지 검증한다 (INV-01).
+        let ver_dir = cache.join("resolve").join(resolve_cache_version_dir());
+        assert!(
+            ver_dir.is_dir(),
+            "resolve cache must live under <cache>/resolve/<version_dir>"
+        );
+        assert!(
+            !cache.join(resolve_cache_version_dir()).exists(),
+            "version dir without the resolve stage dir must not be created"
+        );
+        let dated_v1 = apply_date_marks(v1.clone(), "20260601").expect("date marks");
+        let law_a_line = serde_json::to_string(&dated_v1[0]).expect("serialize law_a");
+        let expected_sharded_path = resolve_cache_entry_path(&ver_dir, false, true, &law_a_line);
+        assert!(
+            expected_sharded_path.is_file(),
+            "expected sharded annex=true cache entry at {}",
+            expected_sharded_path.display()
+        );
+        // annex=false 키로는 항목이 섞이지 않아야 한다 (음성 대조).
+        let non_annex_path = resolve_cache_entry_path(&ver_dir, false, false, &law_a_line);
+        assert!(!non_annex_path.exists());
+        let decoded: CachedResolveLaw =
+            serde_json::from_slice(&fs::read(&expected_sharded_path).unwrap()).unwrap();
+        assert_eq!(decoded.counts[0], 2, "expected 2 expanded refs in counts[0]");
+
+        // 2) 클린 빌드 (v2)
+        let (clean, _) = run_pipeline_snapshot_opts(&v2, "20260601", &dir.join("clean"), None, true)
+            .expect("clean");
+        // 3) 증분 빌드 (v2, 증인 검사 켜짐) -> 0-Diff 통과해야 함
+        let (inc_checked, _) =
+            run_pipeline_snapshot_opts(&v2, "20260601", &dir.join("inc_on"), Some(&cache), true)
+                .expect("inc checked");
+        let (zd_on, fm_on, _) = compare_artifact_maps(&clean, &inc_checked);
+        assert!(zd_on, "witness check ON must be 0-Diff: {fm_on:?}");
+
+        // 4) 역시험: 증인 검사를 끄고 새 캐시로 v1→v2 실행 -> 반드시 0-Diff 실패해야 함
+        let cache_neg = dir.join("cache_neg");
+        run_pipeline_snapshot_opts(&v1, "20260601", &dir.join("warm_neg"), Some(&cache_neg), true)
+            .expect("warmup neg");
+        let (inc_unchecked, hits_unchecked) = run_pipeline_snapshot_opts(
+            &v2,
+            "20260601",
+            &dir.join("inc_off"),
+            Some(&cache_neg),
+            false,
+        )
+        .expect("inc unchecked");
+        assert!(
+            hits_unchecked.resolve_hits > 0,
+            "unchecked negative test must hit stale resolve cache"
+        );
+        let (zd_off, _, _) = compare_artifact_maps(&clean, &inc_unchecked);
+        assert!(
+            !zd_off,
+            "disabling resolve witness check must fail 0-Diff when target law gains an article"
+        );
     }
 }
