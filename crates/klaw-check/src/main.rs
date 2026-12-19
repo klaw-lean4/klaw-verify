@@ -1396,7 +1396,25 @@ mod tests {
     }
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-check\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_CHECK_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
+    {
+        let mut raw = std::env::args_os().skip(1);
+        if raw.next().as_deref() == Some(std::ffi::OsStr::new("--cache-sig")) {
+            if raw.next().is_some() {
+                eprintln!("klaw-check: --cache-sig 는 추가 인자를 받지 않습니다");
+                std::process::exit(2);
+            }
+            println!("{}", cache_sig_json());
+            return;
+        }
+    }
     let code = match run() {
         Ok(()) => 0,
         Err(e) => {

@@ -1,51 +1,20 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+#[path = "../buildsig.rs"]
+mod buildsig;
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-
-fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    ents.sort();
-    for p in ents {
-        if p.is_dir() {
-            collect_rs(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(p);
-        }
-    }
-}
+use std::path::Path;
 
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest_dir);
-    let mut files = vec![root.join("Cargo.toml"), root.join("build.rs")];
-    collect_rs(&root.join("src"), &mut files);
-    files.sort();
-    files.dedup();
+    println!("cargo:rerun-if-changed=../buildsig.rs");
 
-    let mut h = FNV_OFFSET;
-    for f in &files {
-        if f.is_file() {
-            println!("cargo:rerun-if-changed={}", f.display());
-            if let Ok(rel) = f.strip_prefix(root) {
-                let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                h = fnv1a64(rel_norm.as_bytes(), h);
-                h = fnv1a64(&[0], h);
-            }
-            if let Ok(bytes) = fs::read(f) {
-                h = fnv1a64(&bytes, h);
-                h = fnv1a64(&[0xff], h);
-            }
-        }
+    let mut rels = buildsig::collect_rs_rel(root, "src", &[]);
+    rels.push("Cargo.toml".to_string());
+    if root.join("../../Cargo.lock").is_file() {
+        rels.push("../../Cargo.lock".to_string());
     }
-    println!("cargo:rustc-env=KLAW_NORM_SRC_HASH={h:016x}");
+    let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+    let sem = buildsig::hash_files(root, &rel_refs, "KLW_NORM_ALL");
+    println!("cargo:rustc-env=KLAW_NORM_SRC_HASH={sem}");
+    println!("cargo:rustc-env=KLAW_NORM_CODE_SEM_HASH={sem}");
 }
