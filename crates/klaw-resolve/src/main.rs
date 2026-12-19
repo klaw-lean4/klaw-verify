@@ -20,12 +20,13 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, cache_key_hex, resolve_cache_version_dir, resolve_one, resolve_one_tracked,
-    write_annex, write_deleg, write_ref, Ctx, Law, LawHead, ResolveWitness,
+    annex_scan, resolve_cache_entry_path, resolve_cache_version_dir, resolve_one,
+    resolve_one_tracked, write_annex, write_deleg, write_ref, write_resolve_cache_atomic,
+    CachedResolveLaw, Ctx, Law, LawHead,
 };
 use rayon::prelude::*;
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -33,12 +34,10 @@ use std::fmt::Formatter;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 const WINDOW: usize = 256;
 /// `--jobs` 상한. 스레드 풀 생성이 실패하거나 뜻 없는 값을 조용히 받지 않는다 (#762).
 const MAX_JOBS: usize = 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const USAGE: &str = "usage: klaw-resolve [--jobs N] [--annex] [--cache-dir DIR] --out DIR INPUT.jsonl...\n       klaw-resolve probe";
 
@@ -667,16 +666,6 @@ fn rollback_note(notes: &[String]) -> String {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct CachedResolveLaw {
-    witness: ResolveWitness,
-    r: String,
-    d: String,
-    j: String,
-    a: String,
-    counts: [usize; 4],
-}
-
 fn gc_resolve_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(cache_root) else {
         return;
@@ -706,23 +695,6 @@ fn gc_resolve_cache_versions(cache_root: &Path, current_name: &str, keep: usize)
     });
     for (_, _, path) in entries.into_iter().skip(keep) {
         let _ = fs::remove_dir_all(path);
-    }
-}
-
-fn write_cache_entry(dst: &Path, entry: &CachedResolveLaw) {
-    let Some(parent) = dst.parent() else { return };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let Ok(bytes) = serde_json::to_vec(entry) else {
-        return;
-    };
-    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut tmp_os = dst.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
-    let tmp = PathBuf::from(tmp_os);
-    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, dst).is_err() {
-        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -1008,10 +980,8 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         // 캐시 키는 파일별 꼴(wrapped)·별표 여부·원문 줄이다. 증인이 현재 문맥에서
                         // 유효할 때만 복원한다. 범위 증인은 `Ctx::range_labels` 를 거치므로
                         // ambiguous id 의 공통 조 규칙(#762)이 바뀌면 옛 항목은 스스로 무효화된다.
-                        let cpath = bdir_ref.map(|bdir| {
-                            let ckey = cache_key_hex(wrapped, opts.annex, &r.text);
-                            bdir.join(&ckey[0..2]).join(format!("{ckey}.json"))
-                        });
+                        let cpath = bdir_ref
+                            .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
                         if let Some(cpath) = &cpath {
                             if let Ok(cbytes) = fs::read(cpath) {
                                 if let Ok(entry) =
@@ -1062,7 +1032,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         }
                         let counts = [o.refs.len(), o.deleg.len(), o.junyong.len(), nan];
                         if let (Some(cpath), Some(witness)) = (&cpath, witness) {
-                            write_cache_entry(
+                            let _ = write_resolve_cache_atomic(
                                 cpath,
                                 &CachedResolveLaw {
                                     witness,
