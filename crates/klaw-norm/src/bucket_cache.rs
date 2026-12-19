@@ -1,15 +1,27 @@
-//! `klaw-norm` 64-버킷 결정적 결과 캐시 (`#39`).
-//! 키: `(norm_src_hash, full_flag, norm_b_sha, qty_b_sha, def_b_sha, dl_b_sha)`.
-//! 원자적 임시 파일 + rename (`INV-07`)으로 부분 기록을 방지하고,
-//! `INV-10` 대조 테스트용 히트/미스 카운터를 제공한다.
+//! `klaw-norm` 64-버킷 결정적 결과 캐시 (`#39`, Slice 1 모듈).
+//! 키: SHA-256(`norm_src_hash`, `full_flag`, `norm_b_sha`, `qty_b_sha`, `def_b_sha`, `dl_b_sha`).
+//! 무결성 봉투(`KLWNB01\0` + 버킷 번호 + 길이 + SHA-256 다이제스트)와
+//! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
 #![allow(dead_code)]
 
-use std::fs::{self, File};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 버킷 입력 지문으로 128-bit 결정적 16진 키를 계산한다.
+pub const EXPECTED_BUCKETS: usize = 64;
+const ENVELOPE_MAGIC: &[u8; 8] = b"KLWNB01\0";
+const ENVELOPE_HEADER_LEN: usize = 8 + 4 + 8 + 32;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn is_valid_sig(sig: &str) -> bool {
+    !sig.is_empty() && sig.len() <= 128 && sig.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 버킷 입력 지문으로 256-bit SHA-256 결정적 16진 키(64자)를 계산한다.
 pub fn bucket_key(
     norm_src_hash: &str,
     full_flag: bool,
@@ -18,52 +30,121 @@ pub fn bucket_key(
     def_b_sha: &str,
     dl_b_sha: &str,
 ) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x1000_0000_01b3_1991;
-    let full = if full_flag { "1" } else { "0" };
-    for part in [norm_src_hash, full, norm_b_sha, qty_b_sha, def_b_sha, dl_b_sha] {
-        for b in part.as_bytes() {
-            h1 ^= u64::from(*b);
-            h1 = h1.wrapping_mul(0x0100_0000_01b3);
-            h2 ^= u64::from(*b).rotate_left(17);
-            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        h1 ^= 0u64;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+    let mut h = Sha256::new();
+    h.update(b"klaw-norm-bucket-key-v2\0");
+    h.update([u8::from(full_flag)]);
+    for part in [norm_src_hash, norm_b_sha, qty_b_sha, def_b_sha, dl_b_sha] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
     }
-    format!("{h1:016x}{h2:016x}")
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn envelope_digest(bucket: usize, sig: &str, payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"klaw-norm-bucket-envelope-v1\0");
+    h.update((bucket as u32).to_le_bytes());
+    h.update((sig.len() as u64).to_le_bytes());
+    h.update(sig.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
 }
 
 pub fn bucket_path(cache_dir: &Path, bucket: usize, sig: &str) -> PathBuf {
-    cache_dir.join(format!("bucket_{bucket:02}_{sig}.bin"))
+    cache_dir.join(format!("bucket_{bucket:02}_{sig}.pack"))
 }
 
 pub fn load_bucket(cache_dir: &Path, bucket: usize, sig: &str) -> Option<Vec<u8>> {
+    if bucket >= EXPECTED_BUCKETS || !is_valid_sig(sig) {
+        return None;
+    }
     let p = bucket_path(cache_dir, bucket, sig);
     let mut f = File::open(&p).ok()?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    if let Err(e) = f.read_to_end(&mut buf) {
+        eprintln!("klaw-norm: bucket_cache 읽기 실패({}): {e} — 미스로 처리합니다", p.display());
+        return None;
+    }
+    if buf.len() < ENVELOPE_HEADER_LEN || &buf[..8] != ENVELOPE_MAGIC {
+        eprintln!(
+            "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={}) — 재계산합니다",
+            p.display(),
+            buf.len()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    let stored_bucket = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    let stored_len = u64::from_le_bytes([
+        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+    ]);
+    let stored_hash = &buf[20..52];
+    let payload = &buf[ENVELOPE_HEADER_LEN..];
+    if stored_bucket != bucket || stored_len != payload.len() as u64 {
+        eprintln!(
+            "klaw-norm: bucket_cache 무결성 불일치({}): 버킷/길이 불일치 — 재계산합니다",
+            p.display()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    let expected_hash = envelope_digest(bucket, sig, payload);
+    if stored_hash != expected_hash {
+        eprintln!(
+            "klaw-norm: bucket_cache 체크섬 불일치({}) — 손상 캐시를 폐기하고 재계산합니다",
+            p.display()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    Some(payload.to_vec())
 }
 
 pub fn store_bucket(cache_dir: &Path, bucket: usize, sig: &str, payload: &[u8]) -> Result<(), String> {
+    if bucket >= EXPECTED_BUCKETS {
+        return Err(format!("bucket index out of range: {bucket} >= {EXPECTED_BUCKETS}"));
+    }
+    if !is_valid_sig(sig) {
+        return Err(format!("invalid bucket cache signature: {sig:?}"));
+    }
     fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
     let dst = bucket_path(cache_dir, bucket, sig);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = cache_dir.join(format!(
-        ".bucket_{bucket:02}_{sig}.{}.tmp",
+        ".bucket_{bucket:02}_{sig}.{}.{seq}.tmp",
         std::process::id()
     ));
+    let digest = envelope_digest(bucket, sig, payload);
     let res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(bucket as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, &dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", dst.display()));
+    }
     Ok(())
 }
 
@@ -73,7 +154,7 @@ pub struct BucketStats {
     pub misses: usize,
 }
 
-/// 버킷 배열을 순서대로 실행하거나 캐시에서 복원해 결정적으로 병합한다 (`INV-06`).
+/// 64개 버킷 배열을 순서대로 실행하거나 무결성 검증된 캐시에서 복원해 결정적으로 병합한다 (`INV-03`, `INV-06`).
 pub fn run_buckets_cached<F>(
     cache_dir: &Path,
     keys: &[String],
@@ -82,6 +163,17 @@ pub fn run_buckets_cached<F>(
 where
     F: FnMut(usize) -> Result<Vec<u8>, String>,
 {
+    if keys.len() != EXPECTED_BUCKETS {
+        return Err(format!(
+            "bucket_cache: expected exactly {EXPECTED_BUCKETS} bucket keys, got {}",
+            keys.len()
+        ));
+    }
+    for (b, sig) in keys.iter().enumerate() {
+        if !is_valid_sig(sig) {
+            return Err(format!("bucket_cache: invalid hex signature at bucket {b:02}: {sig:?}"));
+        }
+    }
     let mut out = Vec::new();
     let mut stats = BucketStats::default();
     for (b, sig) in keys.iter().enumerate() {

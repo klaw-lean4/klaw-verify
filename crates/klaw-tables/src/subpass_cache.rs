@@ -1,62 +1,149 @@
-//! `klaw-tables` 10개 서브패스 개별 결과 캐시 (`#39`).
-//! 키: `(subpass_name, subpass_code_hash, input_sha)`.
-//! 원자적 임시 파일 + rename (`INV-07`)으로 부분 기록을 방지하고,
-//! 특정 서브패스(예: `kquorum`) 단독 변경 시 나머지 9개 서브패스는 캐시에서 복원된다.
+//! `klaw-tables` 10개 서브패스 개별 결과 캐시 (`#39`, Slice 1 모듈).
+//! 키: SHA-256(`subpass_name`, `subpass_code_hash`, `input_sha`).
+//! 무결성 봉투(`KLWTS01\0` + 길이 + SHA-256 다이제스트)와
+//! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
 #![allow(dead_code)]
 
-use std::fs::{self, File};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SUBPASSES: [&str; 10] = [
-    "ktax", "kequiv", "kcap", "kdeleg", "ksurch",
+    "ktax", "kequiv", "ktrty", "kdeleg", "ksurch",
     "klimit", "kmirror", "kamend", "kquorum", "khours",
 ];
 
+const ENVELOPE_MAGIC: &[u8; 8] = b"KLWTS01\0";
+const ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn is_valid_subpass(subpass: &str) -> bool {
+    SUBPASSES.contains(&subpass)
+}
+
+pub fn is_valid_sig(sig: &str) -> bool {
+    !sig.is_empty() && sig.len() <= 128 && sig.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn subpass_key(subpass: &str, code_hash: &str, input_sha: &str) -> String {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x1000_0000_01b3_1991;
+    let mut h = Sha256::new();
+    h.update(b"klaw-tables-subpass-key-v2\0");
     for part in [subpass, code_hash, input_sha] {
-        for b in part.as_bytes() {
-            h1 ^= u64::from(*b);
-            h1 = h1.wrapping_mul(0x0100_0000_01b3);
-            h2 ^= u64::from(*b).rotate_left(17);
-            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-        h1 ^= 0u64;
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
     }
-    format!("{h1:016x}{h2:016x}")
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn envelope_digest(subpass: &str, sig: &str, payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"klaw-tables-subpass-envelope-v1\0");
+    h.update((subpass.len() as u64).to_le_bytes());
+    h.update(subpass.as_bytes());
+    h.update((sig.len() as u64).to_le_bytes());
+    h.update(sig.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
 }
 
 pub fn subpass_path(cache_dir: &Path, subpass: &str, sig: &str) -> PathBuf {
-    cache_dir.join(format!("{subpass}_{sig}.bin"))
+    cache_dir.join(format!("{subpass}_{sig}.pack"))
 }
 
 pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8>> {
+    if !is_valid_subpass(subpass) || !is_valid_sig(sig) {
+        return None;
+    }
     let p = subpass_path(cache_dir, subpass, sig);
     let mut f = File::open(&p).ok()?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    if let Err(e) = f.read_to_end(&mut buf) {
+        eprintln!("klaw-tables: subpass_cache 읽기 실패({}): {e} — 미스로 처리합니다", p.display());
+        return None;
+    }
+    if buf.len() < ENVELOPE_HEADER_LEN || &buf[..8] != ENVELOPE_MAGIC {
+        eprintln!(
+            "klaw-tables: subpass_cache 무결성 불일치({}): 매직/헤더 손상(len={}) — 재계산합니다",
+            p.display(),
+            buf.len()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let stored_hash = &buf[16..48];
+    let payload = &buf[ENVELOPE_HEADER_LEN..];
+    if stored_len != payload.len() as u64 {
+        eprintln!(
+            "klaw-tables: subpass_cache 무결성 불일치({}): 길이 불일치 — 재계산합니다",
+            p.display()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    let expected_hash = envelope_digest(subpass, sig, payload);
+    if stored_hash != expected_hash {
+        eprintln!(
+            "klaw-tables: subpass_cache 체크섬 불일치({}) — 손상 캐시를 폐기하고 재계산합니다",
+            p.display()
+        );
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    Some(payload.to_vec())
 }
 
 pub fn store_subpass(cache_dir: &Path, subpass: &str, sig: &str, payload: &[u8]) -> Result<(), String> {
+    if !is_valid_subpass(subpass) {
+        return Err(format!("unknown subpass name: {subpass:?}"));
+    }
+    if !is_valid_sig(sig) {
+        return Err(format!("invalid subpass cache signature: {sig:?}"));
+    }
     fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
     let dst = subpass_path(cache_dir, subpass, sig);
-    let tmp = cache_dir.join(format!(".{subpass}_{sig}.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!(
+        ".{subpass}_{sig}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let digest = envelope_digest(subpass, sig, payload);
     let res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        f.write_all(ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, &dst).map_err(|e| format!("rename {}: {e}", dst.display()))?;
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", dst.display()));
+    }
     Ok(())
 }
 
@@ -74,6 +161,25 @@ pub fn run_subpasses_cached<F>(
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
+    if keys.len() != SUBPASSES.len() {
+        return Err(format!(
+            "subpass_cache: expected exactly {} subpasses, got {}",
+            SUBPASSES.len(),
+            keys.len()
+        ));
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(SUBPASSES.len());
+    for (name, sig) in keys {
+        if !is_valid_subpass(name) {
+            return Err(format!("subpass_cache: unknown subpass {name:?}"));
+        }
+        if !seen.insert(*name) {
+            return Err(format!("subpass_cache: duplicate subpass {name:?}"));
+        }
+        if !is_valid_sig(sig) {
+            return Err(format!("subpass_cache: invalid hex signature for {name}: {sig:?}"));
+        }
+    }
     let mut out = Vec::with_capacity(keys.len());
     let mut stats = SubpassStats::default();
     for (name, sig) in keys {
