@@ -1114,15 +1114,17 @@ fn khours_files_sig(laws_path: &str, files: &[String]) -> Option<String> {
             continue;
         }
         if let Ok(probe) = serde_json::from_str::<LawFileProbe>(trimmed) {
-            let fp = if !probe.file.is_empty() {
-                probe.file
-            } else if let Some(inner) = probe.law {
-                inner.file
-            } else {
-                String::new()
-            };
-            if !fp.is_empty() {
-                // khours::resolve_xml_bytes 는 paths.get(&law.file) 이 없을 때 fs::read(&law.file) 로 폴백한다.
+            let mut extracted = Vec::with_capacity(2);
+            if !probe.file.is_empty() {
+                extracted.push(probe.file);
+            }
+            if let Some(inner) = probe.law {
+                if !inner.file.is_empty() && !extracted.contains(&inner.file) {
+                    extracted.push(inner.file);
+                }
+            }
+            for fp in extracted {
+                // 래퍼 바깥 file 과 내부 law.file 을 모두 수집해 inner XML 단독 변경도 누락 없이 해시한다 (#51 Round 2 N1).
                 if !basename_has_cands.contains(&fp) && seen_unique.insert(fp.clone()) {
                     unique_paths.push(fp.clone());
                 }
@@ -1197,7 +1199,8 @@ fn khours_files_sig(laws_path: &str, files: &[String]) -> Option<String> {
 type PostProbeHook = Box<dyn FnOnce(&Path, &[(&str, String)]) + Send>;
 
 #[cfg(test)]
-static POST_PROBE_RACE_HOOK: std::sync::Mutex<Option<PostProbeHook>> = std::sync::Mutex::new(None);
+static POST_PROBE_RACE_HOOK: std::sync::Mutex<Vec<(PathBuf, PostProbeHook)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn format_no_laws_warning(laws_path: &str, stats: &InputStats) -> String {
     let what = if stats.lines == 0 {
@@ -1382,12 +1385,19 @@ pub(crate) fn run_all_with_hashes(
         let hint_kmirror = !hit_names.contains("kmirror");
 
         #[cfg(test)]
-        if let Some(hook) = POST_PROBE_RACE_HOOK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
         {
-            hook(&cdir, &keys);
+            let matched_hook = {
+                let mut hooks = POST_PROBE_RACE_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                hooks
+                    .iter()
+                    .position(|(target_cdir, _)| target_cdir == &cdir)
+                    .map(|idx| hooks.remove(idx).1)
+            };
+            if let Some(hook) = matched_hook {
+                hook(&cdir, &keys);
+            }
         }
 
         struct LoadedCorpus {
@@ -2838,7 +2848,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
 
-        // A. B1 검증: 실제 10개 서브패스 소스의 crate::k* 참조 그래프가 build.rs·main.rs 의존 규칙과 일치하는지 검증
+        // A. B1 검증: build.rs 와 동일한 공백 분리 토큰 시퀀스 파서로 실제 10개 서브패스 소스의
+        //    직접 교차 의존 간선을 추출해 양성(실제 간선 정확히 발견) + 음성(가짜 간선·그룹 임포트 감지)을 모두 단언!
         let sub_sources: [(&str, &str); 10] = [
             ("ktax", include_str!("ktax.rs")),
             ("kequiv", include_str!("kequiv.rs")),
@@ -2852,38 +2863,85 @@ mod tests {
             ("khours", include_str!("khours.rs")),
         ];
         let known: Vec<&str> = sub_sources.iter().map(|(m, _)| *m).collect();
-        for (self_mod, src) in sub_sources {
-            let norm = super::buildsig_for_test::normalize_rust_tokens(src);
-            let mut found = std::collections::BTreeSet::new();
-            for prefix in ["crate::", "super::"] {
-                let mut rest = norm.as_str();
-                while let Some(pos) = rest.find(prefix) {
-                    rest = &rest[pos + prefix.len()..];
-                    let rt = rest.trim_start();
-                    let ilen = rt
-                        .bytes()
-                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                        .count();
-                    if ilen > 0 {
-                        let id = &rt[..ilen];
-                        if id != self_mod && known.contains(&id) {
-                            found.insert(id.to_string());
+        let detect_deps = |norm_tokens: &str, self_mod: &str| -> std::collections::BTreeSet<String> {
+            let toks: Vec<&str> = norm_tokens.split_whitespace().collect();
+            let mut deps = std::collections::BTreeSet::new();
+            let mut i = 0usize;
+            while i + 2 < toks.len() {
+                if (toks[i] == "crate" || toks[i] == "super") && toks[i + 1] == "::" {
+                    let third = toks[i + 2];
+                    if third == "{" {
+                        let mut depth = 1usize;
+                        let mut at_head = true;
+                        let mut j = i + 3;
+                        while j < toks.len() && depth > 0 {
+                            match toks[j] {
+                                "{" => {
+                                    depth += 1;
+                                    at_head = false;
+                                }
+                                "}" => {
+                                    depth -= 1;
+                                    at_head = false;
+                                }
+                                "," if depth == 1 => {
+                                    at_head = true;
+                                }
+                                cand if depth == 1 && at_head => {
+                                    if cand != self_mod && known.contains(&cand) {
+                                        deps.insert(cand.to_string());
+                                    }
+                                    at_head = false;
+                                }
+                                _ => {
+                                    if depth == 1 {
+                                        at_head = false;
+                                    }
+                                }
+                            }
+                            j += 1;
                         }
+                        i = j;
+                        continue;
+                    } else if third != self_mod && known.contains(&third) {
+                        deps.insert(third.to_string());
                     }
                 }
+                i += 1;
             }
-            let allowed: &[&str] = match self_mod {
-                "kequiv" | "ksurch" | "kmirror" => &["ktax"],
-                "kamend" => &["ktax", "kmirror"],
-                _ => &[],
+            deps
+        };
+
+        for (self_mod, src) in sub_sources {
+            let norm = super::buildsig_for_test::normalize_rust_tokens(src);
+            let found = detect_deps(&norm, self_mod);
+            let expected: std::collections::BTreeSet<String> = match self_mod {
+                "kequiv" | "ksurch" | "kmirror" => ["ktax"].into_iter().map(String::from).collect(),
+                "kamend" => ["kmirror", "ktax"].into_iter().map(String::from).collect(),
+                _ => std::collections::BTreeSet::new(),
             };
-            for dep in &found {
-                assert!(
-                    allowed.contains(&dep.as_str()),
-                    "subpass {self_mod} acquired new cross-subpass dependency `{dep}` — fold it into SubHashes in main.rs as well!"
-                );
-            }
+            assert_eq!(
+                found, expected,
+                "subpass {self_mod} direct cross-subpass dependency set mismatch (non-vacuous positive+negative guard)"
+            );
         }
+        // 그룹 임포트 및 super:: 경로 양성/음성 대조 검증
+        let synth_src = r#"
+            use crate::{ktax::{krw, NUMK}, kdeleg as d, law::Law};
+            fn call_it() { let _ = super::khours::run; let s = "crate::kquorum::fake"; let _ = s; }
+            #[cfg(test)]
+            mod tests { use crate::ktrty; }
+        "#;
+        let synth_norm = super::buildsig_for_test::normalize_rust_tokens(synth_src);
+        let synth_found = detect_deps(&synth_norm, "ksurch");
+        assert_eq!(
+            synth_found,
+            ["kdeleg", "khours", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "grouped crate::{{...}}, super::, string-literal exclusion, and #[cfg(test)] exclusion must all work"
+        );
 
         // B. B2 검증 1: >4 MiB laws.jsonl + 빈 --files-list 에서도 부칙 XML 변경 시 khours 무효화 필수
         let xml_big = root.join("labor_big.xml");
@@ -3100,13 +3158,49 @@ mod tests {
             "테스트 픽스처의 brackets.jsonl 및 number_roles.jsonl 은 반드시 비어 있지 않아야 빈 팩 독성 회귀를 증명할 수 있음"
         );
 
-        *super::POST_PROBE_RACE_HOOK.lock().unwrap() = Some(Box::new(|cdir, keys| {
-            for (name, sig) in keys {
-                if *name == "ktax" || *name == "kmirror" {
-                    std::fs::remove_file(subpass_cache::subpass_path(cdir, name, sig)).unwrap();
-                }
+        // N1 추가 대조: 래퍼 형태 {"file": "dummy_0001.xml", "law": {"file": "<real_inner_path>", ...}} 에서
+        // 바깥 file 이 --files-list 베이스네임 후보에 있더라도 inner law.file 바이트 변경 시 시그니처가 반드시 달라져야 함!
+        let inner_only_xml = root.join("wrapper_inner_only.xml");
+        std::fs::write(&inner_only_xml, xml_v1).unwrap();
+        let wrapper_laws_path = root.join("wrapper_laws.jsonl");
+        let wrapper_row = serde_json::json!({
+            "file": "dummy_0001.xml",
+            "law": {
+                "id": "002999",
+                "file": inner_only_xml.to_string_lossy(),
+                "name": "래퍼내부파일법",
+                "kind": "법률",
+                "articles": []
             }
-        }));
+        });
+        std::fs::write(&wrapper_laws_path, format!("{wrapper_row}\n")).unwrap();
+        let sig_wrap_1 = super::khours_files_sig(
+            wrapper_laws_path.to_str().unwrap(),
+            &many_files,
+        )
+        .unwrap();
+        std::fs::write(&inner_only_xml, xml_v2).unwrap();
+        let sig_wrap_2 = super::khours_files_sig(
+            wrapper_laws_path.to_str().unwrap(),
+            &many_files,
+        )
+        .unwrap();
+        assert_ne!(
+            sig_wrap_1, sig_wrap_2,
+            "wrapper inner law.file XML edit must change khours_files_sig even when outer file matches --files-list"
+        );
+
+        super::POST_PROBE_RACE_HOOK.lock().unwrap().push((
+            cache_many.join("tables_v1"),
+            Box::new(|cdir, keys| {
+                for (name, sig) in keys {
+                    if *name == "ktax" || *name == "kmirror" {
+                        std::fs::remove_file(subpass_cache::subpass_path(cdir, name, sig))
+                            .unwrap();
+                    }
+                }
+            }),
+        ));
         let out_race_inc = root.join("out_race_inc");
         let (sum_race_inc, st_race) = run_all_with_hashes(
             &many_laws_str,

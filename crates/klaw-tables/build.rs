@@ -7,24 +7,53 @@ use std::path::Path;
 
 /// 정규화된 Rust 토큰 스트림(`#[cfg(test)]`·주석 제거 완료)에서
 /// `crate::<sub_mod>` 또는 `super::<sub_mod>` 형태의 직접 서브패스 코드 참조를 추출한다 (`#51` B1).
+/// `buildsig::normalize_rust_tokens` 는 토큰을 단일 공백으로 연결(`crate :: ktax`, `crate :: { ktax , kmirror :: Num }`)하므로
+/// 공백 분리 토큰 시퀀스 기준으로 직접 참조 및 중괄호 그룹 임포트를 모두 추출한다 (`#51` Round 2 B1).
 fn detect_direct_subpass_deps(norm_tokens: &str, self_mod: &str, known_mods: &[&str]) -> BTreeSet<String> {
+    let toks: Vec<&str> = norm_tokens.split_whitespace().collect();
     let mut deps = BTreeSet::new();
-    for prefix in ["crate::", "super::"] {
-        let mut rest = norm_tokens;
-        while let Some(pos) = rest.find(prefix) {
-            rest = &rest[pos + prefix.len()..];
-            let rest_trimmed = rest.trim_start();
-            let ident_len = rest_trimmed
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            if ident_len > 0 {
-                let ident = &rest_trimmed[..ident_len];
-                if ident != self_mod && known_mods.contains(&ident) {
-                    deps.insert(ident.to_string());
+    let mut i = 0usize;
+    while i + 2 < toks.len() {
+        if (toks[i] == "crate" || toks[i] == "super") && toks[i + 1] == "::" {
+            let third = toks[i + 2];
+            if third == "{" {
+                let mut depth = 1usize;
+                let mut at_item_head = true;
+                let mut j = i + 3;
+                while j < toks.len() && depth > 0 {
+                    match toks[j] {
+                        "{" => {
+                            depth += 1;
+                            at_item_head = false;
+                        }
+                        "}" => {
+                            depth -= 1;
+                            at_item_head = false;
+                        }
+                        "," if depth == 1 => {
+                            at_item_head = true;
+                        }
+                        cand if depth == 1 && at_item_head => {
+                            if cand != self_mod && known_mods.contains(&cand) {
+                                deps.insert(cand.to_string());
+                            }
+                            at_item_head = false;
+                        }
+                        _ => {
+                            if depth == 1 {
+                                at_item_head = false;
+                            }
+                        }
+                    }
+                    j += 1;
                 }
+                i = j;
+                continue;
+            } else if third != self_mod && known_mods.contains(&third) {
+                deps.insert(third.to_string());
             }
         }
+        i += 1;
     }
     deps
 }

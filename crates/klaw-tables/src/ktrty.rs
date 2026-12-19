@@ -326,23 +326,46 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
     }))
 }
 
-fn collect_xml_files_checked(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_xml_files_checked_inner(
+    dir: &Path,
+    ancestors: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     if !dir.exists() {
         return Err(format!("조약 디렉터리가 존재하지 않음: {}", dir.display()));
     }
-    let rd = fs::read_dir(dir)
-        .map_err(|e| format!("조약 디렉터리 읽기 실패 ({}): {e}", dir.display()))?;
-    for entry in rd {
-        let entry =
-            entry.map_err(|e| format!("조약 디렉터리 항목 읽기 실패 ({}): {e}", dir.display()))?;
-        let p = entry.path();
-        if p.is_dir() {
-            collect_xml_files_checked(&p, out)?;
-        } else if p.extension().and_then(|x| x.to_str()) == Some("xml") {
-            out.push(p);
-        }
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| format!("조약 디렉터리 정규화 실패 ({}): {e}", dir.display()))?;
+    if !ancestors.insert(canon.clone()) {
+        return Err(format!(
+            "조약 디렉터리 심볼릭 링크 순환 감지: {}",
+            dir.display()
+        ));
     }
-    Ok(())
+    let res = (|| -> Result<(), String> {
+        let rd = fs::read_dir(dir)
+            .map_err(|e| format!("조약 디렉터리 읽기 실패 ({}): {e}", dir.display()))?;
+        for entry in rd {
+            let entry = entry
+                .map_err(|e| format!("조약 디렉터리 항목 읽기 실패 ({}): {e}", dir.display()))?;
+            let p = entry.path();
+            let md = fs::metadata(&p)
+                .map_err(|e| format!("조약 항목 메타데이터 확인 실패 ({}): {e}", p.display()))?;
+            if md.is_dir() {
+                collect_xml_files_checked_inner(&p, ancestors, out)?;
+            } else if md.is_file() && p.extension().and_then(|x| x.to_str()) == Some("xml") {
+                out.push(p);
+            }
+        }
+        Ok(())
+    })();
+    ancestors.remove(&canon);
+    res
+}
+
+fn collect_xml_files_checked(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut ancestors = HashSet::new();
+    collect_xml_files_checked_inner(dir, &mut ancestors, out)
 }
 
 pub fn load_treaties_checked(dirs: &[String]) -> Result<Vec<Treaty>, String> {
@@ -698,6 +721,19 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
     Some(format!("{:x}", h.finalize()))
 }
 
+fn cleanup_dead_ktrty_stages(out_dir: &Path) {
+    let my_prefix = format!("._ktrty_stage.{}.", std::process::id());
+    let Ok(rd) = fs::read_dir(out_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with("._ktrty_stage.") && name.ends_with(".tmp") && !name.starts_with(&my_prefix) {
+            let _ = fs::remove_dir_all(ent.path());
+        }
+    }
+}
+
 fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -705,10 +741,12 @@ fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Res
         return Err("ktrty pack missing required treaty_cites.jsonl".into());
     }
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    cleanup_dead_ktrty_stages(out_dir);
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir = out_dir.join(format!("._ktrty_stage.{}.{seq}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
+    let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
     let res = (|| -> Result<(), String> {
         crate::subpass_cache::materialize_stage_files(&stage_dir, files)?;
         for (rel, _) in files {
@@ -718,11 +756,25 @@ fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Res
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
+            let prev = fs::read(&target).ok();
             fs::rename(&staged_file, &target)
                 .map_err(|e| format!("rename {}: {e}", target.display()))?;
+            backups.push((target, prev));
         }
         Ok(())
     })();
+    if res.is_err() {
+        for (target, prev) in backups.into_iter().rev() {
+            match prev {
+                Some(bytes) => {
+                    let _ = fs::write(&target, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&target);
+                }
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&stage_dir);
     res
 }
@@ -1132,7 +1184,20 @@ mod tests {
                 None,
                 "심볼릭 링크 순환 디렉터리가 있으면 trty_input_sha 는 무한 루프 없이 None 을 반환해야 함"
             );
+            let out_cycle = dir.join("out_cycle");
+            let cycle_err =
+                run_trty_cached(&dirs, laws_s, refs_s, &out_cycle, Some(&cache_dir)).unwrap_err();
+            assert!(
+                cycle_err.contains("순환"),
+                "비캐시 폴백 실행에서도 심볼릭 링크 순환을 즉시 감지해 오류를 반환해야 함: {cycle_err}"
+            );
         }
+        // 이전 크래시가 남긴 죽은 스테이지 디렉터리(._ktrty_stage.0.0.tmp) 자동 정리 검증
+        fs::create_dir_all(out_warm.join("._ktrty_stage.0.0.tmp")).unwrap();
+        let (_, hit_clean) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
+        assert!(hit_clean);
+        assert!(!out_warm.join("._ktrty_stage.0.0.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
