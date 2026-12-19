@@ -1191,6 +1191,7 @@ mod tests {
                 cycle_err.contains("순환"),
                 "비캐시 폴백 실행에서도 심볼릭 링크 순환을 즉시 감지해 오류를 반환해야 함: {cycle_err}"
             );
+            fs::remove_file(trty_dir.join("cycle_self")).unwrap();
         }
         // 이전 크래시가 남긴 죽은 스테이지 디렉터리(._ktrty_stage.0.0.tmp) 자동 정리 검증
         fs::create_dir_all(out_warm.join("._ktrty_stage.0.0.tmp")).unwrap();
