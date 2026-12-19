@@ -391,8 +391,42 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
     Ok(rows)
 }
 
+/// 조문 의존성 비트 플래그 (`#37` 8-튜플 `_meta`).
+/// - `0`: 부류 A (1차 파싱 직접 성공 유닛만 포함 — `rules_ver` 단독 변경 시 `O(1)` 슬라이스 재사용 가능)
+/// - `1`: 부류 C (폴백/KB 구제 규칙 의존 유닛 포함)
+/// - `2`: 부류 B (미해결 실패 `!ok` 유닛 포함)
+pub const ART_DEP_CLASS_A: u8 = 0;
+pub const ART_DEP_FALLBACK_HIT: u8 = 1;
+pub const ART_DEP_HAS_FAIL: u8 = 2;
+
+/// 조문 행들에서 보수적 의존성 비트 플래그를 계산한다 (`#37`).
+pub fn classify_art_dep_flags(rows: &[Value]) -> u8 {
+    let mut flags = ART_DEP_CLASS_A;
+    for r in rows {
+        if r.get("ok") == Some(&Value::Bool(false)) {
+            flags |= ART_DEP_HAS_FAIL;
+        }
+        if flag_on(r.get("via_fallback"))
+            || flag_on(r.get("kb_rule"))
+            || flag_on(r.get("rescued"))
+        {
+            flags |= ART_DEP_FALLBACK_HIT;
+        }
+    }
+    flags
+}
+
+/// 단일 `version` 문자열을 `(code_ver, rules_ver)` 2축으로 분리한다 (`#37`).
+/// `"code::rules"` 형식이면 `::` 기준으로 나누고, 없으면 `(version, "")` 를 반환한다.
+pub fn split_version_axes(version: &str) -> (&str, &str) {
+    match version.split_once("::") {
+        Some((c, r)) => (c, r),
+        None => (version, ""),
+    }
+}
+
 /// 이전 `sem/<id>.jsonl` 의 조문별 캐시 슬라이스(`prev_arts`)가 있으면 미변경 조문을 재사용하고
-/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3).
+/// 변경·신규·`future` 해제 조문만 재파싱한다 (`#388` Part 3, `#37` 8-튜플 메타 확장).
 pub fn sem_law_incremental(
     law: &Value,
     prev_arts: Option<&HashMap<String, Vec<Value>>>,
@@ -409,18 +443,21 @@ pub fn sem_law_incremental(
         let ssig = art_input_sig(id, pos, art);
         let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
         let fut = art_future(art);
-        let n_rows = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
+        let (n_rows, dep_flags) = if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
             reused_arts += 1;
+            let df = classify_art_dep_flags(cached_rows);
             out.extend(cached_rows.iter().cloned());
-            cached_rows.len()
+            (cached_rows.len(), df)
         } else {
             parsed_arts += 1;
             let rows = sem_article(id, art)?;
+            let df = classify_art_dep_flags(&rows);
             let len = rows.len();
             out.extend(rows);
-            len
+            (len, df)
         };
-        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows]));
+        // 8-튜플: [pos, code, csig, ssig, fut, n_rows, art_dep_flags, art_used_rules_hash]
+        arts_meta.push(json!([pos, code, csig, ssig, fut, n_rows, dep_flags, ""]));
     }
     Ok((out, arts_meta, reused_arts, parsed_arts))
 }
@@ -464,9 +501,21 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
     let Some(mo) = meta.as_object() else {
         return Ok(SemCacheState::Miss);
     };
-    if mo.get("_meta") != Some(&Value::Bool(true))
-        || mo.get("version").and_then(|v| v.as_str()) != Some(version)
-    {
+    let (want_code_ver, want_rules_ver) = split_version_axes(version);
+    let exact_ver = mo.get("version").and_then(|v| v.as_str()) == Some(version);
+    let cached_code_ver = mo
+        .get("code_ver")
+        .and_then(|v| v.as_str())
+        .or_else(|| mo.get("version").and_then(|v| v.as_str()).map(|s| split_version_axes(s).0));
+    let cached_rules_ver = mo
+        .get("rules_ver")
+        .and_then(|v| v.as_str())
+        .or_else(|| mo.get("version").and_then(|v| v.as_str()).map(|s| split_version_axes(s).1));
+    let rules_only_diff = !exact_ver
+        && cached_code_ver == Some(want_code_ver)
+        && cached_rules_ver != Some(want_rules_ver);
+
+    if mo.get("_meta") != Some(&Value::Bool(true)) || (!exact_ver && !rules_only_diff) {
         return Ok(SemCacheState::Miss);
     }
     let has_arts_index = mo.get("arts").and_then(|v| v.as_array()).is_some();
@@ -499,13 +548,17 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
         return Ok(SemCacheState::Miss);
     }
     let sha = key(law, "sha256")?;
-    if mo.get("sha256") == Some(sha) && mo.get("ast").and_then(|v| v.as_str()) == Some(sig) {
+    if exact_ver
+        && mo.get("sha256") == Some(sha)
+        && mo.get("ast").and_then(|v| v.as_str()) == Some(sig)
+    {
         return Ok(SemCacheState::Exact(rows));
     }
 
     if let Some(arts_arr) = mo.get("arts").and_then(|v| v.as_array()) {
         let mut cursor = 0usize;
-        let mut slices: Vec<(String, usize, usize)> = Vec::with_capacity(arts_arr.len());
+        let mut slices: Vec<(String, usize, usize, Option<u64>)> =
+            Vec::with_capacity(arts_arr.len());
         let mut valid_index = true;
         for entry in arts_arr {
             let Some(arr) = entry.as_array() else {
@@ -529,17 +582,25 @@ fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<Sem
                 valid_index = false;
                 break;
             }
-            slices.push((csig.to_string(), cursor, cnt));
+            // 8-튜플이면 dep_flags(arr[6])를 읽고, 구버전 6-튜플은 None 으로 보수적 폴백 처리 (#37)
+            let dep_flags = if arr.len() >= 8 { arr[6].as_u64() } else { None };
+            slices.push((csig.to_string(), cursor, cnt, dep_flags));
             cursor += cnt;
         }
         if valid_index && cursor == rows.len() {
             let mut by_csig = HashMap::with_capacity(slices.len());
-            for (csig, start, cnt) in slices {
+            for (csig, start, cnt, dep_flags) in slices {
+                if rules_only_diff && dep_flags != Some(ART_DEP_CLASS_A as u64) {
+                    // rules_ver 단독 변경 시 부류 B/C 및 구 6-튜플 조문은 보수적으로 재파싱한다 (#37)
+                    continue;
+                }
                 by_csig
                     .entry(csig)
                     .or_insert_with(|| rows[start..start + cnt].to_vec());
             }
-            return Ok(SemCacheState::Partial(by_csig));
+            if !by_csig.is_empty() {
+                return Ok(SemCacheState::Partial(by_csig));
+            }
         }
     }
     Ok(SemCacheState::Miss)
@@ -680,7 +741,10 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
             meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            let (code_ver, rules_ver) = split_version_axes(env.version);
             meta.insert("version".into(), Value::String(env.version.into()));
+            meta.insert("code_ver".into(), Value::String(code_ver.into()));
+            meta.insert("rules_ver".into(), Value::String(rules_ver.into()));
             meta.insert("ast".into(), Value::String(sig));
             // 행 수를 적어 두면 줄 경계에서 잘린 캐시를 다음 실행이 알아챈다 (#760)
             meta.insert("rows".into(), Value::from(res.len() as u64));
@@ -1359,6 +1423,86 @@ mod tests {
         let rows = sem_law(&law).expect("sem_law");
         assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
         assert!(!volatile(&law));
+    }
+
+    #[test]
+    fn inv10_two_axis_rules_ver_change_reuses_only_class_a_articles() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-inv10-pos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("L1.jsonl");
+        let law = json!({"id": "L1", "sha256": "s1", "articles": []});
+        let meta = json!({
+            "_meta": true,
+            "sha256": "s1",
+            "version": "c1::r1",
+            "code_ver": "c1",
+            "rules_ver": "r1",
+            "ast": "ast1",
+            "rows": 3,
+            "arts": [
+                [0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ""],
+                [1, 2000, "csig_b", "ssig_b", false, 1, ART_DEP_HAS_FAIL, ""],
+                [2, 3000, "csig_c", "ssig_c", false, 1, ART_DEP_FALLBACK_HIT, ""]
+            ]
+        });
+        let body = format!(
+            "{}\n{}\n{}\n{}\n",
+            meta,
+            json!({"art": "a", "ok": true}),
+            json!({"art": "b", "ok": false}),
+            json!({"art": "c", "ok": true, "via_fallback": true})
+        );
+        std::fs::write(&path, body).unwrap();
+
+        match read_cache_state(&path, &law, "c1::r2", "ast1").unwrap() {
+            SemCacheState::Partial(map) => {
+                assert!(map.contains_key("csig_a"), "부류 A 조문은 rules_ver 변경 시 재사용되어야 함");
+                assert!(!map.contains_key("csig_b"), "부류 B 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert!(!map.contains_key("csig_c"), "부류 C 조문은 rules_ver 변경 시 재파싱되어야 함");
+                assert_eq!(map.len(), 1);
+            }
+            _ => panic!("rules_ver 단독 변경 시 Partial 반환이어야 함"),
+        }
+        // code_ver 변경 시 전면 Miss
+        assert!(matches!(
+            read_cache_state(&path, &law, "c2::r1", "ast1").unwrap(),
+            SemCacheState::Miss
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_two_axis_legacy_six_tuple_meta_falls_back_on_rules_change() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-inv10-leg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("L2.jsonl");
+        let law = json!({"id": "L2", "sha256": "s2", "articles": []});
+        let meta = json!({
+            "_meta": true,
+            "sha256": "s2",
+            "version": "c1::r1",
+            "ast": "ast2",
+            "rows": 1,
+            "arts": [
+                [0, 1000, "csig_legacy", "ssig_legacy", false, 1]
+            ]
+        });
+        let body = format!("{}\n{}\n", meta, json!({"art": "legacy", "ok": true}));
+        std::fs::write(&path, body).unwrap();
+
+        // 동일 version이면 구버전 6-튜플도 Exact/Partial 로 정상 호환
+        assert!(matches!(
+            read_cache_state(&path, &law, "c1::r1", "ast2").unwrap(),
+            SemCacheState::Exact(_)
+        ));
+        // rules_ver가 바뀌면 dep_flags가 없는 구버전 6-튜플은 보수적으로 재파싱(Miss)
+        assert!(matches!(
+            read_cache_state(&path, &law, "c1::r2", "ast2").unwrap(),
+            SemCacheState::Miss
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
