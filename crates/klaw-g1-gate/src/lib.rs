@@ -582,7 +582,7 @@ fn run_pipeline_snapshot_opts(
             continue;
         }
         let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-        let exp = klaw_rec::rec::parse_expired(l.get("expired"));
+        let exp = klaw_rec::rec::parse_expired(l.get("expired")).map_err(|e| format!("{id}: {e}"))?;
         if !exp.is_empty() {
             dst_expired.insert(id.clone(), exp);
         }
