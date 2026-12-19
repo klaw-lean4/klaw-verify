@@ -376,4 +376,45 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn stage0_repro_manifest_rejects_empty_duplicate_and_zero_byte_sem() {
+        let d = tmp_dir("stage0_manifest");
+
+        // 반례 1 (INV-03): 0건 엔트리 빈 매니페스트 공허 통과 금지
+        let empty_res = write_sem_manifest(&d, Vec::new());
+        assert!(
+            empty_res.is_err(),
+            "writing a 0-entry sem manifest must fail instead of vacuous pass"
+        );
+
+        // 반례 2 (INV-02): 중복 law_id 침묵 dedup 금지
+        let dup_a = SemManifestEntry {
+            law_id: "000100".into(),
+            sem_sha256: "aaaa".into(),
+            rows: 1,
+            byte_len: 10,
+        };
+        let dup_b = SemManifestEntry {
+            law_id: "000100".into(),
+            sem_sha256: "bbbb".into(),
+            rows: 2,
+            byte_len: 20,
+        };
+        let dup_res = write_sem_manifest(&d, vec![dup_a, dup_b]);
+        assert!(
+            dup_res.is_err(),
+            "duplicate law_id in sem manifest must return an error instead of silent dedup"
+        );
+
+        // 반례 3 (INV-05): 0바이트 빈 sem/<id>.jsonl 파일이 rows=0 정상 항목으로 통과하면 안 됨
+        let empty_sem = d.join("EMPTY.jsonl");
+        fs::write(&empty_sem, b"").unwrap();
+        let empty_hash_res = hash_sem_file("EMPTY", &empty_sem);
+        let _ = fs::remove_dir_all(&d);
+        assert!(
+            empty_hash_res.is_err(),
+            "0-byte empty sem file (missing _meta header) must be rejected by hash_sem_file"
+        );
+    }
 }

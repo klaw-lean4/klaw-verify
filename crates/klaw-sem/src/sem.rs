@@ -1379,5 +1379,63 @@ mod tests {
         assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
         assert!(!volatile(&law));
     }
+
+    #[test]
+    fn stage0_repro_rec_cache_hit_missing_sem_file_must_not_omit_manifest_entry() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        let rec_dir = dir.join("rec");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let law = json!({
+            "id": "M001",
+            "sha256": "sha_m001",
+            "name": "매니페스트검증법",
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                    "paras": []
+                }
+            ]
+        });
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo_all = HashSet::new();
+        todo_all.insert("M001".to_string());
+        let env_fresh = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+        };
+        let w1 = worker(&law, &env_fresh);
+        assert!(w1.err.is_none());
+        assert!(w1.sem_meta.is_some());
+
+        // sem/M001.jsonl 이 삭제된 뒤 rec 캐시 히트만 일어날 때 sem_meta=None 인 채 성공 종료(err=None)하면 안 됨
+        std::fs::remove_file(sem_dir.join("M001.jsonl")).unwrap();
+        let empty_todo = HashSet::new();
+        let env_cached = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+        };
+        let w2 = worker(&law, &env_cached);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            w2.err.is_some() || w2.sem_meta.is_some(),
+            "rec cache hit with missing sem/M001.jsonl must either report an error or regenerate sem_meta"
+        );
+    }
 }
 
