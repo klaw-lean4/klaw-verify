@@ -623,13 +623,47 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
     ]))
 }
 
+fn walk_trty_dir_following_symlinks(
+    root: &Path,
+    cur: &Path,
+    ancestors: &mut HashSet<PathBuf>,
+    entries: &mut Vec<(String, PathBuf)>,
+) -> Option<()> {
+    let canon = fs::canonicalize(cur).ok()?;
+    if !ancestors.insert(canon.clone()) {
+        // 심볼릭 링크 디렉터리 순환 감지 시 캐시를 비활성화한다 (#51 B2).
+        return None;
+    }
+    let res = (|| -> Option<()> {
+        let rd = fs::read_dir(cur).ok()?;
+        for ent in rd {
+            let ent = ent.ok()?;
+            let p = ent.path();
+            // collect_xml_files_checked 와 동일하게 심볼릭 링크 파일·디렉터리 대상을 추적하되
+            // 깨진 심볼릭 링크나 읽기 불가 항목이 있으면 None 으로 캐시를 끈다 (과소 무효화 금지).
+            let md = fs::metadata(&p).ok()?;
+            if md.is_dir() {
+                walk_trty_dir_following_symlinks(root, &p, ancestors, entries)?;
+            } else if md.is_file() {
+                let rel = p.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+                entries.push((rel, p));
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    })();
+    ancestors.remove(&canon);
+    res
+}
+
 fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     if laws_p == "-" || refs_p == "-" {
         return None;
     }
     let mut h = Sha256::new();
-    h.update(b"klaw-tables-ktrty-input-v1\0");
+    h.update(b"klaw-tables-ktrty-input-v2\0");
     for fp in [laws_p, refs_p] {
         let mut f = File::open(fp).ok()?;
         let mut sub = Sha256::new();
@@ -643,27 +677,16 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
         h.update((d.len() as u64).to_le_bytes());
         h.update(d.as_bytes());
         let dp = Path::new(d);
-        if !dp.is_dir() {
+        let md = fs::metadata(dp).ok()?;
+        if !md.is_dir() {
             return None;
         }
-        let mut entries: Vec<PathBuf> = Vec::new();
-        let mut stack = vec![dp.to_path_buf()];
-        while let Some(cur) = stack.pop() {
-            let rd = fs::read_dir(&cur).ok()?;
-            for ent in rd {
-                let ent = ent.ok()?;
-                let ft = ent.file_type().ok()?;
-                if ft.is_dir() {
-                    stack.push(ent.path());
-                } else if ft.is_file() {
-                    entries.push(ent.path());
-                }
-            }
-        }
-        entries.sort();
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut ancestors: HashSet<PathBuf> = HashSet::new();
+        walk_trty_dir_following_symlinks(dp, dp, &mut ancestors, &mut entries)?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         h.update((entries.len() as u64).to_le_bytes());
-        for ep in entries {
-            let rel = ep.strip_prefix(dp).ok()?.to_string_lossy();
+        for (rel, ep) in entries {
             h.update((rel.len() as u64).to_le_bytes());
             h.update(rel.as_bytes());
             let mut f = File::open(&ep).ok()?;
@@ -675,11 +698,91 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
     Some(format!("{:x}", h.finalize()))
 }
 
+fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    if !files.iter().any(|(r, _)| r == "treaty_cites.jsonl") {
+        return Err("ktrty pack missing required treaty_cites.jsonl".into());
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = out_dir.join(format!("._ktrty_stage.{}.{seq}.tmp", std::process::id()));
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
+    let res = (|| -> Result<(), String> {
+        crate::subpass_cache::materialize_stage_files(&stage_dir, files)?;
+        for (rel, _) in files {
+            let staged_file = stage_dir.join(rel);
+            let target = out_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            fs::rename(&staged_file, &target)
+                .map_err(|e| format!("rename {}: {e}", target.display()))?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage_dir);
+    res
+}
+
+pub(crate) fn run_trty_cached(
+    dirs: &[String],
+    laws_p: &str,
+    refs_p: &str,
+    out_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<(J, bool), String> {
+    use crate::subpass_cache::{load_subpass, store_subpass, subpass_key, SubpassPack};
+    if let Some(croot) = cache_dir {
+        if let Some(in_sha) = trty_input_sha(dirs, laws_p, refs_p) {
+            let cdir = croot.join("tables_v1");
+            let sig = subpass_key("ktrty", env!("KLAW_TABLES_SUB_KTRTY_HASH"), &in_sha);
+            if let Some(raw_pack) = load_subpass(&cdir, "ktrty", &sig) {
+                match SubpassPack::decode(&raw_pack)
+                    .and_then(|pack| restore_ktrty_pack_staged(out_dir, &pack.files).map(|()| pack))
+                {
+                    Ok(pack) => return Ok((J::Raw(pack.summary_json), true)),
+                    Err(e) => {
+                        eprintln!(
+                            "[주의] klaw-tables: ktrty 캐시 복원 거부({}) — 폐기 후 재계산합니다: {e}",
+                            cdir.display()
+                        );
+                        let _ = fs::remove_file(crate::subpass_cache::subpass_path(
+                            &cdir, "ktrty", &sig,
+                        ));
+                    }
+                }
+            }
+            let out = run_trty(dirs, laws_p, refs_p, out_dir)?;
+            let tc_path = out_dir.join("treaty_cites.jsonl");
+            if let Ok(tc_bytes) = fs::read(&tc_path) {
+                let pack = SubpassPack {
+                    summary_json: out.dumps(),
+                    extra_jsons: Vec::new(),
+                    mods: Vec::new(),
+                    warnings: Vec::new(),
+                    files: vec![("treaty_cites.jsonl".to_string(), tc_bytes)],
+                };
+                if let Ok(enc) = pack.encode() {
+                    if let Err(e) = store_subpass(&cdir, "ktrty", &sig, &enc) {
+                        eprintln!(
+                            "[주의] klaw-tables: ktrty 캐시 저장 실패({}): {e}",
+                            cdir.display()
+                        );
+                    }
+                }
+            }
+            return Ok((out, false));
+        }
+    }
+    let out = run_trty(dirs, laws_p, refs_p, out_dir)?;
+    Ok((out, false))
+}
+
 pub fn main(args: &[String]) {
     use crate::cli;
-    use crate::subpass_cache::{
-        load_subpass, materialize_stage_files, store_subpass, subpass_key, SubpassPack,
-    };
     let (mut trty_arg, mut laws_p, mut refs_p, mut out_dir, mut cache_dir_opt) = (
         None::<String>,
         None::<String>,
@@ -729,53 +832,8 @@ pub fn main(args: &[String]) {
         .filter(|x| !x.is_empty())
         .map(String::from)
         .collect();
-    if let Some(croot) = cache_dir.as_deref() {
-        if let Some(in_sha) = trty_input_sha(&dirs, &laws_p, &refs_p) {
-            let cdir = croot.join("tables_v1");
-            let sig = subpass_key("ktrty", env!("KLAW_TABLES_SUB_KTRTY_HASH"), &in_sha);
-            if let Some(raw_pack) = load_subpass(&cdir, "ktrty", &sig) {
-                if let Ok(pack) = SubpassPack::decode(&raw_pack) {
-                    if fs::create_dir_all(&out_dir).is_ok()
-                        && materialize_stage_files(&out_dir, &pack.files).is_ok()
-                    {
-                        crate::print_summary(&J::Raw(pack.summary_json));
-                        return;
-                    }
-                }
-            }
-            match run_trty(&dirs, &laws_p, &refs_p, &out_dir) {
-                Ok(out) => {
-                    let tc_path = out_dir.join("treaty_cites.jsonl");
-                    if let Ok(tc_bytes) = fs::read(&tc_path) {
-                        let pack = SubpassPack {
-                            summary_json: out.dumps(),
-                            extra_jsons: Vec::new(),
-                            mods: Vec::new(),
-                            warnings: Vec::new(),
-                            files: vec![("treaty_cites.jsonl".to_string(), tc_bytes)],
-                        };
-                        if let Ok(enc) = pack.encode() {
-                            if let Err(e) = store_subpass(&cdir, "ktrty", &sig, &enc) {
-                                eprintln!(
-                                    "[주의] klaw-tables: ktrty 캐시 저장 실패({}): {e}",
-                                    cdir.display()
-                                );
-                            }
-                        }
-                    }
-                    crate::print_summary(&out);
-                }
-                Err(e) => {
-                    eprintln!("klaw-tables trty 오류: {e}");
-                    std::process::exit(1);
-                }
-            }
-            return;
-        }
-    }
-
-    match run_trty(&dirs, &laws_p, &refs_p, &out_dir) {
-        Ok(out) => crate::print_summary(&out),
+    match run_trty_cached(&dirs, &laws_p, &refs_p, &out_dir, cache_dir.as_deref()) {
+        Ok((out, _hit)) => crate::print_summary(&out),
         Err(e) => {
             eprintln!("klaw-tables trty 오류: {e}");
             std::process::exit(1);
@@ -928,6 +986,153 @@ mod tests {
             &out,
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_ktrty_cache_cold_warm_symlink_xml_invalidation_and_corrupt_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_ktrty_cache_51_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let trty_dir = dir.join("trty");
+        let ext_dir = dir.join("ext_xml");
+        let cache_dir = dir.join("cache");
+        let out_cold = dir.join("out_cold");
+        let out_warm = dir.join("out_warm");
+        fs::create_dir_all(&trty_dir).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        let mk_xml = |art2_line: &str| -> String {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<TrtyService>\n  <조약일련번호>701</조약일련번호>\n  <조약명_한글>대한민국과 을국 간의 협정</조약명_한글>\n  <조약번호>7101</조약번호>\n  <발효일자>20250101</발효일자>\n  <조약내용>[본문]\n제1조 목적\n본문1\n{art2_line}\n제3조 효력\n본문3\n[/본문]</조약내용>\n</TrtyService>"
+            )
+        };
+        let target_xml = ext_dir.join("real_treaty.xml");
+        fs::write(&target_xml, mk_xml("제2조 삭제 &lt;2024.1.1.&gt;")).unwrap();
+
+        // Unix 에서는 심볼릭 링크 파일 + 심볼릭 링크 하위 디렉터리를 생성하고, 권한 제한 Windows 에서는 일반 파일로 검증
+        let linked_in_trty = trty_dir.join("linked_treaty.xml");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_xml, &linked_in_trty).unwrap();
+            let sub_ext = dir.join("ext_subdir");
+            fs::create_dir_all(&sub_ext).unwrap();
+            fs::write(
+                sub_ext.join("extra.xml"),
+                "<TrtyService><조약일련번호>702</조약일련번호><조약명_한글>보조약정</조약명_한글><조약내용>제1조 정의\n본문</조약내용></TrtyService>",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&sub_ext, trty_dir.join("sub_link")).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::copy(&target_xml, &linked_in_trty).unwrap();
+        }
+
+        let laws_p = dir.join("laws.jsonl");
+        let refs_p = dir.join("refs.jsonl");
+        fs::write(&laws_p, "{\"id\":\"L1\",\"name\":\"시험법\"}\n").unwrap();
+        fs::write(
+            &refs_p,
+            "{\"src\":\"L1\",\"src_art\":5000,\"dst\":null,\"dst_name\":\"대한민국과 을국 간의 협정\",\"dst_art\":2000,\"quote\":\"협정 제2조\"}\n",
+        )
+        .unwrap();
+        let dirs = vec![trty_dir.to_string_lossy().into_owned()];
+        let laws_s = laws_p.to_str().unwrap();
+        let refs_s = refs_p.to_str().unwrap();
+
+        // 1) 콜드 실행 -> 캐시 미스 및 저장
+        let (sum_cold, hit0) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_cold, Some(&cache_dir)).unwrap();
+        assert!(!hit0);
+        let cites_v1 = fs::read(out_cold.join("treaty_cites.jsonl")).unwrap();
+        assert!(String::from_utf8_lossy(&cites_v1).contains("\"deleted\""));
+
+        // 2) 무변경 웜 실행 (INV-10 음성 대조) -> 스테이지 경유 원자 복원 히트 및 바이트 0-Diff
+        let (sum_warm, hit1) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
+        assert!(hit1);
+        assert_eq!(sum_warm.dumps(), sum_cold.dumps());
+        assert_eq!(fs::read(out_warm.join("treaty_cites.jsonl")).unwrap(), cites_v1);
+
+        // 3) 심볼릭 링크 대상(또는 파일) 원문 수정 (INV-10 양성 대조) -> trty_input_sha 변경·캐시 미스·0-Diff
+        let updated_xml = mk_xml("제2조 협력\n정상 현행 조문 본문");
+        fs::write(&target_xml, &updated_xml).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&linked_in_trty, &updated_xml).unwrap();
+
+        let out_after_edit = dir.join("out_after_edit");
+        let out_ref_edit = dir.join("out_ref_edit");
+        let (sum_edit, hit2) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_after_edit, Some(&cache_dir)).unwrap();
+        assert!(!hit2, "심볼릭 링크된 조약 XML 변경 시 ktrty 캐시가 반드시 무효화되어야 함");
+        let sum_ref = run_trty(&dirs, laws_s, refs_s, &out_ref_edit).unwrap();
+        assert_eq!(sum_edit.dumps(), sum_ref.dumps());
+        assert_eq!(
+            fs::read(out_after_edit.join("treaty_cites.jsonl")).unwrap(),
+            fs::read(out_ref_edit.join("treaty_cites.jsonl")).unwrap()
+        );
+        assert!(!fs::read_to_string(out_after_edit.join("treaty_cites.jsonl"))
+            .unwrap()
+            .contains("\"deleted\""));
+
+        // 4) 필수 산출물(treaty_cites.jsonl)이 빠진 빈 파일 팩 또는 깨진 팩 주입 시 공허 통과 없이 재계산 폴백 (INV-03/INV-07)
+        let in_sha = trty_input_sha(&dirs, laws_s, refs_s).unwrap();
+        let sig = crate::subpass_cache::subpass_key(
+            "ktrty",
+            env!("KLAW_TABLES_SUB_KTRTY_HASH"),
+            &in_sha,
+        );
+        let bad_pack = crate::subpass_cache::SubpassPack {
+            summary_json: "{\"treaties\":0}".into(),
+            extra_jsons: Vec::new(),
+            mods: Vec::new(),
+            warnings: Vec::new(),
+            files: Vec::new(),
+        };
+        crate::subpass_cache::store_subpass(
+            &cache_dir.join("tables_v1"),
+            "ktrty",
+            &sig,
+            &bad_pack.encode().unwrap(),
+        )
+        .unwrap();
+        let out_healed = dir.join("out_healed");
+        let (sum_healed, hit3) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_healed, Some(&cache_dir)).unwrap();
+        assert!(!hit3, "필수 산출물이 누락된 팩은 히트 처리되면 안 됨");
+        assert_eq!(sum_healed.dumps(), sum_ref.dumps());
+        assert_eq!(
+            fs::read(out_healed.join("treaty_cites.jsonl")).unwrap(),
+            fs::read(out_ref_edit.join("treaty_cites.jsonl")).unwrap()
+        );
+
+        // 5) Unix 깨진 심볼릭 링크 및 디렉터리 순환 시 trty_input_sha == None (과잉 무효화)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("nonexistent_target.xml"), trty_dir.join("broken.xml"))
+                .unwrap();
+            assert_eq!(
+                trty_input_sha(&dirs, laws_s, refs_s),
+                None,
+                "깨진 심볼릭 링크가 있으면 trty_input_sha 는 None 을 반환해야 함"
+            );
+            fs::remove_file(trty_dir.join("broken.xml")).unwrap();
+
+            std::os::unix::fs::symlink(&trty_dir, trty_dir.join("cycle_self")).unwrap();
+            assert_eq!(
+                trty_input_sha(&dirs, laws_s, refs_s),
+                None,
+                "심볼릭 링크 순환 디렉터리가 있으면 trty_input_sha 는 무한 루프 없이 None 을 반환해야 함"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
