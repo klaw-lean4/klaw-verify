@@ -997,12 +997,16 @@ mod tests {
         std::fs::create_dir_all(shards.join("blocker")).unwrap();
         std::fs::write(staging.join("norm-00.jsonl"), b"NEW\n").unwrap();
         std::fs::write(staging.join("blocker"), b"NEW2\n").unwrap();
+        // 정렬 순서상 blocker 보다 먼저 들어가 placed 롤백까지 거치는 파일
+        std::fs::write(staging.join("aaa-00.jsonl"), b"NEW3\n").unwrap();
         let err = commit_shards(&staging, &shards).unwrap_err();
         assert!(err.contains("복원 완료"), "{err}");
         // 옛 완전 샤드가 복원되고 새 샤드 원본은 스테이징에 보존된다.
         assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"OLD\n");
         assert_eq!(std::fs::read(staging.join("norm-00.jsonl")).unwrap(), b"NEW\n");
         assert_eq!(std::fs::read(staging.join("blocker")).unwrap(), b"NEW2\n");
+        assert!(!shards.join("aaa-00.jsonl").exists(), "먼저 들어간 새 샤드도 되돌린다");
+        assert_eq!(std::fs::read(staging.join("aaa-00.jsonl")).unwrap(), b"NEW3\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 
