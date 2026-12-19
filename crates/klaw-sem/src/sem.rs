@@ -1504,5 +1504,63 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stage0_repro_real_producer_fallback_markers_and_empty_axis_rejection() {
+        // 반례 1: 실제 ksem-front(v0.1.0/develop)가 폴백 구제 시 방출하는 `"norm": [...]`, `"kb_term": [...]` 행이
+        // ART_DEP_CLASS_A(0)로 오분류되면 rules_ver 변경 시 구제 행이 stale 재사용됨.
+        let kb_rescued_row = json!({
+            "ok": true,
+            "kb_term": ["N:임차자->임차인"],
+            "text": "임차자는 차임을 지급하여야 한다."
+        });
+        assert_ne!(
+            classify_art_dep_flags(&[kb_rescued_row]),
+            ART_DEP_CLASS_A,
+            "ksem-front `kb_term` fallback-rescued row must NOT classify as Class A"
+        );
+
+        let knorm_rescued_row = json!({
+            "ok": true,
+            "norm": ["S:할수있다->할 수 있다"],
+            "text": "시장은 지원할 수 있다."
+        });
+        assert_ne!(
+            classify_art_dep_flags(&[knorm_rescued_row]),
+            ART_DEP_CLASS_A,
+            "ksem-front `norm` fallback-rescued row must NOT classify as Class A"
+        );
+
+        // 반례 2: `ok` 필드가 빠진 행은 성공(부류 A)으로 침묵 간주하지 말고 보수적으로 비-A 판정해야 함
+        assert_ne!(
+            classify_art_dep_flags(&[json!({"text": "missing ok field"})]),
+            ART_DEP_CLASS_A,
+            "row without explicit `ok: true` must not be trusted as Class A"
+        );
+
+        // 반례 3: 빈 축(`"::r2"`)이나 `_meta.version` 과 `code_ver`/`rules_ver` 불일치 메타는 부분 재사용 거부(Miss)해야 함
+        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("L_inconsistent.jsonl");
+        let law = json!({"id": "L_inconsistent", "sha256": "s_inc", "articles": []});
+        let inconsistent_meta = json!({
+            "_meta": true,
+            "sha256": "s_inc",
+            "version": "cOLD::r1",
+            "code_ver": "c1",
+            "rules_ver": "r1",
+            "ast": "ast1",
+            "rows": 1,
+            "arts": [[0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ""]]
+        });
+        std::fs::write(&path, format!("{}\n{}\n", inconsistent_meta, json!({"ok": true}))).unwrap();
+        let st = read_cache_state(&path, &law, "c1::r2", "ast1").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(st, SemCacheState::Miss),
+            "inconsistent `version` vs `code_ver` in _meta must fall back to Miss"
+        );
+    }
 }
 
