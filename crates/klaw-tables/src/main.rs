@@ -1373,4 +1373,37 @@ mod tests {
         assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "새것");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn stage0_repro_buildsig_truncation_token_collision_and_omitted_files() {
+        let mid_v1 = "#[cfg(test)]\nfn helper() {}\npub fn prod_after_test() -> u32 { 1 }";
+        let mid_v2 = "#[cfg(test)]\nfn helper() {}\npub fn prod_after_test() -> u32 { 2 }";
+        assert_ne!(
+            super::buildsig_for_test::strip_rust_for_hash(mid_v1),
+            super::buildsig_for_test::strip_rust_for_hash(mid_v2),
+            "production code after #[cfg(test)] item must not be truncated"
+        );
+
+        assert_ne!(
+            super::buildsig_for_test::strip_rust_for_hash("fn f() { let _ = a && b; }"),
+            super::buildsig_for_test::strip_rust_for_hash("fn f() { let _ = a & &b; }"),
+            "distinct operator token sequences (`&&` vs `& &`) must not collide"
+        );
+
+        let missing_dir = std::env::temp_dir().join(format!("klaw_verify_stage0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let res = std::panic::catch_unwind(|| {
+            super::buildsig_for_test::hash_files(&missing_dir, &["src/nonexistent.rs"], "KLW_TEST")
+        });
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        assert!(
+            res.is_err(),
+            "missing listed source file must panic instead of silent empty hash"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "../../buildsig.rs"]
+mod buildsig_for_test;
