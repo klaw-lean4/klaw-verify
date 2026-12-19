@@ -14,6 +14,29 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+/// 빌드 시점의 `klaw-resolve` 소스 해시(캐시 버전 디렉터리 이름에 포함).
+pub const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
+
+/// 실제 `klaw-resolve`가 사용하는 버전별 캐시 디렉터리 이름 (`resolve_v_<hash>`).
+pub fn resolve_cache_version_dir() -> String {
+    format!("resolve_v_{RESOLVE_SRC_HASH}")
+}
+
+/// 실제 `klaw-resolve`와 동일한 증분 캐시 키 (`sha256([wrapped, annex] || line)`).
+pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update([wrapped as u8, annex as u8]);
+    h.update(line.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 // ------------------------------------------------------------ 입력 (parse_law_xml 의 dict 에서 쓰는 칸만)
 
 /// 법령 dict 의 정수. 파이썬 int 는 크기 제한이 없으므로 i64 를 넘으면 10진 문자열을 함께 든다.

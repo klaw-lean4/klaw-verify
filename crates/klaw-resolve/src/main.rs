@@ -20,8 +20,8 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, resolve_one, resolve_one_tracked, write_annex, write_deleg, write_ref, Ctx, Law,
-    LawHead, ResolveWitness,
+    annex_scan, cache_key_hex, resolve_cache_version_dir, resolve_one, resolve_one_tracked,
+    write_annex, write_deleg, write_ref, Ctx, Law, LawHead, ResolveWitness,
 };
 use rayon::prelude::*;
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
@@ -39,7 +39,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 const WINDOW: usize = 256;
 /// `--jobs` 상한. 스레드 풀 생성이 실패하거나 뜻 없는 값을 조용히 받지 않는다 (#762).
 const MAX_JOBS: usize = 1024;
-const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const USAGE: &str = "usage: klaw-resolve [--jobs N] [--annex] [--cache-dir DIR] --out DIR INPUT.jsonl...\n       klaw-resolve probe";
@@ -679,19 +678,6 @@ struct CachedResolveLaw {
     counts: [usize; 4],
 }
 
-fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
-    let mut h = Sha256::new();
-    h.update([wrapped as u8, annex as u8]);
-    h.update(line.as_bytes());
-    let d = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in d {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
 fn gc_resolve_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(cache_root) else {
         return;
@@ -930,7 +916,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
         .as_deref()
         .filter(|p| !p.to_string_lossy().trim().is_empty())
         .and_then(|root| {
-            let vname = format!("resolve_v_{RESOLVE_SRC_HASH}");
+            let vname = resolve_cache_version_dir();
             let bdir = root.join(&vname);
             fs::create_dir_all(&bdir).ok()?;
             gc_resolve_cache_versions(root, &vname, 2);
