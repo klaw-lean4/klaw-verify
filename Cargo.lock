@@ -640,6 +640,7 @@ dependencies = [
  "libloading",
  "pollster",
  "rayon",
+ "serde_json",
  "sha2",
  "wgpu",
 ]
