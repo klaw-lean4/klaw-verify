@@ -221,6 +221,10 @@ fn main() {
     });
     let cmd = args.next().unwrap_or_else(|| usage());
     if cmd == "--cache-sig" {
+        if args.next().is_some() {
+            eprintln!("klaw-num: --cache-sig 는 추가 인자를 받지 않습니다");
+            usage();
+        }
         println!("{}", cache_sig_json());
         return;
     }

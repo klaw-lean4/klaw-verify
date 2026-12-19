@@ -1404,9 +1404,16 @@ fn cache_sig_json() -> String {
 }
 
 fn main() {
-    if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() == Some("--cache-sig") {
-        println!("{}", cache_sig_json());
-        return;
+    {
+        let mut raw = std::env::args_os().skip(1);
+        if raw.next().as_deref() == Some(std::ffi::OsStr::new("--cache-sig")) {
+            if raw.next().is_some() {
+                eprintln!("klaw-check: --cache-sig 는 추가 인자를 받지 않습니다");
+                std::process::exit(2);
+            }
+            println!("{}", cache_sig_json());
+            return;
+        }
     }
     let code = match run() {
         Ok(()) => 0,

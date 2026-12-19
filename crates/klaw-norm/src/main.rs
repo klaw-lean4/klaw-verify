@@ -397,7 +397,10 @@ fn main() {
                 .unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")),
         );
     }
-    if args.len() == 2 && args[1] == "--cache-sig" {
+    if args.len() >= 2 && args[1] == "--cache-sig" {
+        if args.len() != 2 {
+            die("--cache-sig 는 추가 인자를 받지 않는다");
+        }
         println!("{}", cache_sig_json());
         return;
     }

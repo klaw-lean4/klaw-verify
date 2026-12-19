@@ -429,6 +429,9 @@ fn main() {
         })
         .collect();
     if argv.first().map(String::as_str) == Some("--cache-sig") {
+        if argv.len() != 1 {
+            die("--cache-sig 는 추가 인자를 받지 않습니다");
+        }
         println!("{}", cache_sig_json());
         return;
     }

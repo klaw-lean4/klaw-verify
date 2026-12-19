@@ -1171,6 +1171,9 @@ fn main() {
         }
     }
     if args.len() >= 2 && args[1] == "--cache-sig" {
+        if args.len() != 2 {
+            cli::usage("--cache-sig 는 추가 인자를 받지 않습니다");
+        }
         println!("{}", cache_sig_json());
         return;
     }
@@ -1401,6 +1404,128 @@ mod tests {
             res.is_err(),
             "missing listed source file must panic instead of silent empty hash"
         );
+    }
+
+    #[test]
+    fn inv10_cache_sig_schema_core_folding_subpass_isolation_and_invariance() {
+        let sig_v: serde_json::Value = serde_json::from_str(&super::cache_sig_json()).unwrap();
+        assert_eq!(sig_v["bin"], "klaw-tables");
+        assert_eq!(sig_v["schema"], 1);
+        assert!(sig_v["code_sem_hash"].as_str().unwrap().starts_with("KLW_TBL_ALL_"));
+        let subs = sig_v["sub_hashes"].as_object().unwrap();
+        let expected_subs = [
+            "ktax", "kequiv", "ktrty", "kdeleg", "ksurch",
+            "klimit", "kmirror", "kamend", "kquorum", "khours",
+        ];
+        assert_eq!(subs.len(), expected_subs.len());
+        for k in expected_subs {
+            assert!(subs.contains_key(k), "missing sub_hash key: {k}");
+        }
+
+        let base_src = r###"
+            pub fn calc(a: i32, b: i32) -> bool {
+                let q = '"';
+                let raw = r##"#[cfg(test)] fn fake() {}"##;
+                let _ = (q, raw);
+                (a + 1 <= b) && (a << 1 > 0)
+            }
+            #[cfg(test)]
+            mod tests {
+                #[test]
+                fn t1() { assert_eq!(1, 1); }
+            }
+            pub fn after_test() -> &'static str { "^\\d+$" }
+        "###;
+        let noisy_src = base_src
+            .replace("            #[cfg(test)]", "            #[ cfg ( test ) ]")
+            .replace("assert_eq!(1, 1);", "/* test-only edit */ assert_eq!(2 + 2, 4);")
+            .replace("\n", "\r\n")
+            .replace("pub fn calc", "// header comment\r\n/* outer /* nested */ */\r\npub   fn   calc");
+        assert_eq!(
+            super::buildsig_for_test::normalize_rust_tokens(base_src),
+            super::buildsig_for_test::normalize_rust_tokens(&noisy_src),
+            "comments, CRLF, whitespace, and #[ cfg ( test ) ] body edits must be invariant"
+        );
+
+        let cfg_all_v1 = "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 1; }\npub fn live() -> u8 { 7 }";
+        let cfg_all_v2 = "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 999; }\npub fn live() -> u8 { 7 }";
+        assert_eq!(
+            super::buildsig_for_test::normalize_rust_tokens(cfg_all_v1),
+            super::buildsig_for_test::normalize_rust_tokens(cfg_all_v2),
+        );
+
+        for (a, b) in [
+            ("fn f() { let _ = a <= b; }", "fn f() { let _ = a < = b; }"),
+            ("fn f() { let _ = a || b; }", "fn f() { let _ = a | | b; }"),
+            ("fn f() { let _ = a << b; }", "fn f() { let _ = a < < b; }"),
+            (base_src, &base_src.replace(r"^\\d+$", r"^\\d{2,}$")),
+            (base_src, &base_src.replace("a + 1", "a + 2")),
+        ] {
+            assert_ne!(
+                super::buildsig_for_test::normalize_rust_tokens(a),
+                super::buildsig_for_test::normalize_rust_tokens(b),
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_verify_inv10_sig_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n# comment 1\n[dependencies]\nregex = \"1.10\"\n").unwrap();
+        std::fs::write(dir.join("src/cli.rs"), "pub fn shared() -> usize { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/kquorum.rs"), "pub fn quorum() -> usize { 3 }\n").unwrap();
+        std::fs::write(dir.join("src/ktax.rs"), "pub fn tax() -> usize { 10 }\n").unwrap();
+        std::fs::write(dir.join("src/tests.rs"), "#[test] fn only_test() { assert!(true); }\n").unwrap();
+
+        let compute = |d: &std::path::Path| -> (String, String, String) {
+            let rs = super::buildsig_for_test::collect_rs_rel(d, "src", &["src/tests.rs"]);
+            assert!(!rs.iter().any(|r| r == "src/tests.rs"));
+            let mut core: Vec<String> = rs
+                .iter()
+                .filter(|r| r.as_str() != "src/kquorum.rs" && r.as_str() != "src/ktax.rs")
+                .cloned()
+                .collect();
+            core.push("Cargo.toml".into());
+            let core_refs: Vec<&str> = core.iter().map(String::as_str).collect();
+            let core_h = super::buildsig_for_test::hash_files(d, &core_refs, "CORE");
+            let rq = super::buildsig_for_test::hash_files(d, &["src/kquorum.rs"], "RAW_Q");
+            let rt = super::buildsig_for_test::hash_files(d, &["src/ktax.rs"], "RAW_T");
+            let sq = super::buildsig_for_test::hash_str(&format!("{core_h}|q|{rq}"), "SUB_Q");
+            let st = super::buildsig_for_test::hash_str(&format!("{core_h}|t|{rt}"), "SUB_T");
+            let mut all = rs;
+            all.push("Cargo.toml".into());
+            let all_refs: Vec<&str> = all.iter().map(String::as_str).collect();
+            let all_h = super::buildsig_for_test::hash_files(d, &all_refs, "ALL");
+            (all_h, sq, st)
+        };
+
+        let (all0, q0, t0) = compute(&dir);
+
+        std::fs::write(dir.join("src/tests.rs"), "#[test] fn only_test() { assert_eq!(9, 9); }\n").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "# extra toml comment\n[package]\nname = \"demo\"\n\n[dependencies]\nregex = \"1.10\"\n").unwrap();
+        assert_eq!(compute(&dir), (all0.clone(), q0.clone(), t0.clone()));
+
+        std::fs::write(dir.join("src/kquorum.rs"), "pub fn quorum() -> usize { 5 }\n").unwrap();
+        let (all1, q1, t1) = compute(&dir);
+        assert_ne!(all1, all0);
+        assert_ne!(q1, q0);
+        assert_eq!(t1, t0, "untouched subpass hash must remain invariant when only kquorum.rs changes");
+
+        std::fs::write(dir.join("src/cli.rs"), "pub fn shared() -> usize { 2 }\n").unwrap();
+        let (all2, q2, t2) = compute(&dir);
+        assert_ne!(all2, all1);
+        assert_ne!(q2, q1);
+        assert_ne!(t2, t1, "shared core helper edit must invalidate all subpasses");
+
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n[dependencies]\nregex = \"1.11\"\n").unwrap();
+        let (all3, q3, t3) = compute(&dir);
+        assert_ne!(all3, all2);
+        assert_ne!(q3, q2);
+        assert_ne!(t3, t2, "Cargo.toml dependency edit must invalidate code_sem_hash and subpasses");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
