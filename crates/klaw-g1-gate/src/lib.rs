@@ -511,6 +511,7 @@ fn run_pipeline_snapshot_opts(
         knp: None,
         ord_deleg: None,
         rec: rec_out,
+        compute_penalty: false,
     };
 
     let mut shard_writers: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
@@ -632,7 +633,11 @@ fn run_pipeline_snapshot_opts(
     let mut shard_entries: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(&shards_dir).map_err(|e| e.to_string())? {
         let p = entry.map_err(|e| e.to_string())?.path();
-        if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        let is_meta = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with('_'));
+        if !is_meta && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
             shard_entries.push(p);
         }
     }

@@ -5,6 +5,7 @@
 //! 그리고 `klawc.penalty_targets`. 문장 분석은 `ksem-front`, 레코드 추출은 `klaw-rec` 를 그대로 쓴다.
 pub mod chains;
 pub mod junyong;
+pub mod manifest;
 pub mod penalty;
 pub mod pyjson;
 pub mod sem;

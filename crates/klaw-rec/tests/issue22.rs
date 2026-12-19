@@ -165,6 +165,8 @@ fn ord_deleg_forms_prohibitions_deleted_items_and_snippet() {
         "조례로 정하는 것을 금지하지 아니한다",
         "조례로 정하는 바에 따라 금지한다",
         "조례로 정하는 바에 따라 금지행위를 고시한다",
+        "조례로 정하는 것은 할 수 있다",
+        "조례로 정하는 것을 허용한다",
     ] {
         let out = extract_ord_deleg_law(&mk(json!([]), form)).unwrap();
         assert_eq!(out.len(), 1, "{form}");
@@ -174,6 +176,11 @@ fn ord_deleg_forms_prohibitions_deleted_items_and_snippet() {
         "조례로 정하는 것을 금지한다",
         "조례에서 정하는 것은 금지한다",
         "조례로 정하는 것을 원칙적으로 금지한다",
+        "조례로 정하는 것은 할 수 없다",
+        "조례로 정하는 것을 하지 못한다",
+        "조례로 정하는 것을 허용하지 아니한다",
+        "조례로 정하는 것을 허용하지 않는다",
+        "조례로 정하는 것은 허용되지 아니한다",
     ] {
         let out = extract_ord_deleg_law(&mk(json!([]), form)).unwrap();
         assert!(out.is_empty(), "{form}");
