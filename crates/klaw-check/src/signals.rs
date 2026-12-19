@@ -416,20 +416,24 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
 mod tests {
     use super::*;
 
-    /// no_sem 조의 항 번호 빈자리는 세지 않고 현행 조의 빈자리는 센다 (#33).
+    /// no_sem 조의 항·호 번호 빈자리는 세지 않고 현행 조의 빈자리는 센다 (#33).
     #[test]
     fn issue_33_no_sem_para_gap_is_not_signaled() {
         let art = |no_sem| SArt {
             code: Code::S(1000), deleted: false, no_sem, text: "",
             paras: vec![
-                SPara { no: Code::S(1), deleted: false, text: "", items: vec![] },
+                SPara { no: Code::S(1), deleted: false, text: "", items: vec![
+                    (Code::S(1000), String::new()), (Code::S(3000), String::new())
+                ] },
                 SPara { no: Code::S(3), deleted: false, text: "", items: vec![] },
             ],
         };
         let kinds = |no_sem| signal_faults("L", "시험법", &[art(no_sem)], &Value::Null).unwrap()
             .into_iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert!(kinds(false).contains(&"paraJump".into()));
+        assert!(kinds(false).contains(&"itemJump".into()));
         assert!(!kinds(true).contains(&"paraJump".into()));
+        assert!(!kinds(true).contains(&"itemJump".into()));
     }
     #[test]
     fn basic() {

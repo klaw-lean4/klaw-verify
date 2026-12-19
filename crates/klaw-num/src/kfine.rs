@@ -1064,13 +1064,40 @@ fn fine_all_filtered(all: &str, paras: &[(i64, String)], excluded: &[i64]) -> St
     }
     let mut s = all.to_string();
     for (no, t) in paras {
-        if excluded.contains(no) && !t.is_empty() {
+        if excluded.contains(no) {
+            if t.is_empty() {
+                return String::new();
+            }
             if let Some(p) = s.find(t.as_str()) {
                 s.replace_range(p..p + t.len(), "");
+            } else {
+                // 합쳐진 본문에서 제외 항을 찾지 못하면 비현행 금액을 분리할 수 없다 (#33).
+                return String::new();
             }
         }
     }
     s
+}
+
+fn fine_para_excluded(law: &Law, a: &Article, no: i64) -> bool {
+    if a.deleted_paras.contains(&no) || law.expired_at(a.code, no, 0) {
+        return true;
+    }
+    if a.paras.iter().any(|p| p.no == no && !law.para_live(a, p)) {
+        return true;
+    }
+    // 호·목 본문이 있으면 현행 트리만 쓰고, 빈 문맥 골격에 비현행 자식이 있으면
+    // 합쳐진 fine_text 의 구성을 알 수 없으므로 항 전체를 버린다 (#33).
+    let has_non_live_child = a.non_live_fine_paras.contains(&no)
+        || law.expired.iter().any(|&(art, para, item, passed)| {
+            art == a.code && (para == 0 || para == no) && item != 0 && passed && law.expired_at(art, no, item)
+        });
+    a.paras.iter().filter(|p| p.no == no).any(|p| {
+        let has_bodies = p.items.iter().any(|it| !it.text.is_empty() || it.subs.iter().any(|s| !s.text.is_empty()));
+        let non_live = p.items.iter().any(|it| !law.item_live(a, p, it)
+            || it.subs.iter().any(|s| !law.sub_live(a, p, it, s)));
+        has_bodies || non_live
+    }) || has_non_live_child
 }
 
 fn article_text(law: &Law, a: &Article) -> String {
@@ -1095,17 +1122,7 @@ fn article_text(law: &Law, a: &Article) -> String {
     }
     // 본문과 `fine_text` 를 함께 쓰되 현행이 아닌 항은 뺀다 (#33).
     if let Some((all, ps)) = &a.fine_text {
-        let mut excluded = a.deleted_paras.clone();
-        for p in &a.paras {
-            if !law.para_live(a, p) && !excluded.contains(&p.no) {
-                excluded.push(p.no);
-            }
-        }
-        for (no, _) in ps {
-            if law.expired_at(a.code, *no, 0) && !excluded.contains(no) {
-                excluded.push(*no);
-            }
-        }
+        let excluded: Vec<i64> = ps.iter().filter_map(|(no, _)| fine_para_excluded(law, a, *no).then_some(*no)).collect();
         parts.push(fine_all_filtered(all, ps, &excluded));
     }
     parts.join(" ")
@@ -1133,14 +1150,8 @@ fn paras_text(law: &Law, a: &Article, paras: &[i64]) -> String {
     }
     // 본문이 비어 있어도 `fine_text.paras` 에서 현행이 아닌 항은 건너뛴다 (#33).
     if let Some((_, ps)) = &a.fine_text {
-        let mut excluded = a.deleted_paras.clone();
-        for p in &a.paras {
-            if !law.para_live(a, p) && !excluded.contains(&p.no) {
-                excluded.push(p.no);
-            }
-        }
         for (no, t) in ps {
-            if paras.contains(no) && !excluded.contains(no) && !law.expired_at(a.code, *no, 0) {
+            if paras.contains(no) && !fine_para_excluded(law, a, *no) {
                 parts.push(t.clone());
             }
         }
@@ -1747,6 +1758,62 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fine_text 에 합쳐진 비현행 호·목 금액은 조·항 조회 모두에서 빠진다 (#33).
+    #[test]
+    fn issue_33_fine_text_filters_item_and_sub_amounts() {
+        use crate::laws::{Item, Para, Sub};
+        let mk = |expired: bool, deleted_sub: bool| {
+            let a = Article {
+                code: 10000,
+                paras: vec![Para { no: 1, text: String::new(), items: vec![
+                    Item { no: 1000, text: "100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
+                    Item { no: 2000, text: "900만원 이하의 과태료를 부과한다.".into(),
+                        subs: vec![Sub { text: "700만원 이하의 과태료를 부과한다.".into(), deleted: deleted_sub }],
+                        ..Default::default() },
+                ], ..Default::default() }],
+                fine_text: Some((
+                    "100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다. 700만원 이하의 과태료를 부과한다.".into(),
+                    vec![(1, "100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다. 700만원 이하의 과태료를 부과한다.".into())],
+                )),
+                ..Default::default()
+            };
+            Law { expired: if expired { vec![(10000, 1, 2000, true)] } else { vec![] }, articles: vec![a], ..Default::default() }
+        };
+        for (expired, deleted_sub, expected) in [(true, false, vec!["100만원"]),
+            (false, true, vec!["100만원", "900만원"]),
+            (false, false, vec!["100만원", "900만원", "700만원"])] {
+            let law = mk(expired, deleted_sub);
+            for text in [article_text(&law, &law.articles[0]), paras_text(&law, &law.articles[0], &[1])] {
+                for amount in ["100만원", "900만원", "700만원"] {
+                    assert_eq!(text.contains(amount), expected.contains(&amount), "{expired} {deleted_sub}: {text}");
+                }
+            }
+        }
+    }
+
+    /// 빈 문맥 트리의 삭제 표지는 적재 후에도 fine_text 차단에 쓰인다 (#33).
+    #[test]
+    fn issue_33_context_skeleton_excludes_unknown_child_composition() {
+        let mk = |expired: bool, deleted_sub: bool| {
+            let rows = if expired { serde_json::json!([[10000, 1, 2000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            let raw = serde_json::json!({"id":"L", "name":"시험법", "context":true, "annexes":[], "expired":rows,
+                "articles":[{"code":10000, "text":"", "paras":[{"no":1, "text":"", "items":[
+                    {"no":1000, "text":"", "subs":[]},
+                    {"no":2000, "text":"", "subs":[{"text":"", "deleted":deleted_sub}]}
+                ]}], "fine_text":{"all":"100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다.",
+                    "paras":[[1,"100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다."]]}}]});
+            Law::from_value(&raw)
+        };
+        for (expired, deleted_sub) in [(true, false), (false, true), (false, false)] {
+            let law = mk(expired, deleted_sub);
+            assert!(law.articles[0].paras.is_empty());
+            for text in [article_text(&law, &law.articles[0]), paras_text(&law, &law.articles[0], &[1])] {
+                assert_eq!(text.contains("900만원"), !expired && !deleted_sub, "{text}");
+                assert_eq!(text.contains("100만원"), !expired && !deleted_sub, "{text}");
+            }
+        }
+    }
 
     /// 만료 항의 본문과 fine_text 는 빠지고 현행 항의 상한은 남는다 (#33).
     #[test]
