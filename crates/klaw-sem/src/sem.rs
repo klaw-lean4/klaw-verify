@@ -621,25 +621,26 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
-                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
-                    let (lines, exp) = shard_lines(&recs, env.style)?;
-                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
-                    let active_typing = recs
-                        .typing
-                        .into_iter()
-                        .filter(|t| !flag_on(t.get("expired")))
-                        .collect();
-                    let sem_meta = crate::manifest::hash_sem_file(&id, &path).ok();
-                    return Ok(WorkOut {
-                        st: Some(st),
-                        shard_lines: lines,
-                        typing: active_typing,
-                        expired: exp,
-                        cached: true,
-                        sem_meta,
-                        err: None,
-                    });
+                if let Ok(sm) = crate::manifest::hash_sem_file(&id, &path) {
+                    if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                        let (lines, exp) = shard_lines(&recs, env.style)?;
+                        CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                        let active_typing = recs
+                            .typing
+                            .into_iter()
+                            .filter(|t| !flag_on(t.get("expired")))
+                            .collect();
+                        return Ok(WorkOut {
+                            st: Some(st),
+                            shard_lines: lines,
+                            typing: active_typing,
+                            expired: exp,
+                            cached: true,
+                            sem_meta: Some(sm),
+                            err: None,
+                        });
+                    }
                 }
                 CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -654,15 +655,16 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
-            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
-            // 폐기하고 다시 분석한다 (#490).
-            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
-                Ok(pair) => {
+            match (
+                klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg),
+                crate::manifest::hash_sem_file(&id, &path),
+            ) {
+                (Ok(pair), Ok(sm)) => {
                     cached = true;
-                    sem_meta = crate::manifest::hash_sem_file(&id, &path).ok();
+                    sem_meta = Some(sm);
                     processed = Some(pair);
                 }
-                Err(_) => {
+                _ => {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -1431,11 +1433,23 @@ mod tests {
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
         };
         let w2 = worker(&law, &env_cached);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(w2.err.is_none());
         assert!(
-            w2.err.is_some() || w2.sem_meta.is_some(),
-            "rec cache hit with missing sem/M001.jsonl must either report an error or regenerate sem_meta"
+            w2.sem_meta.is_some(),
+            "rec cache hit with missing sem/M001.jsonl must regenerate sem/M001.jsonl and populate sem_meta"
         );
+        assert!(sem_dir.join("M001.jsonl").is_file());
+
+        // INV-10 음성 대조: 100% rec 캐시 히트 재실행 시 매니페스트 바이트가 콜드 실행과 100% 동일해야 함
+        let m_after_regen = crate::manifest::write_sem_manifest(&sem_dir, vec![w2.sem_meta.clone().unwrap()]).unwrap();
+        let bytes_cold = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
+        let w3 = worker(&law, &env_cached);
+        assert!(w3.cached, "100% rec cache hit expected when sem/M001.jsonl is intact");
+        let m_hit = crate::manifest::write_sem_manifest(&sem_dir, vec![w3.sem_meta.unwrap()]).unwrap();
+        let bytes_hit = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(m_after_regen, m_hit);
+        assert_eq!(bytes_cold, bytes_hit, "100% cache-hit rerun must emit byte-identical sem/_manifest.jsonl");
     }
 }
 

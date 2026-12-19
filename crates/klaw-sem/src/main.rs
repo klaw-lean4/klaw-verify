@@ -1188,8 +1188,12 @@ fn cmd_run(o: Opts) {
             return;
         }
         cached_n += w.cached as u64;
-        if let Some(m) = w.sem_meta {
-            sem_manifest_entries.push(m);
+        match w.sem_meta {
+            Some(m) => sem_manifest_entries.push(m),
+            None => {
+                errors.insert(lid, "sem_meta 누락: 매니페스트 무결성 위반 (INV-02/05)".to_string());
+                return;
+            }
         }
         total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
         for (nm, nx) in w.expired {
@@ -1467,26 +1471,55 @@ fn cmd_run(o: Opts) {
         );
         std::process::exit(1);
     }
-    // 모든 후처리와 오류 검사가 끝났다. 결정적 머클 매니페스트를 원자적으로 기록한다 (#35).
+    // 모든 후처리와 오류 검사가 끝났다. 건수 대조(`INV-02`) 후 결정적 머클 매니페스트를 원자적으로 기록한다 (#35).
+    if sem_manifest_entries.len() as u64 != n_laws {
+        die(&format!(
+            "sem manifest 건수 불일치: entries={} != n_laws={n_laws} (INV-02)",
+            sem_manifest_entries.len()
+        ));
+    }
     let shared_sem_manifest = std::fs::symlink_metadata(&sem_dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    if !shared_sem_manifest {
-        if let Err(e) = klaw_sem::manifest::write_sem_manifest(&sem_dir, sem_manifest_entries) {
-            die(&format!("sem manifest: {e}"));
+    if shared_sem_manifest {
+        eprintln!(
+            "klaw-sem: 경고: 공용 심볼릭 링크 sem 디렉터리({}) 감지 — 부분 덮어쓰기 방지를 위해 sem/_manifest.jsonl 방출을 건너뜁니다",
+            sem_dir.display()
+        );
+    } else {
+        match klaw_sem::manifest::sem_dir_matches_entries(&sem_dir, &sem_manifest_entries) {
+            Ok(true) => {
+                if let Err(e) = klaw_sem::manifest::write_sem_manifest(&sem_dir, sem_manifest_entries) {
+                    die(&format!("sem manifest: {e}"));
+                }
+            }
+            Ok(false) => {
+                let stale = sem_dir.join(klaw_sem::manifest::SEM_MANIFEST_FILE);
+                let _ = std::fs::remove_file(&stale);
+                eprintln!(
+                    "klaw-sem: 경고: 부분 입력 실행 감지(디스크 sem/*.jsonl 집합과 실행 {}건 불일치) — 낡은 sem/_manifest.jsonl 을 제거하고 건너뜁니다",
+                    n_laws
+                );
+            }
+            Err(e) => die(&format!("sem manifest 디렉터리 대조 실패: {e}")),
         }
     }
-    if n_moved > 0 {
-        // 준용 전파가 샤드를 수정한 경우 최종 디스크 상태와 100% 일치하도록 갱신한다.
-        if let Err(e) = klaw_sem::manifest::build_shards_manifest_from_dir(&sd_final) {
+    let final_shard_files: usize = if n_moved > 0 {
+        // 준용 전파가 샤드를 수정한 경우 최종 디스크 상태와 100% 일치하도록 갱신하고 실제 샤드 파일 수를 동기화한다.
+        match klaw_sem::manifest::build_shards_manifest_from_dir(&sd_final) {
+            Ok((_, entries)) => entries.len(),
+            Err(e) => die(&format!("shards manifest: {e}")),
+        }
+    } else {
+        let cnt = shard_manifest_entries.len();
+        if let Err(e) = klaw_sem::manifest::write_shards_manifest(&sd_final, shard_manifest_entries) {
             die(&format!("shards manifest: {e}"));
         }
-    } else if let Err(e) = klaw_sem::manifest::write_shards_manifest(&sd_final, shard_manifest_entries) {
-        die(&format!("shards manifest: {e}"));
-    }
+        cnt
+    };
     // 완료 표식을 남긴다: klaw-build outputs_ready 가
     // 부분 샤드를 완성으로 보지 않게 한다 (#915).
-    if let Err(e) = write_shards_complete(&sd_final, n_laws, n_shard_files) {
+    if let Err(e) = write_shards_complete(&sd_final, n_laws, final_shard_files) {
         die(&e);
     }
 }
