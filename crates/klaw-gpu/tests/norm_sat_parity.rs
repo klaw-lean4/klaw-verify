@@ -93,11 +93,50 @@ fn build_13_to_64_atom_benchmark() -> Vec<NormSatProblem> {
     probs
 }
 
+fn parse_assert_backend_raw(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_assert_backend() -> Option<String> {
+    parse_assert_backend_raw(std::env::var("KLAW_ASSERT_BACKEND").ok().as_deref())
+}
+
+fn evaluate_norm_sat_backend(
+    gpu_cnt: usize,
+    cpu_fallback_cnt: usize,
+    assert_backend: Option<&str>,
+) -> Result<String, String> {
+    if let Some(req_be) = assert_backend {
+        if gpu_cnt == 0 {
+            return Err(format!(
+                "expected active GPU backend {req_be}, but all {cpu_fallback_cnt} norm-SAT problems ran on CPU fallback"
+            ));
+        }
+        if cpu_fallback_cnt > 0 {
+            return Err(format!(
+                "expected 100% GPU execution on backend {req_be}, but {cpu_fallback_cnt} norm-SAT problems fell back to CPU (gpu={gpu_cnt}, cpu_fallback={cpu_fallback_cnt})"
+            ));
+        }
+    }
+    if gpu_cnt == 0 {
+        Ok(format!(
+            "SKIPPED (GPU 없음): norm_sat_parity ran on CPU fallback only (gpu=0, cpu_fallback={cpu_fallback_cnt}); set KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> on a GPU runner to enforce"
+        ))
+    } else {
+        Ok(format!(
+            "klaw-gpu norm-SAT parity verified on GPU (gpu={gpu_cnt}, cpu_fallback={cpu_fallback_cnt})"
+        ))
+    }
+}
+
 #[test]
 fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
-    if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
+    let assert_backend = parse_assert_backend();
+    if let Some(req_be) = &assert_backend {
         let ctx = global_gpu_context().expect("expected hardware GPU context");
-        assert_eq!(ctx.backend_kind().as_str(), req_be.trim());
+        assert_eq!(ctx.backend_kind().as_str(), req_be);
     }
     let probs = build_13_to_64_atom_benchmark();
     assert!(probs.len() >= 350);
@@ -108,9 +147,16 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
 
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
-    for (idx, ((prob, cpu_c), (gpu_c, _backend))) in
+    let mut gpu_cnt = 0usize;
+    let mut cpu_cnt = 0usize;
+    for (idx, ((prob, cpu_c), (gpu_c, backend))) in
         probs.iter().zip(cpu_certs.iter()).zip(gpu_outs.iter()).enumerate()
     {
+        if *backend == klaw_gpu::NormSatBackend::Gpu {
+            gpu_cnt += 1;
+        } else {
+            cpu_cnt += 1;
+        }
         assert_eq!(
             gpu_c, cpu_c,
             "GPU vs CPU certificate mismatch at problem idx={idx} (atoms={})",
@@ -135,6 +181,25 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
         }
     }
     assert!(sat_cnt > 50 && unsat_cnt > 100);
+    match evaluate_norm_sat_backend(gpu_cnt, cpu_cnt, assert_backend.as_deref()) {
+        Ok(msg) => eprintln!("{msg}"),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
+fn norm_sat_backend_verdict_enforces_zero_cpu_fallback_under_assert_backend() {
+    assert_eq!(parse_assert_backend_raw(None), None);
+    assert_eq!(parse_assert_backend_raw(Some("   ")), None);
+    assert_eq!(parse_assert_backend_raw(Some(" cuda ")).as_deref(), Some("cuda"));
+
+    let ok_gpu = evaluate_norm_sat_backend(356, 0, Some("cuda")).expect("100% GPU must pass");
+    assert!(ok_gpu.contains("gpu=356, cpu_fallback=0"));
+    let ok_skip = evaluate_norm_sat_backend(0, 356, None).expect("unset env must allow CPU skip");
+    assert!(ok_skip.contains("SKIPPED"));
+
+    assert!(evaluate_norm_sat_backend(0, 356, Some("cuda")).is_err());
+    assert!(evaluate_norm_sat_backend(300, 56, Some("cuda")).is_err());
 }
 
 #[test]

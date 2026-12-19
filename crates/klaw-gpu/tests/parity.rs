@@ -1,7 +1,8 @@
 //! `klaw-gpu` 통합 시험:
 //! 1. `KEB1` / `KER1` 이진 프레임 왕복 및 SHA-256 변조 거부 검증
 //! 2. `tests/sentences.txt` 전수 + 모호·실패·길이 버킷(`6..16`, `17..32`, `33..63`, 패스트패스 `<=5`/`>63`)
-//!    CPU `ksem-earley` 대비 `parsed()`, `best_prefix()`, `extract_dag()` 노드 번호 100% 일치 검증
+//!    CPU `ksem-earley` 대비 `parsed()`, `best_prefix()`, `extract_dag()` 노드 번호 100% 일치 검증.
+//!    GPU가 없으면 CPU 폴백만 검증하고 `SKIPPED`를 출력하며, GPU 실행 강제에는 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu>`를 쓴다.
 //! 3. 명사구 CYK(`cyk_parse_batch`) `klaw_knp::np::gram_only` 100% 일치 검증
 //! 4. GPU 미존재 환경(`KLAW_GPU_FORCE_CPU=1`) 폴백 및 `release_global_gpu_context()` 명시 해제 검증
 //! 5. 10만 문장 이상 대량 배치 스트리밍 0-Diff 및 VRAM 상한 검증 (`--ignored --release`)
@@ -216,6 +217,26 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
         earley_parse_wire_req_with_backends(&decoded.grammar, &decoded.request).expect("KEB2 실행");
     assert_eq!(backends.len(), sents.len());
     assert_eq!(resp, earley_parse_wire_req(g, &req).expect("KEB1 직접 실행"));
+    let assert_backend = parse_assert_backend();
+    assert_requested_backend_kind(assert_backend.as_deref());
+    let (mut keb_gpu, mut keb_fast, mut keb_fallback) = (0usize, 0usize, 0usize);
+    for be in &backends {
+        match be {
+            klaw_gpu::EarleyBackend::Gpu => keb_gpu += 1,
+            klaw_gpu::EarleyBackend::CpuFastPath => keb_fast += 1,
+            klaw_gpu::EarleyBackend::CpuFallback => keb_fallback += 1,
+        }
+    }
+    match evaluate_three_way_backend(
+        "keb2_wire_parity",
+        keb_gpu,
+        keb_fast,
+        keb_fallback,
+        assert_backend.as_deref(),
+    ) {
+        Ok(msg) => eprintln!("{msg}"),
+        Err(err) => panic!("{err}"),
+    }
 
     // CPU 참조 구현(ksem-earley)과 parsed/best_prefix/DAG 노드 번호까지 일치해야 한다.
     for (idx, (lat, _)) in sents.iter().enumerate() {
@@ -237,6 +258,60 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
     );
 }
 
+fn parse_assert_backend_raw(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_assert_backend() -> Option<String> {
+    parse_assert_backend_raw(std::env::var("KLAW_ASSERT_BACKEND").ok().as_deref())
+}
+
+/// `KLAW_ASSERT_BACKEND`가 요구한 백엔드가 실제로 초기화된 GPU 컨텍스트의 종류와 같은지 확인한다.
+fn assert_requested_backend_kind(assert_backend: Option<&str>) {
+    if let Some(req_be) = assert_backend {
+        let ctx = global_gpu_context()
+            .expect("expected active GPU backend, but no GPU adapter was initialized");
+        assert_eq!(
+            ctx.backend_kind().as_str(),
+            req_be,
+            "expected active GPU backend {req_be}, got {}",
+            ctx.backend_kind().as_str()
+        );
+    }
+}
+
+fn evaluate_three_way_backend(
+    label: &str,
+    gpu_count: usize,
+    cpu_fast_path_count: usize,
+    cpu_fallback_count: usize,
+    assert_backend: Option<&str>,
+) -> Result<String, String> {
+    if let Some(req_be) = assert_backend {
+        if gpu_count == 0 {
+            return Err(format!(
+                "expected active GPU backend {req_be} in {label}, but gpu=0 (cpu_fast_path={cpu_fast_path_count}, cpu_fallback={cpu_fallback_count})"
+            ));
+        }
+        if cpu_fallback_count > 0 {
+            return Err(format!(
+                "expected zero unexpected CPU fallbacks on backend {req_be} in {label}, got gpu={gpu_count}, cpu_fast_path={cpu_fast_path_count}, cpu_fallback={cpu_fallback_count}"
+            ));
+        }
+    }
+    if gpu_count == 0 {
+        Ok(format!(
+            "SKIPPED (GPU 없음): {label} ran without GPU (gpu=0, cpu_fast_path={cpu_fast_path_count}, cpu_fallback={cpu_fallback_count}); set KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> on a GPU runner to enforce"
+        ))
+    } else {
+        Ok(format!(
+            "klaw-gpu {label} verified on GPU (gpu={gpu_count}, cpu_fast_path={cpu_fast_path_count}, cpu_fallback={cpu_fallback_count})"
+        ))
+    }
+}
+
 #[test]
 fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
     let t = &*TABLES;
@@ -245,6 +320,7 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
     let item_sym = t.sym_id["ITEM"];
     let pairs = collect_corpus_lattices();
     assert!(pairs.len() >= 100);
+    let assert_backend = parse_assert_backend();
 
     if let Some(ctx) = global_gpu_context() {
         eprintln!(
@@ -254,16 +330,16 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
             ctx.adapter_info.backend,
             ctx.adapter_info.device_type
         );
-        if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
+        if let Some(req_be) = &assert_backend {
             assert_eq!(
                 ctx.backend_kind().as_str(),
-                req_be.trim(),
+                req_be,
                 "expected active GPU backend {req_be}, got {}",
                 ctx.backend_kind().as_str()
             );
         }
     } else {
-        if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
+        if let Some(req_be) = &assert_backend {
             panic!("expected active GPU backend {req_be}, but no GPU adapter was initialized");
         }
         eprintln!("klaw-gpu: no hardware GPU adapter found, exercising deterministic CPU fallback");
@@ -276,6 +352,9 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
         }
     }
 
+    let mut gpu_count = 0usize;
+    let mut cpu_fast_path_count = 0usize;
+    let mut cpu_fallback_count = 0usize;
     for target_sym in [s_sym, item_sym] {
         let batch: Vec<Vec<Vec<usize>>> = pairs
             .iter()
@@ -289,6 +368,11 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
         assert_eq!(outs.len(), batch.len());
 
         for (idx, (lat, got)) in batch.iter().zip(outs.iter()).enumerate() {
+            match got.backend {
+                klaw_gpu::EarleyBackend::Gpu => gpu_count += 1,
+                klaw_gpu::EarleyBackend::CpuFastPath => cpu_fast_path_count += 1,
+                klaw_gpu::EarleyBackend::CpuFallback => cpu_fallback_count += 1,
+            }
             let cpu_chart = recognize_with(g, lat, target_sym, true).expect("cpu recognize");
             let cpu_parsed = cpu_chart.parsed(target_sym);
             let cpu_best = cpu_chart.best_prefix();
@@ -303,6 +387,16 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
                 );
             }
         }
+    }
+    match evaluate_three_way_backend(
+        "earley_gpu_parity",
+        gpu_count,
+        cpu_fast_path_count,
+        cpu_fallback_count,
+        assert_backend.as_deref(),
+    ) {
+        Ok(msg) => eprintln!("{msg}"),
+        Err(err) => panic!("{err}"),
     }
 
     // 명시적 컨텍스트 회수 후 재호출 정합성 확인 (Track GPU-F 연동 지점)
@@ -352,7 +446,15 @@ fn cyk_batch_matches_klaw_knp_gram_only_100_percent() {
 
     let got = cyk_parse_batch(&samples);
     assert_eq!(got.len(), samples.len());
-    for (i, (us, (res, _backend))) in samples.iter().zip(got.iter()).enumerate() {
+    let assert_backend = parse_assert_backend();
+    assert_requested_backend_kind(assert_backend.as_deref());
+    let (mut cyk_gpu, mut cyk_fast, mut cyk_fallback) = (0usize, 0usize, 0usize);
+    for (i, (us, (res, backend))) in samples.iter().zip(got.iter()).enumerate() {
+        match backend {
+            klaw_gpu::CykBackend::Gpu => cyk_gpu += 1,
+            klaw_gpu::CykBackend::CpuFastPath => cyk_fast += 1,
+            klaw_gpu::CykBackend::CpuFallback => cyk_fallback += 1,
+        }
         let cpu = gram_only(us);
         assert_eq!(res.ok, cpu.ok, "cyk ok mismatch at {i}");
         assert_eq!(res.why, cpu.why, "cyk why mismatch at {i}");
@@ -360,6 +462,30 @@ fn cyk_batch_matches_klaw_knp_gram_only_100_percent() {
         assert_eq!(res.readings, cpu.readings, "cyk readings mismatch at {i}");
         assert_eq!(res.heads, cpu.heads, "cyk heads mismatch at {i}");
     }
+    match evaluate_three_way_backend(
+        "cyk_gpu_parity",
+        cyk_gpu,
+        cyk_fast,
+        cyk_fallback,
+        assert_backend.as_deref(),
+    ) {
+        Ok(msg) => eprintln!("{msg}"),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
+fn three_way_backend_verdict_distinguishes_fast_path_from_fallback() {
+    assert_eq!(parse_assert_backend_raw(Some("")), None);
+    assert_eq!(parse_assert_backend_raw(Some(" wgpu ")).as_deref(), Some("wgpu"));
+
+    let ok = evaluate_three_way_backend("earley", 98, 47, 0, Some("cuda")).expect("fast-path allowed");
+    assert!(ok.contains("gpu=98, cpu_fast_path=47, cpu_fallback=0"));
+    let skip = evaluate_three_way_backend("earley", 0, 47, 98, None).expect("unset env skips");
+    assert!(skip.contains("SKIPPED"));
+
+    assert!(evaluate_three_way_backend("earley", 98, 40, 7, Some("cuda")).is_err());
+    assert!(evaluate_three_way_backend("earley", 0, 47, 0, Some("cuda")).is_err());
 }
 
 #[test]
@@ -398,15 +524,29 @@ fn earley_100k_sentences_gpu_streaming_zero_diff() {
     let elapsed = t0.elapsed();
     assert_eq!(outs.len(), total);
 
-    let mut gpu_count = 0usize;
+    let assert_backend = parse_assert_backend();
+    assert_requested_backend_kind(assert_backend.as_deref());
+    let (mut gpu_count, mut fast_count, mut fallback_count) = (0usize, 0usize, 0usize);
     for (i, got) in outs.iter().enumerate() {
         let (ep, ebp, edag) = &expected[i % expected.len()];
         assert_eq!(got.parsed, *ep, "100k parsed mismatch at {i}");
         assert_eq!(got.best_prefix, *ebp, "100k best_prefix mismatch at {i}");
         assert_eq!(&got.dag, edag, "100k dag mismatch at {i}");
-        if got.backend == klaw_gpu::EarleyBackend::Gpu {
-            gpu_count += 1;
+        match got.backend {
+            klaw_gpu::EarleyBackend::Gpu => gpu_count += 1,
+            klaw_gpu::EarleyBackend::CpuFastPath => fast_count += 1,
+            klaw_gpu::EarleyBackend::CpuFallback => fallback_count += 1,
         }
+    }
+    match evaluate_three_way_backend(
+        "earley_100k",
+        gpu_count,
+        fast_count,
+        fallback_count,
+        assert_backend.as_deref(),
+    ) {
+        Ok(msg) => eprintln!("{msg}"),
+        Err(err) => panic!("{err}"),
     }
     eprintln!(
         "klaw-gpu 100k sentences zero-diff OK in {:.2}s (gpu_executed={}/{})",
