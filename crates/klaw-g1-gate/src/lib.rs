@@ -213,7 +213,9 @@ fn run_pipeline_snapshot_opts(
     }
     rctx.finish();
 
-    let res_cache_dir = cache_dir.map(|c| c.join(resolve_cache_version_dir()));
+    // klaw-build 는 `<cache_dir>/resolve` 를 `--cache-dir` 로 넘기고 klaw-resolve 가 그 아래
+    // `resolve_v_<hash>` 를 만든다. 게이트도 같은 디렉터리를 보도록 `resolve` 단계를 거친다.
+    let res_cache_dir = cache_dir.map(|c| c.join("resolve").join(resolve_cache_version_dir()));
     if let Some(d) = &res_cache_dir {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -1339,10 +1341,18 @@ mod tests {
         // 1) 캐시 워밍업 (v1)
         run_pipeline_snapshot_opts(&v1, "20260601", &dir.join("warm"), Some(&cache), true)
             .expect("warmup");
-        // 버전 디렉터리, 2자리 샤딩 경로, annex=true 키, CachedResolveLaw(counts 포함) 스키마가
-        // 실제 klaw-resolve 프로덕션 계약과 100% 일치하는지 검증한다 (INV-01).
-        let ver_dir = cache.join(resolve_cache_version_dir());
-        assert!(ver_dir.is_dir());
+        // 버전 디렉터리(`<cache>/resolve/resolve_v_<hash>`), 2자리 샤딩 경로, annex=true 키,
+        // CachedResolveLaw(counts 포함) 스키마가 실제 klaw-build·klaw-resolve 프로덕션 계약과
+        // 100% 일치하는지 검증한다 (INV-01).
+        let ver_dir = cache.join("resolve").join(resolve_cache_version_dir());
+        assert!(
+            ver_dir.is_dir(),
+            "resolve cache must live under <cache>/resolve/<version_dir>"
+        );
+        assert!(
+            !cache.join(resolve_cache_version_dir()).exists(),
+            "version dir without the resolve stage dir must not be created"
+        );
         let dated_v1 = apply_date_marks(v1.clone(), "20260601").expect("date marks");
         let law_a_line = serde_json::to_string(&dated_v1[0]).expect("serialize law_a");
         let expected_sharded_path = resolve_cache_entry_path(&ver_dir, false, true, &law_a_line);
