@@ -1,26 +1,24 @@
 # klaw-resolve
 
-`ksem/klawc.py` 의 2단계 인용 링커 `resolve(laws, jobs)` 와 별표·별지 인용 `annex_refs(laws)` 를 Rust 로 옮긴 것입니다.
-같은 `laws` 에서 파이썬과 같은 `refs`, `deleg`, `junyong` (와 `annex`) 목록을 냅니다. 원소 순서, dict 키 순서, 값, 형(정수·참거짓·
-문자열·null)이 모두 같습니다 (#180).
+2단계 법령 인용 링커 `resolve(laws, jobs)` 와 별표·별지 인용 추출기 `annex_refs(laws)` 를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 인용 링커(현재 퇴역)와 동일한 `refs`, `deleg`, `junyong`, `annex` 목록(원소 순서, dict 키 순서, 값, 형)을 생성합니다.
 
-결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-resolve
-cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-resolve
+cargo test --locked -p klaw-resolve
 ```
 
-`klaw-xml` 을 경로 의존성으로 씁니다(파이썬 유니코드 표 `\s`·`\d`, `norm`, `strip`, 큰 정수).
+`klaw-ingest` 의 `klaw-xml` 을 의존성으로 씁니다(유니코드 판정 표 `\s`·`\d`, `norm`, `strip`, 큰 정수).
 
 ## 쓰기
 
 ```bash
-target/release/klaw-resolve [--jobs N] [--annex] --out DIR INPUT.jsonl...
+target/release/klaw-resolve [--jobs N] [--annex] [--cache-dir CACHE] --out DIR INPUT.jsonl...
 target/release/klaw-resolve probe            # 표준 입력의 줄마다 정규식 맞춤
 ```
 
@@ -76,23 +74,23 @@ target/release/klaw-resolve probe            # 표준 입력의 줄마다 정규
 되감을 수 없는 입력(`/dev/stdin`·FIFO·프로세스 치환)은 한 번만 읽어 임시 디렉터리에 사본을 만들고 그 사본을 두 번 읽습니다.
 파이썬은 `Pool` 일꾼마다 문맥을 pickle 로 복사하고, 법령 전체를 메모리에 들고 있는 상태에서 돕니다.
 
-## 파이썬과 견주기
+## 환경변수
+
+| 환경변수 | 참조 위치 | 설명 |
+|---|---|---|
+| `KLAW_RESOLVE_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령별 인용 해석(`CachedResolveLaw`) 증분 캐시 디렉터리 |
+
+통합 시험에서는 Cargo 가 자동 주입하는 `CARGO_BIN_EXE_klaw-resolve` 로만 시험 바이너리를 탐색합니다.
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 Rust 단위·통합 시험(`tests/issue_628.rs`, `tests/issue_762.rs`, `tests/issue_861.rs` 포함), `klaw-resolve probe`, 그리고 [`crates/klaw-g1-gate`](../klaw-g1-gate/README.md) 0-Diff 게이트로 수행합니다.
 
 ```bash
-python3 rust/klaw-resolve/compare.py --raw DIR[:N] [--raw DIR[:N] ...] [--context DIR[:N] ...] [--part K/N] \
-        [--jobs 2] [--wrapped] [--work DIR]
-python3 rust/klaw-resolve/compare.py --fuzz 100000 [--seed S]
-python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
+cargo test --locked -p klaw-resolve
+cargo test --locked -p klaw-g1-gate
+bash scripts/check.sh
 ```
-
-- 첫 꼴은 파이썬 `Build` 로 `stage_prepare`·`stage_parse` 를 돌려 실제 빌드와 같은 `b.laws`(문맥 전용 skeleton 과
-  `--part` 밖의 skeleton 이 섞인 목록)를 만들고, 그것을 JSONL 로 내보내 Rust 에 넣습니다. 같은 `b.laws` 로 파이썬
-  `resolve(b.laws, jobs)` 와 `annex_refs(b.laws)` 를 돌려 목록마다 길이, 원소마다 디코드한 값의 첫 차이 자리와
-  `json.dumps` 바이트를 견줍니다. `--wrapped` 면 `klaw-xml parse` 출력을 그대로 넣는 길도 견줍니다.
-  `:N` 은 이름순 앞 N개입니다. 불일치가 있으면 종료 코드 1.
-- `--fuzz` 는 손으로 옮긴 정규식(CITE·ANNEX 의 뒤보기, REL_PI, mask_quotes)만 무작위 문자열로 파이썬 `re` 와 견줍니다
-  (`klaw-resolve probe` 를 씁니다).
-- `--bench-py` 는 JSONL 을 읽어 파이썬 `resolve` 만 잽니다.
 
 ## 맞춘 파이썬 의미 (함정)
 
@@ -123,7 +121,6 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
   서로 다른 id 가 둘 이상이면 그 키를 버리므로, 남는 키의 값은 하나뿐이고 `byname_id` 를 도는 순서와 상관없습니다.
   `lookup_law` 는 빈 이름이면 None, 정확한 이름이 먼저, 없으면 접은 키입니다. `mkref` 의 `dst`, 「X」( 괄호 경로, `par.get(r)`
   (법·영·조례) 확인 세 곳만 바뀌었고 `bare_law_before`, `dup_names`, `dst_name` 은 그대로 정확한 이름을 씁니다.
-  `compare.py --fold-stats` 는 `lookup_law` 를 옛 동작(`byname_id.get`)으로 바꿔 파이썬을 한 번 더 돌리고 달라진 줄 수를 적습니다.
 - **dict 순서**: 같은 이름이면 `byname_id` 는 나중 법령, `alias` 는 나중 정의를 씁니다. 키 순서는 기본 12칸 뒤에
   `alts`(+`amb`) 또는 `relative`, `range` 다음 `subs` 입니다. 기본 대상 인용의 `alts` 후보는 개수 상한 없이 모두 싣고,
   후보가 없으면 빈 `alts: []` 를 직렬화하지 않습니다(#846). 괄호 안 사슬 인용의 모호함은 `amb: "paren_list"` 와
@@ -136,7 +133,9 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 - **남은 차이**: 본문에 4300자리가 넘는 숫자가 인용 번호로 나오면 파이썬은 `int()` 한도로 ValueError 를 내고 빌드가 멈춥니다.
   이쪽은 포화해서 계속합니다(`annex` 는 파이썬처럼 오류로 멈춥니다). 말뭉치에서는 나오지 않았습니다.
 
-## 견준 결과 (2026-12-09 스냅샷)
+## 역사적 포팅 동치 대조 기록 (2026-12-09 · 2026-12-12 스냅샷)
+
+> 아래 표와 수치는 구 파이썬 인용 링커를 Rust `klaw-resolve` 로 이관할 당시(2026-12-09 · 2026-12-12 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 표본 | 법령 (풀 대상) | refs | deleg | junyong | annex | 불일치 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -148,8 +147,8 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 
 모든 표본에서 `b.laws` JSONL 입력과 klaw-xml parse 출력(`--wrapped`) 입력 모두 불일치 0 입니다.
 
-#179 가운뎃점 접기(PR #194)를 옮긴 뒤 위 표본을 모두 다시 돌려 불일치 0 이었습니다(2026-12-12, `--wrapped`, `--fuzz` 시드 1~3).
-`--fold-stats` 로 센, 접기 때문에 달라진 줄은 다음과 같습니다(모두 `dst` 가 None 에서 id 로 바뀐 것).
+#179 가운뎃점 접기(PR #194)를 옮긴 뒤 위 표본을 모두 다시 돌려 불일치 0 이었습니다(2026-12-12, `--wrapped`, 퍼즈 시드 1~3).
+포팅 당시 옛 동작(`byname_id.get`) 대비 접기 때문에 달라진 줄은 다음과 같습니다(모두 `dst` 가 None 에서 id 로 바뀐 것).
 
 | 표본 | refs 바뀜 | junyong 늚 |
 |---|---:|---:|
@@ -161,7 +160,7 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 
 ## 표기 변형 규칙 (#628)
 
-실제 법령 본문에 흔한 표기 변형을 인용으로 잡는다. 아래는 `rust/klaw-resolve/tests/issue_628.rs` 가 고정한 동작이다.
+실제 법령 본문에 흔한 표기 변형을 인용으로 잡는다. 아래는 `crates/klaw-resolve/tests/issue_628.rs` 가 고정한 동작이다.
 
 | 입력 | 결과 |
 |---|---|
@@ -184,7 +183,7 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 
 ## 인용 해소 경계 (#861)
 
-`rust/klaw-resolve/tests/issue_861.rs` 가 고정한 동작이다.
+`crates/klaw-resolve/tests/issue_861.rs` 가 고정한 동작이다.
 
 | 입력 | 결과 |
 |---|---|

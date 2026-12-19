@@ -1,18 +1,16 @@
 # klaw-norm
 
-`ksem/ksemcheck.py` 의 7단계 규범 IR 검사(샤드 검사)를 Rust 로 옮긴 것입니다 (#180).
-입력은 `run_sem` 이 쓴 `OUT/shards/{norm,qty,def,dl}-NN.jsonl`, 출력은 `run_checks` 가 돌려주는 튜플
-(`conflicts, res_pairs, certs, qconf, dconf, fconf, st`)과 `group_conflicts` 결과를, `stage_norm_checks`
-(`ksem/klawc.py`)가 쓰는 파일 모양 그대로 냅니다. 파이썬과 키, 키 순서, 값, 형, 줄 순서까지 같습니다.
+7단계 규범 IR 샤드 검사(`OUT/shards/{norm,qty,def,dl}-NN.jsonl` → 양립 불가 충돌·해소 쌍·수량/정의/기한 Farkas 충돌·그룹화)를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 `run_checks`·`group_conflicts`(현재 퇴역)와 키, 키 순서, 값, 형, 줄 순서까지 동일한 산출물을 생성합니다.
 
-결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 지원 범위는 Unix 입니다(파일 잠금 `flock`·`read_exact_at` 사용, 비Unix 에서는 `compile_error` 로 드러납니다).
 샤드 파일이 네 종류 모두 없어도 레코드 0건인 입력으로 보아 빈 산출물을 내되, 부재 종류를 `check_stats.json` 의 `missing_shard_kinds` 에 남기고 경고를 찍습니다(샤드 디렉터리 자체가 없으면 실패). 규범 레코드의 `expired` 는 생산자 표기인 `[연, 월, 일]` 배열과 `YYYY-MM-DD`·`YYYYMMDD` 문자열을 받아 실제 날짜인지 검사하고 `YYYY-MM-DD` 로 정규화합니다.
 샤드 줄의 중복 키(중첩 객체·이스케이프 표기 포함), 법령·조·항·`idx`·`item`(`law`·`art`·`para`·`idx`·`item`) 타입 오류, 정의 레코드의 `scope`/`scope_key` 불일치, 하드링크 중복 샤드, 실행 중 입력 세대(`ctime` 포함) 변경은 명시 오류로 멈춥니다. 같은 출력 디렉터리로 동시 실행하면 실행 전체를 잠금으로 직렬화하고, 실패 시 임시 디렉터리를 지우며(되돌리기 자체가 실패하면 백업을 보존), 충돌 묶기(`group_conflicts`)는 후보 전체에 걸쳐 법령 ID 와 이름의 대응을 검사합니다. 정의 충돌에서 변형을 6개만 낼 때는 건수 많은 변형부터 고르고 변형 안 대표도 내용 기준으로 정하며, 빠진 변형이 있으면 `variants_omitted_members` 에 빠진 변형의 건수 합을 남깁니다.
 
-## 옮긴 것
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
-`ksem/ksemcheck.py`:
+구 규범 검사기 기준 이관 범위:
 
 - `run_checks`, `_check_shard_task` (작업 순서: norm, qty, def, dl 각각 파일 이름순. 통계는 샤드 순서로 합침)
 - `check_norm_shard` 와 도우미: `sig`, `compatible_sig`, `resolved`, `ref_points_to`, `fit_atom`, `deleg_atom`,
@@ -26,16 +24,17 @@
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-norm
-cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험 (Unix 전용: flock, read_exact_at 사용)
+cargo build --locked --release -p klaw-norm
+cargo test --locked -p klaw-norm
 ```
 
 ## 쓰기
 
 ```bash
-target/release/klaw-norm check --shards OUT/shards --out DIR [--jobs N] [--full]
+target/release/klaw-norm check --shards OUT/shards --out DIR [--cache-dir CACHE] [--jobs N] [--full]
+target/release/klaw-norm probe-qty   < strings.jsonl
+target/release/klaw-norm probe-ratio < pairs.jsonl
 ```
 
 `DIR` 에 쓰는 파일 (줄 순서 = 파이썬 목록 순서):
@@ -51,9 +50,7 @@ target/release/klaw-norm check --shards OUT/shards --out DIR [--jobs N] [--full]
 | `--full` 일 때 `resolved.full.jsonl` | `json.dumps(r)` (`*_full` 포함) |
 | `--full` 일 때 `certs.jsonl` | `json.dumps([a, b])` (무모순 인증서 쌍) |
 
-`typing.jsonl`, `fines.jsonl`, `coverage.json` 의 나머지, Lean 생성(`emit_checks`)은 이 크레이트가 하지 않습니다.
-`emit_checks` 는 지금 전체 레코드를 메모리 목록으로 받으므로, 파이썬 쪽이 `--full` 파일을 읽어 넘기거나
-(그러면 그 단계의 메모리는 그대로), `emit_checks` 를 줄 단위로 읽게 고쳐야 메모리 이득이 끝까지 갑니다.
+`typing.jsonl` 은 `klaw-sem` 이, `fines.jsonl` 은 `klaw-num fines` 가, Lean 정리 방출(`emit_checks`)은 `klaw-lean4` 의 `klaw-emit` 이 담당하며 `klaw-build` 가 `--full` 산출물을 이어받아 전체 파이프라인을 구동합니다.
 `[7 check]` 로그의 큰 그룹 3개(`pair_label`)는 `conflict_groups.jsonl` 에서 `members` 로 골라 만듭니다.
 
 ## 메모리 설계
@@ -68,23 +65,34 @@ target/release/klaw-norm check --shards OUT/shards --out DIR [--jobs N] [--full]
   대표 요약(`rep.a`, `rep.b`)과 x·y 이름은 쓸 때 그 자리를 다시 읽습니다. 후보마다 남는 것은 그룹 번호(4바이트)뿐입니다.
   `pair_group` 은 정렬 뒤 두 번째 훑기에서 줄 끝에 붙입니다.
 
-## 파이썬과 견주기
+## 환경변수
+
+| 환경변수 | 참조 위치 | 설명 |
+|---|---|---|
+| `KLAW_NORM_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 샤드 검사 증분 캐시 디렉터리 |
+| `KLAW_NORM_TIME` | `src/norm.rs` | `1`/`true`/`yes`/`on` 설정 시 norm 샤드별 검사 소요 시간을 stderr 에 기록(`0`/`false`/`off` 는 비활성) |
+| `KLAW_GPU_FORCE_CPU` | `src/cert.rs` | `1` 설정 시 GPU SAT 인증 보조 프로세스를 비활성화하고 CPU 경로 사용 |
+| `KLAW_GPU_BACKEND`, `KLAW_GPU` | `src/cert.rs` | GPU 백엔드 제어 (`off`/`0`/`false`/`cpu` 설정 시 비활성화; `KLAW_GPU_BACKEND` 우선) |
+| `KLAW_GPU_BIN` | `src/cert.rs` | `klaw-gpu` 보조 실행 파일 경로 직접 지정 |
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 Rust 단위·통합 시험 및 `probe-qty`·`probe-ratio` 하위 명령으로 수행합니다.
 
 ```bash
-python3 rust/klaw-norm/compare.py [--jobs N] OUT...         # OUT/shards 가 있는 빌드 출력
-python3 rust/klaw-norm/compare.py --qty-probe OUT...        # 샤드의 숫자 든 문자열마다 qual_template·quantities_ex·qual_window
-python3 rust/klaw-norm/compare.py --py-only [--jobs N] OUT  # 파이썬만 (stage_norm_checks 와 같은 일, 메모리 재기용)
+# 단위·경계·판단 보류(abstained) 시험
+cargo test --locked -p klaw-norm
+
+# 수량 한정어 추출 프로브
+printf '"30일 이내에"\n' | cargo run --locked -p klaw-norm -- probe-qty
+
+# 워크스페이스 전체 검증
+bash scripts/check.sh
 ```
 
-파일마다 줄 수, 줄마다 디코드한 값(첫 차이의 JSON 경로)과 `json.dumps(…, ensure_ascii=False)` 바이트,
-`check_stats.json` 과 파이썬 통계를 견줍니다. 불일치가 있으면 종료 코드 1. `kiwipiepy` 가 사용자 site 에 있으므로 `-I` 없이 돌립니다.
-`klaw-norm probe-qty`, `klaw-norm probe-ratio` 는 대조용 하위 명령입니다(표준 입력의 JSON 한 줄씩).
-`KLAW_NORM_TIME=1` 이면 norm 샤드마다 걸린 시간을 표준 오류에 찍습니다.
+## 역사적 포팅 동치 대조 기록 (2026-12-09 스냅샷)
 
-## 견준 결과
-
-샤드는 파이썬 파이프라인(`klawc.py all --no-lean --jobs 2`, sem 포함)으로 만들었습니다. 말뭉치(2026-12-09 스냅샷)
-표본은 저장소에 넣지 않습니다.
+> 아래 표와 수치는 구 파이썬 규범 샤드 검사기를 Rust `klaw-norm` 으로 이관할 당시(2026-12-09 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 샤드 묶음 | 내용 | 결과 |
 |---|---|---|
@@ -98,9 +106,9 @@ python3 rust/klaw-norm/compare.py --py-only [--jobs N] OUT  # 파이썬만 (stag
 합계 `cases=647732 mismatches=0`. 문자열 시험: `--qty-probe` 98,007개 문자열 불일치 0, `difflib` 무작위 3,000쌍
 (길이 0~900, 200 이상의 autojunk 포함) 불일치 0.
 
-## 측정 (공용 서버, `/usr/bin/time -f "%e s %M KB"`, MemoryMax=3G)
+## 측정 (2026-12-09 포팅 당시 기록, `/usr/bin/time -f "%e s %M KB"`, MemoryMax=3G)
 
-파이썬은 `compare.py --py-only`(`run_checks` + `group_conflicts` + `dump_jsonl`), Rust 는 `klaw-norm check`.
+구 파이썬(`run_checks` + `group_conflicts` + `dump_jsonl`)과 Rust `klaw-norm check` 의 당시 비교 측정치입니다.
 파이썬 `--jobs 2` 의 `%M` 은 가장 큰 한 프로세스의 RSS 입니다(작업자 합이 아님).
 
 | 샤드 묶음 | jobs | 파이썬 | Rust |
@@ -121,9 +129,7 @@ python3 rust/klaw-norm/compare.py --py-only [--jobs N] OUT  # 파이썬만 (stag
 
 ## 맞춘 파이썬 의미 (함정)
 
-- **`\s`, `\d`**: 정규식은 파이썬 `str.isspace()`(U+001C~U+001F 포함)와 `isdecimal`(파이썬 Unicode 15.0. Rust `regex` 의 `\d` 는
-  유니코드 판이 다를 수 있음) 표로 만든 글자 묶음으로 바꿔 씁니다(`gen_tables.py` → `src/pytables.rs`). `int()`·`Fraction()` 은
-  유니코드 십진 숫자의 값을 그 표로 읽습니다(`٣٠일` = 30일). 큰 수는 BigInt·BigRational.
+- **`\s`, `\d`**: 정규식은 파이썬 `str.isspace()`(U+001C~U+001F 포함)와 `isdecimal`(Unicode 15.0) 판정 표(`src/pytables.rs`)로 만든 글자 묶음으로 바꿔 씁니다. `int()`·`Fraction()` 은 유니코드 십진 숫자의 값을 그 표로 읽습니다(`٣٠일` = 30일). 큰 수는 BigInt·BigRational.
 - **`str.split()`·`strip()`·`re.sub(r"\s+", "")`**: 같은 공백 표.
 - **`PERIOD_AFTER.match(text, pos)`**: 자리에 붙인 `^` 로, **`PERIOD_BEFORE.search(text, 0, end)`** 의 `$` 는
   `\s*` 가 끝 줄바꿈을 먹으므로 `\z` 와 같습니다.
@@ -146,8 +152,7 @@ python3 rust/klaw-norm/compare.py --py-only [--jobs N] OUT  # 파이썬만 (stag
 - **`json.dumps(ensure_ascii=False)`**: `", "`·`": "` 구분자, 제어 문자 `\u00XX`(소문자), `\b`·`\f`, 실수는 파이썬 `repr`(샤드에는 실수가 없음).
   샤드는 orjson 이 쓴 것이고, 같은 값이면 같은 원문이라 그룹·서명 열쇠로 JSON 원문을 씁니다.
 
-## 아직 안 한 것·전제
+## 역할 경계 및 입력 전제 (v2 순수 Rust)
 
-- `emit_checks`(Lean 생성), `kfine.check_fines`, `typing` 은 옮기지 않았습니다. 파이썬 통합(`stage_norm_checks` 에서 이 바이너리를 부르기)은 다른 작업입니다.
-- 레코드 형이 파이썬 빌드가 쓰는 것과 다르면(예: `law` 가 문자열이 아님, `conds` 원소가 `[문자열, 참거짓]` 이 아님, `w` 가 실수)
-  파이썬이 `TypeError`·`KeyError` 를 낼 자리에서 여기서는 이유를 적고 멈춥니다. `True == 1` 같은 형 섞인 동등은 따로 맞추지 않았습니다.
+- Lean 생성(`emit_checks`)은 `klaw-lean4` 의 `klaw-emit`, 과태료 상한 검사는 [`crates/klaw-num`](../klaw-num/README.md), `typing` 후보 수집은 [`crates/klaw-sem`](../klaw-sem/README.md) 이 맡으며 `klaw-build` 가 각 단계를 직접 연결합니다.
+- 샤드 레코드 형이 규격과 어긋나면(`law` 가 문자열이 아님, `conds` 원소가 `[문자열, 참거짓]` 이 아님, `w` 가 실수 등) 침묵 통과하지 않고 사유를 적고 비-0 종료 코드로 멈춥니다. `True == 1` 같은 이종 타입 동등은 허용하지 않습니다.
