@@ -5143,14 +5143,10 @@ mod tests {
         assert!(!live.signals.is_empty());
 
         // 음성: 삭제된 호·목의 잘못된 날짜·반복어는 신호에서 빠진다
-        let del_item = r#"{"no":1000,"text":"1. 삭제된 호 2023년 2월 29일 또는 또는","deleted":true,"subs":[]}"#;
-        let cleaned = mk("", "", "");
         let del_para = r#"{"no":1,"text":"① 시험은 2024년 2월 29일 시행한다.","items":[{"no":1000,"text":"1. 2023년 2월 29일 또는 또는","deleted":true,"subs":[{"no":1,"text":"가. 2023년 2월 29일 및 및","deleted":true}]}]}"#;
-        let _ = del_item;
         let j = format!(
             r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{del_para}]}}]}}"#
         );
-        let _ = cleaned;
         let dl = compact_law(serde_json::from_str::<LawIn>(&j).unwrap(), "20260101", false).unwrap();
         assert!(dl.signals.is_empty(), "삭제된 호·목 본문의 신호가 남았다: {:?}", dl.signals);
         // 양성 대조: 같은 호·목이 살아 있으면 신호를 낸다

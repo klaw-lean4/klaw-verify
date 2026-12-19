@@ -123,7 +123,7 @@ pub struct ExpRow {
 }
 
 fn valid_date(y: i64, m: i64, d: i64) -> bool {
-    if !(1..=12).contains(&m) || d < 1 {
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
         return false;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -143,13 +143,16 @@ fn parse_expired_value(v: &Value) -> Result<Vec<ExpRow>, String> {
     let mut out = Vec::with_capacity(arr.len());
     for r in arr {
         let a = r.as_array().ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
-        if a.len() < 5 {
-            return Err(format!("`expired` 행의 원소가 {}개뿐입니다", a.len()));
+        if a.len() != 5 {
+            return Err(format!("`expired` 행의 원소가 {}개입니다 (5개여야 합니다)", a.len()));
         }
         let int = |i: usize| -> Result<i64, String> {
             a[i].as_i64().ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
         };
         let (art, para, item) = (int(0)?, int(1)?, int(2)?);
+        if art < 0 || para < 0 || item < 0 {
+            return Err(format!("`expired` 행 좌표가 음수입니다: [{art}, {para}, {item}]"));
+        }
         let da = a[3].as_array().ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
         if da.len() != 3 {
             return Err(format!("`expired` 날짜 원소가 {}개입니다", da.len()));
@@ -1058,7 +1061,7 @@ pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), Stri
 
 /// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
 /// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
-const READ_KEYS: [&str; 18] = [
+const READ_KEYS: [&str; 21] = [
     "name",
     "kind",
     "file",
@@ -1074,6 +1077,9 @@ const READ_KEYS: [&str; 18] = [
     "deleted",
     "future",
     "expired",
+    "doc",
+    "no_sem",
+    "old_version",
     "paras",
     "items",
     "subs",
@@ -1546,6 +1552,8 @@ mod tests {
             json!([[4000, 0, 0, [2021, 2, 29], true]]),
             json!([[4000, 0, 0, [2020, 1, 1], "yes"]]),
             json!({"not": "list"}),
+            json!([[4000, 0, 0, [2020, 1, 1], true, "junk"]]),
+            json!([[-5, -1, -2, [0, 2, 29], true]]),
         ] {
             let mut l = base_law_json();
             l["expired"] = bad.clone();

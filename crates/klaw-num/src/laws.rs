@@ -59,7 +59,7 @@ pub struct Annex {
 pub type ExpRow = (i64, i64, i64, bool);
 
 fn valid_date(y: i64, m: i64, d: i64) -> bool {
-    if !(1..=12).contains(&m) || d < 1 {
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
         return false;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -80,13 +80,16 @@ fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
     let mut out = Vec::with_capacity(arr.len());
     for r in arr {
         let a = match r.as_array() {
-            Some(a) if a.len() >= 5 => a,
+            Some(a) if a.len() == 5 => a,
             _ => panic!("expired 행은 [조, 항, 호, [연, 월, 일], passed] 여야 한다: {}", r),
         };
         let int = |i: usize| -> i64 {
             a[i].as_i64().unwrap_or_else(|| panic!("expired 행[{i}] 가 정수가 아니다: {}", a[i]))
         };
         let (art, para, item) = (int(0), int(1), int(2));
+        if art < 0 || para < 0 || item < 0 {
+            panic!("expired 행 좌표가 음수이다: [{art}, {para}, {item}]");
+        }
         let da = match a[3].as_array() {
             Some(d) if d.len() == 3 => d,
             _ => panic!("expired 날짜는 [연, 월, 일] 이어야 한다: {}", a[3]),
@@ -101,6 +104,28 @@ fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
         out.push((art, para, item, passed));
     }
     out
+}
+
+/// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
+fn out_of_sem_scope(doc: &str, old_version: bool) -> bool {
+    old_version
+        || (!doc.is_empty()
+            && (doc == "eflaw_history"
+                || !matches!(klaw_xml::kdocs::category_of(doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
+}
+
+/// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
+fn expired_at_rows(rows: &[ExpRow], art: i64, para: i64, item: i64) -> bool {
+    let mut covered = false;
+    for &(a, p, it, passed) in rows {
+        if a == art && (p == 0 || p == para) && (it == 0 || it == item) {
+            if !passed {
+                return false;
+            }
+            covered = true;
+        }
+    }
+    covered
 }
 
 #[derive(Debug, Default)]
@@ -192,24 +217,12 @@ fn para_array_has_text(ps: &[Value]) -> bool {
 impl Law {
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
     pub fn out_of_sem_scope(&self) -> bool {
-        self.old_version
-            || (!self.doc.is_empty()
-                && (self.doc == "eflaw_history"
-                    || !matches!(klaw_xml::kdocs::category_of(&self.doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
+        out_of_sem_scope(&self.doc, self.old_version)
     }
 
     /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
     pub fn expired_at(&self, art: i64, para: i64, item: i64) -> bool {
-        let mut covered = false;
-        for &(a, p, it, passed) in &self.expired {
-            if a == art && (p == 0 || p == para) && (it == 0 || it == item) {
-                if !passed {
-                    return false;
-                }
-                covered = true;
-            }
-        }
-        covered
+        expired_at_rows(&self.expired, art, para, item)
     }
 
     pub fn art_live(&self, a: &Article) -> bool {
@@ -500,6 +513,13 @@ impl Law {
         };
         let old_version = truthy(v.get("old_version"));
         let expired = parse_expired(v.get("expired"));
+        // codes_sorted 도 units 와 같은 현행 범위다: 보조/연혁 문서와 조 전체가 만료된 코드는
+        // 범위 전개(kfine)에 현행처럼 다시 들어오지 않게 뺀다 (#20 리뷰).
+        if out_of_sem_scope(&doc, old_version) {
+            codes_sorted.clear();
+        } else {
+            codes_sorted.retain(|code| !expired_at_rows(&expired, *code, 0, 0));
+        }
         Law {
             id,
             name,
@@ -698,6 +718,11 @@ mod level_tests {
         let l = Law::from_value(&unit_json());
         let got: Vec<(i64, i64, i64)> = units(&l).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
         assert_eq!(got, vec![(1000, 0, 0), (4000, 0, 0), (4000, 2, 0)], "{got:?}");
+        assert_eq!(l.codes_sorted, vec![1000, 4000], "future·no_sem 제외, 항만 만료된 조는 범위 유지");
+        // 조 전체가 만료된 코드는 codes_sorted 에서도 뺀다
+        let mut whole = unit_json();
+        whole["expired"] = serde_json::json!([[1000, 0, 0, [2020, 1, 1], true], [4000, 1, 0, [2020, 1, 1], true]]);
+        assert_eq!(Law::from_value(&whole).codes_sorted, vec![4000]);
         // 양성 대조: 만료 표지가 없으면 4000 제1항이 남는다
         let mut ok = unit_json();
         ok.as_object_mut().unwrap().remove("expired");
@@ -713,6 +738,8 @@ mod level_tests {
             serde_json::json!([[4000, 0, 0, [2020, 13, 1], true]]),
             serde_json::json!([[4000, 0, 0, [2020, 1, 1], "yes"]]),
             serde_json::json!({"not": "list"}),
+            serde_json::json!([[4000, 0, 0, [2020, 1, 1], true, "junk"]]),
+            serde_json::json!([[-5, -1, -2, [0, 2, 29], true]]),
         ] {
             let mut v = unit_json();
             v["expired"] = bad.clone();
@@ -727,9 +754,11 @@ mod level_tests {
         let mut v = unit_json();
         v["doc"] = serde_json::json!("thdCmp_cite");
         assert!(units(&Law::from_value(&v)).is_empty());
+        assert!(Law::from_value(&v).codes_sorted.is_empty(), "범위 전개 코드도 비운다");
         let mut v = unit_json();
         v["old_version"] = serde_json::json!(true);
         assert!(units(&Law::from_value(&v)).is_empty());
+        assert!(Law::from_value(&v).codes_sorted.is_empty(), "범위 전개 코드도 비운다");
         let l = Law::from_value(&unit_json());
         assert!(!units(&l).is_empty());
     }
