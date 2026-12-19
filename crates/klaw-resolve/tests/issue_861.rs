@@ -23,8 +23,7 @@ fn ctx_of(laws: &[(&str, &str, &str, &[i64])]) -> Ctx {
             name: name.to_string(),
             org: String::new(),
             context: true,
-            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false }).collect(),
-        });
+            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false, future: false }).collect(), expired: Vec::new(), });
     }
     c.finish();
     c
@@ -51,12 +50,11 @@ fn law(id: &str, name: &str, articles: Vec<Art>) -> Law {
         context: false,
         annex_known: true,
         alias_text: String::new(),
-        articles,
-    }
+        articles, expired: Vec::new(), }
 }
 
 fn art(code: i64, text: &str, paras: Vec<Para>) -> Art {
-    Art { code: p(code), text: text.to_string(), deleted: false, paras, own_name: None }
+    Art { code: p(code), text: text.to_string(), deleted: false, paras, own_name: None, future: false }
 }
 
 fn para(no: i64, text: &str) -> Para {
@@ -647,8 +645,7 @@ fn nonstandard_parent_inference_reads_items_and_subs() {
                     deleted: false,
                     subs: vec![sub("가. 세부 기준")],
                 }])],
-                own_name: None,
-            },
+                own_name: None, future: false, },
             art(2000, "제2조(보수) 법 제46조에 따라 보수를 지급한다.", vec![]),
         ],
     );

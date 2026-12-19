@@ -17,8 +17,7 @@ fn ctx_of(laws: &[(&str, &str, &str, &[i64])]) -> Ctx {
             name: name.to_string(),
             org: String::new(),
             context: true,
-            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false }).collect(),
-        });
+            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false, future: false }).collect(), expired: Vec::new(), });
     }
     c.finish();
     c
@@ -34,12 +33,11 @@ fn law(id: &str, name: &str, articles: Vec<Art>) -> Law {
         context: false,
         annex_known: true,
         alias_text: String::new(),
-        articles,
-    }
+        articles, expired: Vec::new(), }
 }
 
 fn art(code: i64, text: &str) -> Art {
-    Art { code: p(code), text: text.to_string(), deleted: false, paras: vec![], own_name: None }
+    Art { code: p(code), text: text.to_string(), deleted: false, paras: vec![], own_name: None, future: false }
 }
 
 fn one(text: &str) -> Law {

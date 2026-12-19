@@ -35,6 +35,10 @@ pub struct Article {
     /// `a.get("text")` (없으면 None)
     pub text: Option<String>,
     pub deleted: bool,
+    /// 시행 전(`future`) 조. 현행 금액·과태료 상한에 넣지 않는다 (#840).
+    pub future: bool,
+    /// 별표·관계 문서·영문법령 조의 자리 표지. 본문 자리가 제목·영문이라 단위 스캔에서 뺀다 (#841).
+    pub no_sem: bool,
     pub paras: Vec<Para>,
     /// skeleton 이 남긴 과태료 조 본문: (all, [(항, 본문)])
     pub fine_text: Option<(String, Vec<(i64, String)>)>,
@@ -51,12 +55,65 @@ pub struct Annex {
     pub text: String,
 }
 
+/// 효력 기한이 지난 단위 행: (조, 항, 호, passed) (#840).
+pub type ExpRow = (i64, i64, i64, bool);
+
+fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    if !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => if leap { 29 } else { 28 },
+    };
+    d <= dim
+}
+
+fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
+    let arr = match v {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(a)) => a,
+        Some(other) => panic!("expired 가 배열이 아니다: {}", other),
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for r in arr {
+        let a = match r.as_array() {
+            Some(a) if a.len() >= 5 => a,
+            _ => panic!("expired 행은 [조, 항, 호, [연, 월, 일], passed] 여야 한다: {}", r),
+        };
+        let int = |i: usize| -> i64 {
+            a[i].as_i64().unwrap_or_else(|| panic!("expired 행[{i}] 가 정수가 아니다: {}", a[i]))
+        };
+        let (art, para, item) = (int(0), int(1), int(2));
+        let da = match a[3].as_array() {
+            Some(d) if d.len() == 3 => d,
+            _ => panic!("expired 날짜는 [연, 월, 일] 이어야 한다: {}", a[3]),
+        };
+        let g = |i: usize| -> i64 {
+            da[i].as_i64().unwrap_or_else(|| panic!("expired 날짜[{i}] 가 정수가 아니다: {}", da[i]))
+        };
+        if !valid_date(g(0), g(1), g(2)) {
+            panic!("expired 날짜가 달력에 없습니다: {}-{}-{}", g(0), g(1), g(2));
+        }
+        let passed = a[4].as_bool().unwrap_or_else(|| panic!("expired passed 가 참거짓이 아니다: {}", a[4]));
+        out.push((art, para, item, passed));
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 pub struct Law {
     pub id: String,
     pub name: String,
     pub kind: Option<String>,
     pub context: bool,
+    /// `doc`·`old_version`: 보조 문서·연혁 문서는 현행 국가법령 본문이 아니므로 단위 스캔에서 뺀다 (#841).
+    pub doc: String,
+    pub old_version: bool,
+    /// 효력 기한이 지난 단위 행 (#840).
+    pub expired: Vec<ExpRow>,
     pub articles: Vec<Article>,
     pub annexes: Vec<Annex>,
     /// sorted({a["code"] for a in articles if not a["deleted"]})
@@ -133,6 +190,44 @@ fn para_array_has_text(ps: &[Value]) -> bool {
 }
 
 impl Law {
+    /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
+    pub fn out_of_sem_scope(&self) -> bool {
+        self.old_version
+            || (!self.doc.is_empty()
+                && (self.doc == "eflaw_history"
+                    || !matches!(klaw_xml::kdocs::category_of(&self.doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
+    }
+
+    /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
+    pub fn expired_at(&self, art: i64, para: i64, item: i64) -> bool {
+        let mut covered = false;
+        for &(a, p, it, passed) in &self.expired {
+            if a == art && (p == 0 || p == para) && (it == 0 || it == item) {
+                if !passed {
+                    return false;
+                }
+                covered = true;
+            }
+        }
+        covered
+    }
+
+    pub fn art_live(&self, a: &Article) -> bool {
+        !self.out_of_sem_scope() && !a.deleted && !a.future && !a.no_sem && !self.expired_at(a.code, 0, 0)
+    }
+
+    pub fn para_live(&self, a: &Article, p: &Para) -> bool {
+        self.art_live(a) && !p.deleted && !self.expired_at(a.code, p.no, 0)
+    }
+
+    pub fn item_live(&self, a: &Article, p: &Para, it: &Item) -> bool {
+        self.para_live(a, p) && !it.deleted && !self.expired_at(a.code, p.no, it.no)
+    }
+
+    pub fn sub_live(&self, a: &Article, p: &Para, it: &Item, sb: &Sub) -> bool {
+        self.item_live(a, p, it) && !sb.deleted && !self.expired_at(a.code, p.no, it.no)
+    }
+
     pub fn from_value(v: &Value) -> Law {
         // #817: 없는 id·name·articles·annexes 를 빈 값으로 받아 빈 법령을 성공 처리하지 않는다.
         let id = match v.get("id") {
@@ -169,8 +264,10 @@ impl Law {
                 continue;
             }
             let deleted = truthy(a.get("deleted"));
-            // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
-            if !deleted {
+            let future = truthy(a.get("future"));
+            let no_sem = truthy(a.get("no_sem"));
+            // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다. #840: 시행 전(future)·no_sem 조도 현행 범위가 아니다.
+            if !deleted && !future && !no_sem {
                 codes_sorted.push(code);
             }
             let raw_paras = arr(a.get("paras"), "조 paras");
@@ -269,6 +366,8 @@ impl Law {
                         title: String::new(),
                         text: Some(String::new()),
                         deleted,
+                        future,
+                        no_sem,
                         paras: Vec::new(),
                         fine_text,
                         deleted_paras,
@@ -351,6 +450,8 @@ impl Law {
                 title: s_of(a.get("title"), "조 title"),
                 text,
                 deleted,
+                future,
+                no_sem,
                 paras,
                 fine_text,
                 deleted_paras,
@@ -392,6 +493,13 @@ impl Law {
         // 모든 사본이 삭제된 조 번호만 제외하고, 현행 사본이 하나라도 있으면 `codes_sorted` 에 남긴다.
         codes_sorted.sort();
         codes_sorted.dedup();
+        let doc = match v.get("doc") {
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
+            Some(other) => panic!("법령 doc 가 문자열이 아니다: {}", other),
+        };
+        let old_version = truthy(v.get("old_version"));
+        let expired = parse_expired(v.get("expired"));
         Law {
             id,
             name,
@@ -401,6 +509,9 @@ impl Law {
                 Some(other) => panic!("법령 kind 가 문자열이 아니다: {}", other),
             },
             context,
+            doc,
+            old_version,
+            expired,
             articles,
             annexes,
             codes_sorted,
@@ -440,20 +551,20 @@ pub fn encode_branch(no: i64, sub: i64) -> i64 {
 pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
     let mut out = Vec::new();
     for a in &law.articles {
-        if a.deleted {
+        if !law.art_live(a) {
             continue;
         }
         out.push((a.code, 0, 0, heading().sub1(a.text.as_deref().unwrap_or(""), "")));
         for p in &a.paras {
-            if p.deleted {
+            if !law.para_live(a, p) {
                 continue;
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                if it.deleted {
+                if !law.item_live(a, p, it) {
                     continue;
                 }
-                let subs: Vec<&str> = it.subs.iter().filter(|s| !s.deleted).map(|s| s.text.as_str()).collect();
+                let subs: Vec<&str> = it.subs.iter().filter(|s| law.sub_live(a, p, it, s)).map(|s| s.text.as_str()).collect();
                 out.push((a.code, p.no, it.no, format!("{} {}", it.text, subs.join(" "))));
             }
         }
@@ -562,5 +673,64 @@ mod level_tests {
         assert_eq!(law.articles[0].code, 20000);
         assert!(law.articles[0].paras.is_empty());
         assert!(law.articles[0].fine_text.is_some());
+    }
+
+    use super::{units, Law};
+
+    fn unit_json() -> serde_json::Value {
+        serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "annexes": [],
+            "articles": [
+                {"code": 1000, "text": "제1조(목적) 100만원", "paras": []},
+                {"code": 2000, "text": "제2조 시행 전 500만원", "future": true,
+                 "paras": [{"no": 1, "text": "시행 전 항 500만원", "items": []}]},
+                {"code": 3000, "text": "제3조 별표", "no_sem": true, "paras": []},
+                {"code": 4000, "text": "제4조 만료", "paras": [
+                    {"no": 1, "text": "만료 항 900만원", "items": []},
+                    {"no": 2, "text": "현행 항 100만원", "items": []}
+                ]}
+            ],
+            "expired": [[4000, 1, 0, [2020, 1, 1], true]]})
+    }
+
+    /// #840: klaw-num units 가 시행 전(future)·no_sem·만료 단위를 현행 금액으로 스캔하지 않는다.
+    #[test]
+    fn issue_840_units_skip_future_expired_no_sem() {
+        let l = Law::from_value(&unit_json());
+        let got: Vec<(i64, i64, i64)> = units(&l).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+        assert_eq!(got, vec![(1000, 0, 0), (4000, 0, 0), (4000, 2, 0)], "{got:?}");
+        // 양성 대조: 만료 표지가 없으면 4000 제1항이 남는다
+        let mut ok = unit_json();
+        ok.as_object_mut().unwrap().remove("expired");
+        assert!(units(&Law::from_value(&ok)).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1));
+    }
+
+    /// #840: 모양·달력 오류 expired 는 조용히 넘기지 않고 멈춘다. 양성: 올바른 행은 통과.
+    #[test]
+    fn issue_840_malformed_expired_stops() {
+        let ok = Law::from_value(&unit_json());
+        assert_eq!(ok.expired.len(), 1);
+        for bad in [
+            serde_json::json!([[4000, 0, 0, [2020, 13, 1], true]]),
+            serde_json::json!([[4000, 0, 0, [2020, 1, 1], "yes"]]),
+            serde_json::json!({"not": "list"}),
+        ] {
+            let mut v = unit_json();
+            v["expired"] = bad.clone();
+            let r = std::panic::catch_unwind(|| Law::from_value(&v));
+            assert!(r.is_err(), "{bad}");
+        }
+    }
+
+    /// #841: 보조 문서·연혁 문서(doc·old_version)는 단위 스캔에서 빠진다.
+    #[test]
+    fn issue_841_doc_scope_excludes_units() {
+        let mut v = unit_json();
+        v["doc"] = serde_json::json!("thdCmp_cite");
+        assert!(units(&Law::from_value(&v)).is_empty());
+        let mut v = unit_json();
+        v["old_version"] = serde_json::json!(true);
+        assert!(units(&Law::from_value(&v)).is_empty());
+        let l = Law::from_value(&unit_json());
+        assert!(!units(&l).is_empty());
     }
 }

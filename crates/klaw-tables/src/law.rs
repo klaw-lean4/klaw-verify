@@ -106,6 +106,72 @@ fn de_deleted<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
 fn de_future<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
     strict_flag(d, "future")
 }
+fn de_no_sem<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
+    strict_flag(d, "no_sem")
+}
+fn de_old_version<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
+    strict_flag(d, "old_version")
+}
+
+/// 법령 `expired` 행: `[art, para, item, [y, m, d], passed]`. 모양·달력 오류는 읽기에서 오류로 낸다 (#840).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpRow {
+    pub art: i64,
+    pub para: i64,
+    pub item: i64,
+    pub passed: bool,
+}
+
+fn valid_date(y: i64, m: i64, d: i64) -> bool {
+    if !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => if leap { 29 } else { 28 },
+    };
+    d <= dim
+}
+
+fn parse_expired_value(v: &Value) -> Result<Vec<ExpRow>, String> {
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v.as_array().ok_or_else(|| format!("`expired` 는 목록이어야 합니다 (받은 값: {v})"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for r in arr {
+        let a = r.as_array().ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
+        if a.len() < 5 {
+            return Err(format!("`expired` 행의 원소가 {}개뿐입니다", a.len()));
+        }
+        let int = |i: usize| -> Result<i64, String> {
+            a[i].as_i64().ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
+        };
+        let (art, para, item) = (int(0)?, int(1)?, int(2)?);
+        let da = a[3].as_array().ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
+        if da.len() != 3 {
+            return Err(format!("`expired` 날짜 원소가 {}개입니다", da.len()));
+        }
+        let (y, m, d) = (
+            da[0].as_i64().ok_or("`expired` 날짜가 정수가 아닙니다")?,
+            da[1].as_i64().ok_or("`expired` 날짜가 정수가 아닙니다")?,
+            da[2].as_i64().ok_or("`expired` 날짜가 정수가 아닙니다")?,
+        );
+        if !valid_date(y, m, d) {
+            return Err(format!("`expired` 날짜가 달력에 없습니다: {y}-{m}-{d}"));
+        }
+        let passed = a[4].as_bool().ok_or_else(|| format!("`expired` passed 가 참거짓이 아닙니다: {}", a[4]))?;
+        out.push(ExpRow { art, para, item, passed });
+    }
+    Ok(out)
+}
+
+fn de_expired<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ExpRow>, D::Error> {
+    let v = Value::deserialize(d)?;
+    parse_expired_value(&v).map_err(D::Error::custom)
+}
 
 pub trait AsTruthy {
     fn is_truthy(&self) -> bool;
@@ -186,6 +252,9 @@ pub struct Article {
     pub effective: Value,
     #[serde(default, deserialize_with = "de_future")]
     pub future: Flag,
+    /// 별표·관계 문서·영문법령 조의 자리 표지. 본문 자리가 제목·영문이라 단위 스캔 대상이 아니다 (#841).
+    #[serde(default, deserialize_with = "de_no_sem")]
+    pub no_sem: Flag,
     pub paras: Vec<Para>,
 }
 
@@ -218,7 +287,59 @@ pub struct Law {
     /// 개정문 (kamend_impact 만 읽는다)
     #[serde(default)]
     pub amendment: String,
+    /// `doc` (보조 문서 종류), `old_version` (연혁 문서). 현행 국가법령 본문이 아니면 단위 스캔을 하지 않는다 (#841).
+    #[serde(default)]
+    pub doc: String,
+    #[serde(default, deserialize_with = "de_old_version")]
+    pub old_version: Flag,
+    /// 효력 기한이 지난 단위 행 (#840). 덮인 단위는 현행 표에 넣지 않는다.
+    #[serde(default, deserialize_with = "de_expired")]
+    pub expired: Vec<ExpRow>,
     pub articles: Vec<Article>,
+}
+
+impl Law {
+    /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌 법령인가 (#841).
+    pub fn out_of_sem_scope(&self) -> bool {
+        truthy(&self.old_version)
+            || (!self.doc.is_empty()
+                && (self.doc == "eflaw_history" || !matches!(klaw_xml::kdocs::category_of(&self.doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
+    }
+
+    /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때).
+    pub fn expired_at(&self, art: i64, para: i64, item: i64) -> bool {
+        let mut covered = false;
+        for r in &self.expired {
+            if r.art == art && (r.para == 0 || r.para == para) && (r.item == 0 || r.item == item) {
+                if !r.passed {
+                    return false;
+                }
+                covered = true;
+            }
+        }
+        covered
+    }
+
+    /// 조 본문이 단위 스캔 대상인가: 삭제·시행 전(`future`)·`no_sem`·보조 문서·만료 조가 아니다.
+    pub fn art_live(&self, a: &Article) -> bool {
+        !self.out_of_sem_scope()
+            && !truthy(&a.deleted)
+            && !truthy(&a.future)
+            && !truthy(&a.no_sem)
+            && !self.expired_at(a.code, 0, 0)
+    }
+
+    pub fn para_live(&self, a: &Article, p: &Para) -> bool {
+        self.art_live(a) && !truthy(&p.deleted) && !self.expired_at(a.code, p.no, 0)
+    }
+
+    pub fn item_live(&self, a: &Article, p: &Para, it: &Item) -> bool {
+        self.para_live(a, p) && !truthy(&it.deleted) && !self.expired_at(a.code, p.no, it.no)
+    }
+
+    pub fn sub_live(&self, a: &Article, p: &Para, it: &Item, sb: &Sub) -> bool {
+        self.item_live(a, p, it) && !truthy(&sb.deleted) && !self.expired_at(a.code, p.no, it.no)
+    }
 }
 
 /// klaw-xml `parse` 의 한 줄 `{"file", "law", "err"}`. `law` 키는 **있어야** 한다(null 가능, #765).
@@ -624,6 +745,9 @@ impl Law {
                     context: h.context,
                     effective: h.effective,
                     amendment: String::new(),
+                    doc: String::new(),
+                    old_version: Flag(false),
+                    expired: Vec::new(),
                     articles: Vec::new(),
                 };
                 l.check()?;
@@ -847,7 +971,7 @@ fn heading() -> &'static Regex {
 pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
     let mut out = Vec::new();
     for a in &law.articles {
-        if truthy(&a.deleted) {
+        if !law.art_live(a) {
             continue;
         }
         out.push((
@@ -857,18 +981,18 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
             heading().replacen(&a.text, 1, "").into_owned(),
         ));
         for p in &a.paras {
-            if truthy(&p.deleted) {
+            if !law.para_live(a, p) {
                 continue;
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                if truthy(&it.deleted) {
+                if !law.item_live(a, p, it) {
                     continue;
                 }
                 let subs: Vec<&str> = it
                     .subs
                     .iter()
-                    .filter(|s| !truthy(&s.deleted))
+                    .filter(|s| law.sub_live(a, p, it, s))
                     .map(|s| s.text.as_str())
                     .collect();
                 out.push((
@@ -934,7 +1058,7 @@ pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), Stri
 
 /// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
 /// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
-const READ_KEYS: [&str; 17] = [
+const READ_KEYS: [&str; 18] = [
     "name",
     "kind",
     "file",
@@ -949,13 +1073,14 @@ const READ_KEYS: [&str; 17] = [
     "text",
     "deleted",
     "future",
+    "expired",
     "paras",
     "items",
     "subs",
 ];
 
 /// klaw-xml 이 실제로 내는 키. 오타 판정에서 제외한다(이 단계가 안 읽는 칸은 정상이다).
-const UPSTREAM_KEYS: [&str; 79] = [
+const UPSTREAM_KEYS: [&str; 80] = [
     "add_signals",
     "addendum",
     "addendum_date",
@@ -980,6 +1105,7 @@ const UPSTREAM_KEYS: [&str; 79] = [
     "eff",
     "eff_clause",
     "effective",
+    "expired",
     "expires",
     "expiry",
     "fam",
@@ -1357,5 +1483,73 @@ mod tests {
             |k| keys.push(k.to_string()),
         );
         assert_eq!(keys, vec!["id", "text", "paras", "no", "text"], "{keys:?}");
+    }
+
+    use serde_json::json;
+
+    fn law_from(v: serde_json::Value) -> Law {
+        serde_json::from_value(v).expect("law")
+    }
+
+    fn base_law_json() -> serde_json::Value {
+        json!({"id": "L1", "name": "시험법", "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(목적) 3일 이내", "deleted": false, "paras": []},
+                {"code": 2000, "text": "제2조 시행 전", "deleted": false, "future": true,
+                 "paras": [{"no": 1, "text": "시행 전 항", "items": []}]},
+                {"code": 3000, "text": "제3조 별표 제목", "deleted": false, "no_sem": true, "paras": []},
+                {"code": 4000, "text": "제4조 만료", "deleted": false, "paras": [
+                    {"no": 1, "text": "만료 항", "items": []},
+                    {"no": 2, "text": "현행 항", "items": []}
+                ]}
+            ],
+            "expired": [[4000, 1, 0, [2020, 1, 1], true]]})
+    }
+
+    /// #840·#841: 시행 전(future)·no_sem·효력 만료 단위는 표 스캔 단위에서 빠지고 현행 단위는 남는다.
+    #[test]
+    fn issue_840_units_skip_future_expired_and_no_sem() {
+        let l = law_from(base_law_json());
+        let got: Vec<(i64, i64, i64)> = units(&l).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+        assert_eq!(got, vec![(1000, 0, 0), (4000, 0, 0), (4000, 2, 0)], "future·no_sem·만료 항 제외: {got:?}");
+        // 양성 대조: 만료 표지가 없다면 4000 제1항도 포함된다
+        let mut ok = base_law_json();
+        ok.as_object_mut().unwrap().remove("expired");
+        let l2 = law_from(ok);
+        assert!(units(&l2).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1), "만료 없는 조문은 남는다");
+        // 양성 대조: passed=false 면 만료가 아니다(계속 현행)
+        let mut np = base_law_json();
+        np["expired"] = json!([[4000, 1, 0, [2020, 1, 1], false]]);
+        let l3 = law_from(np);
+        assert!(units(&l3).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1), "passed=false 는 만료가 아니다");
+    }
+
+    /// #841: 보조 문서·연혁 문서(doc·old_version)는 현행 국가법령 본문이 아니므로 단위 스캔을 하지 않는다.
+    #[test]
+    fn issue_841_out_of_scope_docs_produce_no_units() {
+        let mut l = base_law_json();
+        l["doc"] = json!("oldAndNew");
+        assert!(units(&law_from(l)).is_empty(), "보조 문서는 스캔하지 않는다");
+        let mut l = base_law_json();
+        l["old_version"] = json!(true);
+        assert!(units(&law_from(l)).is_empty(), "연혁 문서는 스캔하지 않는다");
+        let mut l = base_law_json();
+        l["doc"] = json!("eflaw_upcoming");
+        assert!(!units(&law_from(l)).is_empty(), "시행예정 법령(현행 국가법령)은 스캔한다");
+    }
+
+    /// #840: 모양·달력 오류가 있는 expired 행은 읽기에서 오류로 낸다.
+    #[test]
+    fn issue_840_malformed_expired_is_rejected() {
+        for bad in [
+            json!([[4000, 0, 0, [2020, 13, 1], true]]),
+            json!([[4000, 0, 0, [2021, 2, 29], true]]),
+            json!([[4000, 0, 0, [2020, 1, 1], "yes"]]),
+            json!({"not": "list"}),
+        ] {
+            let mut l = base_law_json();
+            l["expired"] = bad.clone();
+            assert!(serde_json::from_value::<Law>(l).is_err(), "{bad}");
+        }
     }
 }

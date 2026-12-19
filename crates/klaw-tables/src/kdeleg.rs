@@ -217,11 +217,11 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
 fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
     let mut out = Vec::new();
     for a in &law.articles {
-        if truthy(&a.deleted) { continue; }
+        if !law.art_live(a) { continue; }
         let lab = artlabel(a.code);
         out.push((lab.clone(), ns(&a.text), a.code));
         for p in &a.paras {
-            if truthy(&p.deleted) { continue; }
+            if !law.para_live(a, p) { continue; }
             let pl = if p.no != 0 && !p.text.trim().is_empty() {
                 format!("{lab}제{}항", p.no)
             } else {
@@ -229,12 +229,12 @@ fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
             };
             out.push((pl.clone(), ns(&p.text), a.code));
             for it in &p.items {
-                if truthy(&it.deleted) { continue; }
+                if !law.item_live(a, p, it) { continue; }
                 let mut combined = it.text.clone();
                 combined.push(' ');
                 let mut first = true;
                 for s in &it.subs {
-                    if truthy(&s.deleted) { continue; }
+                    if !law.sub_live(a, p, it, s) { continue; }
                     if !first { combined.push(' '); }
                     first = false;
                     combined.push_str(&s.text);
@@ -1002,6 +1002,7 @@ mod tests {
             deleted: Flag(false),
             effective: Value::Null,
             future: Flag(false),
+            no_sem: Flag(false),
             paras: vec![Para {
                 no: 1,
                 text: "다음 각 호의 기준은 대통령령으로 정한다.".into(),
