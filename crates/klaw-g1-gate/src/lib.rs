@@ -454,7 +454,14 @@ fn run_pipeline_snapshot_opts(
     let mut rec_drop = Vec::new();
     let mut rec_index = if cache_dir.is_some() {
         fs::create_dir_all(&rec_dir).map_err(|e| e.to_string())?;
-        let idx = klaw_rec::recpkl::Index::load(&rec_idx_path, &rec_ver);
+        // 손상 색인을 빈 색인으로 침묵 처리하지 않는다: klaw-rec·klaw-sem 과 같이 경고한다 (#22 리뷰).
+        let idx = match klaw_rec::recpkl::Index::try_load(&rec_idx_path, &rec_ver) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("klaw-g1-gate: rec index 경고: {e} — 손상된 색인을 빈 색인으로 보고 다시 분석합니다");
+                klaw_rec::recpkl::Index { ver: rec_ver.clone(), map: Default::default() }
+            }
+        };
         for l in &laws {
             if l.get("context").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;

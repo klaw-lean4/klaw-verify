@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 pub type ExpRow = (i64, i64, i64, [i64; 3], bool);
 
 fn valid_date(y: i64, m: i64, d: i64) -> bool {
-    if !(1..=12).contains(&m) || d < 1 {
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
         return false;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -40,13 +40,16 @@ pub fn parse_expired(v: Option<&Value>) -> R<Vec<ExpRow>> {
     let arr = v.as_array().ok_or_else(|| format!("TypeError: expired 가 목록이 아닙니다: {}", type_name(v)))?;
     for r in arr {
         let a = r.as_array().ok_or_else(|| format!("TypeError: expired 행이 목록이 아닙니다: {}", type_name(r)))?;
-        if a.len() < 5 {
-            return Err(format!("ValueError: expired 행의 원소가 {}개뿐입니다", a.len()));
+        if a.len() != 5 {
+            return Err(format!("ValueError: expired 행의 원소가 {}개입니다 (5개여야 합니다)", a.len()));
         }
         let int = |i: usize| -> R<i64> {
             a[i].as_i64().ok_or_else(|| format!("TypeError: expired 행[{i}] 가 정수가 아닙니다: {}", a[i]))
         };
         let (art, para, item) = (int(0)?, int(1)?, int(2)?);
+        if art < 0 || para < 0 || item < 0 {
+            return Err(format!("ValueError: expired 행 좌표가 음수입니다: [{art}, {para}, {item}]"));
+        }
         let da = a[3].as_array().ok_or("TypeError: expired 날짜가 목록이 아닙니다")?;
         if da.len() != 3 {
             return Err(format!("ValueError: expired 날짜 원소가 {}개입니다", da.len()));
@@ -156,20 +159,57 @@ fn ord_deleg_rx() -> &'static fancy_regex::Regex {
     })
 }
 
-/// 정규식 적중 가운데 뒤에 금지 표지가 붙은 것(`조례로 정하는 것을 금지한다`)을 뺀 첫 적중의 시작 위치 (#821).
-fn ord_deleg_match(rx: &fancy_regex::Regex, t: &str) -> Option<usize> {
-    for m in rx.captures_iter(t).flatten() {
+/// 위임 표현 뒤가 그 위임 자체를 금지하는 문장인가 (`조례로 정하는 것을 금지한다`) (#821).
+/// 뒤 절의 금지 대상 언급(`정하는 사항은 금지행위와 구분한다`·`정하는 바에 따라 금지한다`)과
+/// 이중부정(`정하는 것을 금지하지 아니한다`)은 위임 금지가 아니다 (#22 리뷰).
+fn ord_deleg_prohibited(after: &str) -> bool {
+    let a = after.trim_start();
+    let Some(rest) = ["것을", "것은", "것이", "것도", "바를", "바는"]
+        .iter()
+        .find_map(|p| a.strip_prefix(p))
+    else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if let Some(pos) = rest.find("금지") {
+        let tail = &rest[pos..];
+        // 금지행위·금지사항 같은 명사 합성과 이중부정은 위임 금지가 아니다.
+        if [
+            "금지행위",
+            "금지사항",
+            "금지대상",
+            "금지규정",
+            "금지하지 아니",
+            "금지하지 않",
+            "금지되지 아니",
+            "금지되지 않",
+        ]
+        .iter()
+        .any(|w| tail.starts_with(w))
+        {
+            return false;
+        }
+        // `것을` 과 `금지` 사이에 다른 절의 주어·목적어가 끼면 뒤 절의 금지다.
+        let between = &rest[..pos];
+        return !between.contains(['을', '를', '은', '는', '이', '가']);
+    }
+    ["아니 된다", "아니된다", "못한다", "수 없다", "수없다", "않는다", "불가"]
+        .iter()
+        .any(|w| rest.starts_with(w))
+}
+
+/// 정규식 적중 가운데 위임 자체를 금지하는 문장을 뺀 첫 적중의 시작 위치 (#821).
+/// 정규식 오류(백트래킹 한도 등)는 조용히 건너뛰지 않고 오류로 낸다.
+fn ord_deleg_match(rx: &fancy_regex::Regex, t: &str) -> R<Option<usize>> {
+    for m in rx.captures_iter(t) {
+        let m = m.map_err(|e| format!("ord-deleg regex: {e}"))?;
         let m0 = m.get(0).unwrap();
         let after: String = t[m0.end()..].chars().take(30).collect();
-        let a = after.trim_start();
-        let prohibited = ["금지", "아니 된다", "아니된다", "못한다", "수 없다", "수없다", "않는다", "않된다", "불가"]
-            .iter()
-            .any(|w| a.contains(w));
-        if !prohibited {
-            return Some(m0.start());
+        if !ord_deleg_prohibited(&after) {
+            return Ok(Some(m0.start()));
         }
     }
-    None
+    Ok(None)
 }
 
 fn ord_snippet_at(t: &str, start: usize) -> String {
@@ -214,7 +254,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
         }
         let code = gi(art, "code")?;
         let t0 = gs_or(art, "text")?;
-        if let Some(pos) = ord_deleg_match(rx, t0) {
+        if let Some(pos) = ord_deleg_match(rx, t0)? {
             out.push((
                 lid.clone(),
                 code,
@@ -252,7 +292,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
             }
             let mut hit: Option<(&str, usize)> = None;
             let pt = gs_or(p, "text")?;
-            if let Some(pos) = ord_deleg_match(rx, pt) {
+            if let Some(pos) = ord_deleg_match(rx, pt)? {
                 hit = Some((pt, pos));
             } else {
                 'outer: for it in ga(p, "items")? {
@@ -260,7 +300,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                         continue;
                     }
                     let itt = gs_or(it, "text")?;
-                    if let Some(pos) = ord_deleg_match(rx, itt) {
+                    if let Some(pos) = ord_deleg_match(rx, itt)? {
                         hit = Some((itt, pos));
                         break 'outer;
                     }
@@ -269,7 +309,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                             continue;
                         }
                         let st = gs_or(sub, "text")?;
-                        if let Some(pos) = ord_deleg_match(rx, st) {
+                        if let Some(pos) = ord_deleg_match(rx, st)? {
                             hit = Some((st, pos));
                             break 'outer;
                         }
@@ -1385,9 +1425,10 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 let anaph = x.anaph.is_match(gs_or(ir, "subj")?) || x.anaph.is_match(obj) || ["이", "그", "이를", "그것"].contains(&strip(obj));
                 let qqual = if text.matches('(').count() != text.matches(')').count() {
                     // 괄호 짝이 안 맞는 문장은 수량을 내지 않되, 버린 수에는 센다 (#821).
+                    // 충돌로 버린 구간(dr)뿐 아니라 남았을 구간까지 센다 (#22 리뷰).
                     if !klaw_xml::kdocs::is_case_kind(&ctx.doc) {
-                        let (_ivs, dr) = quantities_ex(text)?;
-                        dropped += dr;
+                        let (ivs, dr) = quantities_ex(text)?;
+                        dropped += dr + ivs.len() as i64;
                     }
                     None
                 } else {

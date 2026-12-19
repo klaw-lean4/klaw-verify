@@ -121,6 +121,30 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
     if util::flag_on(meta.get("volatile")) && meta.get("arts").and_then(|v| v.as_array()).is_none() {
         return Err(format!("sem cache {}: volatile 캐시이며 조문 색인(arts)이 없어 재사용할 수 없습니다", path.display()));
     }
+    // arts 색인이 있으면 항목별 행 수 합이 rows 와 맞아야 한다. 빈 색인(`arts: []`)이나
+    // 잘린 색인으로 행이 있는 캐시를 통과시키지 않는다 (#22 리뷰, 생산자 sem_law_incremental 과 같은 계약).
+    if let Some(arts) = meta.get("arts") {
+        let arts = arts
+            .as_array()
+            .ok_or_else(|| format!("sem cache {}: _meta.arts 가 목록이 아닙니다", path.display()))?;
+        let mut sum: u64 = 0;
+        for entry in arts {
+            let cnt = entry
+                .as_array()
+                .and_then(|a| a.get(5))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("sem cache {}: _meta.arts 항목 모양이 어긋납니다", path.display()))?;
+            sum = sum
+                .checked_add(cnt)
+                .ok_or_else(|| format!("sem cache {}: _meta.arts 행 수 합이 넘칩니다", path.display()))?;
+        }
+        if sum != expect_rows {
+            return Err(format!(
+                "sem cache {}: arts 색인 행 수 합({sum})이 rows({expect_rows})와 다릅니다",
+                path.display()
+            ));
+        }
+    }
     let mut res = vec![];
     loop {
         line.clear();
@@ -416,12 +440,20 @@ mod tests {
         m["volatile"] = json!(true);
         let p = sem_file(&d, &m, &[sem_row()]);
         assert!(err_of(read_sem(&p, &law, "v1")).contains("volatile"));
-        // 양성: volatile 이어도 ast·arts 색인이 있는 현행 캐시는 읽는다
+        // 양성: volatile 이어도 ast·arts 색인(행 수 합 = rows)이 있는 현행 캐시는 읽는다
         let mut m = good.clone();
         m["volatile"] = json!(true);
-        m["arts"] = json!([]);
+        m["arts"] = json!([[0, 1000, "cs", "ss", false, 1]]);
         let p = sem_file(&d, &m, &[sem_row()]);
         assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+        // 음성: 행이 있는데 arts 색인이 비었거나 행 수 합이 rows 와 다르면 거부한다
+        for arts in [json!([]), json!([[0, 1000, "cs", "ss", false, 0]]), json!([["x"]])] {
+            let mut m = good.clone();
+            m["volatile"] = json!(true);
+            m["arts"] = arts;
+            let p = sem_file(&d, &m, &[sem_row()]);
+            assert!(err_of(read_sem(&p, &law, "v1")).contains("arts"), "{}", m["arts"]);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

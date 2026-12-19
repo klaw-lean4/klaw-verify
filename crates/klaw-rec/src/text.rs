@@ -286,7 +286,13 @@ pub fn cond_lits(c: &str) -> R<Vec<(String, bool)>> {
 }
 
 pub fn lemma(v: &str) -> String {
-    rx().lemma_tail.sub(v, "")
+    let out = rx().lemma_tail.sub(v, "");
+    // `한다`·`된다` 단독 입력은 줄기가 빈 글이 된다: family_key 와 같이 원형을 둔다 (#22 리뷰).
+    if out.is_empty() {
+        v.to_string()
+    } else {
+        out
+    }
 }
 
 pub fn exc_atom(e: &str, refs: &[&str]) -> String {

@@ -43,6 +43,25 @@ fn qty_unit_needs_word_boundary() {
         let got = kinds(txt);
         assert!(!got.contains(&kind), "{txt}: {got:?}");
     }
+    // 양성: 내·째·차·분(기간 몫)·사이 같은 진짜 후행 형태는 살린다 (#22 리뷰)
+    for txt in [
+        "3일내에 신고한다",
+        "3일째에 신고한다",
+        "3년차에 신고한다",
+        "3개월분을 지급한다",
+        "3일분 급여를 지급한다",
+        "3일사이에 신고한다",
+        "3일전까지 신고한다",
+        "3명만으로 구성한다",
+        "3년간의 보존 기간",
+        "기한은 3일이고 보관도 3일이다",
+    ] {
+        assert!(!kinds(txt).is_empty(), "{txt}");
+    }
+    // 음성: 접미 접두 일치로 통과하던 다른 낱말은 수량이 아니다 (#22 리뷰)
+    for txt in ["3일전망을 본다", "3명만세를 부른다", "3년간격을 둔다"] {
+        assert!(kinds(txt).is_empty(), "{txt}: {:?}", kinds(txt));
+    }
     // 음성: 달력의 달(`3월에 시행`)은 기간 수량이 아니다. 양성: `3개월` 은 기간이다
     assert!(
         !kinds("3월에 시행한다").contains(&"month"),
@@ -104,6 +123,10 @@ fn parse_expired_rejects_bad_shape_and_dates_and_item_only_row_matches() {
         json!([[1000, 0, 0, [2020, 1, 1], "yes"]]),
         json!([[1000, 0, 0, [2020, 1]]]),
         json!([["x", 0, 0, [2020, 1, 1], true]]),
+        // 여분 원소·음수 좌표·연도 0 은 엄격 검증에서 거부한다 (#22 리뷰)
+        json!([[1000, 0, 0, [2020, 1, 1], true, "junk"]]),
+        json!([[-5, -1, -2, [0, 2, 29], true]]),
+        json!([[1000, 0, 0, [0, 1, 1], true]]),
         json!({"not": "a list"}),
     ] {
         assert!(parse_expired(Some(&bad)).is_err(), "{bad}");
@@ -133,11 +156,15 @@ fn ord_deleg_forms_prohibitions_deleted_items_and_snippet() {
             {"no": 1, "text": para_text, "deleted": false, "items": para_items}
         ]}]})
     };
-    // 양성: 조례로써·조례에 의하여 도 위임이다
+    // 양성: 조례로써·조례에 의하여 도 위임이다. 뒤 절의 금지 대상 언급·이중부정도 위임이다 (#22 리뷰)
     for form in [
         "조례로써 정하는 사항",
         "조례에 의하여 정하는 사항",
         "조례에서 정한다",
+        "조례로 정하는 사항은 금지행위와 구분한다",
+        "조례로 정하는 것을 금지하지 아니한다",
+        "조례로 정하는 바에 따라 금지한다",
+        "조례로 정하는 바에 따라 금지행위를 고시한다",
     ] {
         let out = extract_ord_deleg_law(&mk(json!([]), form)).unwrap();
         assert_eq!(out.len(), 1, "{form}");
@@ -146,6 +173,7 @@ fn ord_deleg_forms_prohibitions_deleted_items_and_snippet() {
     for form in [
         "조례로 정하는 것을 금지한다",
         "조례에서 정하는 것은 금지한다",
+        "조례로 정하는 것을 원칙적으로 금지한다",
     ] {
         let out = extract_ord_deleg_law(&mk(json!([]), form)).unwrap();
         assert!(out.is_empty(), "{form}");
@@ -334,6 +362,33 @@ fn prohibition_delegation_is_extracted() {
 }
 
 #[test]
+fn unbalanced_paren_qty_counts_as_dropped() {
+    let law = base_law();
+    let mk = |text: &str| {
+        vec![row(
+            "para",
+            1000,
+            1,
+            0,
+            0,
+            text,
+            json!({"mod": "OBL", "subj": "신청인", "act": "신고해야", "verb": "신고하", "obj": "",
+                   "args": [], "conds": [], "excs": []}),
+        )]
+    };
+    // 음성: 괄호 짝이 안 맞으면 수량을 내지 않되 버린 수에 센다 (#22 리뷰)
+    let (st, recs) = klaw_rec::process_rows(&law, &mk("신청인은 3일 이내에 (신고하여야 한다."), None, None, None).unwrap();
+    assert!(recs.qtys.is_empty(), "{:?}", recs.qtys);
+    assert_eq!(recs.qty_dropped, 1);
+    assert_eq!(st["qty_drop"], json!(1));
+    // 양성 대조: 괄호가 없으면 수량이 남고 버린 수는 0이다
+    let (st, recs) = klaw_rec::process_rows(&law, &mk("신청인은 3일 이내에 신고하여야 한다."), None, None, None).unwrap();
+    assert_eq!(recs.qtys.len(), 1, "{:?}", recs.qtys);
+    assert_eq!(recs.qty_dropped, 0);
+    assert_eq!(st["qty_drop"], json!(0));
+}
+
+#[test]
 fn level_family_key_and_lemma_edges() {
     // 시행규칙 종류가 자치규칙(6)으로 떨어지지 않는다
     assert_eq!(level_of(Some("시행규칙"), Some("○법 시행규칙")), 3);
@@ -350,4 +405,7 @@ fn level_family_key_and_lemma_edges() {
     // 동사 원형화가 신청한다·신청하를 같은 줄기로 맞춘다
     assert_eq!(lemma("신청한다"), lemma("신청하"));
     assert_eq!(lemma("신청한다"), "신청");
+    // 한다·된다 단독 입력의 원형이 빈 글이 되지 않는다 (#22 리뷰)
+    assert_eq!(lemma("한다"), "한다");
+    assert_eq!(lemma("된다"), "된다");
 }

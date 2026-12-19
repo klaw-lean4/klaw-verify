@@ -52,7 +52,7 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
   - `_meta.version` 이 `--sem-version` 과 같음(`--sem-version` 은 필수)
   - `_meta.rows` 가 음이 아닌 정수이고, 줄 경계(마지막 `\n`)로 끝난 본문 줄 수와 같음 — 잘린 캐시를 거부합니다.
   - `_meta.ast` 가 `law_input_sig(law)` 와 같음 — 다른 입력의 캐시를 거부합니다.
-  - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아님.
+  - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아님. `arts` 색인이 있으면 항목별 행 수 합이 `rows` 와 같아야 합니다(빈 색인·잘린 색인 거부).
 - `--chains`: `delegation_chains(laws, refs)` 의 dict (`{id: [이름, …]}`) JSON. 없으면 모든 사슬이 None.
 - `--knp`: 명사구 층 표. 줄마다 `{"text": 주어 원문, "ok", "truncated", "heads": [[…]], "keys": [...]}`,
   `keys = sorted({knp.np_key(x) for x in analyze(text)["readings"]})`. 주면 `_knp.available()` 이 True 인 것과 같고,
@@ -80,12 +80,14 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
   `(ver_key, {id: (sha, csig, sig)})` 항목을 갱신합니다. `sig` 는 klaw-sem 과 같은 계산(`law_input_sig` + `|opt:` + 옵션 서명)이라
   단독 실행이 쓴 레코드 파일을 본 경로가 재사용합니다. 시행 전(`future`) 조문이 있는 volatile 법령은 캐시·색인에 쓰지 않습니다.
   색인이 손상되면 "rec index 경고"를 찍고 새로 씁니다. `--rec-ids` 로 일부만 쓸 때도 쓴 항목만 색인에 올립니다.
-- `--shards`: 임시 폴더에 모아 두었다가 전부 성공했을 때만 기존 `*.jsonl`(확장자 대소문자 무시)을 지우고 바꿔 끼웁니다.
+  색인 읽기-수정-쓰기는 klaw-sem 과 같은 `_rec_index.lock` 잠금 아래에서 합니다.
+- `--shards`: 임시 폴더에 모아 두었다가 전부 성공했을 때만 바꿔 끼웁니다. 교체는 옛 `*.jsonl`(확장자 대소문자 무시)을
+  백업 폴더로 옮긴 뒤 새 파일을 넣는 순서이며, 중간 실패 시 옛 샤드를 복원하고 스테이징을 보존합니다.
   오류·건너뛴 줄이 하나라도 있으면 샤드는 건드리지 않습니다(부분 결과로 완전한 샤드를 덮지 않음). 이름이 `*.jsonl` 인 폴더가 있으면
   처리 전에 확인해 종료 코드 2로 끝납니다.
 - 법령 단위 병렬(rayon, `--jobs`), `--window`(기본 jobs×4) 개씩 읽고 바로 내보내므로 말뭉치 전체를 들지 않습니다.
   sem 파일이 큰 법령(수십 MB)이 있어 창을 작게 둡니다. 창 크기만큼 미리 할당하지는 않습니다.
-- 산출물을 지우는 순서: 입력(`--laws`·`--chains`·`--knp`·`--rec-ids`)을 모두 연 뒤에 처리합니다. `--shards` 는 임시 폴더에 모아 두고 전부 성공했을 때만 기존 `*.jsonl` 을 지우고 바꿔 끼우며, `--out` 은 임시 파일에 써서 성공(또는 부분 성공)에만 rename 합니다.
+- 산출물을 지우는 순서: 입력(`--laws`·`--chains`·`--knp`·`--rec-ids`)을 모두 연 뒤에 처리합니다. `--shards` 는 임시 폴더에 모아 두고 전부 성공했을 때만 백업-교체-복원 순서로 바꿔 끼우며, `--out` 은 임시 파일에 써서 성공(또는 부분 성공)에만 rename 합니다.
   입력 경로 오타로 기존 산출물이 먼저 사라지지 않습니다. 다만 `--knp-templates`·`--knp-collect` 는
   본 출력을 다 쓴 뒤에 쓰므로, 그 쓰기가 실패하면 본 출력과 함께 종료 코드 2가 나갑니다.
 

@@ -633,6 +633,8 @@ fn rec_dir_writes_index_with_klaw_sem_signature() {
     let cs = recpkl::ctx_sig(&l, None, None).unwrap();
     let sig = P::Str(format!("{}|opt:{}", klaw_rec::util::law_input_sig(&l), opt));
     assert_eq!(idx.map.get("L1"), Some(&P::Tuple(vec![P::Str("abc".into()), cs, sig])), "klaw-sem rec_hit 와 같은 항목");
+    // 색인 갱신은 klaw-sem 과 같은 잠금 파일 아래에서 한다 (#22 리뷰)
+    assert!(d.join("sem").join("_rec_index.lock").exists(), "색인 잠금 파일");
     let _ = std::fs::remove_dir_all(&d);
 }
 

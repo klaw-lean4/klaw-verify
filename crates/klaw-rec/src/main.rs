@@ -41,6 +41,51 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+/// 레코드 색인 파일 잠금. klaw-sem 과 같은 `_rec_index.lock` 을 써서 단독 실행과 본 경로가
+/// 같은 `_rec_index.pkl` 을 동시에 읽고-고치고-쓰다 서로의 갱신을 잃지 않게 한다 (#22 리뷰).
+struct IndexLock(Option<File>);
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(f) = &self.0 {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            unsafe {
+                let _ = flock(f.as_raw_fd(), 8);
+            }
+        }
+    }
+}
+
+fn lock_rec_index(dir: &Path) -> IndexLock {
+    let path = dir.join("_rec_index.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap_or_else(|e| die(&format!("rec index lock {}: {e}", path.display())));
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        loop {
+            if unsafe { flock(f.as_raw_fd(), 2) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                die(&format!("rec index lock {}: {e}", path.display()));
+            }
+        }
+    }
+    IndexLock(Some(f))
+}
+
 /// 같은 폴더 안의 임시 파일 경로. 같은 디스크에 있어야 rename 이 원자적이다.
 fn tmp_out_path(target: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,12 +273,79 @@ fn stale_shards(d: &Path) -> Vec<PathBuf> {
     stale
 }
 
-/// 샤드 폴더의 낡은 `*.jsonl` 을 지운다. 성공한 실행에서만 부른다(#22).
-fn clean_shards(d: &Path) {
-    let stale = stale_shards(d);
-    for p in &stale {
-        std::fs::remove_file(p).unwrap_or_else(|e| die(&format!("shards: {}: {e}", p.display())));
+/// 스테이징 샤드를 기존 샤드와 바꿔 끼운다 (#22 리뷰, INV-07 원자적 스테이징).
+/// 옛 샤드를 먼저 백업 폴더로 옮기고 새 샤드를 넣는다. 중간에 실패하면 넣은 새 파일을
+/// 스테이징으로 되돌리고 백업을 복원해 옛 완전 샤드와 새 완전 샤드 중 하나만 남긴다.
+/// 복원까지 실패하면 백업·스테이징을 지우지 않고 경로를 오류에 남긴다.
+fn commit_shards(staging: &Path, d: &Path) -> Result<(), String> {
+    let mut new_names: Vec<std::ffi::OsString> = vec![];
+    for e in std::fs::read_dir(staging).map_err(|e| format!("shards {}: {e}", staging.display()))? {
+        let e = e.map_err(|e| format!("shards {}: {e}", staging.display()))?;
+        new_names.push(e.file_name());
     }
+    new_names.sort();
+    let mut old_names: Vec<std::ffi::OsString> = vec![];
+    for e in std::fs::read_dir(d).map_err(|e| format!("shards {}: {e}", d.display()))? {
+        let e = e.map_err(|e| format!("shards {}: {e}", d.display()))?;
+        let p = e.path();
+        if p.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl")).unwrap_or(false) {
+            if std::fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                return Err(format!("shards {}: {} 은(는) 폴더입니다 (지우지 않고 멈춥니다)", d.display(), p.display()));
+            }
+            old_names.push(e.file_name());
+        }
+    }
+    old_names.sort();
+    let backup = d.join(format!(".klaw-rec-old-{}", std::process::id()));
+    if backup.exists() {
+        return Err(format!("shards {}: 백업 폴더가 이미 있어 덮지 않습니다 (스테이징 {} 보존)", backup.display(), staging.display()));
+    }
+    std::fs::create_dir(&backup).map_err(|e| format!("shards {}: {e} (스테이징 {} 보존)", backup.display(), staging.display()))?;
+    let rollback = |placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> Vec<String> {
+        let mut errs = vec![];
+        for name in placed {
+            if let Err(e) = std::fs::rename(d.join(name), staging.join(name)) {
+                errs.push(format!("{}: {e}", d.join(name).display()));
+            }
+        }
+        for name in moved_old {
+            if let Err(e) = std::fs::rename(backup.join(name), d.join(name)) {
+                errs.push(format!("{}: {e}", backup.join(name).display()));
+            }
+        }
+        errs
+    };
+    let fail = |what: String, placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> String {
+        let errs = rollback(placed, moved_old);
+        if errs.is_empty() {
+            let _ = std::fs::remove_dir(&backup);
+            format!("{what} (옛 샤드 복원 완료, 스테이징 {} 보존)", staging.display())
+        } else {
+            format!("{what} (옛 샤드 복원 실패: {}; 백업 {}·스테이징 {} 보존)", errs.join(", "), backup.display(), staging.display())
+        }
+    };
+    let mut moved_old: Vec<std::ffi::OsString> = vec![];
+    for name in &old_names {
+        if let Err(e) = std::fs::rename(d.join(name), backup.join(name)) {
+            return Err(fail(format!("shard {}: {e}", d.join(name).display()), &[], &moved_old));
+        }
+        moved_old.push(name.clone());
+    }
+    let mut placed: Vec<std::ffi::OsString> = vec![];
+    for name in &new_names {
+        if let Err(e) = std::fs::rename(staging.join(name), d.join(name)) {
+            return Err(fail(format!("shard {}: {e}", d.join(name).display()), &placed, &moved_old));
+        }
+        placed.push(name.clone());
+    }
+    // 교체 완료 뒤 정리 실패는 교체 자체를 실패로 만들지 않되 침묵하지 않는다.
+    if let Err(e) = std::fs::remove_dir_all(&backup) {
+        eprintln!("klaw-rec: 옛 샤드 백업 {} 정리 실패: {e}", backup.display());
+    }
+    if let Err(e) = std::fs::remove_dir_all(staging) {
+        eprintln!("klaw-rec: 샤드 스테이징 {} 정리 실패: {e}", staging.display());
+    }
+    Ok(())
 }
 
 /// 경로를 절대 경로로 펴되, 존재하는 가장 깊은 조상까지만 정규화(심볼릭 링크 해소)하고
@@ -691,6 +803,9 @@ fn main() {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("_rec_index.pkl");
+            // 읽기-수정-쓰기 구간을 klaw-sem 과 같은 잠금으로 직렬화한다 (#22 리뷰).
+            let idx_dir = idx_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+            let _index_lock = lock_rec_index(&idx_dir);
             let mut idx = match recpkl::Index::try_load(&idx_path, ver) {
                 Ok(i) => i,
                 Err(e) => {
@@ -770,17 +885,12 @@ fn main() {
     let partial = n_err > 0 || n_skip > 0;
     match (&staging, &cfg.shards) {
         (Some(st), Some(d)) if !partial => {
-            clean_shards(d);
-            let rd = std::fs::read_dir(st).unwrap_or_else(|e| die(&format!("shards {}: {e}", st.display())));
-            for e in rd {
-                let e = e.unwrap_or_else(|err| die(&format!("shards {}: {err}", st.display())));
-                let p = e.path();
-                let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-                std::fs::rename(&p, d.join(&name)).unwrap_or_else(|err| die(&format!("shard {}: {err}", d.join(&name).display())));
-            }
-            let _ = std::fs::remove_dir_all(st);
+            // 교체가 시작되면 실패해도 스테이징을 지우지 않는다: die() 가 지우지 않도록 먼저 푼다 (#22 리뷰).
             if let Ok(mut g) = TMP_SHARD_DIR.lock() {
                 *g = None;
+            }
+            if let Err(e) = commit_shards(st, d) {
+                die(&e);
             }
         }
         (Some(st), _) => {
@@ -848,6 +958,52 @@ mod tests {
         assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--kiwi-lib", "l"]).contains("--kiwi-model"));
         assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--knp-keep", "k"]).contains("--kiwi-model"));
         assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--knp-templates", "t"]).contains("--knp"));
+    }
+
+    #[test]
+    fn commit_shards_swaps_and_keeps_non_shard_files() {
+        let d = std::env::temp_dir().join(format!("klaw_rec_commit_shards_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shards = d.join("shards");
+        let staging = shards.join(".klaw-rec-tmp-test");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(shards.join("norm-00.jsonl"), b"OLD\n").unwrap();
+        std::fs::write(shards.join("def-01.jsonl"), b"OLD2\n").unwrap();
+        std::fs::write(shards.join("keep.txt"), b"KEEP\n").unwrap();
+        std::fs::write(staging.join("norm-00.jsonl"), b"NEW\n").unwrap();
+        commit_shards(&staging, &shards).unwrap();
+        assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"NEW\n");
+        assert!(!shards.join("def-01.jsonl").exists(), "낡은 샤드는 남지 않는다");
+        assert_eq!(std::fs::read(shards.join("keep.txt")).unwrap(), b"KEEP\n");
+        assert!(!staging.exists(), "스테이징은 정리된다");
+        let leftovers: Vec<_> = std::fs::read_dir(&shards)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("klaw-rec-old"))
+            .collect();
+        assert!(leftovers.is_empty(), "백업 폴더가 남지 않는다: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn commit_shards_rolls_back_on_rename_failure() {
+        let d = std::env::temp_dir().join(format!("klaw_rec_commit_shards_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let shards = d.join("shards");
+        let staging = shards.join(".klaw-rec-tmp-test");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(shards.join("norm-00.jsonl"), b"OLD\n").unwrap();
+        // 이름이 겹치는 폴더가 있으면 파일 rename 이 실패한다 (교체 중간 실패 흉내).
+        std::fs::create_dir_all(shards.join("blocker")).unwrap();
+        std::fs::write(staging.join("norm-00.jsonl"), b"NEW\n").unwrap();
+        std::fs::write(staging.join("blocker"), b"NEW2\n").unwrap();
+        let err = commit_shards(&staging, &shards).unwrap_err();
+        assert!(err.contains("복원 완료"), "{err}");
+        // 옛 완전 샤드가 복원되고 새 샤드 원본은 스테이징에 보존된다.
+        assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"OLD\n");
+        assert_eq!(std::fs::read(staging.join("norm-00.jsonl")).unwrap(), b"NEW\n");
+        assert_eq!(std::fs::read(staging.join("blocker")).unwrap(), b"NEW2\n");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
