@@ -1106,7 +1106,15 @@ fn cmd_run(o: Opts) {
     };
     let writing_rec = rec_out.is_some();
     let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out };
-    let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
+    struct ShardWriter {
+        file_name: String,
+        inner: BufWriter<File>,
+        hasher: sha2::Sha256,
+        rows: u64,
+        byte_len: u64,
+    }
+    let mut files: HashMap<(&'static str, u32), ShardWriter> = HashMap::new();
+    let mut sem_manifest_entries: Vec<klaw_sem::manifest::SemManifestEntry> = Vec::new();
     let mut total = Total::default();
     let mut errors: IndexMap<String, String> = IndexMap::new();
     let (mut cached_n, mut n_laws, mut n_typing) = (0u64, 0u64, 0u64);
@@ -1180,6 +1188,9 @@ fn cmd_run(o: Opts) {
             return;
         }
         cached_n += w.cached as u64;
+        if let Some(m) = w.sem_meta {
+            sem_manifest_entries.push(m);
+        }
         total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
         for (nm, nx) in w.expired {
             if nx > 0 {
@@ -1187,10 +1198,22 @@ fn cmd_run(o: Opts) {
             }
         }
         for (kind, n, b) in w.shard_lines {
+            use sha2::Digest as _;
             let f = files.entry((kind, n)).or_insert_with(|| {
-                BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard"))
+                let file_name = format!("{kind}-{n:02}.jsonl");
+                let inner = BufWriter::new(File::create(sd.join(&file_name)).expect("shard"));
+                ShardWriter {
+                    file_name,
+                    inner,
+                    hasher: sha2::Sha256::new(),
+                    rows: 0,
+                    byte_len: 0,
+                }
             });
-            f.write_all(&b).unwrap();
+            f.hasher.update(&b);
+            f.byte_len += b.len() as u64;
+            f.rows += b.iter().filter(|&&c| c == b'\n').count() as u64;
+            f.inner.write_all(&b).unwrap();
         }
         for t in w.typing {
             n_typing += 1;
@@ -1241,8 +1264,17 @@ fn cmd_run(o: Opts) {
         errors.entry(lid.clone()).or_insert_with(|| msg.clone());
     }
     let n_shard_files = files.len();
+    let mut shard_manifest_entries: Vec<klaw_sem::manifest::ShardManifestEntry> =
+        Vec::with_capacity(n_shard_files);
     for (_, mut f) in files {
-        f.flush().unwrap();
+        use sha2::Digest as _;
+        f.inner.flush().unwrap();
+        shard_manifest_entries.push(klaw_sem::manifest::ShardManifestEntry {
+            shard_file: f.file_name,
+            sha256: klaw_sem::manifest::sha256_hex_digest(&f.hasher.finalize()),
+            rows: f.rows,
+            byte_len: f.byte_len,
+        });
     }
     if let Some(mut f) = typing_out {
         f.flush().unwrap();
@@ -1435,7 +1467,24 @@ fn cmd_run(o: Opts) {
         );
         std::process::exit(1);
     }
-    // 모든 후처리와 오류 검사가 끝났다. 완료 표식을 남긴다: klaw-build outputs_ready 가
+    // 모든 후처리와 오류 검사가 끝났다. 결정적 머클 매니페스트를 원자적으로 기록한다 (#35).
+    let shared_sem_manifest = std::fs::symlink_metadata(&sem_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !shared_sem_manifest {
+        if let Err(e) = klaw_sem::manifest::write_sem_manifest(&sem_dir, sem_manifest_entries) {
+            die(&format!("sem manifest: {e}"));
+        }
+    }
+    if n_moved > 0 {
+        // 준용 전파가 샤드를 수정한 경우 최종 디스크 상태와 100% 일치하도록 갱신한다.
+        if let Err(e) = klaw_sem::manifest::build_shards_manifest_from_dir(&sd_final) {
+            die(&format!("shards manifest: {e}"));
+        }
+    } else if let Err(e) = klaw_sem::manifest::write_shards_manifest(&sd_final, shard_manifest_entries) {
+        die(&format!("shards manifest: {e}"));
+    }
+    // 완료 표식을 남긴다: klaw-build outputs_ready 가
     // 부분 샤드를 완성으로 보지 않게 한다 (#915).
     if let Err(e) = write_shards_complete(&sd_final, n_laws, n_shard_files) {
         die(&e);

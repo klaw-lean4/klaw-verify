@@ -552,6 +552,7 @@ pub struct WorkOut {
     pub typing: Vec<Value>,
     pub expired: [(&'static str, i64); 5],
     pub cached: bool,
+    pub sem_meta: Option<crate::manifest::SemManifestEntry>,
     pub err: Option<String>,
 }
 
@@ -629,12 +630,14 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                         .into_iter()
                         .filter(|t| !flag_on(t.get("expired")))
                         .collect();
+                    let sem_meta = crate::manifest::hash_sem_file(&id, &path).ok();
                     return Ok(WorkOut {
                         st: Some(st),
                         shard_lines: lines,
                         typing: active_typing,
                         expired: exp,
                         cached: true,
+                        sem_meta,
                         err: None,
                     });
                 }
@@ -648,6 +651,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
+    let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
             // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
@@ -655,6 +659,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
                 Ok(pair) => {
                     cached = true;
+                    sem_meta = crate::manifest::hash_sem_file(&id, &path).ok();
                     processed = Some(pair);
                 }
                 Err(_) => {
@@ -691,6 +696,8 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             // 임시 파일 이름은 실행·호출마다 고유하다(같은 id 동시 실행 경합과 미리 놓은 심볼릭 링크 회피, #760)
             let mut tmp = path.clone().into_os_string();
             tmp.push(format!(".tmp-{}-{}", std::process::id(), next_tmp_seq()));
+            let mut hasher = Sha256::new();
+            let mut byte_len: u64 = 0;
             let write_res = (|| -> R<()> {
                 let f = std::fs::OpenOptions::new()
                     .write(true)
@@ -698,13 +705,18 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                     .open(&tmp)
                     .map_err(|e| format!("OSError: {e}"))?;
                 let mut f = std::io::BufWriter::new(f);
-                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                let meta_line = pyjson::line(&Value::Object(meta), env.style);
+                hasher.update(&meta_line);
+                byte_len += meta_line.len() as u64;
+                f.write_all(&meta_line)
                     .map_err(|e| e.to_string())?;
                 let mut buf = Vec::with_capacity(512);
                 for r in &res {
                     buf.clear();
                     pyjson::write(&mut buf, r, env.style);
                     buf.push(b'\n');
+                    hasher.update(&buf);
+                    byte_len += buf.len() as u64;
                     f.write_all(&buf).map_err(|e| e.to_string())?;
                 }
                 f.flush().map_err(|e| e.to_string())?;
@@ -717,6 +729,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
+            sem_meta = Some(crate::manifest::SemManifestEntry {
+                law_id: id.clone(),
+                sem_sha256: crate::manifest::sha256_hex_digest(&hasher.finalize()),
+                rows: res.len() as u64,
+                byte_len,
+            });
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
@@ -735,7 +753,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, sem_meta, err: None })
 }
 
 /// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
@@ -767,6 +785,7 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
                 typing: vec![],
                 expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
                 cached: false,
+                sem_meta: None,
                 err: Some(e),
             }
         }
