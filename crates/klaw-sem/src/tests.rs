@@ -655,4 +655,89 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
     assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
-    let _ = std::fs::remove_dir_all(&d);}
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #36 INV-10 대조 시험:
+/// 1) 양성(0-Diff): 워커 선계산(`compute_penalty: true`) 경로의 rows·stats 바이트 산출물이 기존 디스크
+///    `run_penalty`(`precomputed: None`) 산출물과 바이트 단위로 완전히 일치해야 한다(문자열 법령명 + 비문자열 법령명 혼합).
+/// 2) 음성(재열람 0회 증명 + rec 캐시 히트 폴백): 선계산된 법령 `L1` 의 `sem/L1.jsonl` 을 디스크에서 지워도
+///    `run_penalty_with_cache` 가 디스크를 다시 열지 않아 성공하며, 선계산 맵에서 빠진 `L2`(rec 히트 시나리오)는
+///    디스크 폴백으로 동일 바이트를 복원한다.
+#[test]
+fn inv10_run_penalty_with_cache_byte_identical_and_zero_reopen_for_precomputed() {
+    let d = tmp_dir("inv10_penalty_cache");
+    let sem_dir = d.join("sem");
+    std::fs::create_dir_all(&sem_dir).unwrap();
+
+    let law1 = json!({
+        "id": "L1",
+        "sha256": "sha_l1",
+        "name": "안전관리법",
+        "kind": "법률",
+        "articles": [
+            {"code": 1000, "text": "제1조(목적) 이 법은 안전관리에 관한 사항을 규정함을 목적으로 한다.", "paras": []},
+            {"code": 2000, "text": "제2조(벌칙) 제1조를 위반한 자는 1년 이하의 징역에 처한다.", "paras": []}
+        ]
+    });
+    let law2 = json!({
+        "id": "L2",
+        "sha256": "sha_l2",
+        "name": 42,
+        "kind": "법률",
+        "articles": [
+            {"code": 1000, "text": "제1조(목적) 이 법은 질서유지에 관한 사항을 규정함을 목적으로 한다.", "paras": []},
+            {"code": 2000, "text": "제2조(과태료) 제1조를 위반한 자에게는 500만원 이하의 과태료를 부과한다.", "paras": []}
+        ]
+    });
+    let env = Env {
+        sem_dir: &sem_dir,
+        version: "inv10-v1",
+        style: Style::Std,
+        chains: None,
+        knp: None,
+        ord_deleg: None,
+        rec: None,
+        compute_penalty: true,
+    };
+    let w1 = sem::worker(&law1, &env);
+    let w2 = sem::worker(&law2, &env);
+    assert!(w1.err.is_none() && w2.err.is_none());
+
+    let briefs = vec![brief(&law1), brief(&law2)];
+    let disk_rows_p = d.join("disk_rows.jsonl");
+    let disk_stats_p = d.join("disk_stats.json");
+    let (n_disk, st_disk) = run_penalty(
+        &briefs,
+        &sem_dir,
+        1,
+        Some(&disk_rows_p.to_string_lossy()),
+        Some(&disk_stats_p.to_string_lossy()),
+    )
+    .expect("disk run_penalty");
+    assert!(n_disk >= 2, "비공허(INV-03): 두 법령 모두 후보 행이 생성돼야 함 (n={n_disk})");
+
+    // L1 은 선계산 맵에 넣고 디스크 `sem/L1.jsonl` 을 삭제해 디스크 재열람이 0회임을 증명하고,
+    // L2 는 rec 캐시 히트처럼 선계산 맵을 비워 디스크 폴백과의 혼합 결정론을 함께 검증한다.
+    let mut pre = HashMap::new();
+    pre.insert("L1".to_string(), w1.penalty.expect("L1 precomputed"));
+    std::fs::remove_file(sem_dir.join("L1.jsonl")).unwrap();
+
+    let pre_rows_p = d.join("pre_rows.jsonl");
+    let pre_stats_p = d.join("pre_stats.json");
+    let (n_pre, st_pre) = run_penalty_with_cache(
+        &briefs,
+        &sem_dir,
+        1,
+        Some(&pre_rows_p.to_string_lossy()),
+        Some(&pre_stats_p.to_string_lossy()),
+        Some(pre),
+    )
+    .expect("precomputed run_penalty_with_cache");
+
+    assert_eq!(n_pre, n_disk);
+    assert_eq!(st_pre, st_disk);
+    assert_eq!(std::fs::read(&pre_rows_p).unwrap(), std::fs::read(&disk_rows_p).unwrap());
+    assert_eq!(std::fs::read(&pre_stats_p).unwrap(), std::fs::read(&disk_stats_p).unwrap());
+    let _ = std::fs::remove_dir_all(&d);
+}

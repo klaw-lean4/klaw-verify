@@ -602,7 +602,7 @@ fn run_penalty_with_cache(
     window: usize,
     rows_out: Option<&str>,
     stats_out: Option<&str>,
-    precomputed: Option<&HashMap<String, (Vec<Value>, Counter)>>,
+    mut precomputed: Option<HashMap<String, (Vec<Value>, Counter)>>,
 ) -> Result<(usize, Value), String> {
     // 검증·계산이 끝나기 전에는 산출물을 건드리지 않는다: 중간 오류 시 부분 행·낡은 stats 조합이 남던 문제 (#760 리뷰)
     let mut body: Vec<u8> = vec![];
@@ -610,11 +610,18 @@ fn run_penalty_with_cache(
     let mut n = 0;
     let todo: Vec<&LawBrief> = briefs.iter().filter(|l| !l.context).collect();
     for chunk in todo.chunks(window.max(1)) {
-        let res: Vec<_> = chunk
-            .par_iter()
-            .map(|l| {
-                if let Some(hit) = precomputed.and_then(|m| m.get(&l.id)) {
-                    return Ok(hit.clone());
+        let staged: Vec<(&LawBrief, Option<(Vec<Value>, Counter)>)> = chunk
+            .iter()
+            .map(|&l| {
+                let hit = precomputed.as_mut().and_then(|m| m.remove(&l.id));
+                (l, hit)
+            })
+            .collect();
+        let res: Vec<_> = staged
+            .into_par_iter()
+            .map(|(l, hit)| {
+                if let Some(pair) = hit {
+                    return Ok(pair);
                 }
                 let id = json!(l.id);
                 let name = l.name.as_ref().map(|s| json!(s)).unwrap_or(Value::Null);
@@ -1417,7 +1424,7 @@ fn cmd_run(o: Opts) {
     // 건너뛸 때는 옛 산출물을 지워 소비자가 낡은 결과를 읽지 않게 한다 (#760).
     let mut pen = Value::Null;
     if errors.is_empty() && (o.contains_key("penalty") || o.contains_key("penalty-stats")) {
-        let (n, st) = run_penalty_with_cache(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()), Some(&precomputed_penalty))
+        let (n, st) = run_penalty_with_cache(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()), Some(precomputed_penalty))
             .unwrap_or_else(|e| die(&e));
         pen = json!({"rows": n, "stats": st});
     } else if !errors.is_empty() {

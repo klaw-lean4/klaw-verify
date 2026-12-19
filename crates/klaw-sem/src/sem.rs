@@ -611,6 +611,13 @@ pub struct RecOut<'a> {
     pub todo: &'a std::collections::HashSet<String>,
 }
 
+fn normalized_law_name(law: &Value) -> Value {
+    law.get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null)
+}
+
 fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let id = klaw_rec::text::py_str(key(law, "id")?);
     // id 는 캐시 파일 이름이 된다: 경로를 벗어나는 id 는 법령 오류로 돌려준다 (#760)
@@ -659,11 +666,18 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             // 폐기하고 다시 분석한다 (#490).
             match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
                 Ok(pair) => {
+                    let pen = if env.compute_penalty {
+                        let name_v = normalized_law_name(law);
+                        Some(crate::penalty::law_targets_from_rows(
+                            res,
+                            &Value::String(id.clone()),
+                            &name_v,
+                        )?)
+                    } else {
+                        None
+                    };
                     cached = true;
-                    if env.compute_penalty {
-                        let name_v = law.get("name").unwrap_or(&Value::Null);
-                        pre_penalty = crate::penalty::law_targets_from_rows(res, &Value::String(id.clone()), name_v).ok();
-                    }
+                    pre_penalty = pen;
                     processed = Some(pair);
                 }
                 Err(_) => {
@@ -728,8 +742,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             }
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if env.compute_penalty {
-                let name_v = law.get("name").unwrap_or(&Value::Null);
-                pre_penalty = crate::penalty::law_targets_from_rows(&res, &Value::String(id.clone()), name_v).ok();
+                let name_v = normalized_law_name(law);
+                pre_penalty = Some(crate::penalty::law_targets_from_rows(
+                    &res,
+                    &Value::String(id.clone()),
+                    &name_v,
+                )?);
             }
             klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
@@ -1381,13 +1399,11 @@ mod tests {
 
     #[test]
     fn stage0_repro_precomputed_penalty_name_normalization_and_error_propagation() {
-        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-pen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = tmp_dir("stage0_pen_norm");
         let sem_dir = dir.join("sem");
-        std::fs::create_dir_all(&sem_dir).unwrap();
 
-        // 반례 1: 입력 law["name"] 이 비문자열(숫자 123)일 때 디스크 경로(LawBrief::name=None -> Value::Null)와
-        // 워커 선계산 경로가 동일한 law_name(Value::Null)을 내야 함.
+        // 반례 1: 제1조가 의무 없는 목적 조항이고 제2조 벌칙이 제1조를 인용해 실제 후보 행이 나올 때,
+        // 입력 law["name"] 이 비문자열(숫자 123)이어도 선계산 경로와 디스크 경로(Value::Null)가 0-Diff 여야 함.
         let law = json!({
             "id": "P001",
             "sha256": "sha_p001",
@@ -1396,7 +1412,7 @@ mod tests {
             "articles": [
                 {
                     "code": 1000,
-                    "text": "제1조(의무) 사업자는 안전기준을 준수하여야 한다.",
+                    "text": "제1조(목적) 이 법은 안전관리에 관한 사항을 규정함을 목적으로 한다.",
                     "paras": []
                 },
                 {
@@ -1418,16 +1434,36 @@ mod tests {
         };
         let w = worker(&law, &env);
         assert!(w.err.is_none(), "worker err: {:?}", w.err);
+        assert!(!w.cached);
         let (pre_rows, pre_cnt) = w.penalty.expect("precomputed penalty must be Some");
+        assert!(!pre_rows.is_empty(), "비공허(INV-03): 실제 penalty 후보 행이 방출돼야 함");
+        assert_eq!(pre_rows[0]["law_name"], Value::Null, "비문자열 name 은 null 로 정규화돼야 함");
+        let sem_file = sem_dir.join("P001.jsonl");
         let (disk_rows, disk_cnt) =
-            crate::penalty::law_targets(&sem_dir, "P001", &json!("P001"), &Value::Null)
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &Value::Null)
                 .expect("disk law_targets");
+        assert_eq!(pre_rows, disk_rows);
+        assert_eq!(pre_cnt.m, disk_cnt.m);
+
+        // 양성 2: Exact 캐시 적중 경로도 디스크 경로와 바이트/값 단위로 일치해야 함.
+        let w_hit = worker(&law, &env);
+        assert!(w_hit.err.is_none(), "exact hit err: {:?}", w_hit.err);
+        assert!(w_hit.cached, "두 번째 실행은 Exact 캐시 적중이어야 함");
+        let (hit_rows, hit_cnt) = w_hit.penalty.expect("Exact hit penalty must be Some");
+        assert_eq!(hit_rows, disk_rows);
+        assert_eq!(hit_cnt.m, disk_cnt.m);
+
+        // 반례 2(음성): Exact 캐시 파일의 벌칙 행 refs 원소가 비문자열로 오염됐을 때 `.ok()` 로 삼키지 않고
+        // WorkOut.err 로 명시 전파하며 오염 캐시 파일을 즉시 폐기해야 함 (INV-05).
+        let raw = std::fs::read_to_string(&sem_file).unwrap();
+        let mutated = raw.replace("\"제1조\"", "999");
+        assert_ne!(raw, mutated, "Exact 캐시 변이가 실제로 적용돼야 함");
+        std::fs::write(&sem_file, mutated).unwrap();
+        let w_bad = worker(&law, &env);
+        let err = w_bad.err.expect("비문자열 ref 오염은 침묵 폴백이 아니라 워커 오류로 전파돼야 함");
+        assert!(err.contains("ref is not a str"), "unexpected error: {err}");
+        assert!(!sem_file.exists(), "오염된 Exact 캐시 파일은 폐기돼야 함");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            pre_rows, disk_rows,
-            "precomputed penalty rows must match disk `law_targets` 0-Diff even when `name` is non-string"
-        );
-        assert_eq!(pre_cnt.0, disk_cnt.0);
     }
 }
 
