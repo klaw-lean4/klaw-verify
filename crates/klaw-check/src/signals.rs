@@ -36,8 +36,8 @@ lazy_rx!(skip_rx, {
     format!(r"별표{sp}*{ns}*{sp}*\n?\z|(?:법령|법률|령|규칙|고시|훈령|예규|조례|공고){sp}*\n?\z")
 });
 // _SIG_DATE_RXS 에서 (?<!\d), (?<![\d.]), (?!\d) 를 뺀 것
-lazy_rx!(date1_rx, pyre(r"((?:19|20)\d{2})년\s*(\d{1,2})월\s*(\d{1,2})일"));
-lazy_rx!(date2_rx, pyre(r"((?:19|20)\d{2})\.\s*(\d{1,2})\.\s*(\d{1,2})\."));
+lazy_rx!(date1_rx, pyre(r"([1-9]\d{3})년\s*(\d{1,2})월\s*(\d{1,2})일"));
+lazy_rx!(date2_rx, pyre(r"([1-9]\d{3})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?"));
 // _SIG_DUP_RX 에서 (?<![^\s(]), \1, (?=\s) 를 뺀 것. 낱말들은 첫 글자가 모두 달라 한 자리에서 맞는 낱말은 하나뿐이고,
 // \1 은 공백이 아닌 글자로 시작하므로 \s+ 는 공백을 모두 먹는다: 두 낱말이 같을 때 범위가 파이썬과 같다.
 lazy_rx!(dup_rx, pyre(r"(및|또는|그|이|의|을|를|에|는|은|등)\s+(및|또는|그|이|의|을|를|에|는|은|등)"));
@@ -52,6 +52,9 @@ const CIRC_NO: [&str; 20] = [
 
 /// `days_in(y, m)` (lean/KLawC/Core/Calendar.lean 의 daysIn)
 pub fn days_in(y: i64, m: i64) -> i64 {
+    if y <= 0 {
+        return 0;
+    }
     if m == 2 {
         return if y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0) { 29 } else { 28 };
     }
@@ -190,7 +193,9 @@ pub fn text_signals(text: &str) -> Vec<Signal> {
         let Some(c) = dup_rx().captures_at(&tq, pos) else { break };
         let m = c.get(0).unwrap();
         let ok_before = char_before(&tq, m.start()).map_or(true, |b| is_space(b) || b == '(');
-        let ok_after = tq[m.end()..].chars().next().is_some_and(is_space);
+        let ok_after = tq[m.end()..].chars().next().map_or(true, |ch| {
+            is_space(ch) || matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '·' | 'ㆍ')
+        });
         if !(ok_before && &c[1] == &c[2] && ok_after) {
             pos = next_pos(&tq, m.start());
             continue;
@@ -432,5 +437,25 @@ mod tests {
             let v = serde_json::json!([sig(bad.clone())]);
             assert!(signal_faults("1", "시험법", &[], &v).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn issue_16_date_century_dotless_days_in_zero_and_punct_repeated_word() {
+        // 양성 대조: 19/20세기 밖 4자리 연도, 끝점 없는 점 표기 날짜, 문말·구두점 앞 중복 어절 탐지
+        let v = text_signals("1899년 2월 29일과 2100년 2월 29일 및 2023.2.29 시행 (그 그) 신청서 및 및.");
+        let kinds: Vec<_> = v.iter().map(|x| x.kind).collect();
+        assert_eq!(
+            kinds,
+            ["invalidDate", "invalidDate", "invalidDate", "repeatedWord", "repeatedWord"]
+        );
+        let eof_dup = text_signals("서류 또는 또는");
+        assert_eq!(eof_dup.len(), 1);
+        assert_eq!(eof_dup[0].kind, "repeatedWord");
+        assert_eq!(days_in(0, 2), 0);
+        assert_eq!(days_in(-4, 2), 0);
+
+        // 음성 대조: 적법한 윤년·평년 날짜, 4단 점 번호(2023.2.29.1), 어절 접두('그 그라운드', '이 이유')는 오탐하지 않음
+        let clean = text_signals("2000년 2월 29일 2400.2.29 2023.2.29.1 그 그라운드 이 이유");
+        assert!(clean.is_empty(), "unexpected signals: {:?}", clean.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>());
     }
 }
