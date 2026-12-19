@@ -412,6 +412,13 @@ fn inside_dir(p: &Path, dir: &Path) -> bool {
     resolved(p, false).starts_with(&d) || resolved(p, true).starts_with(&d)
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-rec\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_REC_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
     // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꿔 끼운다 (#904).
     let argv: Vec<String> = std::env::args_os()
@@ -421,6 +428,13 @@ fn main() {
             Err(os) => die(&format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
         })
         .collect();
+    if argv.first().map(String::as_str) == Some("--cache-sig") {
+        if argv.len() != 1 {
+            die("--cache-sig 는 추가 인자를 받지 않습니다");
+        }
+        println!("{}", cache_sig_json());
+        return;
+    }
     let cfg = Config::parse(&argv).unwrap_or_else(|e| die(&e));
 
     // 입력을 모두 먼저 연다: 여기서 실패하면 `--out` 도 `--shards` 도 아직 손대지 않았다.

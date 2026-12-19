@@ -376,6 +376,13 @@ fn append(dst: &mut impl Write, src: &Path) {
         .unwrap_or_else(|e| panic!("{} 이어 붙이기 실패: {e}", src.display()));
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-norm\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_NORM_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
     // 비UTF-8 명령행 인자는 패닉이 아니라 명시적 사용법 오류(종료 코드 2)로 처리한다.
     // 실행 파일 경로(argv[0])는 검사 대상이 아니므로 비UTF-8 이름이어도 거부하지 않는다 (#886).
@@ -389,6 +396,13 @@ fn main() {
             a.into_string()
                 .unwrap_or_else(|_| die("명령행 인자가 UTF-8 이 아니다")),
         );
+    }
+    if args.len() >= 2 && args[1] == "--cache-sig" {
+        if args.len() != 2 {
+            die("--cache-sig 는 추가 인자를 받지 않는다");
+        }
+        println!("{}", cache_sig_json());
+        return;
     }
     if args.len() == 2 && args[1] == "probe-ratio" {
         probe_ratio();
