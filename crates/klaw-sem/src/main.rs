@@ -1137,8 +1137,6 @@ fn cmd_run(o: Opts) {
     let want_penalty = o.contains_key("penalty") || o.contains_key("penalty-stats");
     let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out, compute_penalty: want_penalty };
     let mut precomputed_penalty: HashMap<String, (Vec<Value>, Counter)> = HashMap::new();
-    let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
-    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out };
     struct ShardWriter {
         file_name: String,
         inner: BufWriter<File>,
@@ -1221,14 +1219,15 @@ fn cmd_run(o: Opts) {
             return;
         }
         cached_n += w.cached as u64;
-        if let Some(pen_pair) = w.penalty {
-            precomputed_penalty.insert(lid.clone(), pen_pair);
         match w.sem_meta {
             Some(m) => sem_manifest_entries.push(m),
             None => {
                 errors.insert(lid, "sem_meta 누락: 매니페스트 무결성 위반 (INV-02/05)".to_string());
                 return;
             }
+        }
+        if let Some(pen_pair) = w.penalty {
+            precomputed_penalty.insert(lid.clone(), pen_pair);
         }
         total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
         for (nm, nx) in w.expired {
