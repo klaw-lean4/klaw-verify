@@ -1234,7 +1234,18 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
     Ok(())
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-resolve\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_RESOLVE_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
+    if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() == Some("--cache-sig") {
+        println!("{}", cache_sig_json());
+        return;
+    }
     match run(std::env::args_os().skip(1).collect()) {
         Ok(()) => {}
         Err(f) => {

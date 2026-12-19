@@ -1396,7 +1396,18 @@ mod tests {
     }
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-check\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_CHECK_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
+    if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() == Some("--cache-sig") {
+        println!("{}", cache_sig_json());
+        return;
+    }
     let code = match run() {
         Ok(()) => 0,
         Err(e) => {

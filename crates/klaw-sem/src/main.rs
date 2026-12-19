@@ -1533,6 +1533,13 @@ fn write_shards_complete(dir: &Path, n_laws: u64, n_shard_files: usize) -> Resul
     Ok(())
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-sem\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_SEM_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
     // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
     let args: Vec<String> = std::env::args_os()
@@ -1543,6 +1550,10 @@ fn main() {
         })
         .collect();
     let cmd = args.first().cloned().unwrap_or_else(|| die(USAGE));
+    if cmd == "--cache-sig" {
+        println!("{}", cache_sig_json());
+        return;
+    }
     let opts_of = |spec: &[(&str, bool)]| opts(&args[1..], spec).unwrap_or_else(|e| die(&e));
     match cmd.as_str() {
         "run" => cmd_run(opts_of(run_spec())),
