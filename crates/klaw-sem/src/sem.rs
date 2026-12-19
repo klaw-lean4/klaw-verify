@@ -1378,5 +1378,56 @@ mod tests {
         assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
         assert!(!volatile(&law));
     }
+
+    #[test]
+    fn stage0_repro_precomputed_penalty_name_normalization_and_error_propagation() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-pen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+
+        // 반례 1: 입력 law["name"] 이 비문자열(숫자 123)일 때 디스크 경로(LawBrief::name=None -> Value::Null)와
+        // 워커 선계산 경로가 동일한 law_name(Value::Null)을 내야 함.
+        let law = json!({
+            "id": "P001",
+            "sha256": "sha_p001",
+            "name": 123,
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(의무) 사업자는 안전기준을 준수하여야 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(벌칙) 제1조를 위반한 자는 1년 이하의 징역 또는 1천만원 이하의 벌금에 처한다.",
+                    "paras": []
+                }
+            ]
+        });
+        let env = Env {
+            sem_dir: &sem_dir,
+            version: "pen-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: true,
+        };
+        let w = worker(&law, &env);
+        assert!(w.err.is_none(), "worker err: {:?}", w.err);
+        let (pre_rows, pre_cnt) = w.penalty.expect("precomputed penalty must be Some");
+        let (disk_rows, disk_cnt) =
+            crate::penalty::law_targets(&sem_dir, "P001", &json!("P001"), &Value::Null)
+                .expect("disk law_targets");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            pre_rows, disk_rows,
+            "precomputed penalty rows must match disk `law_targets` 0-Diff even when `name` is non-string"
+        );
+        assert_eq!(pre_cnt.0, disk_cnt.0);
+    }
 }
 
