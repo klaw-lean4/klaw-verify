@@ -1402,12 +1402,19 @@ mod tests {
         let dir = tmp_dir("stage0_pen_norm");
         let sem_dir = dir.join("sem");
 
-        // 반례 1: 제1조가 의무 없는 목적 조항이고 제2조 벌칙이 제1조를 인용해 실제 후보 행이 나올 때,
-        // 입력 law["name"] 이 비문자열(숫자 123)이어도 선계산 경로와 디스크 경로(Value::Null)가 0-Diff 여야 함.
+        // 반례 1: 비문자열 law["name"](123)은 normalized_law_name 에서 Value::Null 로 정규화되어
+        // 디스크 경로(LawBrief)와 0-Diff 여야 함. (klaw_rec::process_rows 는 자체 계약대로 name: str 필수.)
+        assert_eq!(normalized_law_name(&json!({"name": 123})), Value::Null);
+        assert_eq!(normalized_law_name(&json!({})), Value::Null);
+        assert_eq!(
+            normalized_law_name(&json!({"name": "벌칙정규화시험법"})),
+            json!("벌칙정규화시험법")
+        );
+
         let law = json!({
             "id": "P001",
             "sha256": "sha_p001",
-            "name": 123,
+            "name": "벌칙정규화시험법",
             "kind": "법률",
             "articles": [
                 {
@@ -1437,13 +1444,26 @@ mod tests {
         assert!(!w.cached);
         let (pre_rows, pre_cnt) = w.penalty.expect("precomputed penalty must be Some");
         assert!(!pre_rows.is_empty(), "비공허(INV-03): 실제 penalty 후보 행이 방출돼야 함");
-        assert_eq!(pre_rows[0]["law_name"], Value::Null, "비문자열 name 은 null 로 정규화돼야 함");
+        assert_eq!(pre_rows[0]["law_name"], json!("벌칙정규화시험법"));
         let sem_file = sem_dir.join("P001.jsonl");
         let (disk_rows, disk_cnt) =
-            crate::penalty::law_targets(&sem_file, &json!("P001"), &Value::Null)
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &json!("벌칙정규화시험법"))
                 .expect("disk law_targets");
         assert_eq!(pre_rows, disk_rows);
         assert_eq!(pre_cnt.m, disk_cnt.m);
+
+        // 비문자열 name 정규화 값이 디스크 경로(Value::Null)와 0-Diff 인지 직접 대조
+        let (null_disk_rows, null_disk_cnt) =
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &Value::Null)
+                .expect("disk law_targets null");
+        let bad_name_law = json!({"name": 123});
+        let norm_name = normalized_law_name(&bad_name_law);
+        let (null_norm_rows, null_norm_cnt) =
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &norm_name)
+                .expect("norm law_targets null");
+        assert_eq!(null_norm_rows[0]["law_name"], Value::Null, "비문자열 name 은 null 로 정규화돼야 함");
+        assert_eq!(null_norm_rows, null_disk_rows);
+        assert_eq!(null_norm_cnt.m, null_disk_cnt.m);
 
         // 양성 2: Exact 캐시 적중 경로도 디스크 경로와 바이트/값 단위로 일치해야 함.
         let w_hit = worker(&law, &env);
@@ -1453,16 +1473,32 @@ mod tests {
         assert_eq!(hit_rows, disk_rows);
         assert_eq!(hit_cnt.m, disk_cnt.m);
 
-        // 반례 2(음성): Exact 캐시 파일의 벌칙 행 refs 원소가 비문자열로 오염됐을 때 `.ok()` 로 삼키지 않고
-        // WorkOut.err 로 명시 전파하며 오염 캐시 파일을 즉시 폐기해야 함 (INV-05).
+        // 반례 2(음성): 비문자열 ref 오염 행은 law_targets_from_rows 가 침묵 폴백 없이 명시 오류로 반환해야 하며(INV-05),
+        // worker 는 오염된 Exact 캐시를 폐기하고 재분석해(!cached) 정상 복구해야 함(#490).
         let raw = std::fs::read_to_string(&sem_file).unwrap();
         let mutated = raw.replace("\"제1조\"", "999");
         assert_ne!(raw, mutated, "Exact 캐시 변이가 실제로 적용돼야 함");
+        let mutated_rows: Vec<Value> = mutated
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let direct_err = crate::penalty::law_targets_from_rows(
+            &mutated_rows,
+            &json!("P001"),
+            &json!("벌칙정규화시험법"),
+        )
+        .expect_err("비문자열 ref 오염은 law_targets_from_rows 에서 명시 오류로 전파돼야 함");
+        assert!(
+            direct_err.contains("ref is not a str"),
+            "unexpected error: {direct_err}"
+        );
         std::fs::write(&sem_file, mutated).unwrap();
         let w_bad = worker(&law, &env);
-        let err = w_bad.err.expect("비문자열 ref 오염은 침묵 폴백이 아니라 워커 오류로 전파돼야 함");
-        assert!(err.contains("ref is not a str"), "unexpected error: {err}");
-        assert!(!sem_file.exists(), "오염된 Exact 캐시 파일은 폐기돼야 함");
+        assert!(w_bad.err.is_none(), "오염 캐시 재분석 오류: {:?}", w_bad.err);
+        assert!(!w_bad.cached, "오염된 Exact 캐시는 폐기 후 재분석돼야 함");
+        let healed = std::fs::read_to_string(&sem_file).unwrap();
+        assert!(!healed.contains("999"), "재분석된 캐시에 오염 값이 남아 있으면 안 됨");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
