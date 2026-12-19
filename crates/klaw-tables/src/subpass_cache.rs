@@ -3,8 +3,6 @@
 //! 무결성 봉투(`KLWTS01\0` + 길이 + SHA-256 다이제스트)와
 //! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
-#![allow(dead_code)]
-
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -13,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SUBPASSES: [&str; 10] = [
-    "ktax", "kequiv", "ktrty", "kdeleg", "ksurch",
-    "klimit", "kmirror", "kamend", "kquorum", "khours",
+    "ktax", "kequiv", "ktrty", "kdeleg", "ksurch", "klimit", "kmirror", "kamend", "kquorum",
+    "khours",
 ];
 
 const ENVELOPE_MAGIC: &[u8; 8] = b"KLWTS01\0";
@@ -70,7 +68,10 @@ pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8
     let mut f = File::open(&p).ok()?;
     let mut buf = Vec::new();
     if let Err(e) = f.read_to_end(&mut buf) {
-        eprintln!("klaw-tables: subpass_cache 읽기 실패({}): {e} — 미스로 처리합니다", p.display());
+        eprintln!(
+            "klaw-tables: subpass_cache 읽기 실패({}): {e} — 미스로 처리합니다",
+            p.display()
+        );
         return None;
     }
     if buf.len() < ENVELOPE_HEADER_LEN || &buf[..8] != ENVELOPE_MAGIC {
@@ -107,7 +108,12 @@ pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8
     Some(payload.to_vec())
 }
 
-pub fn store_subpass(cache_dir: &Path, subpass: &str, sig: &str, payload: &[u8]) -> Result<(), String> {
+pub fn store_subpass(
+    cache_dir: &Path,
+    subpass: &str,
+    sig: &str,
+    payload: &[u8],
+) -> Result<(), String> {
     if !is_valid_subpass(subpass) {
         return Err(format!("unknown subpass name: {subpass:?}"));
     }
@@ -117,10 +123,7 @@ pub fn store_subpass(cache_dir: &Path, subpass: &str, sig: &str, payload: &[u8])
     fs::create_dir_all(cache_dir).map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
     let dst = subpass_path(cache_dir, subpass, sig);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(
-        ".{subpass}_{sig}.{}.{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp = cache_dir.join(format!(".{subpass}_{sig}.{}.{seq}.tmp", std::process::id()));
     let digest = envelope_digest(subpass, sig, payload);
     let res = (|| -> Result<(), String> {
         let mut f = OpenOptions::new()
@@ -129,11 +132,13 @@ pub fn store_subpass(cache_dir: &Path, subpass: &str, sig: &str, payload: &[u8])
             .open(&tmp)
             .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         f.write_all(ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
-        f.write_all(&(payload.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
         f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -153,11 +158,13 @@ pub struct SubpassStats {
     pub misses: usize,
 }
 
+pub type SubpassRows = Vec<(String, Vec<u8>)>;
+
 pub fn run_subpasses_cached<F>(
     cache_dir: &Path,
     keys: &[(&str, String)],
     mut compute: F,
-) -> Result<(Vec<(String, Vec<u8>)>, SubpassStats), String>
+) -> Result<(SubpassRows, SubpassStats), String>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
@@ -177,7 +184,9 @@ where
             return Err(format!("subpass_cache: duplicate subpass {name:?}"));
         }
         if !is_valid_sig(sig) {
-            return Err(format!("subpass_cache: invalid hex signature for {name}: {sig:?}"));
+            return Err(format!(
+                "subpass_cache: invalid hex signature for {name}: {sig:?}"
+            ));
         }
     }
     let mut out = Vec::with_capacity(keys.len());
@@ -194,6 +203,211 @@ where
         }
     }
     Ok((out, stats))
+}
+
+const PACK_MAGIC: &[u8; 8] = b"KLWTPK1\0";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubpassPack {
+    pub summary_json: String,
+    pub extra_jsons: Vec<String>,
+    pub mods: Vec<String>,
+    pub warnings: Vec<String>,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+fn put_u32(out: &mut Vec<u8>, n: usize) -> Result<(), String> {
+    let v = u32::try_from(n).map_err(|_| format!("subpass pack count overflow: {n}"))?;
+    out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), String> {
+    let v = u64::try_from(b.len()).map_err(|_| "subpass pack len overflow".to_string())?;
+    out.extend_from_slice(&v.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn take_u32(buf: &[u8], cur: &mut usize) -> Result<usize, String> {
+    if *cur + 4 > buf.len() {
+        return Err("truncated u32 in subpass pack".into());
+    }
+    let v = u32::from_le_bytes([buf[*cur], buf[*cur + 1], buf[*cur + 2], buf[*cur + 3]]) as usize;
+    *cur += 4;
+    Ok(v)
+}
+
+fn take_bytes<'a>(buf: &'a [u8], cur: &mut usize) -> Result<&'a [u8], String> {
+    if *cur + 8 > buf.len() {
+        return Err("truncated len in subpass pack".into());
+    }
+    let n_u64 = u64::from_le_bytes([
+        buf[*cur],
+        buf[*cur + 1],
+        buf[*cur + 2],
+        buf[*cur + 3],
+        buf[*cur + 4],
+        buf[*cur + 5],
+        buf[*cur + 6],
+        buf[*cur + 7],
+    ]);
+    *cur += 8;
+    let n = usize::try_from(n_u64).map_err(|_| "subpass pack slice len overflow".to_string())?;
+    if *cur + n > buf.len() {
+        return Err("truncated slice in subpass pack".into());
+    }
+    let s = &buf[*cur..*cur + n];
+    *cur += n;
+    Ok(s)
+}
+
+fn take_str(buf: &[u8], cur: &mut usize) -> Result<String, String> {
+    let b = take_bytes(buf, cur)?;
+    std::str::from_utf8(b)
+        .map(String::from)
+        .map_err(|e| format!("invalid utf-8 in subpass pack: {e}"))
+}
+
+fn validate_rel_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        return Err(format!("invalid relative path in subpass pack: {rel:?}"));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("unsafe path segment in subpass pack: {rel:?}"));
+        }
+    }
+    Ok(())
+}
+
+impl SubpassPack {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(PACK_MAGIC);
+        put_bytes(&mut out, self.summary_json.as_bytes())?;
+        put_u32(&mut out, self.extra_jsons.len())?;
+        for s in &self.extra_jsons {
+            put_bytes(&mut out, s.as_bytes())?;
+        }
+        put_u32(&mut out, self.mods.len())?;
+        for m in &self.mods {
+            put_bytes(&mut out, m.as_bytes())?;
+        }
+        put_u32(&mut out, self.warnings.len())?;
+        for w in &self.warnings {
+            put_bytes(&mut out, w.as_bytes())?;
+        }
+        put_u32(&mut out, self.files.len())?;
+        for (rel, bytes) in &self.files {
+            validate_rel_path(rel)?;
+            put_bytes(&mut out, rel.as_bytes())?;
+            put_bytes(&mut out, bytes)?;
+        }
+        Ok(out)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, String> {
+        if buf.is_empty() {
+            return Ok(Self::default());
+        }
+        if buf.len() < 8 || &buf[..8] != PACK_MAGIC {
+            return Err("subpass pack magic mismatch".into());
+        }
+        let mut cur = 8usize;
+        let summary_json = take_str(buf, &mut cur)?;
+        let n_extra = take_u32(buf, &mut cur)?;
+        let mut extra_jsons = Vec::with_capacity(n_extra.min(64));
+        for _ in 0..n_extra {
+            extra_jsons.push(take_str(buf, &mut cur)?);
+        }
+        let n_mods = take_u32(buf, &mut cur)?;
+        let mut mods = Vec::with_capacity(n_mods.min(1024));
+        for _ in 0..n_mods {
+            mods.push(take_str(buf, &mut cur)?);
+        }
+        let n_warns = take_u32(buf, &mut cur)?;
+        let mut warnings = Vec::with_capacity(n_warns.min(128));
+        for _ in 0..n_warns {
+            warnings.push(take_str(buf, &mut cur)?);
+        }
+        let n_files = take_u32(buf, &mut cur)?;
+        let mut files = Vec::with_capacity(n_files.min(1024));
+        for _ in 0..n_files {
+            let rel = take_str(buf, &mut cur)?;
+            validate_rel_path(&rel)?;
+            let b = take_bytes(buf, &mut cur)?.to_vec();
+            files.push((rel, b));
+        }
+        if cur != buf.len() {
+            return Err("trailing bytes in subpass pack".into());
+        }
+        Ok(Self {
+            summary_json,
+            extra_jsons,
+            mods,
+            warnings,
+            files,
+        })
+    }
+}
+
+pub fn harvest_stage_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let rd = fs::read_dir(&d).map_err(|e| format!("read_dir {}: {e}", d.display()))?;
+        for ent in rd {
+            let ent = ent.map_err(|e| format!("read_dir entry {}: {e}", d.display()))?;
+            let ft = ent
+                .file_type()
+                .map_err(|e| format!("file_type {}: {e}", ent.path().display()))?;
+            if ft.is_dir() {
+                stack.push(ent.path());
+            } else if ft.is_file() {
+                let rel = ent
+                    .path()
+                    .strip_prefix(dir)
+                    .map_err(|e| e.to_string())?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                validate_rel_path(&rel)?;
+                paths.push((rel, ent.path()));
+            }
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(paths.len());
+    for (rel, p) in paths {
+        let bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        out.push((rel, bytes));
+    }
+    Ok(out)
+}
+
+pub fn materialize_stage_files(
+    stage_dir: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    for (rel, bytes) in files {
+        validate_rel_path(rel)?;
+        let dst = stage_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        fs::write(&dst, bytes).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -215,8 +429,15 @@ mod tests {
         };
 
         let k1 = make_keys("v1");
-        let (r1, s1) = run_subpasses_cached(&dir, &k1, |n| Ok(format!("{n}:v1").into_bytes())).unwrap();
-        assert_eq!(s1, SubpassStats { hits: 0, misses: 10 });
+        let (r1, s1) =
+            run_subpasses_cached(&dir, &k1, |n| Ok(format!("{n}:v1").into_bytes())).unwrap();
+        assert_eq!(
+            s1,
+            SubpassStats {
+                hits: 0,
+                misses: 10
+            }
+        );
         assert_eq!(r1.len(), 10);
 
         // kquorum 코드 해시만 변경: 나머지 9개 서브패스는 캐시 히트, kquorum 만 재계산
@@ -224,7 +445,8 @@ mod tests {
         let (r2, s2) = run_subpasses_cached(&dir, &k2, |n| {
             assert_eq!(n, "kquorum", "kquorum 외 서브패스 재계산 금지");
             Ok(b"kquorum:v2".to_vec())
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(s2, SubpassStats { hits: 9, misses: 1 });
         assert_eq!(
             r2.iter().find(|(n, _)| n == "kquorum").unwrap().1,
@@ -261,7 +483,8 @@ mod tests {
             .collect();
         fs::create_dir_all(&dir).unwrap();
         fs::write(subpass_path(&dir, keys[0].0, &keys[0].1), b"").unwrap();
-        let (rows, st) = run_subpasses_cached(&dir, &keys, |n| Ok(format!("REAL:{n}").into_bytes())).unwrap();
+        let (rows, st) =
+            run_subpasses_cached(&dir, &keys, |n| Ok(format!("REAL:{n}").into_bytes())).unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(st.hits, 0, "0-byte unsealed cache file must miss");
         assert_eq!(rows[0].1, format!("REAL:{}", keys[0].0).into_bytes());
@@ -275,7 +498,11 @@ mod tests {
             .filter_map(|line| {
                 let t = line.trim();
                 let name = t.strip_prefix("mod ")?.strip_suffix(";")?;
-                if name.starts_with("k") { Some(name) } else { None }
+                if name.starts_with("k") {
+                    Some(name)
+                } else {
+                    None
+                }
             })
             .collect();
         declared.sort_unstable();
@@ -299,7 +526,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "klaw_tbl_inv10_mut_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
 
         let valid_keys: Vec<(&'static str, String)> = SUBPASSES
@@ -327,7 +557,13 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(st_cold, SubpassStats { hits: 0, misses: 10 });
+        assert_eq!(
+            st_cold,
+            SubpassStats {
+                hits: 0,
+                misses: 10
+            }
+        );
 
         let (_, _) = run_subpasses_cached(&inc_dir, &valid_keys, |n| {
             if n == "ktrty" {
@@ -342,7 +578,13 @@ mod tests {
             panic!("all 10 subpasses including empty ktrty payload must hit cache")
         })
         .unwrap();
-        assert_eq!(st_warm, SubpassStats { hits: 10, misses: 0 });
+        assert_eq!(
+            st_warm,
+            SubpassStats {
+                hits: 10,
+                misses: 0
+            }
+        );
 
         let p_tax = subpass_path(&inc_dir, valid_keys[0].0, &valid_keys[0].1);
         let mut b_tax = fs::read(&p_tax).unwrap();

@@ -51,7 +51,12 @@ fn rx_head_bad_follow() -> &'static Regex {
 
 fn rx_annex_marker() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)(?:부속서|의정서|부록|별표|부칙|부속협정|\bANNEX\b|\bPROTOCOL\b|\bAPPENDIX\b)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:부속서|의정서|부록|별표|부칙|부속협정|\bANNEX\b|\bPROTOCOL\b|\bAPPENDIX\b)",
+        )
+        .unwrap()
+    })
 }
 
 fn is_sentence_like(rest: &str) -> bool {
@@ -61,16 +66,24 @@ fn is_sentence_like(rest: &str) -> bool {
 
 fn rx_treaty() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?:협약|협정|조약|의정서|규약|헌장|약정|합의서|교환각서)(?:$|[^가-힣])").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"(?:협약|협정|조약|의정서|규약|헌장|약정|합의서|교환각서)(?:$|[^가-힣])")
+            .unwrap()
+    })
 }
 
 fn rx_deleted_art() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^\s*(?:\([^)]*\)\s*)?삭제(?:\s*(?:<[^>]*>|〈[^〉]*〉|\[[^\]]*\]))*\s*\.?\s*$").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"^\s*(?:\([^)]*\)\s*)?삭제(?:\s*(?:<[^>]*>|〈[^〉]*〉|\[[^\]]*\]))*\s*\.?\s*$")
+            .unwrap()
+    })
 }
 
 fn is_hangul_start(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+    s.chars()
+        .next()
+        .is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
 }
 
 fn is_head(rest: &str) -> bool {
@@ -86,7 +99,11 @@ pub fn tkey(name: &str) -> String {
 
 fn artnum(main: &str, sub: &str) -> i64 {
     let m: i64 = main.parse().unwrap_or(0);
-    let s: i64 = if sub.is_empty() { 0 } else { sub.parse().unwrap_or(0) };
+    let s: i64 = if sub.is_empty() {
+        0
+    } else {
+        sub.parse().unwrap_or(0)
+    };
     m * 1000 + s
 }
 
@@ -95,7 +112,11 @@ fn artlabel(code: i64) -> String {
         return String::new();
     }
     let (m, s) = (code / 1000, code % 1000);
-    if s > 0 { format!("제{m}조의{s}") } else { format!("제{m}조") }
+    if s > 0 {
+        format!("제{m}조의{s}")
+    } else {
+        format!("제{m}조")
+    }
 }
 
 fn ymd(s: &str) -> String {
@@ -128,9 +149,20 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
     let mut root_tag = String::new();
     let mut stack: Vec<String> = Vec::new();
     let mut texts: HashMap<String, String> = HashMap::new();
-    let wanted = ["조약내용", "조약일련번호", "조약명_한글", "조약번호", "발효일자", "국회비준동의여부"];
+    let wanted = [
+        "조약내용",
+        "조약일련번호",
+        "조약명_한글",
+        "조약번호",
+        "발효일자",
+        "국회비준동의여부",
+    ];
     let active_wanted = |stack: &[String]| -> Option<String> {
-        stack.iter().rev().find(|tag| wanted.contains(&tag.as_str())).cloned()
+        stack
+            .iter()
+            .rev()
+            .find(|tag| wanted.contains(&tag.as_str()))
+            .cloned()
     };
 
     loop {
@@ -140,7 +172,10 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
                 if root_tag.is_empty() {
                     root_tag = name.clone();
                 }
-                if matches!(name.as_str(), "p" | "P" | "br" | "BR" | "div" | "DIV" | "li" | "LI") {
+                if matches!(
+                    name.as_str(),
+                    "p" | "P" | "br" | "BR" | "div" | "DIV" | "li" | "LI"
+                ) {
                     if let Some(cur) = active_wanted(&stack) {
                         let entry = texts.entry(cur).or_default();
                         if !entry.is_empty() && !entry.ends_with('\n') {
@@ -199,9 +234,13 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
         return Ok(None);
     }
     let get = |k: &str| texts.get(k).map(|s| s.as_str()).unwrap_or("");
-    let body = get("조약내용").replace("&nbsp;", " ").replace("&middot;", "·");
+    let body = get("조약내용")
+        .replace("&nbsp;", " ")
+        .replace("&middot;", "·");
     let text = if let Some(cap) = rx_body().captures(&body) {
-        cap.get(1).map(|m| m.as_str().to_string()).unwrap_or_default()
+        cap.get(1)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default()
     } else {
         let s1 = rx_strip_gong().replace_all(&body, "");
         rx_strip_no().replace_all(&s1, "").into_owned()
@@ -241,7 +280,11 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
         }
         for i in 0..heads.len() {
             let (_st, en, code, ref rest) = heads[i];
-            let end = if i + 1 < heads.len() { heads[i + 1].0 } else { stop };
+            let end = if i + 1 < heads.len() {
+                heads[i + 1].0
+            } else {
+                stop
+            };
             let body_seg = text[en..end].trim().to_string();
             let is_del = (rx_deleted_art().is_match(rest) && body_seg.is_empty())
                 || (rest.trim().is_empty() && rx_deleted_art().is_match(&body_seg));
@@ -254,12 +297,21 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
         }
     }
 
-    let mains: Vec<i64> = order.iter().copied().filter(|c| c % 1000 == 0).map(|c| c / 1000).collect();
+    let mains: Vec<i64> = order
+        .iter()
+        .copied()
+        .filter(|c| c % 1000 == 0)
+        .map(|c| c / 1000)
+        .collect();
     let contiguous = !mains.is_empty()
         && mains.len() >= 3
         && mains.iter().enumerate().all(|(i, &m)| m == (i as i64) + 1);
     let rat_raw = get("국회비준동의여부").trim().to_ascii_uppercase();
-    let ratified = if rat_raw == "Y" || rat_raw == "N" { rat_raw } else { String::new() };
+    let ratified = if rat_raw == "Y" || rat_raw == "N" {
+        rat_raw
+    } else {
+        String::new()
+    };
 
     Ok(Some(Treaty {
         id: get("조약일련번호").trim().to_string(),
@@ -278,9 +330,11 @@ fn collect_xml_files_checked(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), S
     if !dir.exists() {
         return Err(format!("조약 디렉터리가 존재하지 않음: {}", dir.display()));
     }
-    let rd = fs::read_dir(dir).map_err(|e| format!("조약 디렉터리 읽기 실패 ({}): {e}", dir.display()))?;
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("조약 디렉터리 읽기 실패 ({}): {e}", dir.display()))?;
     for entry in rd {
-        let entry = entry.map_err(|e| format!("조약 디렉터리 항목 읽기 실패 ({}): {e}", dir.display()))?;
+        let entry =
+            entry.map_err(|e| format!("조약 디렉터리 항목 읽기 실패 ({}): {e}", dir.display()))?;
         let p = entry.path();
         if p.is_dir() {
             collect_xml_files_checked(&p, out)?;
@@ -299,7 +353,8 @@ pub fn load_treaties_checked(dirs: &[String]) -> Result<Vec<Treaty>, String> {
         collect_xml_files_checked(Path::new(d), &mut files)?;
         files.sort();
         for f in files {
-            let bytes = fs::read(&f).map_err(|e| format!("조약 XML 읽기 실패 ({}): {e}", f.display()))?;
+            let bytes =
+                fs::read(&f).map_err(|e| format!("조약 XML 읽기 실패 ({}): {e}", f.display()))?;
             let Some(t) = parse_treaty_bytes(&bytes)
                 .map_err(|e| format!("조약 XML 파싱 실패 ({}): {e}", f.display()))?
             else {
@@ -370,7 +425,8 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
     let mut lawname: HashMap<String, String> = HashMap::new();
     let f_laws = File::open(laws_p).map_err(|e| format!("laws 파일 열기 실패 ({laws_p}): {e}"))?;
     for (lineno, line_res) in BufReader::new(f_laws).lines().enumerate() {
-        let ln = line_res.map_err(|e| format!("laws 파일 읽기 실패 ({laws_p}:{}): {e}", lineno + 1))?;
+        let ln =
+            line_res.map_err(|e| format!("laws 파일 읽기 실패 ({laws_p}:{}): {e}", lineno + 1))?;
         if ln.trim().is_empty() {
             continue;
         }
@@ -395,15 +451,25 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
 
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
     st.insert("treaties".into(), treaties.len() as i64);
-    st.insert("treaties_with_articles".into(), treaties.iter().filter(|t| !t.arts.is_empty() || !t.deleted_arts.is_empty()).count() as i64);
-    st.insert("treaties_contiguous".into(), treaties.iter().filter(|t| t.contiguous).count() as i64);
+    st.insert(
+        "treaties_with_articles".into(),
+        treaties
+            .iter()
+            .filter(|t| !t.arts.is_empty() || !t.deleted_arts.is_empty())
+            .count() as i64,
+    );
+    st.insert(
+        "treaties_contiguous".into(),
+        treaties.iter().filter(|t| t.contiguous).count() as i64,
+    );
 
     let mut rows: Vec<J> = Vec::new();
     let mut faults: Vec<J> = Vec::new();
 
     let f_refs = File::open(refs_p).map_err(|e| format!("refs 파일 열기 실패 ({refs_p}): {e}"))?;
     for (lineno, line_res) in BufReader::new(f_refs).lines().enumerate() {
-        let ln = line_res.map_err(|e| format!("refs 파일 읽기 실패 ({refs_p}:{}): {e}", lineno + 1))?;
+        let ln =
+            line_res.map_err(|e| format!("refs 파일 읽기 실패 ({refs_p}:{}): {e}", lineno + 1))?;
         if ln.trim().is_empty() {
             continue;
         }
@@ -432,7 +498,11 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
         let quote = r.get("quote").and_then(|x| x.as_str()).unwrap_or("");
 
         let k = tkey(nm);
-        let t_opt = if dup.contains(&k) { None } else { byname.get(&k).map(|&idx| &treaties[idx]) };
+        let t_opt = if dup.contains(&k) {
+            None
+        } else {
+            byname.get(&k).map(|&idx| &treaties[idx])
+        };
 
         let mut fields: Vec<(&'static str, J)> = vec![
             ("src", j_val(src_val)),
@@ -513,12 +583,18 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
         rows.push(J::Obj(fields));
     }
 
-    fs::create_dir_all(out_dir).map_err(|e| format!("출력 디렉터리 생성 실패 ({}): {e}", out_dir.display()))?;
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("출력 디렉터리 생성 실패 ({}): {e}", out_dir.display()))?;
     let out_file = out_dir.join("treaty_cites.jsonl");
-    let mut fo = BufWriter::new(File::create(&out_file).map_err(|e| format!("출력 파일 생성 실패 ({}): {e}", out_file.display()))?);
+    let mut fo = BufWriter::new(
+        File::create(&out_file)
+            .map_err(|e| format!("출력 파일 생성 실패 ({}): {e}", out_file.display()))?,
+    );
     for row in &rows {
-        fo.write_all(row.dumps().as_bytes()).map_err(|e| format!("출력 쓰기 실패: {e}"))?;
-        fo.write_all(b"\n").map_err(|e| format!("출력 쓰기 실패: {e}"))?;
+        fo.write_all(row.dumps().as_bytes())
+            .map_err(|e| format!("출력 쓰기 실패: {e}"))?;
+        fo.write_all(b"\n")
+            .map_err(|e| format!("출력 쓰기 실패: {e}"))?;
     }
     fo.flush().map_err(|e| format!("출력 flush 실패: {e}"))?;
 
@@ -532,7 +608,12 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
     );
     let st_obj = J::Obj(
         st.iter()
-            .map(|(k, &v)| (Box::leak(k.clone().into_boxed_str()) as &'static str, J::I(v)))
+            .map(|(k, &v)| {
+                (
+                    Box::leak(k.clone().into_boxed_str()) as &'static str,
+                    J::I(v),
+                )
+            })
             .collect(),
     );
     Ok(J::Obj(vec![
@@ -542,13 +623,69 @@ fn run_trty(dirs: &[String], laws_p: &str, refs_p: &str, out_dir: &Path) -> Resu
     ]))
 }
 
+fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if laws_p == "-" || refs_p == "-" {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"klaw-tables-ktrty-input-v1\0");
+    for fp in [laws_p, refs_p] {
+        let mut f = File::open(fp).ok()?;
+        let mut sub = Sha256::new();
+        std::io::copy(&mut f, &mut sub).ok()?;
+        h.update((fp.len() as u64).to_le_bytes());
+        h.update(fp.as_bytes());
+        h.update(sub.finalize());
+    }
+    h.update((dirs.len() as u64).to_le_bytes());
+    for d in dirs {
+        h.update((d.len() as u64).to_le_bytes());
+        h.update(d.as_bytes());
+        let dp = Path::new(d);
+        if !dp.is_dir() {
+            return None;
+        }
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let mut stack = vec![dp.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let rd = fs::read_dir(&cur).ok()?;
+            for ent in rd {
+                let ent = ent.ok()?;
+                let ft = ent.file_type().ok()?;
+                if ft.is_dir() {
+                    stack.push(ent.path());
+                } else if ft.is_file() {
+                    entries.push(ent.path());
+                }
+            }
+        }
+        entries.sort();
+        h.update((entries.len() as u64).to_le_bytes());
+        for ep in entries {
+            let rel = ep.strip_prefix(dp).ok()?.to_string_lossy();
+            h.update((rel.len() as u64).to_le_bytes());
+            h.update(rel.as_bytes());
+            let mut f = File::open(&ep).ok()?;
+            let mut sub = Sha256::new();
+            std::io::copy(&mut f, &mut sub).ok()?;
+            h.update(sub.finalize());
+        }
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
 pub fn main(args: &[String]) {
     use crate::cli;
-    let (mut trty_arg, mut laws_p, mut refs_p, mut out_dir) = (
+    use crate::subpass_cache::{
+        load_subpass, materialize_stage_files, store_subpass, subpass_key, SubpassPack,
+    };
+    let (mut trty_arg, mut laws_p, mut refs_p, mut out_dir, mut cache_dir_opt) = (
         None::<String>,
         None::<String>,
         None::<String>,
         None::<PathBuf>,
+        None::<String>,
     );
     let mut i = 0;
     while i < args.len() {
@@ -569,6 +706,10 @@ pub fn main(args: &[String]) {
                 let v = cli::value(args, &mut i, "--out");
                 cli::set_once(&mut out_dir, "--out", PathBuf::from(v));
             }
+            "--cache-dir" => {
+                let v = cli::value(args, &mut i, "--cache-dir");
+                cli::set_once(&mut cache_dir_opt, "--cache-dir", v);
+            }
             a => cli::usage(&format!("모르는 인자 {a}")),
         }
         i += 1;
@@ -577,8 +718,62 @@ pub fn main(args: &[String]) {
     let laws_p = laws_p.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     let refs_p = refs_p.unwrap_or_else(|| cli::usage("--refs 가 없습니다"));
     let out_dir = out_dir.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
+    let cache_dir = cache_dir_opt
+        .or_else(|| std::env::var("KLAW_TABLES_CACHE_DIR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
-    let dirs: Vec<String> = trty_arg.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+    let dirs: Vec<String> = trty_arg
+        .split(',')
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(croot) = cache_dir.as_deref() {
+        if let Some(in_sha) = trty_input_sha(&dirs, &laws_p, &refs_p) {
+            let cdir = croot.join("tables_v1");
+            let sig = subpass_key("ktrty", env!("KLAW_TABLES_SUB_KTRTY_HASH"), &in_sha);
+            if let Some(raw_pack) = load_subpass(&cdir, "ktrty", &sig) {
+                if let Ok(pack) = SubpassPack::decode(&raw_pack) {
+                    if fs::create_dir_all(&out_dir).is_ok()
+                        && materialize_stage_files(&out_dir, &pack.files).is_ok()
+                    {
+                        crate::print_summary(&J::Raw(pack.summary_json));
+                        return;
+                    }
+                }
+            }
+            match run_trty(&dirs, &laws_p, &refs_p, &out_dir) {
+                Ok(out) => {
+                    let tc_path = out_dir.join("treaty_cites.jsonl");
+                    if let Ok(tc_bytes) = fs::read(&tc_path) {
+                        let pack = SubpassPack {
+                            summary_json: out.dumps(),
+                            extra_jsons: Vec::new(),
+                            mods: Vec::new(),
+                            warnings: Vec::new(),
+                            files: vec![("treaty_cites.jsonl".to_string(), tc_bytes)],
+                        };
+                        if let Ok(enc) = pack.encode() {
+                            if let Err(e) = store_subpass(&cdir, "ktrty", &sig, &enc) {
+                                eprintln!(
+                                    "[주의] klaw-tables: ktrty 캐시 저장 실패({}): {e}",
+                                    cdir.display()
+                                );
+                            }
+                        }
+                    }
+                    crate::print_summary(&out);
+                }
+                Err(e) => {
+                    eprintln!("klaw-tables trty 오류: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+    }
+
     match run_trty(&dirs, &laws_p, &refs_p, &out_dir) {
         Ok(out) => crate::print_summary(&out),
         Err(e) => {
@@ -617,10 +812,22 @@ mod tests {
         assert_eq!(t.n, 3);
 
         let xml_n = r#"<TrtyService><조약일련번호>102</조약일련번호><조약명_한글>행정협정</조약명_한글><국회비준동의여부>n</국회비준동의여부><조약내용></조약내용></TrtyService>"#;
-        assert_eq!(parse_treaty_bytes(xml_n.as_bytes()).unwrap().unwrap().ratified, "N");
+        assert_eq!(
+            parse_treaty_bytes(xml_n.as_bytes())
+                .unwrap()
+                .unwrap()
+                .ratified,
+            "N"
+        );
 
         let xml_u = r#"<TrtyService><조약일련번호>103</조약일련번호><조약명_한글>미상협정</조약명_한글><조약내용></조약내용></TrtyService>"#;
-        assert_eq!(parse_treaty_bytes(xml_u.as_bytes()).unwrap().unwrap().ratified, "");
+        assert_eq!(
+            parse_treaty_bytes(xml_u.as_bytes())
+                .unwrap()
+                .unwrap()
+                .ratified,
+            ""
+        );
     }
 
     #[test]
@@ -635,7 +842,12 @@ mod tests {
   <조약내용><p>제1조 목적</p><p>목적 본문</p><p>제2조 적용범위</p><p>제1조 규정은 민간항공기에 적용한다.</p><p>제3조 효력</p><p>효력 본문</p></조약내용>
 </TrtyService>"#;
         let t = parse_treaty_bytes(xml.as_bytes()).unwrap().unwrap();
-        assert_eq!(t.n, 3, "제1~3조 모두 추출되어야 함: {:?}", t.arts.keys().collect::<Vec<_>>());
+        assert_eq!(
+            t.n,
+            3,
+            "제1~3조 모두 추출되어야 함: {:?}",
+            t.arts.keys().collect::<Vec<_>>()
+        );
         assert!(t.contiguous);
         assert!(t.arts.contains_key(&3000));
     }
@@ -677,15 +889,24 @@ mod tests {
         .unwrap();
 
         let res = run_trty(
-            &[d1.to_string_lossy().into_owned(), d2.to_string_lossy().into_owned()],
+            &[
+                d1.to_string_lossy().into_owned(),
+                d2.to_string_lossy().into_owned(),
+            ],
             laws_p.to_str().unwrap(),
             refs_p.to_str().unwrap(),
             &out,
         )
         .unwrap();
         let s = res.dumps();
-        assert!(s.contains(r#""treaties": 1"#), "동일 조약 중복 제거 필요: {s}");
-        assert!(s.contains(r#""kind": "treatyCiteDeleted""#), "삭제 조문 신호 필요: {s}");
+        assert!(
+            s.contains(r#""treaties": 1"#),
+            "동일 조약 중복 제거 필요: {s}"
+        );
+        assert!(
+            s.contains(r#""kind": "treatyCiteDeleted""#),
+            "삭제 조문 신호 필요: {s}"
+        );
         let cites = fs::read_to_string(out.join("treaty_cites.jsonl")).unwrap();
         assert!(cites.contains(r#""link": "deleted""#), "got: {cites}");
 
@@ -696,7 +917,8 @@ mod tests {
             laws_p.to_str().unwrap(),
             refs_p.to_str().unwrap(),
             &out,
-        ).is_err());
+        )
+        .is_err());
         let bad_refs = dir.join("bad_refs.jsonl");
         fs::write(&bad_refs, "{not json\n").unwrap();
         assert!(run_trty(
@@ -704,7 +926,8 @@ mod tests {
             laws_p.to_str().unwrap(),
             bad_refs.to_str().unwrap(),
             &out,
-        ).is_err());
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
