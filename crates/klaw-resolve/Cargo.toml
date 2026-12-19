@@ -14,7 +14,7 @@ name = "klaw-resolve"
 path = "src/main.rs"
 
 [dependencies]
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
 libc = "0.2"
 regex = "1"
 rayon = "1"
