@@ -12,6 +12,7 @@ pub mod cyk;
 pub mod device;
 pub mod earley;
 pub mod norm_sat;
+pub mod remote;
 pub mod rocm;
 pub mod wire;
 
