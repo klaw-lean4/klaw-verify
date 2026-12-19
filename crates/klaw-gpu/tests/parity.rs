@@ -11,7 +11,7 @@ use klaw_gpu::{
     cyk_parse_batch, decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
     earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256,
     lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
-    EarleyJobPayload, EarleyPayloadError, GpuBackendKind, GpuContext,
+    EarleyJobPayload, EarleyPayloadError,
 };
 use klaw_knp::np::{gram_only, K};
 use ksem_earley::{extract_dag, recognize_with};
@@ -343,13 +343,6 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
             panic!("expected active GPU backend {req_be}, but no GPU adapter was initialized");
         }
         eprintln!("klaw-gpu: no hardware GPU adapter found, exercising deterministic CPU fallback");
-    }
-
-    // 현재 머신에 탑재된 모든 가용 GPU 백엔드(CUDA, ROCm, wgpu)가 CPU 참조 구현과 Dag 노드 번호까지 100% 일치하는지 교차 검증
-    for kind in [GpuBackendKind::Cuda, GpuBackendKind::Rocm, GpuBackendKind::Wgpu] {
-        if let Some(kctx) = GpuContext::try_new_for(kind) {
-            eprintln!("klaw-gpu available backend verified: {} -> {}", kind.as_str(), kctx.device_name());
-        }
     }
 
     let mut gpu_count = 0usize;
