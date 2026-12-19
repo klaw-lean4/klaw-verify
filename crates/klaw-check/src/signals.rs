@@ -358,7 +358,8 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
         *seen.entry(&a.code).or_default() += 1;
     }
     for a in arts {
-        if a.deleted || seen[&a.code] > 1 {
+        // 본문 신호와 같이 no_sem 조의 번호 건너뜀도 세지 않는다 (#33).
+        if a.deleted || a.no_sem || seen[&a.code] > 1 {
             continue;
         }
         let mut nos: Vec<Code> = a.paras.iter().filter(|p| p.no.nz()).map(|p| p.no.clone()).collect();
@@ -414,6 +415,22 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// no_sem 조의 항 번호 빈자리는 세지 않고 현행 조의 빈자리는 센다 (#33).
+    #[test]
+    fn issue_33_no_sem_para_gap_is_not_signaled() {
+        let art = |no_sem| SArt {
+            code: Code::S(1000), deleted: false, no_sem, text: "",
+            paras: vec![
+                SPara { no: Code::S(1), deleted: false, text: "", items: vec![] },
+                SPara { no: Code::S(3), deleted: false, text: "", items: vec![] },
+            ],
+        };
+        let kinds = |no_sem| signal_faults("L", "시험법", &[art(no_sem)], &Value::Null).unwrap()
+            .into_iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(kinds(false).contains(&"paraJump".into()));
+        assert!(!kinds(true).contains(&"paraJump".into()));
+    }
     #[test]
     fn basic() {
         let v = text_signals("제3조제2항제1호제4조 및 및 2023년 2월 29일 2024. 2. 30. (그 그 것)");
