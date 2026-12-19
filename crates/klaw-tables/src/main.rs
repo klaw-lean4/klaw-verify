@@ -23,6 +23,7 @@ mod khours;
 mod klimit;
 mod kmirror;
 mod kquorum;
+mod subpass_cache;
 mod ksurch;
 mod ktax;
 mod ktrty;
