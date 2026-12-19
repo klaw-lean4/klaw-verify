@@ -10,6 +10,7 @@ pub mod penalty;
 pub mod pyjson;
 pub mod sem;
 pub mod total;
+pub mod unit_cas;
 
 use sha2::{Digest, Sha256};
 
@@ -27,7 +28,9 @@ pub fn check_law_id(id: &str) -> Result<(), String> {
     }
     for c in id.chars() {
         if c == '/' || c == '\\' || c == '\0' || c.is_control() {
-            return Err(format!("법령 id 에 경로 구분자나 제어 문자가 있습니다: {id:?}"));
+            return Err(format!(
+                "법령 id 에 경로 구분자나 제어 문자가 있습니다: {id:?}"
+            ));
         }
     }
     Ok(())
@@ -64,16 +67,20 @@ pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
     // 지식베이스 용어 표가 비어 있으면 단일 16자리 해시를 유지해 Python↔Rust 캐시 동치를 보존하고(#368),
     // 활성 규칙 바이트가 있을 때는 `code_ver::rules_ver` 2축 버전을 방출한다(#37).
     if let Some(kb) = ksem_front::kterm::active_rules_bytes() {
-        let mut rh = Sha256::new();
-        rh.update(b":kb-term:");
-        rh.update(kb);
-        let rules_hex = rh
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()[..16]
-            .to_string();
+        let rules_hex = rules_ver_from_kb_bytes(&kb);
         return Ok(format!("{code_hex}::{rules_hex}"));
     }
     Ok(code_hex)
+}
+
+/// 활성 지식베이스 용어 규칙 바이트(`kb_term_rules.json`)에서 결정적 16자 `rules_ver` 해시를 계산한다 (#37).
+pub fn rules_ver_from_kb_bytes(kb: &[u8]) -> String {
+    let mut rh = Sha256::new();
+    rh.update(b":kb-term:");
+    rh.update(kb);
+    rh.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()[..16]
+        .to_string()
 }
