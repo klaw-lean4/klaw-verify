@@ -621,25 +621,33 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
-                if let Ok(sm) = crate::manifest::hash_sem_file(&id, &path) {
-                    if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
-                        let (lines, exp) = shard_lines(&recs, env.style)?;
-                        CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
-                        let active_typing = recs
-                            .typing
-                            .into_iter()
-                            .filter(|t| !flag_on(t.get("expired")))
-                            .collect();
-                        return Ok(WorkOut {
-                            st: Some(st),
-                            shard_lines: lines,
-                            typing: active_typing,
-                            expired: exp,
-                            cached: true,
-                            sem_meta: Some(sm),
-                            err: None,
-                        });
+                match crate::manifest::hash_sem_file(&id, &path) {
+                    Ok(sm) => {
+                        if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                            let (lines, exp) = shard_lines(&recs, env.style)?;
+                            CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                            let active_typing = recs
+                                .typing
+                                .into_iter()
+                                .filter(|t| !flag_on(t.get("expired")))
+                                .collect();
+                            return Ok(WorkOut {
+                                st: Some(st),
+                                shard_lines: lines,
+                                typing: active_typing,
+                                expired: exp,
+                                cached: true,
+                                sem_meta: Some(sm),
+                                err: None,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "klaw-sem: 경고: _rec 히트 대상 sem 캐시 무결성 확인 실패({}) — 재분석합니다: {e}",
+                            path.display()
+                        );
                     }
                 }
                 CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -664,7 +672,15 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                     sem_meta = Some(sm);
                     processed = Some(pair);
                 }
-                _ => {
+                (r_res, h_res) => {
+                    let why = r_res
+                        .err()
+                        .or_else(|| h_res.err())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    eprintln!(
+                        "klaw-sem: 경고: 오염·손상된 sem 캐시 폐기 후 재분석합니다 ({}): {why}",
+                        path.display()
+                    );
                     let _ = std::fs::remove_file(&path);
                 }
             }
