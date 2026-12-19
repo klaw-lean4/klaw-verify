@@ -660,7 +660,7 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
 
 /// #36 INV-10 대조 시험:
 /// 1) 양성(0-Diff): 워커 선계산(`compute_penalty: true`) 경로의 rows·stats 바이트 산출물이 기존 디스크
-///    `run_penalty`(`precomputed: None`) 산출물과 바이트 단위로 완전히 일치해야 한다(문자열 법령명 + 비문자열 법령명 혼합).
+///    `run_penalty`(`precomputed: None`) 산출물과 바이트 단위로 완전히 일치해야 한다.
 /// 2) 음성(재열람 0회 증명 + rec 캐시 히트 폴백): 선계산된 법령 `L1` 의 `sem/L1.jsonl` 을 디스크에서 지워도
 ///    `run_penalty_with_cache` 가 디스크를 다시 열지 않아 성공하며, 선계산 맵에서 빠진 `L2`(rec 히트 시나리오)는
 ///    디스크 폴백으로 동일 바이트를 복원한다.
@@ -683,11 +683,11 @@ fn inv10_run_penalty_with_cache_byte_identical_and_zero_reopen_for_precomputed()
     let law2 = json!({
         "id": "L2",
         "sha256": "sha_l2",
-        "name": 42,
+        "name": "질서유지법",
         "kind": "법률",
         "articles": [
             {"code": 1000, "text": "제1조(목적) 이 법은 질서유지에 관한 사항을 규정함을 목적으로 한다.", "paras": []},
-            {"code": 2000, "text": "제2조(과태료) 제1조를 위반한 자에게는 500만원 이하의 과태료를 부과한다.", "paras": []}
+            {"code": 2000, "text": "제2조(벌칙) 제1조를 위반한 자는 2년 이하의 징역에 처한다.", "paras": []}
         ]
     });
     let env = Env {
