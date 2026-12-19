@@ -1998,6 +1998,20 @@ impl Checker {
             Some(Value::String(x)) => Some(x.clone()),
             Some(v) => return Err(format!("amb 가 문자열이 아니다: {v}")),
         };
+        let alts_opt: Option<Vec<String>> = match r.get("alts") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(a)) => {
+                let mut out_alts = Vec::with_capacity(a.len());
+                for v in a {
+                    let Some(s) = v.as_str() else {
+                        return Err(format!("alts 원소가 문자열이 아니다: {v}"));
+                    };
+                    out_alts.push(s.to_string());
+                }
+                Some(out_alts)
+            }
+            Some(v) => return Err(format!("alts 가 목록이 아니다: {v}")),
+        };
         let dst0 = match get(r, "dst")? {
             Value::Null => {
                 r.insert("status".into(), s("external"));
@@ -2008,23 +2022,19 @@ impl Checker {
         };
         let mut dst = dst0;
         let mut alt_switched = false;
-        if r.get("alts").is_some_and(truthy) && !self.ref_resolves(&dst, &w, &dst_art) {
-            let alts = match r.get("alts") {
-                Some(Value::Array(a)) => a.clone(),
-                Some(v) => return Err(format!("alts 가 목록이 아니다: {v}")),
-                None => vec![],
-            };
-            for nm in alts {
-                let Some(nm) = nm.as_str() else { continue };
-                if let Some(&ai) = self.byname.get(nm) {
-                    let aid = self.laws[ai].id.clone();
-                    if self.ref_resolves(&aid, &w, &dst_art) {
-                        r.insert("dst".into(), s(&aid));
-                        r.insert("dst_name".into(), s(nm));
-                        r.insert("status_note".into(), s("ok_ambig"));
-                        dst = aid;
-                        alt_switched = true;
-                        break;
+        if let Some(alts) = alts_opt {
+            if !alts.is_empty() && !self.ref_resolves(&dst, &w, &dst_art) {
+                for nm in &alts {
+                    if let Some(&ai) = self.byname.get(&norm(nm)) {
+                        let aid = self.laws[ai].id.clone();
+                        if self.ref_resolves(&aid, &w, &dst_art) {
+                            r.insert("dst".into(), s(&aid));
+                            r.insert("dst_name".into(), s(&self.laws[ai].name));
+                            r.insert("status_note".into(), s("ok_ambig"));
+                            dst = aid;
+                            alt_switched = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -4978,5 +4988,76 @@ mod tests {
         assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [{"art": 1}]}), d).is_err());
         assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [1]}), d).is_err());
         assert_eq!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": []}), d).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn issue_16_alts_normalizes_law_name_and_rejects_non_string_elements() {
+        let mk_law_art = |id: &str, name: &str, code: i64| {
+            let mut arts = IndexMap::new();
+            arts.insert(
+                Code::S(code),
+                vec![Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                }],
+            );
+            Law {
+                id: id.into(),
+                name: name.into(),
+                context: false,
+                leff: "20250101".into(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts,
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: None,
+                doc_date: String::new(),
+                reg_date: String::new(),
+                old_version: false,
+                eff_digits: "20250101".into(),
+            }
+        };
+        let checker = Checker::new(
+            vec![
+                mk_law_art("L1", "기본시험법", 1000),
+                mk_law_art("L2", "대안시험법", 5000),
+            ],
+            "20260101".into(),
+        );
+
+        // 양성 대조: 공백(전각 공백 포함) 차이가 있는 대안 법령명("대안  시험\u{3000}법")도 norm 정규화 키로 byname 에서 해소된다.
+        let mut r_ok = serde_json::json!({
+            "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+            "dst": "L1", "dst_art": 5000, "dst_para": 0, "dst_item": 0,
+            "quote": "제5조", "alts": ["대안  시험\u{3000}법"]
+        });
+        let res = checker.check_ref(r_ok.as_object_mut().unwrap(), false).unwrap();
+        assert!(res.ok && res.fault.is_none());
+        assert_eq!(r_ok["dst"], "L2");
+        assert_eq!(r_ok["dst_name"], "대안시험법");
+        assert_eq!(r_ok["status_note"], "ok_ambig");
+
+        // 음성 대조: 비문자열 원소(정수·객체)나 비배열 alts 는 해소 성공 경로에서도 침묵 무시되지 않고 명시 오류를 낸다.
+        for bad_alts in [
+            serde_json::json!([123]),
+            serde_json::json!(["대안 시험법", 123]),
+            serde_json::json!(false),
+        ] {
+            let mut r_bad = serde_json::json!({
+                "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+                "dst": "L1", "dst_art": 1000, "dst_para": 0, "dst_item": 0,
+                "quote": "제1조", "alts": bad_alts
+            });
+            assert!(checker.check_ref(r_bad.as_object_mut().unwrap(), false).is_err());
+        }
     }
 }
