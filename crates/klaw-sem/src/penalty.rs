@@ -296,10 +296,8 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
     Some(dedup)
 }
 
-/// 법령 하나: (후보 행, 집계)
+/// 법령 하나: (후보 행, 집계) — 디스크에서 `sem/<id>.jsonl` 을 읽어 `law_targets_from_rows` 로 위임한다.
 pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, Counter)> {
-    let mut out = vec![];
-    let mut st = Counter::default();
     let f = match std::fs::File::open(sem_path) {
         Ok(f) => f,
         // sem 파일이 없는 법령을 빈 결과로 성공시키지 않는다(`--sem-dir` 오타가 조용히 지나갔다, #760)
@@ -316,8 +314,16 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
             recs.push(r);
         }
     }
+    law_targets_from_rows(&recs, id, name)
+}
+
+/// 이미 메모리에 올라온 법령 `sem` 행 목록으로 벌칙·과태료 의무 없음 후보를 계산한다 (#36).
+/// 워커 단계에서 호출하면 `run_penalty` 가 `sem/<id>.jsonl` 을 사후 재열람하지 않는다.
+pub fn law_targets_from_rows(recs: &[Value], id: &Value, name: &Value) -> R<(Vec<Value>, Counter)> {
+    let mut out = vec![];
+    let mut st = Counter::default();
     let x = rx();
-    for r in &recs {
+    for r in recs {
         let m = r.get("mod").and_then(|v| v.as_str());
         // `ok: "false"` 같은 문자열은 참이 아니다 (#760)
         if !m.map(|m| PEN_MODS.contains(&m)).unwrap_or(false) || r.get("ok") != Some(&Value::Bool(true)) {
@@ -369,7 +375,7 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
             }
             let lab: String = refs[k as usize].as_str().ok_or("ref is not a str")?.split(klaw_xml::py::is_space).collect();
             st.incr("penalty_refs");
-            let Some(targets) = parse_targets(&lab, r_art, &recs, x) else {
+            let Some(targets) = parse_targets(&lab, r_art, recs, x) else {
                 st.incr("out_of_scope");
                 continue;
             };
