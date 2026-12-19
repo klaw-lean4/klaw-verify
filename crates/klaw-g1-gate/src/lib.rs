@@ -807,7 +807,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "20250101",
             vec![
                 art(1000, "범위", "제1조(범위) 「안전기본법」 제1조부터 제3조까지 및 「미편입외부법」 제2조에 따른다."),
-                art(2000, "준용", "제2조(준용) 「안전기본법」 제2조는 시설운영자에 관하여 준용한다. 이 경우 \"관리자\"는 \"시설운영자\"로 본다."),
+                art(2000, "준용", "제2조(준용) 「안전기본법」 제2조를 준용한다. 이 경우 \"관리자\"는 \"시설운영자\"로 본다."),
             ],
             false,
         ),
@@ -828,7 +828,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "조례",
             "서울특별시",
             "20250101",
-            vec![art(1000, "신고", "제1조(신고) 「초·중등안전규정」 제1조에 따라 시장은 실적을 공고하여야 한다.")],
+            vec![art(1000, "준용", "제1조(준용) 「초·중등안전규정」 제1조를 준용한다. 이 경우 \"학교장\"은 \"시장\"으로 본다.")],
             false,
         ),
         make_law(
@@ -939,7 +939,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             vec![art(
                 1000,
                 "준용",
-                "제1조(준용) 「초ㆍ중등안전규정」 제1조는 원장에 관하여 준용한다. 이 경우 \"학교장\"은 \"원장\"으로 본다.",
+                "제1조(준용) 「초ㆍ중등안전규정」 제1조를 준용한다. 이 경우 \"학교장\"은 \"원장\"으로 본다.",
             )],
             false,
         ),
@@ -1198,7 +1198,25 @@ mod tests {
                     sc.id,
                     sc.cache_hits
                 );
-            } else {
+            }
+            // S6은 날짜가 바뀌어 check 골격 캐시가 무효화된다.
+            if sc.id != "S6_date_advance_future_flip" {
+                assert!(
+                    sc.cache_hits.check_compact_hits > 0,
+                    "scenario {} expected check cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            }
+            if sc.id == "S4_junyong_target_edit" || sc.id == "S5_junyong_dst_expiry_meta" {
+                assert!(
+                    sc.cache_hits.junyong_edge_hits > 0,
+                    "scenario {} expected junyong edge cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            }
+            if sc.id == "S8_ordin_multishard_merge" {
                 assert!(
                     sc.cache_hits.check_compact_hits > 0,
                     "scenario {} expected check compact cache hits, got {:?}",
