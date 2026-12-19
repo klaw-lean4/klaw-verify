@@ -23,7 +23,6 @@ mod khours;
 mod klimit;
 mod kmirror;
 mod kquorum;
-mod subpass_cache;
 mod ksurch;
 mod ktax;
 mod ktrty;
@@ -35,6 +34,7 @@ mod py;
 mod pytables;
 mod re;
 mod specs;
+mod subpass_cache;
 
 use json::J;
 use law::{InputStats, Law, Line};
@@ -252,7 +252,11 @@ impl TempArtifact {
                     return (BufWriter::new(f), TempArtifact { tmp });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => die_msg(&format!("{}/{} 를 쓰지 못했습니다: {e}", out.display(), name)),
+                Err(e) => die_msg(&format!(
+                    "{}/{} 를 쓰지 못했습니다: {e}",
+                    out.display(),
+                    name
+                )),
             }
         }
         die_msg(&format!(
@@ -360,7 +364,14 @@ fn check_subcommand_input_is_not_output(args: &[String]) {
         // 값을 받는 인자는 값까지 건너뛴다. 값 자리에 온 `--laws` 같은 문자열을 인자로 오인하지 않는다.
         let takes_value = matches!(
             args[i].as_str(),
-            "--laws" | "--out" | "--date" | "--jobs" | "--files-list" | "--trty" | "--refs"
+            "--laws"
+                | "--out"
+                | "--date"
+                | "--jobs"
+                | "--files-list"
+                | "--trty"
+                | "--refs"
+                | "--cache-dir"
         );
         if takes_value && i + 1 < args.len() {
             match args[i].as_str() {
@@ -416,19 +427,25 @@ struct Seen {
     printed: usize,
     err_printed: usize,
     stats: InputStats,
+    emitted_warnings: Vec<String>,
 }
 
 const DUP_PRINT_LIMIT: usize = 20;
 
 impl Seen {
+    fn emit_stderr(&mut self, line: String) {
+        eprintln!("{line}");
+        self.emitted_warnings.push(line);
+    }
+
     fn warn(&mut self, msg: String) {
         self.printed += 1;
         if self.printed <= DUP_PRINT_LIMIT {
-            eprintln!("경고: {msg}");
+            self.emit_stderr(format!("경고: {msg}"));
         } else if self.printed == DUP_PRINT_LIMIT + 1 {
-            eprintln!(
+            self.emit_stderr(format!(
                 "경고: 같은 이름·id 경고가 더 있습니다 (앞 {DUP_PRINT_LIMIT}개만 알렸습니다)"
-            );
+            ));
         }
     }
 
@@ -491,11 +508,13 @@ impl Seen {
             format!("입력 {linen}번째 줄: klaw-xml 이 남긴 err ({file}) — {err}")
         };
         if self.err_printed <= DUP_PRINT_LIMIT {
-            eprintln!("경고: {where_} (이 법령은 표·대응 검사에서 빠집니다)");
+            self.emit_stderr(format!(
+                "경고: {where_} (이 법령은 표·대응 검사에서 빠집니다)"
+            ));
         } else if self.err_printed == DUP_PRINT_LIMIT + 1 {
-            eprintln!(
+            self.emit_stderr(format!(
                 "경고: klaw-xml 이 남긴 err 가 더 있습니다 (앞 {DUP_PRINT_LIMIT}개만 알렸습니다)"
-            );
+            ));
         }
     }
 }
@@ -689,6 +708,26 @@ fn work_all(line: &str, linen: usize) -> Result<AllItem, String> {
     }))
 }
 
+#[derive(Clone, Copy, Default)]
+struct CounterBase {
+    box_before: i64,
+    unk_before: i64,
+    code_before: i64,
+    empty_before: i64,
+}
+
+impl CounterBase {
+    fn capture() -> Self {
+        Self {
+            box_before: ktax::box_problem_count(),
+            unk_before: law::unknown_key_count(),
+            code_before: law::code_problem_count(),
+            empty_before: law::empty_law_count(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_run_summary(
     tables: &[ktax::Table],
     by_first: &HashMap<String, (usize, String)>,
@@ -698,6 +737,7 @@ fn finish_run_summary(
     out: &Path,
     no_lean: bool,
     input: &InputStats,
+    cbase: CounterBase,
 ) -> (J, Vec<PendingArtifact>, Vec<String>) {
     // 실패할 수 있는 계산(equiv·mirror)을 모두 끝내기 전에는 어떤 산출물도 교체하지 않는다.
     // equiv·mirrors 는 임시 파일로만 쓰고, 부르는 쪽이 brackets·number_roles 와 함께 한 번에 교체한다.
@@ -729,7 +769,10 @@ fn finish_run_summary(
             J::I(tables.iter().map(|t| t.faults.len() as i64).sum()),
         ),
         // 닫히지 않았거나 겹친 상자로 잃은 표 조각 수 (#822).
-        ("box_problems", J::I(ktax::box_problem_count())),
+        (
+            "box_problems",
+            J::I(ktax::box_problem_count() - cbase.box_before),
+        ),
     ]);
 
     let eqs = kequiv::scan(tables);
@@ -799,7 +842,12 @@ fn finish_run_summary(
     {
         let (mut f, tmp) = TempArtifact::create(stage, "mirrors.jsonl");
         for j in &mjs {
-            write_or_die(&mut f, (j.dumps() + "\n").as_bytes(), stage, "mirrors.jsonl");
+            write_or_die(
+                &mut f,
+                (j.dumps() + "\n").as_bytes(),
+                stage,
+                "mirrors.jsonl",
+            );
         }
         pending.push((f, tmp, "mirrors.jsonl"));
     }
@@ -866,10 +914,19 @@ fn finish_run_summary(
                 ("empty", J::Bool(input.laws == 0)),
                 ("dup_name", J::I(input.dup_name)),
                 ("dup_id", J::I(input.dup_id)),
-                ("unknown_keys", J::I(law::unknown_key_count())),
+                (
+                    "unknown_keys",
+                    J::I(law::unknown_key_count() - cbase.unk_before),
+                ),
                 // 음수·중복 코드와 조문 0건 법령: 조용히 지나가던 입력 모양 문제 (#822).
-                ("code_problems", J::I(law::code_problem_count())),
-                ("empty_law", J::I(law::empty_law_count())),
+                (
+                    "code_problems",
+                    J::I(law::code_problem_count() - cbase.code_before),
+                ),
+                (
+                    "empty_law",
+                    J::I(law::empty_law_count() - cbase.empty_before),
+                ),
             ]),
         ),
         ("lean_stale", J::I(stale as i64)),
@@ -958,14 +1015,885 @@ fn warn_no_laws(laws_path: &str, stats: &InputStats) {
 
 /// `stage_tables` 의 7개 `klaw-tables` 서브패스(`run`, `deleg`, `surch`, `limit`, `amend`, `quorum`, `hours`)를
 /// 단일 JSONL 스트리밍 적재 1회로 통합 실행해 중복 파싱과 동시 프로세스 힙 중첩을 없앤다 (#576).
+pub(crate) static LAWS_PARSED_LINES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SubHashes<'a> {
+    pub ktax: &'a str,
+    pub kequiv: &'a str,
+    pub ktrty: &'a str,
+    pub kdeleg: &'a str,
+    pub ksurch: &'a str,
+    pub klimit: &'a str,
+    pub kmirror: &'a str,
+    pub kamend: &'a str,
+    pub kquorum: &'a str,
+    pub khours: &'a str,
+}
+
+impl SubHashes<'static> {
+    pub const fn compiled() -> Self {
+        Self {
+            ktax: env!("KLAW_TABLES_SUB_KTAX_HASH"),
+            kequiv: env!("KLAW_TABLES_SUB_KEQUIV_HASH"),
+            ktrty: env!("KLAW_TABLES_SUB_KTRTY_HASH"),
+            kdeleg: env!("KLAW_TABLES_SUB_KDELEG_HASH"),
+            ksurch: env!("KLAW_TABLES_SUB_KSURCH_HASH"),
+            klimit: env!("KLAW_TABLES_SUB_KLIMIT_HASH"),
+            kmirror: env!("KLAW_TABLES_SUB_KMIRROR_HASH"),
+            kamend: env!("KLAW_TABLES_SUB_KAMEND_HASH"),
+            kquorum: env!("KLAW_TABLES_SUB_KQUORUM_HASH"),
+            khours: env!("KLAW_TABLES_SUB_KHOURS_HASH"),
+        }
+    }
+}
+
+fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
+fn khours_files_sig(laws_path: &str, laws_len: u64, files: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-tables-khours-files-v1\0");
+    h.update((files.len() as u64).to_le_bytes());
+    if !files.is_empty() {
+        let hash_contents = files.len() <= 512;
+        for p in files {
+            h.update((p.len() as u64).to_le_bytes());
+            h.update(p.as_bytes());
+            let path = Path::new(p);
+            if hash_contents {
+                match sha256_file_streaming(path) {
+                    Ok(sha) => {
+                        h.update([1u8]);
+                        h.update(sha.as_bytes());
+                    }
+                    Err(_) => h.update([0u8]),
+                }
+            } else {
+                match std::fs::metadata(path) {
+                    Ok(md) => {
+                        h.update([2u8]);
+                        h.update(md.len().to_le_bytes());
+                        let ns = md
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        h.update(ns.to_le_bytes());
+                    }
+                    Err(_) => h.update([0u8]),
+                }
+            }
+        }
+    } else if laws_path != "-" && laws_len <= 4 * 1024 * 1024 {
+        if let Ok(f) = File::open(laws_path) {
+            let rd = BufReader::new(f);
+            for line in rd.lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let fp_opt = v.get("file").and_then(|x| x.as_str()).or_else(|| {
+                        v.get("law")
+                            .and_then(|l| l.get("file"))
+                            .and_then(|x| x.as_str())
+                    });
+                    if let Some(fp) = fp_opt.filter(|s| !s.is_empty()) {
+                        h.update((fp.len() as u64).to_le_bytes());
+                        h.update(fp.as_bytes());
+                        match sha256_file_streaming(Path::new(fp)) {
+                            Ok(sha) => {
+                                h.update([1u8]);
+                                h.update(sha.as_bytes());
+                            }
+                            Err(_) => h.update([0u8]),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn format_no_laws_warning(laws_path: &str, stats: &InputStats) -> String {
+    let what = if stats.lines == 0 {
+        "입력이 비어 있습니다"
+    } else if stats.err == stats.lines {
+        "입력이 전부 klaw-xml err 입니다"
+    } else {
+        "읽은 법령이 0건입니다"
+    };
+    format!(
+        "경고: {what}: {laws_path} (줄 {}건, err {}건) — 표·대응 검사 산출물이 비어 있습니다",
+        stats.lines, stats.err
+    )
+}
+
+fn work_all_selective(
+    line: &str,
+    linen: usize,
+    need_ktax: bool,
+    need_kmirror: bool,
+) -> Result<AllItem, String> {
+    LAWS_PARSED_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let l = match read_line_checked(line, linen, true)? {
+        Line::Law(l) => *l,
+        Line::ErrLine { file, err } => return Ok(AllItem::ErrSkip { file, err, linen }),
+    };
+    let lname = l.lname();
+    let id = l.id_str();
+    if l.is_context() {
+        let preserved_nat = kmirror::NATIONAL.contains(&lname.as_str())
+            && l.articles
+                .iter()
+                .any(|a| !a.text.is_empty() || a.paras.iter().any(|p| !p.text.is_empty()));
+        return Ok(AllItem::Done(AllDone {
+            law: l,
+            mirror_track: preserved_nat,
+            mirror_keep: preserved_nat,
+            lname,
+            id,
+            tables: Vec::new(),
+            brackets: String::new(),
+            roles: String::new(),
+        }));
+    }
+    let (tables, brackets) = if need_ktax {
+        let ts =
+            ktax::scan_law(&l).map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?;
+        let mut b = String::new();
+        for t in &ts {
+            ktax::table_json(t).write(&mut b);
+            b.push('\n');
+        }
+        (ts, b)
+    } else {
+        (Vec::new(), String::new())
+    };
+    let roles = if need_kmirror {
+        let id_j = l.id_json();
+        let mut r = String::new();
+        for n in kmirror::law_numbers(&l, false)
+            .map_err(|e| format!("입력 {linen}번째 줄: ValueError: {}", e.0))?
+        {
+            kmirror::number_role_line(&id_j, &n, &mut r);
+        }
+        r
+    } else {
+        String::new()
+    };
+    let mirror_keep =
+        need_kmirror && (lname == kmirror::LOCAL || kmirror::NATIONAL.contains(&lname.as_str()));
+    Ok(AllItem::Done(AllDone {
+        law: l,
+        mirror_track: need_kmirror,
+        mirror_keep,
+        lname,
+        id,
+        tables,
+        brackets,
+        roles,
+    }))
+}
+
+fn collect_json_mods(obj: &J, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    push_json_mods(&mut out, obj, key);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_all_with_hashes(
+    laws_path: &str,
+    out: &Path,
+    date: &str,
+    eff_hours_date: &str,
+    files: &[String],
+    no_lean: bool,
+    cache_dir: Option<&Path>,
+    hashes: SubHashes<'_>,
+) -> (J, Option<subpass_cache::SubpassStats>) {
+    use subpass_cache::{
+        harvest_stage_files, load_subpass, materialize_stage_files, run_subpasses_cached,
+        subpass_key, SubpassPack,
+    };
+
+    std::fs::create_dir_all(out)
+        .unwrap_or_else(|e| die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    if let Err(e) = check_input_is_not_output(laws_path, out) {
+        die_msg(&e);
+    }
+
+    let cache_setup: Option<(PathBuf, Vec<(&'static str, String)>)> = cache_dir.and_then(|croot| {
+        if laws_path == "-" {
+            return None;
+        }
+        let laws_p = Path::new(laws_path);
+        let laws_len = std::fs::metadata(laws_p).ok()?.len();
+        let laws_sha = sha256_file_streaming(laws_p).ok()?;
+        let nl = if no_lean { "no_lean=1" } else { "no_lean=0" };
+        let base_in = format!("{laws_sha}|{nl}");
+        let hours_files_sha = khours_files_sig(laws_path, laws_len, files);
+        let kequiv_code = format!("{}|{}", hashes.ktax, hashes.kequiv);
+        let cdir = croot.join("tables_v1");
+        if let Err(e) = std::fs::create_dir_all(&cdir) {
+            eprintln!(
+                "[주의] klaw-tables: subpass_cache 디렉터리 생성 실패({}) — 비캐시 경로로 실행합니다: {e}",
+                cdir.display()
+            );
+            return None;
+        }
+        // 실행 순서(ksurch 후 annexes 해제, kamend 후 amendment 해제)를 그대로 유지해 부분 히트에서도 100% 0-Diff 보장
+        let keys = vec![
+            ("ktax", subpass_key("ktax", hashes.ktax, &base_in)),
+            ("kequiv", subpass_key("kequiv", &kequiv_code, &base_in)),
+            ("kmirror", subpass_key("kmirror", hashes.kmirror, &base_in)),
+            ("ksurch", subpass_key("ksurch", hashes.ksurch, &base_in)),
+            ("kamend", subpass_key("kamend", hashes.kamend, &base_in)),
+            (
+                "kdeleg",
+                subpass_key("kdeleg", hashes.kdeleg, &format!("{base_in}|date={date}")),
+            ),
+            ("klimit", subpass_key("klimit", hashes.klimit, &base_in)),
+            ("kquorum", subpass_key("kquorum", hashes.kquorum, &base_in)),
+            (
+                "khours",
+                subpass_key(
+                    "khours",
+                    hashes.khours,
+                    &format!("{base_in}|hdate={eff_hours_date}|files={hours_files_sha}"),
+                ),
+            ),
+            ("ktrty", subpass_key("ktrty", hashes.ktrty, "run_all_unused")),
+        ];
+        Some((cdir, keys))
+    });
+
+    if let Some((cdir, keys)) = cache_setup {
+        // 어떤 서브패스가 미스인지 사전 프로브해 부분 히트 시 불필요한 ktax/kmirror 스캔까지 생략한다.
+        let hit_names: HashSet<&str> = keys
+            .iter()
+            .filter(|(name, sig)| load_subpass(&cdir, name, sig).is_some())
+            .map(|(name, _)| *name)
+            .collect();
+        let need_ktax = !hit_names.contains("ktax") || !hit_names.contains("kequiv");
+        let need_kmirror = !hit_names.contains("kmirror");
+
+        struct LoadedCorpus {
+            laws: Vec<Law>,
+            amend_kept: Vec<Law>,
+            tables: Vec<ktax::Table>,
+            brackets_bytes: Vec<u8>,
+            roles_bytes: Vec<u8>,
+            n_roles: i64,
+            by_first: HashMap<String, (usize, String)>,
+            keep: HashMap<String, Law>,
+            seen: Seen,
+            box_problems: i64,
+            unknown_keys: i64,
+            code_problems: i64,
+            empty_law: i64,
+            annexes_cleared: bool,
+            amendment_cleared: bool,
+        }
+
+        let stage = Stage::new(out);
+        let mut corpus_opt: Option<LoadedCorpus> = None;
+
+        let cached_res = run_subpasses_cached(&cdir, &keys, |subpass| {
+            if subpass == "ktrty" {
+                return Ok(Vec::new());
+            }
+            let sub_dir = stage.dir.join(format!("._sub_{subpass}"));
+            let _ = std::fs::remove_dir_all(&sub_dir);
+            std::fs::create_dir_all(&sub_dir)
+                .map_err(|e| format!("mkdir {}: {e}", sub_dir.display()))?;
+
+            let c = corpus_opt.get_or_insert_with(|| {
+                let f = File::open(laws_path).unwrap_or_else(|e| {
+                    die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}"))
+                });
+                let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
+                let box_before = ktax::box_problem_count();
+                let unk_before = law::unknown_key_count();
+                let code_before = law::code_problem_count();
+                let empty_before = law::empty_law_count();
+
+                let mut brackets_bytes: Vec<u8> = Vec::new();
+                let mut roles_bytes: Vec<u8> = Vec::new();
+                let mut tables: Vec<ktax::Table> = Vec::new();
+                let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
+                let mut keep: HashMap<String, Law> = HashMap::new();
+                let mut amend_kept: Vec<Law> = Vec::new();
+                let mut laws: Vec<Law> = Vec::new();
+                let mut seen = Seen::default();
+                let mut n_roles = 0i64;
+                let mut order = 0usize;
+
+                for_each_window(
+                    &mut *input,
+                    laws_path,
+                    |line, linen| work_all_selective(line, linen, need_ktax, need_kmirror),
+                    |item| {
+                        let d = match item {
+                            AllItem::Done(d) => d,
+                            AllItem::ErrSkip { file, err, linen } => {
+                                seen.note_err(linen, &file, &err);
+                                return;
+                            }
+                        };
+                        seen.note(&d.lname, &d.id, d.law.is_context());
+                        if need_ktax {
+                            brackets_bytes.extend_from_slice(d.brackets.as_bytes());
+                            tables.extend(d.tables);
+                        }
+                        if need_kmirror {
+                            roles_bytes.extend_from_slice(d.roles.as_bytes());
+                            n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
+                            if d.mirror_track {
+                                let e = by_first
+                                    .entry(d.lname.clone())
+                                    .or_insert((order, String::new()));
+                                e.1 = d.id.clone();
+                            }
+                            if d.mirror_keep {
+                                keep.insert(d.lname.clone(), d.law.clone());
+                            }
+                        }
+                        order += 1;
+                        if kamend::is_kept_law(&d.law) {
+                            amend_kept.push(d.law.clone());
+                        }
+                        laws.push(d.law);
+                    },
+                );
+                if seen.stats.laws == 0 {
+                    let w = format_no_laws_warning(laws_path, &seen.stats);
+                    seen.emit_stderr(w);
+                }
+                LoadedCorpus {
+                    laws,
+                    amend_kept,
+                    tables,
+                    brackets_bytes,
+                    roles_bytes,
+                    n_roles,
+                    by_first,
+                    keep,
+                    seen,
+                    box_problems: ktax::box_problem_count() - box_before,
+                    unknown_keys: law::unknown_key_count() - unk_before,
+                    code_problems: law::code_problem_count() - code_before,
+                    empty_law: law::empty_law_count() - empty_before,
+                    annexes_cleared: false,
+                    amendment_cleared: false,
+                }
+            });
+            let pack = match subpass {
+                "ktax" => {
+                    let mut grades: BTreeMap<String, i64> = BTreeMap::new();
+                    for t in &c.tables {
+                        for f in &t.faults {
+                            *grades
+                                .entry(format!("{}/{}", f.grade.unwrap(), f.kind))
+                                .or_default() += 1;
+                        }
+                    }
+                    let read = c
+                        .tables
+                        .iter()
+                        .filter(|t| !t.rows.is_empty() && t.failed.is_empty())
+                        .count();
+                    let tax = J::Obj(vec![
+                        ("tables", J::I(c.tables.len() as i64)),
+                        ("read", J::I(read as i64)),
+                        (
+                            "rows",
+                            J::I(c.tables.iter().map(|t| t.rows.len() as i64).sum()),
+                        ),
+                        (
+                            "row_failed",
+                            J::I(c.tables.iter().map(|t| t.failed.len() as i64).sum()),
+                        ),
+                        (
+                            "faults",
+                            J::I(c.tables.iter().map(|t| t.faults.len() as i64).sum()),
+                        ),
+                        ("box_problems", J::I(c.box_problems)),
+                    ]);
+                    let tax_grades = J::Arr(
+                        grades
+                            .iter()
+                            .map(|(k, v)| J::Arr(vec![J::s(k), J::I(*v)]))
+                            .collect(),
+                    );
+                    let input_j = J::Obj(vec![
+                        ("lines", J::I(c.seen.stats.lines)),
+                        ("laws", J::I(c.seen.stats.laws)),
+                        ("err", J::I(c.seen.stats.err)),
+                        ("context", J::I(c.seen.stats.context)),
+                        ("empty", J::Bool(c.seen.stats.laws == 0)),
+                        ("dup_name", J::I(c.seen.stats.dup_name)),
+                        ("dup_id", J::I(c.seen.stats.dup_id)),
+                        ("unknown_keys", J::I(c.unknown_keys)),
+                        ("code_problems", J::I(c.code_problems)),
+                        ("empty_law", J::I(c.empty_law)),
+                    ]);
+                    std::fs::write(sub_dir.join("brackets.jsonl"), &c.brackets_bytes)
+                        .map_err(|e| format!("brackets.jsonl: {e}"))?;
+                    let tmods = if no_lean {
+                        vec![]
+                    } else {
+                        ktax::emit(&c.tables, &sub_dir)
+                    };
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: tax.dumps(),
+                        extra_jsons: vec![tax_grades.dumps(), input_j.dumps()],
+                        mods: tmods,
+                        warnings: c.seen.emitted_warnings.clone(),
+                        files,
+                    }
+                }
+                "kequiv" => {
+                    let eqs = kequiv::scan(&c.tables);
+                    let cnt = |s: &str| J::I(eqs.iter().filter(|e| e.status == s).count() as i64);
+                    let equiv = J::Obj(vec![
+                        ("pairs", J::I(eqs.len() as i64)),
+                        ("ok", cnt("ok")),
+                        ("counterexample", cnt("counterexample")),
+                        ("hold", cnt("hold")),
+                    ]);
+                    let mut eq_bytes = Vec::new();
+                    for e in &eqs {
+                        eq_bytes.extend_from_slice(e.json.dumps().as_bytes());
+                        eq_bytes.push(b'\n');
+                    }
+                    std::fs::write(sub_dir.join("equiv.jsonl"), &eq_bytes)
+                        .map_err(|e| format!("equiv.jsonl: {e}"))?;
+                    let emods = if no_lean {
+                        vec![]
+                    } else {
+                        kequiv::emit(&eqs, &c.tables, &sub_dir)
+                    };
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: equiv.dumps(),
+                        extra_jsons: Vec::new(),
+                        mods: emods,
+                        warnings: Vec::new(),
+                        files,
+                    }
+                }
+                "kmirror" => {
+                    let names = [kmirror::LOCAL, kmirror::NATIONAL[0], kmirror::NATIONAL[1]];
+                    let have = names.iter().all(|n| c.keep.contains_key(*n))
+                        && c.keep.get(kmirror::LOCAL).is_some_and(|l| !l.is_context());
+                    let numbers: Vec<Vec<kmirror::Num>> = if have {
+                        names
+                            .iter()
+                            .map(|n| {
+                                kmirror::law_numbers(&c.keep[*n], true).unwrap_or_else(|e| die(e))
+                            })
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    if have {
+                        for n in names {
+                            let id = &c.by_first[n].1;
+                            let winner = c
+                                .by_first
+                                .iter()
+                                .filter(|(_, v)| &v.1 == id)
+                                .max_by_key(|(_, v)| v.0)
+                                .unwrap()
+                                .0;
+                            if winner != n {
+                                die_msg(&format!(
+                                    "지원하지 않는 입력: 「{n}」과 「{winner}」이 같은 법령 id {id} 를 쓴다"
+                                ));
+                            }
+                        }
+                    }
+                    let pack_in = if have {
+                        let mut it = numbers.into_iter();
+                        let ls = [&c.keep[names[0]], &c.keep[names[1]], &c.keep[names[2]]];
+                        Some(kmirror::Pack {
+                            laws: ls,
+                            ids: [ls[0].id_json(), ls[1].id_json(), ls[2].id_json()],
+                            numbers: [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()],
+                        })
+                    } else {
+                        None
+                    };
+                    let (mjs, mitems, mut mst) =
+                        kmirror::scan(pack_in.as_ref()).unwrap_or_else(|e| die(e));
+                    mst.insert("numberRoles".into(), c.n_roles);
+                    std::fs::write(sub_dir.join("number_roles.jsonl"), &c.roles_bytes)
+                        .map_err(|e| format!("number_roles.jsonl: {e}"))?;
+                    let mut m_bytes = Vec::new();
+                    for j in &mjs {
+                        m_bytes.extend_from_slice(j.dumps().as_bytes());
+                        m_bytes.push(b'\n');
+                    }
+                    std::fs::write(sub_dir.join("mirrors.jsonl"), &m_bytes)
+                        .map_err(|e| format!("mirrors.jsonl: {e}"))?;
+                    let mmods = if no_lean {
+                        vec![]
+                    } else {
+                        kmirror::emit(&mitems, &sub_dir)
+                    };
+                    let mirror_j = J::Obj(
+                        mst.iter()
+                            .map(|(k, v)| {
+                                (
+                                    Box::leak(k.clone().into_boxed_str()) as &'static str,
+                                    J::I(*v),
+                                )
+                            })
+                            .collect(),
+                    );
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: mirror_j.dumps(),
+                        extra_jsons: Vec::new(),
+                        mods: mmods,
+                        warnings: Vec::new(),
+                        files,
+                    }
+                }
+                "ksurch" => {
+                    let surch =
+                        ksurch::run(&c.laws, &sub_dir, no_lean).unwrap_or_else(|e| die_msg(&e));
+                    for l in &mut c.laws {
+                        l.annexes = Vec::new();
+                    }
+                    c.annexes_cleared = true;
+                    let mods = collect_json_mods(&surch, "mods");
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: surch.dumps(),
+                        extra_jsons: Vec::new(),
+                        mods,
+                        warnings: Vec::new(),
+                        files,
+                    }
+                }
+                "kamend" => {
+                    if !c.annexes_cleared {
+                        for l in &mut c.laws {
+                            l.annexes = Vec::new();
+                        }
+                        c.annexes_cleared = true;
+                    }
+                    let amend = kamend::run_with_kept(&c.amend_kept, &sub_dir, no_lean)
+                        .unwrap_or_else(|e| die(e));
+                    c.amend_kept.clear();
+                    for l in &mut c.laws {
+                        l.amendment = String::new();
+                    }
+                    c.amendment_cleared = true;
+                    let mods = collect_json_mods(&amend, "amods");
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: amend.dumps(),
+                        extra_jsons: Vec::new(),
+                        mods,
+                        warnings: Vec::new(),
+                        files,
+                    }
+                }
+                other => {
+                    if !c.annexes_cleared {
+                        for l in &mut c.laws {
+                            l.annexes = Vec::new();
+                        }
+                        c.annexes_cleared = true;
+                    }
+                    if !c.amendment_cleared {
+                        c.amend_kept.clear();
+                        for l in &mut c.laws {
+                            l.amendment = String::new();
+                        }
+                        c.amendment_cleared = true;
+                    }
+                    let sum = match other {
+                        "kdeleg" => kdeleg::run(&c.laws, &sub_dir, date, no_lean),
+                        "klimit" => klimit::run(&c.laws, &sub_dir, no_lean),
+                        "kquorum" => kquorum::run(&c.laws, &sub_dir, no_lean),
+                        "khours" => khours::run(&c.laws, &sub_dir, no_lean, eff_hours_date, files)
+                            .unwrap_or_else(|e| die_msg(&e)),
+                        _ => unreachable!("unexpected subpass: {other}"),
+                    };
+                    let mods = collect_json_mods(&sum, "mods");
+                    let files = harvest_stage_files(&sub_dir)?;
+                    let _ = std::fs::remove_dir_all(&sub_dir);
+                    SubpassPack {
+                        summary_json: sum.dumps(),
+                        extra_jsons: Vec::new(),
+                        mods,
+                        warnings: Vec::new(),
+                        files,
+                    }
+                }
+            };
+            pack.encode()
+        });
+
+        match cached_res {
+            Ok((rows, stats)) => {
+                let mut by_name: HashMap<String, SubpassPack> = HashMap::with_capacity(rows.len());
+                let mut decode_ok = true;
+                for (name, raw) in rows {
+                    if name == "ktrty" {
+                        continue;
+                    }
+                    match SubpassPack::decode(&raw) {
+                        Ok(p) => {
+                            if let Err(e) = materialize_stage_files(&stage.dir, &p.files) {
+                                eprintln!(
+                                    "[주의] klaw-tables: subpass_cache 산출물 복원 실패({name}): {e} — 비캐시 재실행합니다"
+                                );
+                                decode_ok = false;
+                                break;
+                            }
+                            by_name.insert(name, p);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[주의] klaw-tables: subpass_cache 패킷 손상({name}): {e} — 폐기 후 비캐시 재실행합니다"
+                            );
+                            if let Some((_, sig)) = keys.iter().find(|(n, _)| *n == name) {
+                                let _ = std::fs::remove_file(subpass_cache::subpass_path(
+                                    &cdir, &name, sig,
+                                ));
+                            }
+                            decode_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if decode_ok && by_name["ktax"].extra_jsons.len() == 2 {
+                    // ktax 가 캐시에서 복원된 경우(이번 실행에서 코퍼스를 새로 적재하지 않았거나 ktax 를 건너뛴 경우) stderr 경고를 동일하게 재생한다.
+                    if hit_names.contains("ktax") && corpus_opt.is_none() {
+                        for w in &by_name["ktax"].warnings {
+                            eprintln!("{w}");
+                        }
+                    }
+                    let stale = if no_lean { count_stale_lean(out) } else { 0 };
+                    if stale > 0 {
+                        eprintln!(
+                            "경고: 이전 Lean 모듈 {stale}개가 --no-lean 이라 갱신되지 않았습니다 ({} 의 lean/ 이 지금 산출물과 다를 수 있습니다)",
+                            out.display()
+                        );
+                    }
+                    let strs = |v: &[String]| J::Arr(v.iter().map(|s| J::s(s)).collect());
+                    let ktax_p = &by_name["ktax"];
+                    let kequiv_p = &by_name["kequiv"];
+                    let kmirror_p = &by_name["kmirror"];
+                    let sres = J::Obj(vec![
+                        ("tax", J::Raw(ktax_p.summary_json.clone())),
+                        ("tax_grades", J::Raw(ktax_p.extra_jsons[0].clone())),
+                        ("equiv", J::Raw(kequiv_p.summary_json.clone())),
+                        ("mirror", J::Raw(kmirror_p.summary_json.clone())),
+                        ("tmods", strs(&ktax_p.mods)),
+                        ("emods", strs(&kequiv_p.mods)),
+                        ("mmods", strs(&kmirror_p.mods)),
+                        ("input", J::Raw(ktax_p.extra_jsons[1].clone())),
+                        ("lean_stale", J::I(stale as i64)),
+                    ]);
+
+                    stage.commit(out);
+                    if !no_lean {
+                        let mut all_mods = Vec::new();
+                        for sub in [
+                            "ktax", "kequiv", "kmirror", "kdeleg", "ksurch", "klimit", "kamend",
+                            "kquorum", "khours",
+                        ] {
+                            all_mods.extend(by_name[sub].mods.iter().cloned());
+                        }
+                        prune_lean_out(out, &all_mods, &LEAN_MODULE_SPECS);
+                    }
+
+                    let all_summary = J::Obj(vec![
+                        ("run", sres),
+                        ("deleg", J::Raw(by_name["kdeleg"].summary_json.clone())),
+                        ("surch", J::Raw(by_name["ksurch"].summary_json.clone())),
+                        ("limit", J::Raw(by_name["klimit"].summary_json.clone())),
+                        ("amend", J::Raw(by_name["kamend"].summary_json.clone())),
+                        ("quorum", J::Raw(by_name["kquorum"].summary_json.clone())),
+                        ("hours", J::Raw(by_name["khours"].summary_json.clone())),
+                    ]);
+                    return (all_summary, Some(stats));
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[주의] klaw-tables: subpass_cache 실행 실패 — 비캐시 경로로 폴백합니다: {e}"
+                );
+            }
+        }
+        *stage_slot().lock().expect("임시 디렉터리") = None;
+        let _ = std::fs::remove_dir_all(&stage.dir);
+    }
+
+    // 비캐시(또는 stdin `-` / 캐시 폴백) 경로
+    let stage = Stage::new(out);
+    let mut input: Box<dyn BufRead> = if laws_path == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let f = File::open(laws_path)
+            .unwrap_or_else(|e| die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
+        Box::new(BufReader::with_capacity(1 << 20, f))
+    };
+    let (fb, fb_tmp) = TempArtifact::create(&stage.dir, "brackets.jsonl");
+    let (fr, fr_tmp) = TempArtifact::create(&stage.dir, "number_roles.jsonl");
+    let mut fb = fb;
+    let mut fr = fr;
+    let mut tables: Vec<ktax::Table> = Vec::new();
+    let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
+    let mut keep: HashMap<String, Law> = HashMap::new();
+    let mut amend_kept: Vec<Law> = Vec::new();
+    let mut laws: Vec<Law> = Vec::new();
+    let cbase = CounterBase::capture();
+    let mut seen = Seen::default();
+    let mut n_roles = 0i64;
+    let mut order = 0usize;
+    for_each_window(&mut *input, laws_path, work_all, |item| {
+        LAWS_PARSED_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = match item {
+            AllItem::Done(d) => d,
+            AllItem::ErrSkip { file, err, linen } => {
+                seen.note_err(linen, &file, &err);
+                return;
+            }
+        };
+        seen.note(&d.lname, &d.id, d.law.is_context());
+        write_or_die(&mut fb, d.brackets.as_bytes(), out, "brackets.jsonl");
+        write_or_die(&mut fr, d.roles.as_bytes(), out, "number_roles.jsonl");
+        n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
+        tables.extend(d.tables);
+        if d.mirror_track {
+            let e = by_first
+                .entry(d.lname.clone())
+                .or_insert((order, String::new()));
+            e.1 = d.id.clone();
+        }
+        order += 1;
+        if d.mirror_keep {
+            keep.insert(d.lname.clone(), d.law.clone());
+        }
+        if kamend::is_kept_law(&d.law) {
+            amend_kept.push(d.law.clone());
+        }
+        laws.push(d.law);
+    });
+    if seen.stats.laws == 0 {
+        warn_no_laws(laws_path, &seen.stats);
+    }
+    let (sres, pending, mods) = finish_run_summary(
+        &tables,
+        &by_first,
+        &keep,
+        n_roles,
+        &stage.dir,
+        out,
+        no_lean,
+        &seen.stats,
+        cbase,
+    );
+    commit_pending(
+        &stage.dir,
+        vec![
+            (fb, fb_tmp, "brackets.jsonl"),
+            (fr, fr_tmp, "number_roles.jsonl"),
+        ]
+        .into_iter()
+        .chain(pending)
+        .collect(),
+    );
+    drop(tables);
+    drop(by_first);
+    drop(keep);
+
+    let surch = ksurch::run(&laws, &stage.dir, no_lean).unwrap_or_else(|e| die_msg(&e));
+    for l in &mut laws {
+        l.annexes = Vec::new();
+    }
+
+    let amend = kamend::run_with_kept(&amend_kept, &stage.dir, no_lean).unwrap_or_else(|e| die(e));
+    drop(amend_kept);
+    for l in &mut laws {
+        l.amendment = String::new();
+    }
+
+    let deleg = kdeleg::run(&laws, &stage.dir, date, no_lean);
+    let limit = klimit::run(&laws, &stage.dir, no_lean);
+    let quorum = kquorum::run(&laws, &stage.dir, no_lean);
+
+    let hours = khours::run(&laws, &stage.dir, no_lean, eff_hours_date, files)
+        .unwrap_or_else(|e| die_msg(&e));
+
+    stage.commit(out);
+    if !no_lean {
+        let mut all_mods = mods;
+        push_json_mods(&mut all_mods, &deleg, "mods");
+        push_json_mods(&mut all_mods, &surch, "mods");
+        push_json_mods(&mut all_mods, &limit, "mods");
+        push_json_mods(&mut all_mods, &amend, "amods");
+        push_json_mods(&mut all_mods, &quorum, "mods");
+        push_json_mods(&mut all_mods, &hours, "mods");
+        prune_lean_out(out, &all_mods, &LEAN_MODULE_SPECS);
+    }
+
+    let all_summary = J::Obj(vec![
+        ("run", sres),
+        ("deleg", deleg),
+        ("surch", surch),
+        ("limit", limit),
+        ("amend", amend),
+        ("quorum", quorum),
+        ("hours", hours),
+    ]);
+    (all_summary, None)
+}
+
 fn run_all(args: &[String]) {
-    let (mut laws_path, mut out, mut date, mut hours_date, mut files_list, mut jobs) = (
+    let (
+        mut laws_path,
+        mut out,
+        mut date,
+        mut hours_date,
+        mut files_list,
+        mut jobs,
+        mut cache_dir_opt,
+    ) = (
         None::<String>,
         None::<PathBuf>,
         None::<String>,
         None::<String>,
         None::<String>,
         None::<usize>,
+        None::<String>,
     );
     let mut no_lean = false;
     let mut no_lean_seen = false;
@@ -1000,6 +1928,10 @@ fn run_all(args: &[String]) {
                 let v = cli::value(args, &mut i, "--jobs");
                 cli::set_once(&mut jobs, "--jobs", cli::jobs(&v));
             }
+            "--cache-dir" => {
+                let v = cli::value(args, &mut i, "--cache-dir");
+                cli::set_once(&mut cache_dir_opt, "--cache-dir", v);
+            }
             "--no-lean" => cli::flag_once(&mut no_lean_seen, "--no-lean", &mut no_lean),
             a => cli::usage(&format!("모르는 인자 {a}")),
         }
@@ -1009,139 +1941,34 @@ fn run_all(args: &[String]) {
     let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     let date = date.unwrap_or_default();
     let eff_hours_date = hours_date.unwrap_or_else(|| date.clone());
+    let cache_dir = cache_dir_opt
+        .or_else(|| std::env::var("KLAW_TABLES_CACHE_DIR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     cli::init_pool(jobs.unwrap_or(0));
     std::fs::create_dir_all(&out)
         .unwrap_or_else(|e| die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
     if let Err(e) = check_input_is_not_output(&laws_path, &out) {
         die_msg(&e);
     }
-    // 목록 파일은 어떤 산출물도 교체하기 전에 읽는다. 뒤 단계에서 읽으면 목록이 없을 때
-    // 이미 바뀐 산출물과 옛 산출물이 섞인 채 종료한다 (#765 리뷰 후속).
     let files = match files_list.as_deref() {
         Some(p) => cli::read_files_list(p).unwrap_or_else(|e| die_msg(&e)),
         None => Vec::new(),
     };
-    // 이 아래 모든 단계는 임시 디렉터리에 쓴다. 끝까지 성공해야 `out` 을 바꿔 단다 (#822).
-    let stage = Stage::new(&out);
-
-    let mut input: Box<dyn BufRead> = if laws_path == "-" {
-        Box::new(BufReader::new(std::io::stdin()))
-    } else {
-        let f = File::open(&laws_path)
-            .unwrap_or_else(|e| die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
-        Box::new(BufReader::with_capacity(1 << 20, f))
-    };
-    let (fb, fb_tmp) = TempArtifact::create(&stage.dir, "brackets.jsonl");
-    let (fr, fr_tmp) = TempArtifact::create(&stage.dir, "number_roles.jsonl");
-    let mut fb = fb;
-    let mut fr = fr;
-    let mut tables: Vec<ktax::Table> = Vec::new();
-    let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
-    let mut keep: HashMap<String, Law> = HashMap::new();
-    let mut amend_kept: Vec<Law> = Vec::new();
-    let mut laws: Vec<Law> = Vec::new();
-    let mut seen = Seen::default();
-    let mut n_roles = 0i64;
-    let mut order = 0usize;
-    for_each_window(&mut *input, &laws_path, work_all, |item| {
-        let d = match item {
-            AllItem::Done(d) => d,
-            AllItem::ErrSkip { file, err, linen } => {
-                seen.note_err(linen, &file, &err);
-                return;
-            }
-        };
-        seen.note(&d.lname, &d.id, d.law.is_context());
-        write_or_die(&mut fb, d.brackets.as_bytes(), &out, "brackets.jsonl");
-        write_or_die(&mut fr, d.roles.as_bytes(), &out, "number_roles.jsonl");
-        n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
-        tables.extend(d.tables);
-        if d.mirror_track {
-            let e = by_first
-                .entry(d.lname.clone())
-                .or_insert((order, String::new()));
-            e.1 = d.id.clone();
-        }
-        order += 1;
-        if d.mirror_keep {
-            keep.insert(d.lname.clone(), d.law.clone());
-        }
-        if kamend::is_kept_law(&d.law) {
-            amend_kept.push(d.law.clone());
-        }
-        laws.push(d.law);
-    });
-    if seen.stats.laws == 0 {
-        warn_no_laws(&laws_path, &seen.stats);
-    }
-    // equiv·mirror 계산이 실패할 수 있으므로 네 산출물은 계산이 끝난 뒤 한 번에 교체한다.
-    let (sres, pending, mods) = finish_run_summary(
-        &tables,
-        &by_first,
-        &keep,
-        n_roles,
-        &stage.dir,
+    let (all_summary, cache_stats) = run_all_with_hashes(
+        &laws_path,
         &out,
+        &date,
+        &eff_hours_date,
+        &files,
         no_lean,
-        &seen.stats,
+        cache_dir.as_deref(),
+        SubHashes::compiled(),
     );
-    commit_pending(
-        &stage.dir,
-        vec![
-            (fb, fb_tmp, "brackets.jsonl"),
-            (fr, fr_tmp, "number_roles.jsonl"),
-        ]
-        .into_iter()
-        .chain(pending)
-        .collect(),
-    );
-    drop(tables);
-    drop(by_first);
-    drop(keep);
-
-    // 아래 단계가 실패하면 여기서 끝나고 `out` 은 이전 실행 그대로 남는다 (#822).
-    let surch = ksurch::run(&laws, &stage.dir, no_lean).unwrap_or_else(|e| die_msg(&e));
-    // `ksurch` 이후 단계(`amend`, `deleg`, `limit`, `quorum`, `hours`)는 `annexes` 를 읽지 않으므로 즉시 해제한다.
-    for l in &mut laws {
-        l.annexes = Vec::new();
+    if let Some(st) = cache_stats {
+        debug_assert_eq!(st.hits + st.misses, subpass_cache::SUBPASSES.len());
     }
-
-    let amend =
-        kamend::run_with_kept(&amend_kept, &stage.dir, no_lean).unwrap_or_else(|e| die(e));
-    drop(amend_kept);
-    for l in &mut laws {
-        l.amendment = String::new();
-    }
-
-    let deleg = kdeleg::run(&laws, &stage.dir, &date, no_lean);
-    let limit = klimit::run(&laws, &stage.dir, no_lean);
-    let quorum = kquorum::run(&laws, &stage.dir, no_lean);
-
-    let hours = khours::run(&laws, &stage.dir, no_lean, &eff_hours_date, &files)
-        .unwrap_or_else(|e| die_msg(&e));
-
-    // 여기까지 왔으면 모든 단계가 성공했다. 이제 산출물을 `out` 으로 옮기고 낡은 Lean 모듈을 정리한다.
-    stage.commit(&out);
-    if !no_lean {
-        let mut all_mods = mods;
-        push_json_mods(&mut all_mods, &deleg, "mods");
-        push_json_mods(&mut all_mods, &surch, "mods");
-        push_json_mods(&mut all_mods, &limit, "mods");
-        push_json_mods(&mut all_mods, &amend, "amods");
-        push_json_mods(&mut all_mods, &quorum, "mods");
-        push_json_mods(&mut all_mods, &hours, "mods");
-        prune_lean_out(&out, &all_mods, &LEAN_MODULE_SPECS);
-    }
-
-    let all_summary = J::Obj(vec![
-        ("run", sres),
-        ("deleg", deleg),
-        ("surch", surch),
-        ("limit", limit),
-        ("amend", amend),
-        ("quorum", quorum),
-        ("hours", hours),
-    ]);
     print_summary(&all_summary);
 }
 
@@ -1305,6 +2132,7 @@ fn main() {
         &out,
         no_lean,
         &seen.stats,
+        CounterBase::default(),
     );
     commit_pending(
         &stage.dir,
@@ -1332,10 +2160,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stage_new_does_not_delete_or_follow_preexisting_symlink_at_slot_zero() {
-        let root = std::env::temp_dir().join(format!(
-            "klaw-tables-stage-symlink-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("klaw-tables-stage-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let out = root.join("out");
         let victim = root.join("victim");
@@ -1348,21 +2174,27 @@ mod tests {
 
         let stage = Stage::new(&out);
         assert_ne!(stage.dir, slot0);
-        assert!(stage.dir.ends_with(format!(".klaw-tables-stage.{}.1", std::process::id())));
+        assert!(stage
+            .dir
+            .ends_with(format!(".klaw-tables-stage.{}.1", std::process::id())));
         std::fs::write(stage.dir.join("brackets.jsonl"), "{}\n").unwrap();
         stage.commit(&out);
 
-        assert_eq!(std::fs::read_to_string(victim.join("keep.txt")).unwrap(), "원본");
-        assert!(!victim.join("brackets.jsonl").exists(), "심볼릭 링크 대상 디렉터리에 파일이 쓰이면 안 됨");
+        assert_eq!(
+            std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+            "원본"
+        );
+        assert!(
+            !victim.join("brackets.jsonl").exists(),
+            "심볼릭 링크 대상 디렉터리에 파일이 쓰이면 안 됨"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn commit_tree_partial_failure_names_replaced_files() {
-        let root = std::env::temp_dir().join(format!(
-            "klaw-tables-commit-partial-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("klaw-tables-commit-partial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (stage, out) = (root.join("stage"), root.join("out"));
         std::fs::create_dir_all(&stage).unwrap();
@@ -1394,7 +2226,8 @@ mod tests {
             "distinct operator token sequences (`&&` vs `& &`) must not collide"
         );
 
-        let missing_dir = std::env::temp_dir().join(format!("klaw_verify_stage0_{}", std::process::id()));
+        let missing_dir =
+            std::env::temp_dir().join(format!("klaw_verify_stage0_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing_dir);
         std::fs::create_dir_all(&missing_dir).unwrap();
         let res = std::panic::catch_unwind(|| {
@@ -1412,11 +2245,14 @@ mod tests {
         let sig_v: serde_json::Value = serde_json::from_str(&super::cache_sig_json()).unwrap();
         assert_eq!(sig_v["bin"], "klaw-tables");
         assert_eq!(sig_v["schema"], 1);
-        assert!(sig_v["code_sem_hash"].as_str().unwrap().starts_with("KLW_TBL_ALL_"));
+        assert!(sig_v["code_sem_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("KLW_TBL_ALL_"));
         let subs = sig_v["sub_hashes"].as_object().unwrap();
         let expected_subs = [
-            "ktax", "kequiv", "ktrty", "kdeleg", "ksurch",
-            "klimit", "kmirror", "kamend", "kquorum", "khours",
+            "ktax", "kequiv", "ktrty", "kdeleg", "ksurch", "klimit", "kmirror", "kamend",
+            "kquorum", "khours",
         ];
         assert_eq!(subs.len(), expected_subs.len());
         for k in expected_subs {
@@ -1439,17 +2275,25 @@ mod tests {
         "###;
         let noisy_src = base_src
             .replace("            #[cfg(test)]", "            #[ cfg ( test ) ]")
-            .replace("assert_eq!(1, 1);", "/* test-only edit */ assert_eq!(2 + 2, 4);")
+            .replace(
+                "assert_eq!(1, 1);",
+                "/* test-only edit */ assert_eq!(2 + 2, 4);",
+            )
             .replace("\n", "\r\n")
-            .replace("pub fn calc", "// header comment\r\n/* outer /* nested */ */\r\npub   fn   calc");
+            .replace(
+                "pub fn calc",
+                "// header comment\r\n/* outer /* nested */ */\r\npub   fn   calc",
+            );
         assert_eq!(
             super::buildsig_for_test::normalize_rust_tokens(base_src),
             super::buildsig_for_test::normalize_rust_tokens(&noisy_src),
             "comments, CRLF, whitespace, and #[ cfg ( test ) ] body edits must be invariant"
         );
 
-        let cfg_all_v1 = "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 1; }\npub fn live() -> u8 { 7 }";
-        let cfg_all_v2 = "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 999; }\npub fn live() -> u8 { 7 }";
+        let cfg_all_v1 =
+            "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 1; }\npub fn live() -> u8 { 7 }";
+        let cfg_all_v2 =
+            "#[cfg(all(unix, test))]\nfn unix_test() { let _ = 999; }\npub fn live() -> u8 { 7 }";
         assert_eq!(
             super::buildsig_for_test::normalize_rust_tokens(cfg_all_v1),
             super::buildsig_for_test::normalize_rust_tokens(cfg_all_v2),
@@ -1471,14 +2315,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "klaw_verify_inv10_sig_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n# comment 1\n[dependencies]\nregex = \"1.10\"\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n# comment 1\n[dependencies]\nregex = \"1.10\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/cli.rs"), "pub fn shared() -> usize { 1 }\n").unwrap();
-        std::fs::write(dir.join("src/kquorum.rs"), "pub fn quorum() -> usize { 3 }\n").unwrap();
+        std::fs::write(
+            dir.join("src/kquorum.rs"),
+            "pub fn quorum() -> usize { 3 }\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("src/ktax.rs"), "pub fn tax() -> usize { 10 }\n").unwrap();
-        std::fs::write(dir.join("src/tests.rs"), "#[test] fn only_test() { assert!(true); }\n").unwrap();
+        std::fs::write(
+            dir.join("src/tests.rs"),
+            "#[test] fn only_test() { assert!(true); }\n",
+        )
+        .unwrap();
 
         let compute = |d: &std::path::Path| -> (String, String, String) {
             let rs = super::buildsig_for_test::collect_rs_rel(d, "src", &["src/tests.rs"]);
@@ -1504,29 +2363,281 @@ mod tests {
 
         let (all0, q0, t0) = compute(&dir);
 
-        std::fs::write(dir.join("src/tests.rs"), "#[test] fn only_test() { assert_eq!(9, 9); }\n").unwrap();
+        std::fs::write(
+            dir.join("src/tests.rs"),
+            "#[test] fn only_test() { assert_eq!(9, 9); }\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("Cargo.toml"), "# extra toml comment\n[package]\nname = \"demo\"\n\n[dependencies]\nregex = \"1.10\"\n").unwrap();
         assert_eq!(compute(&dir), (all0.clone(), q0.clone(), t0.clone()));
 
-        std::fs::write(dir.join("src/kquorum.rs"), "pub fn quorum() -> usize { 5 }\n").unwrap();
+        std::fs::write(
+            dir.join("src/kquorum.rs"),
+            "pub fn quorum() -> usize { 5 }\n",
+        )
+        .unwrap();
         let (all1, q1, t1) = compute(&dir);
         assert_ne!(all1, all0);
         assert_ne!(q1, q0);
-        assert_eq!(t1, t0, "untouched subpass hash must remain invariant when only kquorum.rs changes");
+        assert_eq!(
+            t1, t0,
+            "untouched subpass hash must remain invariant when only kquorum.rs changes"
+        );
 
         std::fs::write(dir.join("src/cli.rs"), "pub fn shared() -> usize { 2 }\n").unwrap();
         let (all2, q2, t2) = compute(&dir);
         assert_ne!(all2, all1);
         assert_ne!(q2, q1);
-        assert_ne!(t2, t1, "shared core helper edit must invalidate all subpasses");
+        assert_ne!(
+            t2, t1,
+            "shared core helper edit must invalidate all subpasses"
+        );
 
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n[dependencies]\nregex = \"1.11\"\n").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n[dependencies]\nregex = \"1.11\"\n",
+        )
+        .unwrap();
         let (all3, q3, t3) = compute(&dir);
         assert_ne!(all3, all2);
         assert_ne!(q3, q2);
-        assert_ne!(t3, t2, "Cargo.toml dependency edit must invalidate code_sem_hash and subpasses");
+        assert_ne!(
+            t3, t2,
+            "Cargo.toml dependency edit must invalidate code_sem_hash and subpasses"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
+        use std::sync::atomic::Ordering;
+        let root = std::env::temp_dir().join(format!(
+            "klaw_tables_e2e_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let xml_path = root.join("labor.xml");
+        std::fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>001001</법령ID><법령명_한글>시험근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2025년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#,
+        )
+        .unwrap();
+        let files = vec![xml_path.to_string_lossy().into_owned()];
+
+        let laws_jsonl = root.join("laws.jsonl");
+        let law1 = serde_json::json!({
+            "id": "001001",
+            "file": xml_path.to_string_lossy(),
+            "sha256": "aaaa",
+            "name": "시험근로법",
+            "kind": "법률",
+            "effective": "20260101",
+            "context": false,
+            "amendment": "",
+            "annexes": [],
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "근로시간",
+                    "text": "제1조(근로시간) 1주간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 위원회의 회의는 재적위원 과반수의 출석으로 개의하고, 출석위원 과반수의 찬성으로 의결한다.",
+                            "deleted": false,
+                            "items": []
+                        }
+                    ]
+                }
+            ]
+        });
+        let law2 = serde_json::json!({
+            "id": "001002",
+            "file": "tax.xml",
+            "sha256": "bbbb",
+            "name": "조세특례제한법",
+            "kind": "법률",
+            "effective": "20260101",
+            "context": false,
+            "amendment": "제10조제1항 중 \"100분의 10\"을 \"100분의 20\"으로 한다.",
+            "annexes": [],
+            "articles": [
+                {
+                    "code": 10000,
+                    "title": "세액공제",
+                    "text": "제10조(세액공제) 필요한 사항은 대통령령으로 정한다.",
+                    "deleted": false,
+                    "paras": []
+                }
+            ]
+        });
+        std::fs::write(&laws_jsonl, format!("{}\n{}\n", law1, law2)).unwrap();
+        let laws_str = laws_jsonl.to_string_lossy().into_owned();
+
+        let out_uncached = root.join("out_uncached");
+        let out_cached = root.join("out_cached");
+        let cache_dir = root.join("cache");
+        let base_hashes = SubHashes::compiled();
+
+        // 1) 비캐시 기준 실행 (cold reference)
+        let (sum_ref, st_ref) = run_all_with_hashes(
+            &laws_str,
+            &out_uncached,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            None,
+            base_hashes,
+        );
+        assert!(st_ref.is_none());
+        let ref_tree = subpass_cache::harvest_stage_files(&out_uncached).unwrap();
+        assert!(!ref_tree.is_empty());
+
+        // 2) 콜드 캐시 실행: 10개 미스 + 비캐시 대비 전 출력 파일·요약 JSON 바이트 0-Diff
+        let (sum_cold, st_cold) = run_all_with_hashes(
+            &laws_str,
+            &out_cached,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_cold,
+            Some(subpass_cache::SubpassStats {
+                hits: 0,
+                misses: 10
+            })
+        );
+        assert_eq!(sum_cold.dumps(), sum_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_cached).unwrap(),
+            ref_tree
+        );
+
+        // 3) 무변경 웜 실행 (INV-10 음성 대조): 10/10 히트 + laws.jsonl 파싱 0줄 + 바이트 0-Diff
+        let out_warm = root.join("out_warm");
+        LAWS_PARSED_LINES.store(0, Ordering::Relaxed);
+        let (sum_warm, st_warm) = run_all_with_hashes(
+            &laws_str,
+            &out_warm,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_warm,
+            Some(subpass_cache::SubpassStats {
+                hits: 10,
+                misses: 0
+            })
+        );
+        assert_eq!(
+            LAWS_PARSED_LINES.load(Ordering::Relaxed),
+            0,
+            "10/10 full cache hit must skip parsing laws.jsonl completely"
+        );
+        assert_eq!(sum_warm.dumps(), sum_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_warm).unwrap(),
+            ref_tree
+        );
+
+        // 4) kquorum 단독 서브해시 변경 (INV-10 양성 대조): 9 히트 1 미스 + 바이트 0-Diff
+        let mut h_quorum_v2 = base_hashes;
+        h_quorum_v2.kquorum = "KLW_TBL_KQUORUM_mutated_v2";
+        let out_partial = root.join("out_partial");
+        let (sum_part, st_part) = run_all_with_hashes(
+            &laws_str,
+            &out_partial,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            h_quorum_v2,
+        );
+        assert_eq!(
+            st_part,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+        );
+        assert_eq!(sum_part.dumps(), sum_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_partial).unwrap(),
+            ref_tree
+        );
+
+        // 5) ktax 서브해시 변경 시 ktax -> kequiv 의존성 연쇄 무효화 (8 히트 2 미스)
+        let mut h_tax_v2 = h_quorum_v2;
+        h_tax_v2.ktax = "KLW_TBL_KTAX_mutated_v2";
+        let (_, st_tax) = run_all_with_hashes(
+            &laws_str,
+            &out_partial,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            h_tax_v2,
+        );
+        assert_eq!(
+            st_tax,
+            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 }),
+            "ktax change must invalidate both ktax and dependent kequiv"
+        );
+
+        // 6) khours 부칙 XML 원문만 디스크에서 수정 시 khours 단독 무효화 (9 히트 1 미스) 및 새 콜드와 0-Diff
+        std::fs::write(
+            &xml_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>001001</법령ID><법령명_한글>시험근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2029년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#,
+        )
+        .unwrap();
+        let out_xml_cold = root.join("out_xml_cold");
+        let (sum_xml_cold, _) = run_all_with_hashes(
+            &laws_str,
+            &out_xml_cold,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            None,
+            h_tax_v2,
+        );
+        let (sum_xml_inc, st_xml_inc) = run_all_with_hashes(
+            &laws_str,
+            &out_partial,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            h_tax_v2,
+        );
+        assert_eq!(
+            st_xml_inc,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 }),
+            "khours XML modification must invalidate khours cache entry"
+        );
+        assert_eq!(sum_xml_inc.dumps(), sum_xml_cold.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_partial).unwrap(),
+            subpass_cache::harvest_stage_files(&out_xml_cold).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
