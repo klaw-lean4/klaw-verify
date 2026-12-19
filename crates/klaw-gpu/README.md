@@ -19,4 +19,4 @@ GPU 러너에서 실제 GPU 실행까지 검증하려면 `KLAW_ASSERT_BACKEND` �
 KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> cargo test --locked -p klaw-gpu -- --nocapture
 ```
 
-10만 문장 대량 시험까지 포함하려면 `-- --ignored --release` 를 붙인다.
+10만 문장 대량 시험까지 포함하려면 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> cargo test --locked --release -p klaw-gpu -- --ignored --nocapture` 로 실행한다.

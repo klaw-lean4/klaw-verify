@@ -5,7 +5,7 @@
 //!    GPU가 없으면 CPU 폴백만 검증하고 `SKIPPED`를 출력하며, GPU 실행 강제에는 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu>`를 쓴다.
 //! 3. 명사구 CYK(`cyk_parse_batch`) `klaw_knp::np::gram_only` 100% 일치 검증
 //! 4. GPU 미존재 환경(`KLAW_GPU_FORCE_CPU=1`) 폴백 및 `release_global_gpu_context()` 명시 해제 검증
-//! 5. 10만 문장 이상 대량 배치 스트리밍 0-Diff 및 VRAM 상한 검증 (`--ignored --release`)
+//! 5. 10만 문장 이상 대량 배치 스트리밍 0-Diff 및 VRAM 상한 검증 (`cargo test --locked --release -p klaw-gpu -- --ignored`)
 
 use klaw_gpu::{
     cyk_parse_batch, decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
@@ -489,7 +489,7 @@ fn three_way_backend_verdict_distinguishes_fast_path_from_fallback() {
 }
 
 #[test]
-#[ignore = "10만 문장 대량 GPU 배치 스트리밍 0-Diff 및 6GB급 GPU VRAM 상한 검증 (--ignored --release)"]
+#[ignore = "10만 문장 대량 GPU 배치 스트리밍 0-Diff 및 6GB급 GPU VRAM 상한 검증 (cargo test --locked --release -p klaw-gpu -- --ignored)"]
 fn earley_100k_sentences_gpu_streaming_zero_diff() {
     let t = &*TABLES;
     let g = &t.grammar;
