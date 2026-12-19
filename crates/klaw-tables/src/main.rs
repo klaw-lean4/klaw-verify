@@ -1146,11 +1146,11 @@ fn run_all(args: &[String]) {
 
 fn cache_sig_json() -> String {
     format!(
-        "{{\"bin\":\"klaw-tables\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{\"ktax\":\"{}\",\"kequiv\":\"{}\",\"kcap\":\"{}\",\"kdeleg\":\"{}\",\"ksurch\":\"{}\",\"klimit\":\"{}\",\"kmirror\":\"{}\",\"kamend\":\"{}\",\"kquorum\":\"{}\",\"khours\":\"{}\"}},\"data_hashes\":{{}}}}",
+        "{{\"bin\":\"klaw-tables\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{\"ktax\":\"{}\",\"kequiv\":\"{}\",\"ktrty\":\"{}\",\"kdeleg\":\"{}\",\"ksurch\":\"{}\",\"klimit\":\"{}\",\"kmirror\":\"{}\",\"kamend\":\"{}\",\"kquorum\":\"{}\",\"khours\":\"{}\"}},\"data_hashes\":{{}}}}",
         env!("KLAW_TABLES_CODE_SEM_HASH"),
         env!("KLAW_TABLES_SUB_KTAX_HASH"),
         env!("KLAW_TABLES_SUB_KEQUIV_HASH"),
-        env!("KLAW_TABLES_SUB_KCAP_HASH"),
+        env!("KLAW_TABLES_SUB_KTRTY_HASH"),
         env!("KLAW_TABLES_SUB_KDELEG_HASH"),
         env!("KLAW_TABLES_SUB_KSURCH_HASH"),
         env!("KLAW_TABLES_SUB_KLIMIT_HASH"),
