@@ -202,6 +202,14 @@ fn reject_empty_articles(ls: &[Law], path: &str) {
     }
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-num\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{\"fines\":\"{}\"}},\"data_hashes\":{{}}}}",
+        env!("KLAW_NUM_CODE_SEM_HASH"),
+        env!("KLAW_NUM_SUB_FINES_HASH"),
+    )
+}
+
 fn main() {
     // `std::env::args()` 는 비UTF-8 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#904).
     let mut args = std::env::args_os().skip(1).map(|a| match a.into_string() {
@@ -212,6 +220,14 @@ fn main() {
         }
     });
     let cmd = args.next().unwrap_or_else(|| usage());
+    if cmd == "--cache-sig" {
+        if args.next().is_some() {
+            eprintln!("klaw-num: --cache-sig 는 추가 인자를 받지 않습니다");
+            usage();
+        }
+        println!("{}", cache_sig_json());
+        return;
+    }
     if !matches!(cmd.as_str(), "call" | "fines" | "caps") {
         usage();
     }

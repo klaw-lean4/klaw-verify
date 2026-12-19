@@ -1234,7 +1234,25 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
     Ok(())
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-resolve\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{}},\"data_hashes\":{{}}}}",
+        env!("KLAW_RESOLVE_CODE_SEM_HASH"),
+    )
+}
+
 fn main() {
+    {
+        let mut raw = std::env::args_os().skip(1);
+        if raw.next().as_deref() == Some(std::ffi::OsStr::new("--cache-sig")) {
+            if raw.next().is_some() {
+                eprintln!("klaw-resolve: --cache-sig 는 추가 인자를 받지 않습니다");
+                std::process::exit(2);
+            }
+            println!("{}", cache_sig_json());
+            return;
+        }
+    }
     match run(std::env::args_os().skip(1).collect()) {
         Ok(()) => {}
         Err(f) => {
