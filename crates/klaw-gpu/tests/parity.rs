@@ -276,6 +276,12 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
         }
     }
 
+    let assert_backend = std::env::var("KLAW_ASSERT_BACKEND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut gpu_count = 0usize;
+    let mut cpu_count = 0usize;
     for target_sym in [s_sym, item_sym] {
         let batch: Vec<Vec<Vec<usize>>> = pairs
             .iter()
@@ -289,6 +295,11 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
         assert_eq!(outs.len(), batch.len());
 
         for (idx, (lat, got)) in batch.iter().zip(outs.iter()).enumerate() {
+            if got.backend == klaw_gpu::EarleyBackend::Gpu {
+                gpu_count += 1;
+            } else {
+                cpu_count += 1;
+            }
             let cpu_chart = recognize_with(g, lat, target_sym, true).expect("cpu recognize");
             let cpu_parsed = cpu_chart.parsed(target_sym);
             let cpu_best = cpu_chart.best_prefix();
@@ -303,6 +314,18 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
                 );
             }
         }
+    }
+    if gpu_count == 0 {
+        if let Some(req_be) = &assert_backend {
+            panic!(
+                "expected active GPU backend {req_be}, but all {cpu_count} Earley items ran on CPU"
+            );
+        }
+        eprintln!(
+            "SKIPPED (GPU 없음): earley_gpu_parity ran on CPU fallback only (gpu=0, cpu={cpu_count}); set KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> on a GPU runner to enforce"
+        );
+    } else {
+        eprintln!("klaw-gpu earley parity verified on GPU (gpu={gpu_count}, cpu={cpu_count})");
     }
 
     // 명시적 컨텍스트 회수 후 재호출 정합성 확인 (Track GPU-F 연동 지점)

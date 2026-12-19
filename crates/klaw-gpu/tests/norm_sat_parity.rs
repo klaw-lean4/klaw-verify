@@ -106,11 +106,22 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
     let gpu_outs = norm_sat_solve_batch(&probs);
     assert_eq!(cpu_certs.len(), gpu_outs.len());
 
+    let assert_backend = std::env::var("KLAW_ASSERT_BACKEND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut sat_cnt = 0usize;
     let mut unsat_cnt = 0usize;
-    for (idx, ((prob, cpu_c), (gpu_c, _backend))) in
+    let mut gpu_cnt = 0usize;
+    let mut cpu_cnt = 0usize;
+    for (idx, ((prob, cpu_c), (gpu_c, backend))) in
         probs.iter().zip(cpu_certs.iter()).zip(gpu_outs.iter()).enumerate()
     {
+        if *backend == klaw_gpu::NormSatBackend::Gpu {
+            gpu_cnt += 1;
+        } else {
+            cpu_cnt += 1;
+        }
         assert_eq!(
             gpu_c, cpu_c,
             "GPU vs CPU certificate mismatch at problem idx={idx} (atoms={})",
@@ -135,6 +146,18 @@ fn norm_sat_13_to_64_atoms_gpu_and_cpu_certificates_match_100_percent() {
         }
     }
     assert!(sat_cnt > 50 && unsat_cnt > 100);
+    if gpu_cnt == 0 {
+        if let Some(req_be) = &assert_backend {
+            panic!(
+                "expected active GPU backend {req_be}, but all {cpu_cnt} norm-SAT problems ran on CPU"
+            );
+        }
+        eprintln!(
+            "SKIPPED (GPU 없음): norm_sat_parity ran on CPU fallback only (gpu=0, cpu={cpu_cnt}); set KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu> on a GPU runner to enforce"
+        );
+    } else {
+        eprintln!("klaw-gpu norm-SAT parity verified on GPU (gpu={gpu_cnt}, cpu={cpu_cnt})");
+    }
 }
 
 #[test]
