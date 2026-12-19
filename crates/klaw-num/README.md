@@ -1,30 +1,28 @@
 # klaw-num
 
-ksem 의 수치·과태료 추출 세 모듈을 Rust 로 옮긴 것입니다 (#180).
-같은 입력에서 파이썬과 같은 값(키, 키 순서, 형, 원소 순서, `json.dumps(…, ensure_ascii=False)` 바이트)을 냅니다.
-결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+수치·과태료·위임 한도 추출 세 모듈(`karith`, `kfine`, `kcap`)을 순수 Rust 로 구현한 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 구현(현재 퇴역)과 같은 입력에서 키, 키 순서, 형, 원소 순서, `json.dumps(…, ensure_ascii=False)` 바이트까지 동일한 결과를 냅니다.
+결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
-## 옮긴 것
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
-| 파이썬 | Rust |
+| 구 파이썬 모듈 (퇴역) | Rust 구현 |
 |---|---|
-| `ksem/karith.py`: `number`, `tokens`, `parse_expr`, `sane`, `unwrap`, `is_arith`, `box_lines`, `formulas`, `has_table`, `variables`, `phrases`, `show`, `name_of` | `src/karith.rs` |
-| `ksem/ksem.py`: `arith_of` (절마다 karith 를 부르는 곳) | `karith::arith_of` |
-| `ksem/ktax.py`: `krw`, `_small`, `NUMK` (karith·kcap 이 쓰는 금액 읽기) | `karith::krw` |
-| `ksem/kfine.py`: `won`, `amounts`, `law_caps`, `fine_caps`, `table_context`, `table_fine_hits`, `table_fines`, `row_span`, `row_text`, `label`, `_paras_at`, `parent_cites`, `sentence_fines`, `fine_clauses`, `local_fines`, `check_fines` (안의 `art_caps`, `unit_caps`, `fine_codes`, `local_basis`, `fine_articles`, `offense_refs`, `local_records`, `pick`) | `src/kfine.rs` |
-| `ksem/kcap.py`: `value`, `caps_for`, `values`, `loc`, `locstr`, `definitions`, `scan`, `fmt`, `emit`(Lean 본문), `run` | `src/kcap.rs` |
-| `ksem/klawc.py`: `units`, `lean_doc`, `artlabel`, `write_if_changed` / `ksem/ksemcheck.py`: `level_of` | `src/laws.rs`, `src/kcap.rs` |
+| `karith`: `number`, `tokens`, `parse_expr`, `sane`, `unwrap`, `is_arith`, `box_lines`, `formulas`, `has_table`, `variables`, `phrases`, `show`, `name_of` | `src/karith.rs` |
+| `arith_of` (절 단위 산술식 추출) | `karith::arith_of` |
+| `krw`, `_small`, `NUMK` (금액 읽기) | `karith::krw` |
+| `kfine`: `won`, `amounts`, `law_caps`, `fine_caps`, `table_context`, `table_fine_hits`, `table_fines`, `row_span`, `row_text`, `label`, `_paras_at`, `parent_cites`, `sentence_fines`, `fine_clauses`, `local_fines`, `check_fines` | `src/kfine.rs` |
+| `kcap`: `value`, `caps_for`, `values`, `loc`, `locstr`, `definitions`, `scan`, `fmt`, `emit`(Lean 본문), `run` | `src/kcap.rs` |
+| 법령 단위 순회·Lean 출력 (`units`, `lean_doc`, `artlabel`, `write_if_changed`, `level_of`) | `src/laws.rs`, `src/kcap.rs` |
 
-`ksem/ktax.py` 의 나머지(누진 구간표)와 `kequiv`, `kmirror` 는 옮기지 않았습니다.
-`kfine.LEAN_CONST` 등 상수는 ksemcheck 가 파이썬에서 그대로 씁니다.
+누진 구간표(`ktax`)·대응표(`kequiv`)·미러링(`kmirror`)은 [`crates/klaw-tables`](../klaw-tables/README.md) 가 담당합니다.
 
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-num
-cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-num
+cargo test --locked -p klaw-num
 ```
 
 ## 쓰기
@@ -50,32 +48,28 @@ target/release/klaw-num call  [--jobs N]  < calls.jsonl
   `err` 는 파이썬이 예외를 내는 경우이고, 문구는 파이썬과 같지 않을 수 있습니다.
 - `fines`·`caps` 는 법령이 하나도 없으면(빈 파일이나 전 줄이 건너뛰어짐) 종료 코드 1 입니다(#817). `caps --out` 의 `caps.jsonl`·`lean/KLawC/Caps.lean` 이 `--laws` 입력과 같으면 종료 코드 2 입니다.
 
-### 파이썬 쪽에서 쓰려면
+### 파이프라인 연동 및 환경변수
 
-- `stage_norm_checks`: `fines = kfine.check_fines(b.laws, S.level_of, units)` 대신 `b.laws` 를 JSONL 로 쓰고
-  `klaw-num fines --laws 그파일 --jobs N` 의 줄을 읽습니다(레코드 dict 의 키 순서까지 같습니다).
-- `stage_tables`: `cps, cwhy, cmods = kcap.run(laws, b.out, wif)` 대신 `klaw-num caps --laws 그파일 --out b.out [--no-lean]`.
-  `cps` 는 `b.out/caps.jsonl` 의 줄, `cwhy` 는 요약의 `why`, `cmods` 는 `mods` 입니다.
-- `ksem.arith_of` 는 문장 파서 안에서 절마다 불리므로 CLI 보다 `ksem-fast-py` 같은 PyO3 묶음에 `karith::arith_of(raw, lexed, arith)`,
-  `karith::is_arith(body)` 를 내보내는 편이 맞습니다(아직 묶지 않았습니다).
+- 현행 v2 파이프라인(`klaw-lean4` 의 `klaw-build`)은 `stage_norm_checks` 에서 `klaw-num fines`, `stage_tables` 에서 `klaw-num caps` 를 직접 호출하며, 문장 파서 내부의 `arith_of` 는 `klaw-parser` 의 `ksem-front` 에 내장되어 실행됩니다(구 파이썬 드라이버 및 PyO3 연동은 불필요).
 
-## 파이썬과 견주기
+| 환경변수 | 기본값 | 설명 |
+|---|---|---|
+| `KN_TIME` | `false` (비활성) | `1`/`true`/`yes`/`on` 설정 시 `fines`·`caps` 단계의 입력 읽기 및 실행 소요 시간을 stderr 에 기록합니다(`0`/`false`/`off` 는 비활성, 해석 불가 값은 경고 후 기본값 사용; `src/main.rs`) |
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 Rust 단위·회귀 시험(`tests/issue754.rs`, `tests/issue817.rs`, `tests/issue867.rs`, `tests/issue897.rs`, `tests/issue964.rs` 포함)과 `klaw-num call` 하위 명령으로 수행합니다.
 
 ```bash
-python3 rust/klaw-num/compare.py unit                                  # 손으로 고른 사례
-python3 rust/klaw-num/compare.py samples                               # tests/samples/* 디렉터리마다
-python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목록 (C 는 문맥 전용)
+# 단위·경계 시험 전체 실행
+cargo test --locked -p klaw-num
+
+# 단건 함수 호출 검증
+printf '{"fn":"kfine.won","args":["100만원"]}\n' | cargo run --locked -p klaw-num -- call
+
+# 워크스페이스 전체 검증
+bash scripts/check.sh
 ```
-
-`files`·`samples` 는 `klawc.Build` 의 `prepare`·`parse` 단계로 법령을 읽은 뒤 두 가지를 봅니다.
-
-1. 단위 호출: 숫자나 `과태료` 가 든 모든 본문 단위(`klawc.units`)와 별표 본문마다 `ksem.lex_refs` → `ksem.arith_of`,
-   `karith.is_arith`·`tokens`·`phrases`·`formulas`, `kfine` 의 문장·표 함수(`table_context`·`row_text` 는 금액마다),
-   `kcap.definitions`·`values`·`caps_for`(말뭉치의 따옴표 정의 W 마다)·`value`.
-2. 전체 함수: `kfine.check_fines` 레코드마다, `kcap.run` 의 `caps.jsonl` 줄마다, `Caps.lean`, 사유 집계.
-
-값(디코드한 JSON)과 `json.dumps(ensure_ascii=False)` 바이트를 모두 견주고, 첫 차이 자리(JSON 경로)를 보입니다.
-양쪽 모두 예외면 일치로 셉니다. 마지막 줄 `cases=N mismatches=M`, 불일치가 있으면 종료 코드 1.
 
 ## 맞춘 파이썬 의미 (함정)
 
@@ -108,8 +102,7 @@ python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목
   파이썬의 전역 기억과 결과가 같습니다.
 - **파이썬 예외**: `kcap.values` 의 `'기준의 0분의 1'`(값 None 을 첨자로 씀, TypeError)은 `Err` 로 올려 `caps` 가 실패합니다.
   `kcap.loc` 에 맞지 않는 글, 4300자리를 넘는 숫자의 `int()`, 300겹 넘는 괄호의 RecursionError 는 따라 하지 않았습니다(말뭉치에 없음).
-- **`klaw-tables` 와의 겹침**: `ktax.krw`/`NUMK` 는 `rust/klaw-tables`(dev/rust-tables)에도 옮겨져 있습니다. 이 크레이트는 따로 옮긴
-  `karith::krw` 를 쓰며, 단위 사례(`karith.krw`·`number`)와 말뭉치 대조에서 파이썬과 같습니다. 합칠 때 한쪽으로 모으면 됩니다.
+- **`klaw-tables` 와의 분담**: `krw`/`NUMK` 금액 파싱 규칙은 [`crates/klaw-tables`](../klaw-tables/README.md) 의 `ktax` 와 동일한 결정적 규칙을 따릅니다.
 - **JSON**: `json.dumps(ensure_ascii=False)` 처럼 `\b`·`\f` 는 짧은 이스케이프, 나머지 0x20 미만은 `\u00XX`, 구분자는 `", "`·`": "`.
   (`klaw-xml` 의 `json_str` 은 `\b`·`\f` 를 `\u0008`·`\u000c` 로 씁니다. 말뭉치에 그 글자가 없으면 차이가 드러나지 않습니다.)
 
@@ -188,7 +181,9 @@ python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목
   `call` 은 줄마다 실패를 가둡니다. `caps` 는 Lean 을 먼저 쓰고, `--no-lean` 이거나 짝이 없으면 낡은 `Caps.lean` 을 지웁니다.
   `write_if_changed` 는 호출마다 다른 임시 파일을 `create_new` 로 열고 동기화한 뒤 바꾸며, 읽기 실패를 "같음"으로 접지 않습니다.
 
-## 견준 결과 (2026-12-09 스냅샷)
+## 역사적 포팅 동치 대조 기록 (2026-12-09 스냅샷)
+
+> 아래 표와 수치는 구 파이썬 수치·과태료·한도 모듈을 Rust `klaw-num` 으로 이관할 당시(2026-12-09 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 묶음 | 법령 | 사례 | 불일치 |
 |---|---|---|---|
@@ -225,8 +220,7 @@ fancy-regex 는 둘러보기가 있는 패턴을 통째로 역추적하므로 �
 `kcap.caps_for` 는 W 마다 패턴을 만듭니다(파이썬은 부를 때마다). Rust 는 W 마다 한 번 만들어 스레드가 함께 쓰고, 큰 유니코드 `\d`
 클래스가 든 전체 패턴은 필요 조건(공백을 지운 본문에 W 가 있음, 그리고 `(PHRASE)[^.]{0,40}?DELEG\s*W` 가 맞음)을 통과할 때만 만듭니다.
 
-## 옮기지 않은 것
+## 역할 경계 (v2 순수 Rust)
 
-- `ksem.lex_refs`(괄호·인용 토큰화)는 ksem 문장층에 남습니다. `arith_of` 는 그 결과(`lexed`, `arith`)를 받습니다.
-- `ktax`(누진 구간표 `run`), `kequiv`, `kmirror`.
-- PyO3 묶음: `arith_of` 를 ksem 안에서 바로 부르려면 필요합니다.
+- 괄호·인용 토큰화(`lex_refs`)는 `klaw-parser` 의 `ksem-front` 가 담당하며, `arith_of` 는 그 결과(`lexed`, `arith`)를 입력으로 받습니다.
+- 누진 구간표(`ktax`), 대응표(`kequiv`), 미러링(`kmirror`)은 [`crates/klaw-tables`](../klaw-tables/README.md) 가 담당합니다.

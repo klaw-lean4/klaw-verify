@@ -1,31 +1,27 @@
 # klaw-rec
 
-`ksem/ksemcheck.py` 의 5단계 작업자(`_worker`)가 문장 분석 **뒤에** 하는 일, 곧 검사 레코드 추출과 통계,
-그리고 `run_sem.absorb` 의 샤드 쓰기를 Rust 로 옮긴 것입니다 (#180). 같은 입력에서 파이썬과 키, 키 순서,
-값, 형이 같은 레코드를 내고, 샤드 파일은 바이트까지 같습니다.
+문장층 분석(`ksem-front`) 결과에서 규범·수량·정의·기한·법률유보(typing) 검사 레코드와 통계를 추출하고 `OUT/shards/{norm,qty,def,dl}-NN.jsonl` 샤드를 기록하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 5단계 레코드 추출기(현재 퇴역)와 키, 키 순서, 값, 형, 샤드 바이트까지 동일한 결과를 생성합니다.
 
-결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
-## 옮긴 것 (ksem/ksemcheck.py)
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
 - `law_records` 와 그 도우미: `resolve_anaphora`, `fold_items`, `deadlines`, `exc_atom`, `norm_np`, `canon`,
   `sort_conj`, `cond_atom`, `cond_lits`, `lemma`, `unref`, `deleg_atoms`, `quantities_ex`(+ `mask_nonbounds`,
-  모듈 계수기 `QTY_DROPPED` 의 법령별 증가분), `analysis.UnionFind` 의 쓰임
-- `_stats`, `def_flow`, `ksem_label`, `new_stats` 의 모양
+  `QTY_DROPPED` 법령별 증가분), `UnionFind`
+- `_stats`, `def_flow`, `ksem_label`, `new_stats`
 - `law_ctx`, `family_key`, `level_of`, `_SKIP_TITLE_RX`
-- `shard_of`, `_dumps_bytes_line`(orjson 출력), `run_sem.absorb` 의 샤드 줄 쓰기(법령 순서, norm → qty → def → dl)
+- `shard_of`, `_dumps_bytes_line`(orjson 호환 출력), 샤드 줄 쓰기(법령 순서, norm → qty → def → dl) 및 레코드 캐시(`--rec-dir`·`src/recpkl.rs`)
 
-옮기지 않은 것: `sem_law`(문장 파서, ksem.py 포팅은 따로), `knp.analyze`(명사구 층, Kiwi 형태소 분석),
-`run_sem` 의 캐시 판정(`_rec_index.pkl`, `_knp_cache.pkl`. 레코드 파일 `sem/_rec/<lid>.pkl` 쓰기는 `--rec-dir`·`src/recpkl.rs`), 통계 합치기(`total`)와
-`coverage`, `propagate_junyong`, `delegation_chains`, 7단계 검사.
+역할 분담: 문장 파싱은 `klaw-parser` 의 `ksem-front`, 명사구 형태소·CYK 분석은 `klaw-parser` 의 `klaw-knp`(`--kiwi-model` 지정 시 라이브러리로 직접 호출), 전체 문장층 오케스트레이션·커버리지·준용 전파·위임 사슬은 [`crates/klaw-sem`](../klaw-sem/README.md), 7단계 샤드 검사는 [`crates/klaw-norm`](../klaw-norm/README.md) 이 담당합니다.
 
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-rec
-cargo build --release -j 2      # 공용 서버에서는 메모리 상한(systemd-run ... MemoryMax) 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-rec
+cargo test --locked -p klaw-rec
 ```
 
 ## 쓰기
@@ -90,27 +86,22 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
 - `2`: 인자·입력·출력 파일 오류(패닉 대신 메시지).
 
 
-## 파이썬과 견주기
+## 환경변수
+
+`klaw-rec` 자체 소스는 환경변수를 직접 읽지 않습니다. 다만 `--kiwi-model` / `--kiwi-lib` 옵션으로 인라인 명사구 분석을 활성화하면 내장 `klaw-knp` 라이브러리가 `KLAW_KIWI_LIB`, `KLAW_KIWI_MODEL`, `KLAW_KNP_CACHE`, `XDG_CACHE_HOME`, `HOME`, `KLAW_GPU_BIN` 을 참조합니다.
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 아래 명령으로 수행합니다.
 
 ```bash
-python3 rust/klaw-rec/compare.py --work 작업폴더 [--every N] [--jobs 2] 경로...   # 처음에 파이썬 빌드
-python3 rust/klaw-rec/compare.py --work 작업폴더                                   # 빌드가 있으면 바로 견줌
-python3 rust/klaw-rec/compare.py --work 작업폴더 --no-knp                          # 명사구 층 없이
-python3 rust/klaw-rec/compare.py --work 새폴더 --mutate 작업폴더 --seed 1           # 합성 입력
+cargo test --locked -p klaw-rec
+bash scripts/check.sh
 ```
 
-1. 작업폴더에 빌드가 없으면 `klawc.Build` + `run_build(prepare, parse, resolve, sem)` 으로 sem 캐시를 만들고
-   `laws.jsonl`, `chains.json` 을 씁니다.
-2. 법령마다 `law_ctx → law_records → _stats` 를 파이썬으로 돌려 기대값을 만들며 `knp.analyze` 호출을 기록해
-   `knp.jsonl` 을 씁니다.
-3. 진짜 `run_sem` 을 다시 돌려(sem 캐시 사용) 샤드를 `py_shards/` 에 둡니다.
-4. klaw-rec 의 법령별 줄은 디코드한 값(첫 차이의 JSON 경로)과 `json.dumps(…, ensure_ascii=False)` 바이트로,
-   샤드 파일은 바이트로 견줍니다. `cases=N mismatches=M`, 불일치가 있으면 종료 코드 1.
+## 역사적 포팅 동치 대조 기록 (2026-12-09 스냅샷)
 
-`--mutate` 는 실데이터 sem 줄의 글에 파이썬 의미의 함정(아랍-인도 숫자, 끝 줄바꿈, U+001C·전각·NBSP 공백,
-앞뒤 공백)을 결정적으로 심어 같은 비교를 합니다.
-
-## 견준 결과 (2026-12-09 스냅샷)
+> 아래 표와 수치는 구 파이썬 레코드 추출기를 Rust `klaw-rec` 로 이관할 당시(2026-12-09 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 입력 | 법령 | 사례(법령+샤드 파일) | 불일치 |
 |---|---:|---:|---:|
@@ -160,12 +151,6 @@ Rust 시간의 약 40% 는 sem JSONL 을 `serde_json::Value` 로 읽는 데 듭�
 - **`str.strip("「」")`**, `unref` 의 `⟦Rn⟧` 번호가 범위 밖이면 그대로 둡니다.
 - **JSON**: orjson 과 serde_json 의 압축 출력은 같습니다(제어 문자만 `\uXXXX`·`\n` 등, `/`·U+2028 은 그대로).
 
-## 파이썬 쪽이 이 크레이트를 쓰려면
+## 파이프라인 연동 (v2 순수 Rust)
 
-`run_sem` 에서 `_worker` 의 `law_records`/`_stats` 부분과 `absorb` 의 샤드 쓰기를 바꿉니다.
-
-1. sem 캐시를 채웁니다(지금처럼 `_worker` 의 `sem_law` 부분, 또는 ksem.py 포팅). volatile 법령은 따로 파일을 둡니다.
-2. `laws.jsonl`(run_sem 에 넘기는 법령, 순서 그대로), `chains.json`, 그리고 명사구 층이 켜져 있으면
-   `knp.jsonl`(그 법령들의 IR 주어 `ir["subj"]` 마다 `analyze` 결과의 ok·truncated·heads·keys)을 씁니다.
-3. `klaw-rec records … --shards OUT/shards --out recs.jsonl` 을 부르고, `recs.jsonl` 에서 `st`(Counter 로 되돌림),
-   `typing`, `err` 를 읽어 `total`·`errors`·`typing_all` 을 채웁니다. 레코드 캐시를 쓰려면 이 줄을 그대로 저장합니다.
+현행 v2 파이프라인에서는 [`crates/klaw-sem`](../klaw-sem/README.md) 이 `klaw-rec` 를 라이브러리로 직접 링크해 법령 단위로 문장 분석(`ksem-front`), 명사구 분석(`klaw-knp`), 레코드 추출·샤드 기록(`klaw-rec`)을 한 프로세스 안에서 일괄 수행합니다.

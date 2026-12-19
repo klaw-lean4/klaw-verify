@@ -1,20 +1,18 @@
 # klaw-check
 
-`ksem/klawc.py` 의 3단계 구조 검사를 Rust 로 옮긴 것입니다 (#180). 같은 입력에서 파이썬과 같은 결함 목록
-(키, 키 순서, 값, 형, 차례)과, `check` 가 인용 dict 에 남기는 변경을 냅니다. 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
+3단계 구조 검사(인용·위임·준용 순환·별표·중복 조문·부칙 신호·헌재결정례 `detc_check`)를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 `check`(현재 퇴역)와 동일한 결함 목록(키, 키 순서, 값, 형, 차례) 및 `refs` 상태 갱신 결과를 생성합니다. 결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
-## 옮긴 것
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
-`ksem/klawc.py`:
-
-| 파이썬 | Rust (`src/lib.rs`) |
+| 구 파이썬 (퇴역) | Rust (`src/lib.rs`) |
 |---|---|
 | `art_matches`, `ref_resolves`, `index` | `art_matches`, `Checker::ref_resolves`, `Law.arts`(조 번호 → 사본들, 처음 나온 차례) |
 | `check(laws, refs, deleg, junyong, annex, date)` | `Checker::{annex_fault, duplicate_faults, check_ref, deleg_fault, addendum_faults, junyong_faults}` |
 | `check` 안의 `_after`, `_art_after`, `plabel` | `after`(법령을 읽을 때 미리 계산), `Checker::art_after`, `junyong_faults` 안 |
-| `tarjan` (= `analysis.sccs`) | `sccs` |
+| `tarjan` (= `sccs`) | `sccs` |
 | `ymd`, `last_amend_date`, `detc_check(dirs, laws, snapshot)` | `ymd`, `last_amend_date`(법령을 읽을 때 조마다 계산), `detc_file` + `glob_xml` |
-| `days_in`, `text_signals`, `_SIG_*` 정규식, `_SIG_MSG`, `_CIRC_NO`, `_first_gap`, `signal_faults(laws)` (#142) | `src/signals.rs` 의 같은 이름(법령을 읽을 때, 본문을 버리기 전에 법령마다 계산) |
+| `days_in`, `text_signals`, `_SIG_*` 정규식, `_SIG_MSG`, `_CIRC_NO`, `_first_gap`, `signal_faults(laws)` (`#142`) | `src/signals.rs` 의 같은 이름(법령을 읽을 때, 본문을 버리기 전에 법령마다 계산) |
 
 `check` 가 인용 dict 를 고치는 것도 그대로 합니다: `status`(`external`/`ok`/`fault`/`unverifiable`)를 끝에 붙이고,
 `alts` 로 다른 법령에서 찾으면 `dst`·`dst_name` 을 제자리에서 바꾸고 `status_note: "ok_ambig"` 를 붙입니다.
@@ -24,17 +22,15 @@
 `(법령, 조, 항, 호)` 이고, 자기 자신으로 돌아오는 간선도 순환으로 남깁니다(#846).
 
 문언 신호(`signal_faults`, M: `citeOrder`, `invalidDate`, `repeatedWord`, `paraJump`, `itemJump`)는 `check` 처럼
-중복 조문 결함 바로 뒤, 인용 결함 앞에 씁니다. 부칙 신호는 `parse_law_xml` 이 모든 부칙 본문에서 미리 뽑아 둔
-`law["add_signals"]`(`[d, 종류, 내용, 원문 조각]` 목록)를 그대로 받습니다. **`klaw-xml parse` 출력에는 아직
-`add_signals` 가 없습니다**(그 크레이트가 이 키를 옮기기 전까지는 그 출력으로 돌리면 부칙 신호가 빠진다. 파이썬 `b.laws` 를 쓰면 같다).
+중복 조문 결함 바로 뒤, 인용 결함 앞에 씁니다. 부칙 신호는 `klaw-xml parse`(문맥 전용 `--ctx` 제외)가 부칙 본문에서 뽑아 둔
+`law["add_signals"]`(`[[d, 종류, 내용, 원문 조각], …]` 목록)를 그대로 받아 검사합니다.
 
 ## 빌드
 
 ```bash
-source ~/.cargo/env
-cd rust/klaw-check
-cargo build --release -j 2      # 공용 서버에서는 systemd-run ... MemoryMax=3G 아래에서
-cargo test --release -j 2
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-check
+cargo test --locked -p klaw-check
 ```
 
 ## 쓰기
@@ -42,7 +38,7 @@ cargo test --release -j 2
 ```bash
 target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELEG.jsonl \
     --junyong-idx JIDX.txt --annex ANNEX.jsonl [--date YYYYMMDD] \
-    [--detc DIR,DIR --snapshot YYYYMMDD] \
+    [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir CACHE] \
     --faults-out FAULTS.jsonl [--refs-out REFS2.jsonl] [--ok-out OK.jsonl] [--stats-out STATS.json] [--jobs N]
 ```
 
@@ -93,19 +89,21 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 남기고 본문은 버립니다. 인용·위임·별표 인용은 8192줄씩 읽어 rayon 으로 처리하고 바로 씁니다. 끝까지 들고 있는 것은
 `received`(인용의 (출처, 대상, 조) 모음, 법령 ID 는 정수로 바꿔 둠)와 준용 간선뿐입니다. 결정례는 256개씩 병렬로 읽습니다.
 
-## 파이썬과 견주기
+## 환경변수
+
+| 환경변수 | 참조 위치 | 설명 |
+|---|---|---|
+| `KLAW_CHECK_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령 구조 골격(`CachedLaw`) 증분 캐시 디렉터리 |
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 Rust 단위·통합 시험 및 [`crates/klaw-g1-gate`](../klaw-g1-gate/README.md) 0-Diff 게이트로 수행합니다.
 
 ```bash
-# 실제 파이프라인(klawc.Build + prepare·parse·resolve)으로 입력을 만들고 견준다
-python3 rust/klaw-check/compare.py --raw DIR[,DIR] [--every N] [--part K/N] [--date YYYYMMDD] \
-    [--detc DIR --snapshot YYYYMMDD] [--jobs 2] [--work DIR] [--reuse]
-# 합성 입력 (seed 0..N-1): ID 중복, 문맥 전용, alts, 삭제 항, 큰 조 번호(10^22), 아랍 숫자 시행일, 9999 자리 표시자,
-# 부칙의 '…'/"…" 가 든 시행일(repr 따옴표), U+3000 공백(repr 의 　), 준용 순환 등을 고루 넣는다
-python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
+cargo test --locked -p klaw-check
+cargo test --locked -p klaw-g1-gate
+bash scripts/check.sh
 ```
-
-파이썬 쪽은 같은 JSONL 을 읽는 별도 프로세스로 돌려(`/usr/bin/time`) 시간·최대 RSS 를 잽니다. 결함·refs·ok 를
-디코드한 값(첫 차이의 JSON 경로)과 `json.dumps` 바이트로 견주고 `cases=… mismatches=M` 을 찍습니다. 불일치면 종료 코드 1.
 
 ## 맞춘 파이썬 의미 (함정)
 
@@ -128,8 +126,8 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 - **`GANADA[mok - 1]`**: 음수 첨자도 파이썬처럼.
 - **부칙 문장 나누기**: `re.split(r"(?<=다)\.\s*|시행하고,|시행하며,")` 는 뒤보기라 손으로 나눕니다. 빈 조각도 남깁니다.
 - **`sorted(ds)` 의 repr**: `addendumDateClash` 의 `msg` 에 파이썬 `repr(list)` 가 들어갑니다. 시행일 문구
-  (`공포 후 …날`)에 `'`·`"`·U+3000 같은 글자가 올 수 있어 `repr(str)` 를 그대로 흉내 냅니다(따옴표 고르기, `\\`·`\n`,
-  `str.isprintable()` 이 거짓인 글자는 `\xNN`/`\uNNNN`/`\UNNNNNNNN`). 인쇄 가능 표는 `gen_tables.py` 가 파이썬에서 만듭니다.
+  (`공포 후 …날`)에 `'`·`"`·U+3000 같은 글자가 올 수 있어 `repr(str)` 를 그대로 재현합니다(따옴표 고르기, `\\`·`\n`,
+  `str.isprintable()` 이 거짓인 글자는 `\xNN`/`\uNNNN`/`\UNNNNNNNN`, 유니코드 인쇄 가능 판정 표 내장).
 - **정규식**: `\s` 는 `str.isspace()`(U+001C~U+001F 포함), `\d` 는 isdecimal — klaw-xml 의 파이썬 표로 클래스를 만듭니다.
   `CITE` 는 뒤보기 `(?<![가-힣])` 가 있어 fancy-regex(되짚기, 파이썬과 같은 왼쪽 우선)로, 나머지는 regex 크레이트로 돌립니다.
   `ymd` 의 `(?<!\d)(\d{8})(?!\d)` 는 "10진 글자 연속이 정확히 8자인 첫 자리"로 손으로 찾습니다.
@@ -150,7 +148,9 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
   없는 디렉터리와 읽지 못한 하위 디렉터리는 오류로 멈추고, 심볼릭 링크 디렉터리는 따라가지 않습니다(깊이 상한 64).
   읽지 못한 파일(XML 오류·비UTF-8)과 숨김·대문자 확장자 항목은 `detc_unreadable`·`detc_skipped` 로 셉니다 (#766).
 
-## 견준 결과 (2026-12-09 스냅샷)
+## 역사적 포팅 동치 대조 기록 (2026-12-09 · 2026-12-12 스냅샷)
+
+> 아래 표와 수치는 구 파이썬 구조 검사기를 Rust `klaw-check` 로 이관할 당시(2026-12-09 · 2026-12-12 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 모두 `mismatches=0` 입니다. cases = 결함 줄 + 고친 refs 줄 + ok 줄. 시간·RSS 는 같은 JSONL 을 읽어
 `check`(+`detc_check`)만 돌린 프로세스의 `/usr/bin/time` 값입니다(파이썬은 JSONL 읽기 포함, Rust 도 같다).
@@ -188,9 +188,8 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 - 파이썬 결정례 대조가 느린 것(923 s)은 거의 모두 `detc_check` 입니다. Rust 는 파일을 256개씩 병렬로 읽습니다.
 - `copySplit` 은 합성 입력에서도 나오지 않았습니다(사본 하나가 맞지 않는데 합친 조건은 맞는 경우가 거의 생기지 않는다). 코드는 옮겼습니다.
 
-## 아직 옮기지 않은 것, 다른 점
+## 역할 경계 및 참고 (v2 순수 Rust)
 
-- `stage_check` 의 `summary.json` 쓰기와 로그 줄은 파이썬 쪽(통합 담당)이 `--stats-out`·결함 줄로 만듭니다.
-- 결정례 XML 은 roxmltree 로 읽습니다(lxml 보다 엄격할 수 있음). UTF-8 이 아닌 결정례 파일은 읽지 못한 것으로 셉니다
-  (파이썬은 XML 선언의 인코딩을 따른다. 2026-12-09 말뭉치는 모두 UTF-8). lxml 의 큰 글 노드 한도(10MB) 같은 한도는 흉내 내지 않습니다.
-- 입력이 파이썬에서 예외(KeyError, TypeError)를 낼 자료면 Rust 는 오류로 멈춥니다(종료 코드 2). 문구는 같지 않습니다.
+- `stage_check` 의 `summary.json` 집필과 빌드 로그 출력은 `klaw-lean4` 의 `klaw-build` 가 `--stats-out` 과 결함 줄을 받아 처리합니다.
+- 결정례 XML 은 `roxmltree` 로 엄격히 읽으며, UTF-8 이 아닌 결정례 파일은 침묵 건너뜀 없이 `detc_unreadable` 로 계수합니다(`#766`).
+- 잘못된 입력 타입이나 스키마 위반은 종료 코드 `2` 로 명시 거부합니다.

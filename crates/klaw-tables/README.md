@@ -1,26 +1,29 @@
 # klaw-tables
 
-빌드 `tables` 단계(`ksem/klawc.py` `stage_tables`, 출력 `[4c equiv]`·`[4c cap]`·`[4d mirror]`·`[4f amend]`·`[4b tax]`) 가운데
-`[4b tax]`·`[4c equiv]`·`[4d mirror]`(`run`)와 `[4f amend]`(`amend`, kamend_impact)를 Rust 로 옮긴 것입니다. 출력은 파이썬과 바이트까지 같습니다.
-`[4c cap]`(`ksem/kcap.py`)은 `rust/klaw-num` 몫이다. `klawc._tables_rust` 가 셋(`klaw-tables run`, `klaw-num caps`,
-`klaw-tables amend`)을 불러 tables 단계 전체를 파이썬 없이 돌린다.
+빌드 `tables` 단계(`[4b tax]`·`[4c equiv]`·`[4d mirror]`·`[4f amend]` 및 `hours`·`quorum`·`limit`·`deleg`·`trty`)를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+구 파이썬 `stage_tables`(현재 퇴역)와 바이트 단위로 동일한 JSONL 및 Lean 모듈을 생성합니다. `[4c cap]`은 [`crates/klaw-num`](../klaw-num/README.md) (`klaw-num caps`)이 담당하며, `klaw-lean4` 의 `klaw-build` 가 두 실행 파일을 직접 호출해 파이썬 없이 전체 표 단계를 구동합니다.
 
-## 옮긴 것
+## 옮긴 것 (구 파이썬 대비 매핑 기록)
 
-| 파이썬 | Rust |
+| 구 파이썬 모듈 (퇴역) | Rust 구현 |
 |---|---|
-| `ktax.py`: `krw`, `_small`, `rate`, `parse_range`, `norm_formula`, `parse_formula`, `boxes`, `rows_of`, `_join`, `_closed`, `_opens`, `read_table`, `scaled`, `value`, `check`, `fmt`, `lead`, `scan`, `lean_row`, `emit`, `run` | `src/ktax.rs` |
-| `kequiv.py`: `table_key`, `normalize_form`, `classify_relation`, `row_contains`, `table_value`, `_row_corresponds`, `_candidates`, `compare_tables`, `scan`, `emit`, `run` (`PAIR_SPECS` 는 `gen_specs.py` 가 `src/specs.rs` 로 옮김) | `src/kequiv.rs` |
-| `kamend_impact.py`: `lname`, `is_national`, `_article`, `_article_text`, `_local_articles`, `_frac`, `_base_item`, `scan`, `_lean_pos`, `emit`, `run`. `kamend.py`: `artnum`, `_location`, `parse_amendments_detailed`, `_number`, `numeric_replacements` | `src/kamend.rs` (`klaw-tables amend`) |
-| `kmirror.py`: `title_key`, `_citation`, `_role`, `extract_numbers`, `law_numbers`, `corr`, `raw_text`, `article_text`, `cited`, `_context_key`, `_matches_at_position`, `comparison_candidates`, `scan`, `fmt`, `lean_item`, `emit`, `run` (`number_roles.jsonl` 포함) | `src/kmirror.rs` |
-| `klawc.py`: `units`, `HEADING`, `artlabel`, `lean_ident`, `lean_doc`, `write_if_changed`, `_prune_stale_lean` | `src/law.rs`, `src/lean.rs` |
-| `stage_tables` 의 통계(출력 줄에 쓰는 수) | `src/main.rs` (표준 출력 JSON) |
+| `ktax`: `krw`, `_small`, `rate`, `parse_range`, `norm_formula`, `parse_formula`, `boxes`, `rows_of`, `_join`, `_closed`, `_opens`, `read_table`, `scaled`, `value`, `check`, `fmt`, `lead`, `scan`, `lean_row`, `emit`, `run` | `src/ktax.rs` |
+| `kequiv`: `table_key`, `normalize_form`, `classify_relation`, `row_contains`, `table_value`, `_row_corresponds`, `_candidates`, `compare_tables`, `scan`, `emit`, `run` (`PAIR_SPECS` 는 `src/specs.rs` 로 고정) | `src/kequiv.rs` |
+| `kamend_impact` / `kamend`: `lname`, `is_national`, `_article`, `_article_text`, `_local_articles`, `_frac`, `_base_item`, `scan`, `_lean_pos`, `emit`, `run`, `artnum`, `_location`, `parse_amendments_detailed`, `_number`, `numeric_replacements` | `src/kamend.rs` (`klaw-tables amend`) |
+| `kmirror`: `title_key`, `_citation`, `_role`, `extract_numbers`, `law_numbers`, `corr`, `raw_text`, `article_text`, `cited`, `_context_key`, `_matches_at_position`, `comparison_candidates`, `scan`, `fmt`, `lean_item`, `emit`, `run` (`number_roles.jsonl` 포함) | `src/kmirror.rs` |
+| 공통 법령·Lean 모듈 유틸리티 (`units`, `HEADING`, `artlabel`, `lean_ident`, `lean_doc`, `write_if_changed`, `_prune_stale_lean`) | `src/law.rs`, `src/lean.rs` |
+| `stage_tables` 통계(표준 출력 요약 JSON) | `src/main.rs` |
 
 ## 쓰는 법
 
 ```bash
-cargo build --release -j 2
-target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+# 워크스페이스 루트(klaw-verify/)에서 빌드 및 시험
+cargo build --locked --release -p klaw-tables
+cargo test --locked -p klaw-tables
+
+target/release/klaw-tables run   --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+target/release/klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+target/release/klaw-tables probe < probes.jsonl
 ```
 
 - `LAWS.jsonl`: 한 줄에 법령 dict 하나(`b.laws` 순서 그대로). `klaw-xml parse` 의 `{"file","law","err"}` 줄도 받는다
@@ -75,16 +78,9 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
 - `--date` 의 연도 0(`00000229`)은 달력에 없으므로 거부한다. `--files-list` 는 경로 앞뒤 공백을 그대로 두고, 정규 파일이 아닌 입력(FIFO·장치)은 받지 않는다(읽다 멈출 수 있다).
 - `lean_ident` 는 순수 영숫자 id 만 그대로 쓰고, 그 밖의 글자(`_` 포함)가 있으면 정제한 id 뒤에 64비트 해시를 붙인다(`a-b` 와 `a_b_h…` 가 같은 이름이 되지 않는다).
 
-### 파이썬 쪽에서 부르는 법 (통합용)
+### 파이프라인 연동 (v2 순수 Rust)
 
-`compare.py` 의 `stage_tables_rust(b, laws_jsonl, binary)` 가 `klawc.stage_tables(b)` 와 같은 표준 출력 줄과 같은 `b.mods`
-순서(tmods, emods, cmods, mmods)를 낸다. kcap 만 파이썬으로 돌린다. 통합하는 쪽은 이 함수를 `stage_tables` 자리에 옮기고
-`laws_jsonl` 을 마련하면 된다. 두 가지 길이 있다.
-
-1. parse 단계가 Rust(`klaw-xml parse`)로 바뀌면 그 JSONL 을 그대로 넘긴다. 세법 표본(아래)에서 `klaw-xml parse` 출력을
-   넣은 결과가 파이썬 `b.laws` 를 넣은 결과와 바이트까지 같았다 (`Caps.lean` 은 kcap 몫이라 제외).
-2. 파이썬 `b.laws` 를 `json.dumps(l, ensure_ascii=False)` 로 한 줄씩 쓴다. 비용은 54 MB 에 0.39 초
-   (법률+행정규칙 전체 약 0.7 GB 면 5 초 안팎)라 여기서 아끼는 시간보다 훨씬 작다.
+현행 v2 파이프라인(`klaw-lean4` 의 `klaw-build`)은 `klaw-xml parse` 가 만든 JSONL 스트림을 그대로 `klaw-tables run`·`klaw-tables amend`(및 `klaw-num caps`)에 전달합니다. 구 파이썬 드라이버 통합용 래퍼와 `KLAW_RUST` 환경변수 스위치는 퇴역했습니다.
 
 ### 개정 영향 (`[4f amend]`, kamend_impact)
 
@@ -96,24 +92,30 @@ target/release/klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs
   지방세특례제한법만 끝까지 읽고(먼저 `name`·`context` 만 본다), 나머지는 버린다. 읽는 칸에 `amendment` 가 더해진다.
 - `OUT/amend_impact.jsonl` 을 늘 쓰고, `--no-lean` 이 아니면 `lean/KLawC/AmendImpact.lean` 을 쓴다(내용이 같으면 그대로, 항목이 없어도 씀).
 - 표준 출력 한 줄: `{"ais": 항목 수, "ast": {"classifications", "reasons", "laws", "numeric_replacements"}, "amods": [...]}`.
-  `ast` 는 파이썬 `kamend_impact.run` 이 돌려주는 stats 와 `json.dumps` 바이트까지 같다(Counter 의 키 순서 포함).
-  `ais` 는 목록 대신 수만 준다(항목은 `amend_impact.jsonl` 에 있다). `klawc._tables_rust` 가 이것을 부른다.
+  `ast` 는 구 파이썬 `kamend_impact.run` 이 돌려주던 stats 와 `json.dumps` 바이트까지 같고, `ais` 는 목록 대신 수만 준다(항목은 `amend_impact.jsonl` 에 있다).
 
-## 대조
+## 환경변수
+
+`klaw-tables` 런타임은 환경변수를 읽지 않으며 모든 동작이 CLI 플래그로만 제어됩니다(구 파이썬 드라이버용 `KLAW_RUST` 변수는 퇴역해 효과가 없습니다).
+
+## 현행 검증
+
+구 파이썬 대조 스크립트(`compare.py`, `probe.py`, `compare_amend.py`, `gen_specs.py`, `scripts/compare_build.py`, `tests/test_rust_pipeline.py`)는 순수 Rust 워크스페이스 전환과 함께 퇴역했습니다. 현행 검증은 Rust 단위·통합 시험 및 `klaw-tables probe` 하위 명령으로 수행합니다.
 
 ```bash
-python3 compare.py WORK --raw tests/samples/sample_tax      # 디렉터리
-python3 compare.py WORK --files LIST.txt [--no-lean]          # 파일 목록
-python3 probe.py --n 30000 --seed 2 [--laws WORK/laws.jsonl]  # 함수 단위 (합성 문자열 + 말뭉치 조각)
-python3 gen_specs.py | diff - src/specs.rs                    # PAIR_SPECS 가 그대로인지
+# 단위·경계·개정 영향 시험
+cargo test --locked -p klaw-tables
+
+# 함수 단위 프로브 (표준 입력 JSONL)
+printf '{"fn":"krw","args":["100만원"]}\n' | cargo run --locked -p klaw-tables -- probe
+
+# 워크스페이스 전체 검증
+bash scripts/check.sh
 ```
 
-`compare.py` 는 파이프라인 `prepare·parse·resolve` 로 `b.laws` 를 만들어 `WORK/laws.jsonl` 에 쓰고, 파이썬
-`klawc.stage_tables` 와 `stage_tables_rust` 를 각각 다른 OUT 에 돌린 뒤 두 OUT 의 모든 파일(jsonl 은 줄마다 값과 바이트,
-Lean 은 바이트), 표준 출력, `b.mods` 를 견준다. `probe.py` 는 `klaw-tables probe` 로 함수 하나씩(krw, parse_range,
-parse_formula, norm_formula, read_table+check, boxes, lead, extract_numbers, title_key, _context_key, fmt 두 가지,
-normalize_form) 견준다. 합성 문자열에는 전각·아랍 숫자, `²`·`①`, U+001C·U+3000·U+00A0·U+2028, `x`·`÷`·`/` 둘레의
-단어 글자, 겹치는 금액·비율, 줄바꿈된 표 칸을 섞었다.
+## 역사적 포팅 동치 대조 기록 (2026-12-09 스냅샷)
+
+> 아래 표와 수치는 구 파이썬 `stage_tables`·`kamend_impact` 를 Rust `klaw-tables` 로 이관할 당시(2026-12-09 스냅샷) 퇴역한 대조 하네스로 측정한 역사적 기준 기록입니다.
 
 | 표본 | 법령 | 대조 건수 | 어긋남 |
 |---|---|---|---|
@@ -126,15 +128,7 @@ normalize_form) 견준다. 합성 문자열에는 전각·아랍 숫자, `²`·`
 | probe 합성 (seed 1·2·3) | | 42000·420000·420000 | 0 |
 | probe 말뭉치 조각 (세법·법률5·자치법규) | | 25204·55642·10334 | 0 |
 
-말뭉치는 2026-12-09 스냅샷에서 정렬한 파일 목록의 N번째마다 골랐다(저장소에 넣지 않음). 법률+행정규칙 전체
-(30007 파일)는 Rust 만 돌려 멈추거나 오류가 없는지 봤다(파이썬 대조는 메모리 상한 3 GB 를 넘어 하지 않음).
-
-개정 영향은 `compare_amend.py` 로 견준다 (`amend_impact.jsonl` 줄마다 값·바이트, `AmendImpact.lean` 바이트, `len(ais)`, `json.dumps(ast)`, `amods`).
-
-```bash
-python3 compare_amend.py WORK --raw ../../tests/samples/amend   # 디렉터리 (--files LIST, --laws LAWS.jsonl 도)
-python3 compare_amend.py WORK --synth 2000 --seed 3             # 합성 법령 묶음 (짝수 번째는 lean, 홀수는 --no-lean)
-```
+개정 영향(`amend_impact.jsonl`·`AmendImpact.lean`) 포팅 당시 대조 결과:
 
 | 표본 | 대조 건수 | 어긋남 |
 |---|---|---|
@@ -144,9 +138,7 @@ python3 compare_amend.py WORK --synth 2000 --seed 3             # 합성 법령 
 | 말뭉치 법률 2번째마다 + 세법 일가 (2825개) | 17 | 0 |
 | 합성 (seed 1·2·3·4, 300·500·2000·2000 묶음) | 1509·3450·13627·13730 | 0 |
 
-통합 확인: `tests/test_rust_pipeline.py` 가 모든 견본(amend 포함, lean·--no-lean)에서 SAME. 말뭉치 법률 30번째마다 +
-세법 일가 15개 + 행정규칙 60번째마다(609 파일)를 파이썬 빌드와 `KLAW_RUST=all` 빌드로 돌려 `scripts/compare_build.py` 가
-939 파일 SAME(`[4f amend] 숫자 개정 13건: hold 12, no_pair 1`, 두 빌드 115.7 s·1.34 GB / 110.1 s·1.10 GB).
+포팅 당시 말뭉치 법률 30번째마다 + 세법 일가 15개 + 행정규칙 60번째마다(609 파일) 전체 빌드 산출물 비교에서도 939 파일 전건 SAME(`[4f amend] 숫자 개정 13건: hold 12, no_pair 1`)을 확인했습니다.
 
 합성 입력은 모든 갈래를 지난다(seed 3: follows 53, stale 34, mismatch_other 33, numeric_value_not_scalar 2296,
 national_value_not_unique 3121, local_article_missing 474, local_article_not_unique 456, local_position_missing 71,
@@ -156,7 +148,7 @@ local_value_not_unique 89, unparsed missing_context 902·missing_location 1017·
 
 ## 맞춘 함정
 
-- 정규식 `\s`·`\d`: 파이썬 표(`gen_tables.py` → `src/pytables.rs`, Python 3.12.3 / Unicode 15.0)로 만든 클래스로 바꿔 넣는다
+- 정규식 `\s`·`\d`: 유니코드 판정 표(`src/pytables.rs`, Python 3.12.3 / Unicode 15.0 기준 생성)로 만든 클래스로 바꿔 넣는다
   (`py::pyre`). U+001C~U+001F 는 공백, `\d` 는 isdecimal. `int()`·`Fraction()` 도 유니코드 10진 숫자 값을 쓴다.
 - 뒤보기 `(?<![\d,.])`·`(?<![\d,.원])`, 앞보기 `(?=\d)`·`(?![가-힣])`: regex 크레이트에 없어 손으로 옮겼다(`src/re.rs`).
   regex 의 가장 왼쪽 일치 시작에서 조건을 보고, 어긋나면 다음 글자부터 다시 찾는다. 뒤보기가 모든 갈래 맨 앞에 같은 꼴로
@@ -220,10 +212,7 @@ local_value_not_unique 89, unparsed missing_context 902·missing_location 1017·
   `number_rows` 가 국세·지방세 법령 전부의 `law_numbers` 를 계산한다. Rust 는 지방 법령의 조문 본문을 한 번 모아 두고,
   나머지 시간은 대부분 JSONL 을 읽는 몫이다(국세·지방세가 아닌 법령은 `name`·`context` 만 본다).
 
-## 아직 안 한 것
+## 역할 경계 및 제한 사항 (v2 순수 Rust)
 
-- kcap(`[4c cap]`, `caps.jsonl`, `Caps.lean`): klaw-num 이 옮긴다. kcap 은 `ktax.krw`·`ktax.NUMK` 를 쓰므로 Rust 로 옮길 때
-  `src/ktax.rs` 의 `krw`·`NUMK`(그리고 `src/re.rs`, `src/py.rs`)를 복사해 같은 의미를 쓰면 된다. 그 전까지 glue 가 파이썬
-  `kcap.run(b.laws, b.out, wif)` 를 부른다.
-- 조·항·호 번호(`code`, `no`)는 i64 로 읽는다(파이썬은 크기 제한 없음). 넘으면 입력 읽기에서 멈춘다.
-- 실제 `klawc.py` 에 붙이는 일(이 크레이트는 Python 파일을 고치지 않는다).
+- `[4c cap]`(`caps.jsonl`, `Caps.lean`)은 [`crates/klaw-num`](../klaw-num/README.md) (`klaw-num caps`)이 담당하며, `klaw-lean4` 의 `klaw-build` 가 두 크레이트를 함께 구동합니다.
+- 조·항·호 번호(`code`, `no`)는 `i64` 로 읽으며 범위를 넘으면 입력 읽기에서 명시 오류로 멈춥니다.

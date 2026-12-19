@@ -6,15 +6,16 @@ Verification, semantic checking, citation resolution, normative IR conflict chec
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/klaw-check` | Structural verification (`check`, `detc_check`) |
-| `crates/klaw-g1-gate` | Part 3 Gate G1 verifier: 8 non-local mutation scenarios byte-level 0-Diff verification |
-| `crates/klaw-gpu` | Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with CPU fallback |
-| `crates/klaw-norm` | Normative IR shard checker (`run_checks`, `group_conflicts`) |
-| `crates/klaw-num` | Numerical, fine, and penalty cap extraction (`karith`, `kfine`, `kcap`) |
-| `crates/klaw-rec` | Sentence-layer IR to verification records and statistics |
-| `crates/klaw-resolve` | Legal citation linker (`resolve`, `annex_refs`) |
-| `crates/klaw-sem` | Sentence-layer orchestration, coverage, delegation chains, junyong propagation, and penalty targets |
-| `crates/klaw-tables` | Build tables stage (`ktax`, `kequiv`, `kmirror`) |
+| [`crates/klaw-check`](crates/klaw-check/README.md) | Structural verification (`check`, `detc_check`) |
+| [`crates/klaw-g1-gate`](crates/klaw-g1-gate/README.md) | Part 3 Gate G1 verifier: 8 non-local mutation scenarios byte-level 0-Diff verification |
+| [`crates/klaw-gpu`](crates/klaw-gpu/README.md) | Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with CPU fallback |
+| [`crates/klaw-impact`](crates/klaw-impact/README.md) | Counterfactual legislative bill patch application and broken citation/delegation impact verifier (`M4`) |
+| [`crates/klaw-norm`](crates/klaw-norm/README.md) | Normative IR shard checker (`run_checks`, `group_conflicts`) |
+| [`crates/klaw-num`](crates/klaw-num/README.md) | Numerical, fine, and penalty cap extraction (`karith`, `kfine`, `kcap`) |
+| [`crates/klaw-rec`](crates/klaw-rec/README.md) | Sentence-layer IR to verification records and statistics |
+| [`crates/klaw-resolve`](crates/klaw-resolve/README.md) | Legal citation linker (`resolve`, `annex_refs`) |
+| [`crates/klaw-sem`](crates/klaw-sem/README.md) | Sentence-layer orchestration, coverage, delegation chains, junyong propagation, and penalty targets |
+| [`crates/klaw-tables`](crates/klaw-tables/README.md) | Build tables stage (`ktax`, `kequiv`, `kmirror`, `kamend`, `khours`, `kquorum`, `klimit`, `kdeleg`, `ktrty`) |
 
 ## Quick Start
 
