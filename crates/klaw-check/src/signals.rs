@@ -192,7 +192,7 @@ pub fn text_signals(text: &str) -> Vec<Signal> {
     while pos <= tq.len() {
         let Some(c) = dup_rx().captures_at(&tq, pos) else { break };
         let m = c.get(0).unwrap();
-        let ok_before = char_before(&tq, m.start()).map_or(true, |b| is_space(b) || b == '(');
+        let ok_before = char_before(&tq, m.start()).map_or(true, |b| is_space(b) || matches!(b, '(' | '[' | '{'));
         let ok_after = tq[m.end()..].chars().next().map_or(true, |ch| {
             is_space(ch) || matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '·' | 'ㆍ')
         });
@@ -442,11 +442,11 @@ mod tests {
     #[test]
     fn issue_16_date_century_dotless_days_in_zero_and_punct_repeated_word() {
         // 양성 대조: 19/20세기 밖 4자리 연도, 끝점 없는 점 표기 날짜, 문말·구두점 앞 중복 어절 탐지
-        let v = text_signals("1899년 2월 29일과 2100년 2월 29일 및 2023.2.29 시행 (그 그) 신청서 및 및.");
+        let v = text_signals("1899년 2월 29일과 2100년 2월 29일 및 2023.2.29 시행 (그 그) 신청서 및 및. [및 및] {그 그}");
         let kinds: Vec<_> = v.iter().map(|x| x.kind).collect();
         assert_eq!(
             kinds,
-            ["invalidDate", "invalidDate", "invalidDate", "repeatedWord", "repeatedWord"]
+            ["invalidDate", "invalidDate", "invalidDate", "repeatedWord", "repeatedWord", "repeatedWord", "repeatedWord"]
         );
         let eof_dup = text_signals("서류 또는 또는");
         assert_eq!(eof_dup.len(), 1);
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(days_in(-4, 2), 0);
 
         // 음성 대조: 적법한 윤년·평년 날짜, 4단 점 번호(2023.2.29.1), 어절 접두('그 그라운드', '이 이유')는 오탐하지 않음
-        let clean = text_signals("2000년 2월 29일 2400.2.29 2023.2.29.1 그 그라운드 이 이유");
+        let clean = text_signals("2000년 2월 29일 2400.2.29 2023.2.29.1 그 그라운드 이 이유 [및 및x] {그 그라운드}");
         assert!(clean.is_empty(), "unexpected signals: {:?}", clean.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>());
     }
 }
