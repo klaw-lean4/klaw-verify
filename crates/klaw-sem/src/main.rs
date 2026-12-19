@@ -583,8 +583,16 @@ fn init_pool(nthreads: usize) {
     }
 }
 
-/// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다
-fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Option<&str>, stats_out: Option<&str>) -> Result<(usize, Value), String> {
+/// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다.
+/// `precomputed` 에 이미 워커가 계산한 법령 결과가 있으면 디스크 재열람을 생략한다 (#36).
+fn run_penalty_with_cache(
+    briefs: &[LawBrief],
+    sem_dir: &Path,
+    window: usize,
+    rows_out: Option<&str>,
+    stats_out: Option<&str>,
+    precomputed: Option<&HashMap<String, (Vec<Value>, Counter)>>,
+) -> Result<(usize, Value), String> {
     // 검증·계산이 끝나기 전에는 산출물을 건드리지 않는다: 중간 오류 시 부분 행·낡은 stats 조합이 남던 문제 (#760 리뷰)
     let mut body: Vec<u8> = vec![];
     let mut st = Counter::default();
@@ -594,6 +602,9 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
         let res: Vec<_> = chunk
             .par_iter()
             .map(|l| {
+                if let Some(hit) = precomputed.and_then(|m| m.get(&l.id)) {
+                    return Ok(hit.clone());
+                }
                 let id = json!(l.id);
                 let name = l.name.as_ref().map(|s| json!(s)).unwrap_or(Value::Null);
                 penalty::law_targets(&sem_dir.join(format!("{}.jsonl", l.id)), &id, &name)
@@ -1105,7 +1116,9 @@ fn cmd_run(o: Opts) {
         _ => None,
     };
     let writing_rec = rec_out.is_some();
-    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out };
+    let want_penalty = o.contains_key("penalty") || o.contains_key("penalty-stats");
+    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out, compute_penalty: want_penalty };
+    let mut precomputed_penalty: HashMap<String, (Vec<Value>, Counter)> = HashMap::new();
     let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
     let mut total = Total::default();
     let mut errors: IndexMap<String, String> = IndexMap::new();
@@ -1180,6 +1193,9 @@ fn cmd_run(o: Opts) {
             return;
         }
         cached_n += w.cached as u64;
+        if let Some(pen_pair) = w.penalty {
+            precomputed_penalty.insert(lid.clone(), pen_pair);
+        }
         total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
         for (nm, nx) in w.expired {
             if nx > 0 {
@@ -1390,7 +1406,7 @@ fn cmd_run(o: Opts) {
     // 건너뛸 때는 옛 산출물을 지워 소비자가 낡은 결과를 읽지 않게 한다 (#760).
     let mut pen = Value::Null;
     if errors.is_empty() && (o.contains_key("penalty") || o.contains_key("penalty-stats")) {
-        let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()))
+        let (n, st) = run_penalty_with_cache(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()), Some(&precomputed_penalty))
             .unwrap_or_else(|e| die(&e));
         pen = json!({"rows": n, "stats": st});
     } else if !errors.is_empty() {
@@ -1573,7 +1589,7 @@ fn main() {
             init_pool(nthreads);
             let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws"))).unwrap_or_else(|e| die(&e));
             let sem_dir = PathBuf::from(o.get("sem-dir").unwrap_or_else(|| die("--sem-dir")));
-            let (n, st) = run_penalty(&briefs, &sem_dir, nthreads * 8, o.get("out").map(|s| s.as_str()), o.get("stats").map(|s| s.as_str()))
+            let (n, st) = run_penalty_with_cache(&briefs, &sem_dir, nthreads * 8, o.get("out").map(|s| s.as_str()), o.get("stats").map(|s| s.as_str()), None)
                 .unwrap_or_else(|e| die(&e));
             eprintln!("klaw-sem penalty: rows={n} stats={}", pyjson::std_string(&st));
         }

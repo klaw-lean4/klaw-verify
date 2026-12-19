@@ -373,6 +373,7 @@ fn test_worker_does_not_commit_poisoned_cache_and_heals_existing_poison() {
         knp: None,
         ord_deleg: None,
         rec: None,
+        compute_penalty: false,
     };
     let w_bad = sem::worker(&bad_law, &env);
     assert!(w_bad.err.is_some(), "불량 법령은 오류가 반환되어야 함");

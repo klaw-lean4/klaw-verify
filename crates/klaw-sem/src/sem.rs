@@ -552,6 +552,7 @@ pub struct WorkOut {
     pub typing: Vec<Value>,
     pub expired: [(&'static str, i64); 5],
     pub cached: bool,
+    pub penalty: Option<(Vec<Value>, crate::total::Counter)>,
     pub err: Option<String>,
 }
 
@@ -600,6 +601,8 @@ pub struct Env<'a> {
     pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
     /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
     pub rec: Option<RecOut<'a>>,
+    /// 워커 분석 시점에 벌칙·과태료 후보를 함께 계산해 `run_penalty` 의 사후 재스캔을 생략한다 (#36).
+    pub compute_penalty: bool,
 }
 
 pub struct RecOut<'a> {
@@ -635,6 +638,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                         typing: active_typing,
                         expired: exp,
                         cached: true,
+                        penalty: None,
                         err: None,
                     });
                 }
@@ -648,6 +652,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
+    let mut pre_penalty: Option<(Vec<Value>, crate::total::Counter)> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
             // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
@@ -655,6 +660,10 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
                 Ok(pair) => {
                     cached = true;
+                    if env.compute_penalty {
+                        let name_v = law.get("name").unwrap_or(&Value::Null);
+                        pre_penalty = crate::penalty::law_targets_from_rows(res, &Value::String(id.clone()), name_v).ok();
+                    }
                     processed = Some(pair);
                 }
                 Err(_) => {
@@ -718,6 +727,10 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 return Err(e);
             }
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if env.compute_penalty {
+                let name_v = law.get("name").unwrap_or(&Value::Null);
+                pre_penalty = crate::penalty::law_targets_from_rows(&res, &Value::String(id.clone()), name_v).ok();
+            }
             klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
     };
@@ -735,7 +748,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, penalty: pre_penalty, err: None })
 }
 
 /// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
@@ -767,6 +780,7 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
                 typing: vec![],
                 expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
                 cached: false,
+                penalty: None,
                 err: Some(e),
             }
         }
@@ -801,7 +815,7 @@ mod tests {
     }
 
     fn env_of<'a>(sem_dir: &'a Path, version: &'a str) -> Env<'a> {
-        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None }
+        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None, compute_penalty: false }
     }
 
     /// #760: 캐시 메타의 `_meta` 가 `"false"` 문자열이여도 참으로 읽혔다.
@@ -1012,6 +1026,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+            compute_penalty: false,
         };
         let w1 = worker(&law, &env_fresh);
         assert!(w1.err.is_none(), "fresh err: {:?}", w1.err);
@@ -1031,6 +1046,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+            compute_penalty: false,
         };
         let w2 = worker(&law, &env_cached);
         assert!(w2.err.is_none(), "cached err: {:?}", w2.err);
@@ -1153,6 +1169,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: None,
+            compute_penalty: false,
         };
 
         let l1 = sample_law("sha_v1", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
@@ -1219,6 +1236,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: None,
+            compute_penalty: false,
         };
 
         // 제3조가 future=true 인 volatile 법령
