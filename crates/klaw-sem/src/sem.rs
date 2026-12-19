@@ -809,24 +809,6 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
-                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
-                    let (lines, exp) = shard_lines(&recs, env.style)?;
-                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
-                    let active_typing = recs
-                        .typing
-                        .into_iter()
-                        .filter(|t| !flag_on(t.get("expired")))
-                        .collect();
-                    return Ok(WorkOut {
-                        st: Some(st),
-                        shard_lines: lines,
-                        typing: active_typing,
-                        expired: exp,
-                        cached: true,
-                        penalty: None,
-                        err: None,
-                    });
                 match crate::manifest::hash_sem_file(&id, &path) {
                     Ok(sm) => {
                         if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
@@ -844,6 +826,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                                 typing: active_typing,
                                 expired: exp,
                                 cached: true,
+                                penalty: None,
                                 sem_meta: Some(sm),
                                 err: None,
                             });
@@ -867,12 +850,14 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let mut cached = false;
     let mut processed = None;
     let mut pre_penalty: Option<(Vec<Value>, crate::total::Counter)> = None;
+    let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
-            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
-            // 폐기하고 다시 분석한다 (#490).
-            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
-                Ok(pair) => {
+            match (
+                klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg),
+                crate::manifest::hash_sem_file(&id, &path),
+            ) {
+                (Ok(pair), Ok(sm)) => {
                     let pen = if env.compute_penalty {
                         let name_v = normalized_law_name(law);
                         Some(crate::penalty::law_targets_from_rows(
@@ -885,15 +870,6 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                     };
                     cached = true;
                     pre_penalty = pen;
-    let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
-    match &cache_state {
-        SemCacheState::Exact(res) => {
-            match (
-                klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg),
-                crate::manifest::hash_sem_file(&id, &path),
-            ) {
-                (Ok(pair), Ok(sm)) => {
-                    cached = true;
                     sem_meta = Some(sm);
                     processed = Some(pair);
                 }
@@ -1007,8 +983,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, penalty: pre_penalty, err: None })
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, sem_meta, err: None })
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, penalty: pre_penalty, sem_meta, err: None })
 }
 
 /// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
@@ -1809,41 +1784,11 @@ mod tests {
             "id": "LE2E",
             "sha256": "sha_le2e",
             "name": "이축검증법",
-    fn stage0_repro_precomputed_penalty_name_normalization_and_error_propagation() {
-        let dir = tmp_dir("stage0_pen_norm");
-        let sem_dir = dir.join("sem");
-
-        // 반례 1: 비문자열 law["name"](123)은 normalized_law_name 에서 Value::Null 로 정규화되어
-        // 디스크 경로(LawBrief)와 0-Diff 여야 함. (klaw_rec::process_rows 는 자체 계약대로 name: str 필수.)
-        assert_eq!(normalized_law_name(&json!({"name": 123})), Value::Null);
-        assert_eq!(normalized_law_name(&json!({})), Value::Null);
-        assert_eq!(
-            normalized_law_name(&json!({"name": "벌칙정규화시험법"})),
-            json!("벌칙정규화시험법")
-        );
-
-        let law = json!({
-            "id": "P001",
-            "sha256": "sha_p001",
-            "name": "벌칙정규화시험법",
-    fn stage0_repro_rec_cache_hit_missing_sem_file_must_not_omit_manifest_entry() {
-        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sem_dir = dir.join("sem");
-        let rec_dir = dir.join("rec");
-        std::fs::create_dir_all(&sem_dir).unwrap();
-        std::fs::create_dir_all(&rec_dir).unwrap();
-
-        let law = json!({
-            "id": "M001",
-            "sha256": "sha_m001",
-            "name": "매니페스트검증법",
             "kind": "법률",
             "articles": [
                 {
                     "code": 1000,
                     "text": "제1조(의무) 사업자는 안전기준을 준수하여야 한다.",
-                    "text": "제1조(목적) 이 법은 안전관리에 관한 사항을 규정함을 목적으로 한다.",
                     "paras": []
                 },
                 {
@@ -1854,8 +1799,6 @@ mod tests {
                 {
                     "code": 3000,
                     "text": format!("제3조(미결) {}준수하여야 한다.", "기준 ".repeat(130)),
-                    "text": "제2조(벌칙) 제1조를 위반한 자는 1년 이하의 징역 또는 1천만원 이하의 벌금에 처한다.",
-                    "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
                     "paras": []
                 }
             ]
@@ -1870,6 +1813,7 @@ mod tests {
                 knp: None,
                 ord_deleg: None,
                 rec: None,
+                compute_penalty: false,
             }
         }
 
@@ -1923,15 +1867,43 @@ mod tests {
             "INV-10: rules_ver 변경 증분 빌드와 콜드 빌드 산출물이 바이트 단위로 0-Diff 일치해야 함"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage0_repro_precomputed_penalty_name_normalization_and_error_propagation() {
+        let dir = tmp_dir("stage0_pen_norm");
+        let sem_dir = dir.join("sem");
+
+        // 반례 1: 비문자열 law["name"](123)은 normalized_law_name 에서 Value::Null 로 정규화되어
+        // 디스크 경로(LawBrief)와 0-Diff 여야 함. (klaw_rec::process_rows 는 자체 계약대로 name: str 필수.)
+        assert_eq!(normalized_law_name(&json!({"name": 123})), Value::Null);
+        assert_eq!(normalized_law_name(&json!({})), Value::Null);
+        assert_eq!(
+            normalized_law_name(&json!({"name": "벌칙정규화시험법"})),
+            json!("벌칙정규화시험법")
+        );
+
+        let law = json!({
+            "id": "P001",
+            "sha256": "sha_p001",
+            "name": "벌칙정규화시험법",
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(목적) 이 법은 안전관리에 관한 사항을 규정함을 목적으로 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(벌칙) 제1조를 위반한 자는 1년 이하의 징역 또는 1천만원 이하의 벌금에 처한다.",
+                    "paras": []
+                }
+            ]
+        });
         let env = Env {
             sem_dir: &sem_dir,
             version: "pen-v1",
-        let rec_ver = klaw_rec::recpkl::P::Int(1);
-        let mut todo_all = HashSet::new();
-        todo_all.insert("M001".to_string());
-        let env_fresh = Env {
-            sem_dir: &sem_dir,
-            version: "test-v1",
             style: Style::Std,
             chains: None,
             knp: None,
@@ -2000,7 +1972,42 @@ mod tests {
         let healed = std::fs::read_to_string(&sem_file).unwrap();
         assert!(!healed.contains("999"), "재분석된 캐시에 오염 값이 남아 있으면 안 됨");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage0_repro_rec_cache_hit_missing_sem_file_must_not_omit_manifest_entry() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        let rec_dir = dir.join("rec");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let law = json!({
+            "id": "M001",
+            "sha256": "sha_m001",
+            "name": "매니페스트검증법",
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                    "paras": []
+                }
+            ]
+        });
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo_all = HashSet::new();
+        todo_all.insert("M001".to_string());
+        let env_fresh = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+            compute_penalty: false,
         };
         let w1 = worker(&law, &env_fresh);
         assert!(w1.err.is_none());
@@ -2017,6 +2024,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+            compute_penalty: false,
         };
         let w2 = worker(&law, &env_cached);
         assert!(w2.err.is_none());
