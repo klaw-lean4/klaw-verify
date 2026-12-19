@@ -511,6 +511,7 @@ fn run_pipeline_snapshot_opts(
         knp: None,
         ord_deleg: None,
         rec: rec_out,
+        compute_penalty: false,
     };
 
     let mut shard_writers: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();

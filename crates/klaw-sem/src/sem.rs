@@ -552,6 +552,7 @@ pub struct WorkOut {
     pub typing: Vec<Value>,
     pub expired: [(&'static str, i64); 5],
     pub cached: bool,
+    pub penalty: Option<(Vec<Value>, crate::total::Counter)>,
     pub sem_meta: Option<crate::manifest::SemManifestEntry>,
     pub err: Option<String>,
 }
@@ -601,12 +602,21 @@ pub struct Env<'a> {
     pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
     /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
     pub rec: Option<RecOut<'a>>,
+    /// 워커 분석 시점에 벌칙·과태료 후보를 함께 계산해 `run_penalty` 의 사후 재스캔을 생략한다 (#36).
+    pub compute_penalty: bool,
 }
 
 pub struct RecOut<'a> {
     pub dir: &'a Path,
     pub ver: &'a klaw_rec::recpkl::P,
     pub todo: &'a std::collections::HashSet<String>,
+}
+
+fn normalized_law_name(law: &Value) -> Value {
+    law.get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null)
 }
 
 fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
@@ -621,6 +631,24 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
+                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                    let (lines, exp) = shard_lines(&recs, env.style)?;
+                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                    let active_typing = recs
+                        .typing
+                        .into_iter()
+                        .filter(|t| !flag_on(t.get("expired")))
+                        .collect();
+                    return Ok(WorkOut {
+                        st: Some(st),
+                        shard_lines: lines,
+                        typing: active_typing,
+                        expired: exp,
+                        cached: true,
+                        penalty: None,
+                        err: None,
+                    });
                 match crate::manifest::hash_sem_file(&id, &path) {
                     Ok(sm) => {
                         if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
@@ -660,6 +688,25 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
+    let mut pre_penalty: Option<(Vec<Value>, crate::total::Counter)> = None;
+    match &cache_state {
+        SemCacheState::Exact(res) => {
+            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
+            // 폐기하고 다시 분석한다 (#490).
+            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
+                Ok(pair) => {
+                    let pen = if env.compute_penalty {
+                        let name_v = normalized_law_name(law);
+                        Some(crate::penalty::law_targets_from_rows(
+                            res,
+                            &Value::String(id.clone()),
+                            &name_v,
+                        )?)
+                    } else {
+                        None
+                    };
+                    cached = true;
+                    pre_penalty = pen;
     let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
@@ -754,6 +801,14 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 byte_len,
             });
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if env.compute_penalty {
+                let name_v = normalized_law_name(law);
+                pre_penalty = Some(crate::penalty::law_targets_from_rows(
+                    &res,
+                    &Value::String(id.clone()),
+                    &name_v,
+                )?);
+            }
             klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
     };
@@ -771,6 +826,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, penalty: pre_penalty, err: None })
     Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, sem_meta, err: None })
 }
 
@@ -803,6 +859,7 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
                 typing: vec![],
                 expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
                 cached: false,
+                penalty: None,
                 sem_meta: None,
                 err: Some(e),
             }
@@ -838,7 +895,7 @@ mod tests {
     }
 
     fn env_of<'a>(sem_dir: &'a Path, version: &'a str) -> Env<'a> {
-        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None }
+        Env { sem_dir, version, style: Style::Std, chains: None, knp: None, ord_deleg: None, rec: None, compute_penalty: false }
     }
 
     /// #760: 캐시 메타의 `_meta` 가 `"false"` 문자열이여도 참으로 읽혔다.
@@ -1049,6 +1106,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+            compute_penalty: false,
         };
         let w1 = worker(&law, &env_fresh);
         assert!(w1.err.is_none(), "fresh err: {:?}", w1.err);
@@ -1068,6 +1126,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+            compute_penalty: false,
         };
         let w2 = worker(&law, &env_cached);
         assert!(w2.err.is_none(), "cached err: {:?}", w2.err);
@@ -1190,6 +1249,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: None,
+            compute_penalty: false,
         };
 
         let l1 = sample_law("sha_v1", "① 관리자는 다음 각 호의 서류를 3년간 보존하여야 한다.", false);
@@ -1256,6 +1316,7 @@ mod tests {
             knp: None,
             ord_deleg: None,
             rec: None,
+            compute_penalty: false,
         };
 
         // 제3조가 future=true 인 volatile 법령
@@ -1399,6 +1460,23 @@ mod tests {
     }
 
     #[test]
+    fn stage0_repro_precomputed_penalty_name_normalization_and_error_propagation() {
+        let dir = tmp_dir("stage0_pen_norm");
+        let sem_dir = dir.join("sem");
+
+        // 반례 1: 비문자열 law["name"](123)은 normalized_law_name 에서 Value::Null 로 정규화되어
+        // 디스크 경로(LawBrief)와 0-Diff 여야 함. (klaw_rec::process_rows 는 자체 계약대로 name: str 필수.)
+        assert_eq!(normalized_law_name(&json!({"name": 123})), Value::Null);
+        assert_eq!(normalized_law_name(&json!({})), Value::Null);
+        assert_eq!(
+            normalized_law_name(&json!({"name": "벌칙정규화시험법"})),
+            json!("벌칙정규화시험법")
+        );
+
+        let law = json!({
+            "id": "P001",
+            "sha256": "sha_p001",
+            "name": "벌칙정규화시험법",
     fn stage0_repro_rec_cache_hit_missing_sem_file_must_not_omit_manifest_entry() {
         let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1415,11 +1493,20 @@ mod tests {
             "articles": [
                 {
                     "code": 1000,
+                    "text": "제1조(목적) 이 법은 안전관리에 관한 사항을 규정함을 목적으로 한다.",
+                    "paras": []
+                },
+                {
+                    "code": 2000,
+                    "text": "제2조(벌칙) 제1조를 위반한 자는 1년 이하의 징역 또는 1천만원 이하의 벌금에 처한다.",
                     "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
                     "paras": []
                 }
             ]
         });
+        let env = Env {
+            sem_dir: &sem_dir,
+            version: "pen-v1",
         let rec_ver = klaw_rec::recpkl::P::Int(1);
         let mut todo_all = HashSet::new();
         todo_all.insert("M001".to_string());
@@ -1430,6 +1517,70 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
+            rec: None,
+            compute_penalty: true,
+        };
+        let w = worker(&law, &env);
+        assert!(w.err.is_none(), "worker err: {:?}", w.err);
+        assert!(!w.cached);
+        let (pre_rows, pre_cnt) = w.penalty.expect("precomputed penalty must be Some");
+        assert!(!pre_rows.is_empty(), "비공허(INV-03): 실제 penalty 후보 행이 방출돼야 함");
+        assert_eq!(pre_rows[0]["law_name"], json!("벌칙정규화시험법"));
+        let sem_file = sem_dir.join("P001.jsonl");
+        let (disk_rows, disk_cnt) =
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &json!("벌칙정규화시험법"))
+                .expect("disk law_targets");
+        assert_eq!(pre_rows, disk_rows);
+        assert_eq!(pre_cnt.m, disk_cnt.m);
+
+        // 비문자열 name 정규화 값이 디스크 경로(Value::Null)와 0-Diff 인지 직접 대조
+        let (null_disk_rows, null_disk_cnt) =
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &Value::Null)
+                .expect("disk law_targets null");
+        let bad_name_law = json!({"name": 123});
+        let norm_name = normalized_law_name(&bad_name_law);
+        let (null_norm_rows, null_norm_cnt) =
+            crate::penalty::law_targets(&sem_file, &json!("P001"), &norm_name)
+                .expect("norm law_targets null");
+        assert_eq!(null_norm_rows[0]["law_name"], Value::Null, "비문자열 name 은 null 로 정규화돼야 함");
+        assert_eq!(null_norm_rows, null_disk_rows);
+        assert_eq!(null_norm_cnt.m, null_disk_cnt.m);
+
+        // 양성 2: Exact 캐시 적중 경로도 디스크 경로와 바이트/값 단위로 일치해야 함.
+        let w_hit = worker(&law, &env);
+        assert!(w_hit.err.is_none(), "exact hit err: {:?}", w_hit.err);
+        assert!(w_hit.cached, "두 번째 실행은 Exact 캐시 적중이어야 함");
+        let (hit_rows, hit_cnt) = w_hit.penalty.expect("Exact hit penalty must be Some");
+        assert_eq!(hit_rows, disk_rows);
+        assert_eq!(hit_cnt.m, disk_cnt.m);
+
+        // 반례 2(음성): 비문자열 ref 오염 행은 law_targets_from_rows 가 침묵 폴백 없이 명시 오류로 반환해야 하며(INV-05),
+        // worker 는 오염된 Exact 캐시를 폐기하고 재분석해(!cached) 정상 복구해야 함(#490).
+        let raw = std::fs::read_to_string(&sem_file).unwrap();
+        let mutated = raw.replace("\"제1조\"", "999");
+        assert_ne!(raw, mutated, "Exact 캐시 변이가 실제로 적용돼야 함");
+        let mutated_rows: Vec<Value> = mutated
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let direct_err = crate::penalty::law_targets_from_rows(
+            &mutated_rows,
+            &json!("P001"),
+            &json!("벌칙정규화시험법"),
+        )
+        .expect_err("비문자열 ref 오염은 law_targets_from_rows 에서 명시 오류로 전파돼야 함");
+        assert!(
+            direct_err.contains("ref is not a str"),
+            "unexpected error: {direct_err}"
+        );
+        std::fs::write(&sem_file, mutated).unwrap();
+        let w_bad = worker(&law, &env);
+        assert!(w_bad.err.is_none(), "오염 캐시 재분석 오류: {:?}", w_bad.err);
+        assert!(!w_bad.cached, "오염된 Exact 캐시는 폐기 후 재분석돼야 함");
+        let healed = std::fs::read_to_string(&sem_file).unwrap();
+        assert!(!healed.contains("999"), "재분석된 캐시에 오염 값이 남아 있으면 안 됨");
+        let _ = std::fs::remove_dir_all(&dir);
             rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
         };
         let w1 = worker(&law, &env_fresh);
