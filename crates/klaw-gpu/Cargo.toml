@@ -7,10 +7,10 @@ description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, N
 
 [dependencies]
 bytemuck = { version = "1.18", features = ["derive"] }
-klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 klaw-norm = { path = "../klaw-norm" }
-ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
-ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 libloading = "0.8"
 pollster = "0.4"
 rayon = "1"

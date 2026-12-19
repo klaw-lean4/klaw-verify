@@ -660,7 +660,7 @@ dependencies = [
 [[package]]
 name = "klaw-knp"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.0#a2818041627e51182cbdbbfa7b401688bc403d9e"
+source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db3651347ef0e92e36789ec2ecea74be1d2"
 dependencies = [
  "libloading",
  "rayon",
@@ -751,7 +751,7 @@ dependencies = [
 [[package]]
 name = "klaw-spec"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.0#c3d4d3521aa9b26d8e597cef04b189bb89ed470d"
+source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1#c07e904f0aca61ba3abcc10c0460aa32d9babd3f"
 dependencies = [
  "schemars",
  "serde",
@@ -780,35 +780,40 @@ dependencies = [
 [[package]]
 name = "klaw-xml"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.0#d97f26cc2f6849d2defad3a63bb6b5824ff64af8"
+source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.1#a7d80a264507d6d41f9cc3a501ed2f58f3a134d3"
 dependencies = [
  "encoding_rs",
+ "klaw-spec",
  "md-5",
  "quick-xml",
  "rayon",
  "regex",
  "roxmltree",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
 [[package]]
 name = "ksem-earley"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.0#a2818041627e51182cbdbbfa7b401688bc403d9e"
+source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db3651347ef0e92e36789ec2ecea74be1d2"
 
 [[package]]
 name = "ksem-front"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.0#a2818041627e51182cbdbbfa7b401688bc403d9e"
+source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db3651347ef0e92e36789ec2ecea74be1d2"
 dependencies = [
  "fancy-regex",
  "hashbrown 0.15.5",
+ "klaw-spec",
  "ksem-earley",
  "num-bigint",
  "num-rational",
  "num-traits",
  "rayon",
  "rustc-hash 2.1.5",
+ "serde",
  "serde_json",
 ]
 
