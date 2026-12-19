@@ -552,6 +552,7 @@ pub struct WorkOut {
     pub typing: Vec<Value>,
     pub expired: [(&'static str, i64); 5],
     pub cached: bool,
+    pub sem_meta: Option<crate::manifest::SemManifestEntry>,
     pub err: Option<String>,
 }
 
@@ -620,23 +621,34 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
-                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
-                    let (lines, exp) = shard_lines(&recs, env.style)?;
-                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
-                    let active_typing = recs
-                        .typing
-                        .into_iter()
-                        .filter(|t| !flag_on(t.get("expired")))
-                        .collect();
-                    return Ok(WorkOut {
-                        st: Some(st),
-                        shard_lines: lines,
-                        typing: active_typing,
-                        expired: exp,
-                        cached: true,
-                        err: None,
-                    });
+                match crate::manifest::hash_sem_file(&id, &path) {
+                    Ok(sm) => {
+                        if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                            let (lines, exp) = shard_lines(&recs, env.style)?;
+                            CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            // 만료된 typing 은 복원된 레코드에서도 결과로 내지 않는다 (#490).
+                            let active_typing = recs
+                                .typing
+                                .into_iter()
+                                .filter(|t| !flag_on(t.get("expired")))
+                                .collect();
+                            return Ok(WorkOut {
+                                st: Some(st),
+                                shard_lines: lines,
+                                typing: active_typing,
+                                expired: exp,
+                                cached: true,
+                                sem_meta: Some(sm),
+                                err: None,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "klaw-sem: 경고: _rec 히트 대상 sem 캐시 무결성 확인 실패({}) — 재분석합니다: {e}",
+                            path.display()
+                        );
+                    }
                 }
                 CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
@@ -648,16 +660,27 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
+    let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
-            // 캐시에 담긴 분석 결과도 규범 레코드로 옮겨 본 뒤에만 쓴다. 검증 전에 잘못 기록된 오염 캐시는
-            // 폐기하고 다시 분석한다 (#490).
-            match klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg) {
-                Ok(pair) => {
+            match (
+                klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg),
+                crate::manifest::hash_sem_file(&id, &path),
+            ) {
+                (Ok(pair), Ok(sm)) => {
                     cached = true;
+                    sem_meta = Some(sm);
                     processed = Some(pair);
                 }
-                Err(_) => {
+                (r_res, h_res) => {
+                    let why = r_res
+                        .err()
+                        .or_else(|| h_res.err())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    eprintln!(
+                        "klaw-sem: 경고: 오염·손상된 sem 캐시 폐기 후 재분석합니다 ({}): {why}",
+                        path.display()
+                    );
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -691,6 +714,8 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             // 임시 파일 이름은 실행·호출마다 고유하다(같은 id 동시 실행 경합과 미리 놓은 심볼릭 링크 회피, #760)
             let mut tmp = path.clone().into_os_string();
             tmp.push(format!(".tmp-{}-{}", std::process::id(), next_tmp_seq()));
+            let mut hasher = Sha256::new();
+            let mut byte_len: u64 = 0;
             let write_res = (|| -> R<()> {
                 let f = std::fs::OpenOptions::new()
                     .write(true)
@@ -698,13 +723,18 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                     .open(&tmp)
                     .map_err(|e| format!("OSError: {e}"))?;
                 let mut f = std::io::BufWriter::new(f);
-                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                let meta_line = pyjson::line(&Value::Object(meta), env.style);
+                hasher.update(&meta_line);
+                byte_len += meta_line.len() as u64;
+                f.write_all(&meta_line)
                     .map_err(|e| e.to_string())?;
                 let mut buf = Vec::with_capacity(512);
                 for r in &res {
                     buf.clear();
                     pyjson::write(&mut buf, r, env.style);
                     buf.push(b'\n');
+                    hasher.update(&buf);
+                    byte_len += buf.len() as u64;
                     f.write_all(&buf).map_err(|e| e.to_string())?;
                 }
                 f.flush().map_err(|e| e.to_string())?;
@@ -717,6 +747,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
+            sem_meta = Some(crate::manifest::SemManifestEntry {
+                law_id: id.clone(),
+                sem_sha256: crate::manifest::sha256_hex_digest(&hasher.finalize()),
+                rows: res.len() as u64,
+                byte_len,
+            });
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
@@ -735,7 +771,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         .into_iter()
         .filter(|t| !flag_on(t.get("expired")))
         .collect();
-    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, sem_meta, err: None })
 }
 
 /// 캐시 임시 파일 이름에 붙일 실행 안 순번 (#760)
@@ -767,6 +803,7 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
                 typing: vec![],
                 expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0), ("typing", 0)],
                 cached: false,
+                sem_meta: None,
                 err: Some(e),
             }
         }
@@ -1359,6 +1396,76 @@ mod tests {
         let rows = sem_law(&law).expect("sem_law");
         assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
         assert!(!volatile(&law));
+    }
+
+    #[test]
+    fn stage0_repro_rec_cache_hit_missing_sem_file_must_not_omit_manifest_entry() {
+        let dir = std::env::temp_dir().join(format!("klaw-sem-stage0-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        let rec_dir = dir.join("rec");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let law = json!({
+            "id": "M001",
+            "sha256": "sha_m001",
+            "name": "매니페스트검증법",
+            "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                    "paras": []
+                }
+            ]
+        });
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo_all = HashSet::new();
+        todo_all.insert("M001".to_string());
+        let env_fresh = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo_all }),
+        };
+        let w1 = worker(&law, &env_fresh);
+        assert!(w1.err.is_none());
+        assert!(w1.sem_meta.is_some());
+
+        // sem/M001.jsonl 이 삭제된 뒤 rec 캐시 히트만 일어날 때 sem_meta=None 인 채 성공 종료(err=None)하면 안 됨
+        std::fs::remove_file(sem_dir.join("M001.jsonl")).unwrap();
+        let empty_todo = HashSet::new();
+        let env_cached = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &empty_todo }),
+        };
+        let w2 = worker(&law, &env_cached);
+        assert!(w2.err.is_none());
+        assert!(
+            w2.sem_meta.is_some(),
+            "rec cache hit with missing sem/M001.jsonl must regenerate sem/M001.jsonl and populate sem_meta"
+        );
+        assert!(sem_dir.join("M001.jsonl").is_file());
+
+        // INV-10 음성 대조: 100% rec 캐시 히트 재실행 시 매니페스트 바이트가 콜드 실행과 100% 동일해야 함
+        let m_after_regen = crate::manifest::write_sem_manifest(&sem_dir, vec![w2.sem_meta.clone().unwrap()]).unwrap();
+        let bytes_cold = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
+        let w3 = worker(&law, &env_cached);
+        assert!(w3.cached, "100% rec cache hit expected when sem/M001.jsonl is intact");
+        let m_hit = crate::manifest::write_sem_manifest(&sem_dir, vec![w3.sem_meta.unwrap()]).unwrap();
+        let bytes_hit = std::fs::read(sem_dir.join(crate::manifest::SEM_MANIFEST_FILE)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(m_after_regen, m_hit);
+        assert_eq!(bytes_cold, bytes_hit, "100% cache-hit rerun must emit byte-identical sem/_manifest.jsonl");
     }
 }
 
