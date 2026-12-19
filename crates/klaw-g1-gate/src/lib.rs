@@ -1191,15 +1191,26 @@ mod tests {
                 + sc.cache_hits.check_compact_hits
                 + sc.cache_hits.sem_law_hits
                 + sc.cache_hits.junyong_edge_hits;
-            eprintln!(
-                "G1 {} hits: resolve={}, check={}, sem={}, junyong={}, total={}",
-                sc.id,
-                sc.cache_hits.resolve_hits,
-                sc.cache_hits.check_compact_hits,
-                sc.cache_hits.sem_law_hits,
-                sc.cache_hits.junyong_edge_hits,
-                sc_hits,
+            assert!(
+                sc_hits > 0,
+                "expected incremental cache hits in scenario {} (got 0)",
+                sc.id
             );
+            if sc.id != "S8_ordin_multishard_merge" {
+                assert!(
+                    sc.cache_hits.resolve_hits > 0 && sc.cache_hits.sem_law_hits > 0,
+                    "scenario {} expected resolve and sem cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            } else {
+                assert!(
+                    sc.cache_hits.check_compact_hits > 0,
+                    "scenario {} expected check compact cache hits, got {:?}",
+                    sc.id,
+                    sc.cache_hits
+                );
+            }
         }
 
         // 증분 배수 리포트: 측정값이 있고 배수가 시간 비율과 일치해야 한다.
@@ -1292,7 +1303,10 @@ mod tests {
             "법률",
             "",
             "20250101",
-            vec![art(1000, "정의", "제1조 정의.")],
+            vec![
+                art(1000, "정의", "제1조(정의) 정의."),
+                art(2000, "보존", "제2조(보존) 보존."),
+            ],
             false,
         );
         let law_b_v2 = make_law(
@@ -1303,8 +1317,9 @@ mod tests {
             "",
             "20250101",
             vec![
-                art(1000, "정의", "제1조 정의."),
-                art(2000, "신설", "제2조 신설 조항."),
+                art(1000, "정의", "제1조(정의) 정의."),
+                art(1002, "추가", "제1조의2(추가) 중간 신설 조항."),
+                art(2000, "보존", "제2조(보존) 보존."),
             ],
             false,
         );
