@@ -3,6 +3,7 @@
 //! 지원 범위는 Unix 다(파일 잠금 flock·read_exact_at 사용). 비Unix 에서는 아래 compile_error 로 드러낸다.
 #[cfg(not(unix))]
 compile_error!("klaw-norm 은 Unix 전용이다 (flock·read_exact_at 사용)");
+mod bucket_cache;
 mod difflib;
 mod group;
 mod norm;
