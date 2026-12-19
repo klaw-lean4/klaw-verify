@@ -1144,6 +1144,23 @@ fn run_all(args: &[String]) {
     print_summary(&all_summary);
 }
 
+fn cache_sig_json() -> String {
+    format!(
+        "{{\"bin\":\"klaw-tables\",\"schema\":1,\"code_sem_hash\":\"{}\",\"sub_hashes\":{{\"ktax\":\"{}\",\"kequiv\":\"{}\",\"kcap\":\"{}\",\"kdeleg\":\"{}\",\"ksurch\":\"{}\",\"klimit\":\"{}\",\"kmirror\":\"{}\",\"kamend\":\"{}\",\"kquorum\":\"{}\",\"khours\":\"{}\"}},\"data_hashes\":{{}}}}",
+        env!("KLAW_TABLES_CODE_SEM_HASH"),
+        env!("KLAW_TABLES_SUB_KTAX_HASH"),
+        env!("KLAW_TABLES_SUB_KEQUIV_HASH"),
+        env!("KLAW_TABLES_SUB_KCAP_HASH"),
+        env!("KLAW_TABLES_SUB_KDELEG_HASH"),
+        env!("KLAW_TABLES_SUB_KSURCH_HASH"),
+        env!("KLAW_TABLES_SUB_KLIMIT_HASH"),
+        env!("KLAW_TABLES_SUB_KMIRROR_HASH"),
+        env!("KLAW_TABLES_SUB_KAMEND_HASH"),
+        env!("KLAW_TABLES_SUB_KQUORUM_HASH"),
+        env!("KLAW_TABLES_SUB_KHOURS_HASH"),
+    )
+}
+
 fn main() {
     // `std::env::args()` 는 UTF-8 이 아닌 인자에서 패닉한다. 명시 오류(종료 코드 2)로 바꾼다 (#822).
     let mut args: Vec<String> = Vec::new();
@@ -1152,6 +1169,10 @@ fn main() {
             Ok(s) => args.push(s),
             Err(v) => cli::usage(&format!("인자가 UTF-8 이 아닙니다: {v:?}")),
         }
+    }
+    if args.len() >= 2 && args[1] == "--cache-sig" {
+        println!("{}", cache_sig_json());
+        return;
     }
     if args.len() >= 2 && args[1] == "all" {
         run_all(&args[2..]);
