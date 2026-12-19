@@ -761,24 +761,24 @@ fn phrase_candidates(t: &str) -> Vec<&str> {
 fn penalty_units(l: &Law) -> Vec<(i64, i64, i64, String)> {
     let mut out = Vec::new();
     for a in &l.articles {
-        if truthy(&a.deleted) {
+        if !l.art_live(a) {
             continue;
         }
         if a.paras.is_empty() {
             out.push((a.code, 0, 0, rxs().art_head.replace(&a.text, "").into_owned()));
         }
         for p in &a.paras {
-            if truthy(&p.deleted) {
+            if !l.para_live(a, p) {
                 continue;
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                if truthy(&it.deleted) {
+                if !l.item_live(a, p, it) {
                     continue;
                 }
                 out.push((a.code, p.no, it.no, it.text.clone()));
                 for sb in &it.subs {
-                    if truthy(&sb.deleted) {
+                    if !l.sub_live(a, p, it, sb) {
                         continue;
                     }
                     out.push((a.code, p.no, it.no, sb.text.clone()));

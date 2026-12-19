@@ -5,7 +5,7 @@
 //! 표준 출력에 `{"mods": [...], "line": "..."}` JSON 한 줄을 낸다.
 
 use crate::json::J;
-use crate::law::{truthy, Law};
+use crate::law::Law;
 use crate::lean::{lean_doc, write_if_changed};
 use crate::py::{is_decimal, is_space};
 use crate::re::rx;
@@ -725,28 +725,28 @@ fn mok_code(s: Option<&str>) -> i64 {
 fn quorum_units(law: &Law) -> Vec<(i64, i64, i64, i64, String)> {
     let mut out = Vec::new();
     for a in &law.articles {
-        if truthy(&a.deleted) {
+        if !law.art_live(a) {
             continue;
         }
         if !a.text.is_empty() {
             out.push((a.code, 0, 0, 0, a.text.clone()));
         }
         for p in &a.paras {
-            if truthy(&p.deleted) {
+            if !law.para_live(a, p) {
                 continue;
             }
             if !p.text.is_empty() {
                 out.push((a.code, p.no, 0, 0, p.text.clone()));
             }
             for it in &p.items {
-                if truthy(&it.deleted) {
+                if !law.item_live(a, p, it) {
                     continue;
                 }
                 if !it.text.is_empty() {
                     out.push((a.code, p.no, it.no, 0, it.text.clone()));
                 }
                 for sb in &it.subs {
-                    if truthy(&sb.deleted) {
+                    if !law.sub_live(a, p, it, sb) {
                         continue;
                     }
                     if !sb.text.is_empty() {

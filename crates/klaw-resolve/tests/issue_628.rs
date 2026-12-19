@@ -19,8 +19,7 @@ fn ctx_of(laws: &[(&str, &str, &[i64])]) -> Ctx {
             name: name.to_string(),
             org: String::new(),
             context: true,
-            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false }).collect(),
-        });
+            articles: codes.iter().map(|k| ArtHead { code: p(*k), deleted: false, future: false }).collect(), expired: Vec::new(), });
     }
     c.finish();
     c
@@ -46,9 +45,7 @@ fn law(id: &str, name: &str, paras: &[&str]) -> Law {
                 .enumerate()
                 .map(|(k, t)| Para { no: p(k as i64 + 1), text: t.to_string(), deleted: false, items: vec![] })
                 .collect(),
-            own_name: None,
-        }],
-    }
+            own_name: None, future: false, }], expired: Vec::new(), }
 }
 
 fn has(r: &Ref, e: &Extra) -> bool {

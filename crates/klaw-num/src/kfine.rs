@@ -1207,7 +1207,7 @@ impl<'c, 'a> W<'c, 'a> {
         let mut live_arts = 0usize;
         let mut live_para_hits = 0usize;
         for a in &law.articles {
-            if a.code == code && !a.deleted {
+            if a.code == code && law.art_live(a) {
                 live_arts += 1;
                 if let Some(ps) = paras {
                     for &pno in ps {
