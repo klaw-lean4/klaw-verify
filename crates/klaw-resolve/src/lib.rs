@@ -7605,6 +7605,15 @@ mod tests {
     }
 
     #[test]
+    fn cache_key_matches_pre_move_bytes_971() {
+        // 기존 사용자 캐시가 계속 맞도록 키 바이트를 고정한다 (klaw-lean4#971).
+        assert_eq!(
+            cache_key_hex(false, true, "{\"id\":\"000100\"}"),
+            "14b103996d16fcceb8395a35c0e6a5c5a679678db2867d27899bb3d79f372c8d"
+        );
+    }
+
+    #[test]
     fn issue_762_annex_kind_is_checked_and_unknown_is_not_empty() {
         assert!(annex_rx(1).is_ok());
         assert!(annex_rx(2).is_ok());
