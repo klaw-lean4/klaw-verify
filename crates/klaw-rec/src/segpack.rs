@@ -38,6 +38,8 @@ const MAX_MANIFEST_RAW_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// 단일 청크 비압축 상한 (64 MiB: 단일 거대 법령 슬라이스 수용).
 const MAX_CHUNK_RAW_BYTES: u32 = 64 * 1024 * 1024;
+/// 단일 청크 압축 프레임 상한 (`KLWFRM01` 헤더 포함 65 MiB: 무상한 할당 차단, N2).
+const MAX_CHUNK_FRAME_BYTES: u32 = MAX_CHUNK_RAW_BYTES + 1024 * 1024;
 
 pub const DEFAULT_TARGET_CHUNK_BYTES: usize = 256 * 1024;
 pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
@@ -179,6 +181,23 @@ pub struct ManifestLawEntry {
     pub sem_rows: u64,
     pub sem_byte_len: u64,
     pub sem_stamp: SemFileStamp,
+    /// 256개 샤드 버킷 중 이 법령이 1바이트 이상 기록한 버킷 비트맵 (`N1` 스팬 완전성 검증용).
+    pub shard_presence_bitmap: [u64; 4],
+    pub has_typing_slice: bool,
+    pub has_penalty_slice: bool,
+}
+
+impl ManifestLawEntry {
+    pub fn set_shard_present(&mut self, bucket_idx: usize) {
+        if bucket_idx < NUM_SHARD_BUCKETS {
+            self.shard_presence_bitmap[bucket_idx / 64] |= 1u64 << (bucket_idx % 64);
+        }
+    }
+
+    pub fn has_shard_slice(&self, bucket_idx: usize) -> bool {
+        bucket_idx < NUM_SHARD_BUCKETS
+            && (self.shard_presence_bitmap[bucket_idx / 64] & (1u64 << (bucket_idx % 64))) != 0
+    }
 }
 
 /// 청크 내부에서 단일 법령(`law_order_idx`)이 차지하는 비압축 바이트 슬라이스 오프셋 인덱스.
@@ -287,6 +306,7 @@ pub struct CachedJunyongSnapshot {
 pub struct SemRecManifest {
     pub pack_generation_nonce: [u8; 16],
     pub pack_file_len: u64,
+    pub code_build_sig: String,
     pub sem_version: String,
     pub rec_ver_pickle: Vec<u8>,
     pub json_style: u8,
@@ -799,6 +819,7 @@ impl SemRecManifest {
         let mut w = BinWriter::with_capacity(64 * 1024);
         w.write_fixed(&self.pack_generation_nonce);
         w.write_u64(self.pack_file_len);
+        w.write_str(&self.code_build_sig);
         w.write_str(&self.sem_version);
         w.write_bytes(&self.rec_ver_pickle);
         w.write_u8(self.json_style);
@@ -850,6 +871,11 @@ impl SemRecManifest {
             w.write_u64(l.sem_rows);
             w.write_u64(l.sem_byte_len);
             write_stamp(&mut w, &l.sem_stamp);
+            for &word in &l.shard_presence_bitmap {
+                w.write_u64(word);
+            }
+            w.write_bool(l.has_typing_slice);
+            w.write_bool(l.has_penalty_slice);
         }
 
         for ch in &self.shard_channels {
@@ -933,6 +959,7 @@ impl SemRecManifest {
         let mut r = BinReader::new(&raw);
         let pack_generation_nonce = r.read_fixed::<16>()?;
         let pack_file_len = r.read_u64()?;
+        let code_build_sig = r.read_str()?;
         let sem_version = r.read_str()?;
         let rec_ver_pickle = r.read_bytes()?;
         let json_style = r.read_u8()?;
@@ -1011,6 +1038,14 @@ impl SemRecManifest {
             let sem_rows = r.read_u64()?;
             let sem_byte_len = r.read_u64()?;
             let sem_stamp = read_stamp(&mut r)?;
+            let shard_presence_bitmap = [
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+            ];
+            let has_typing_slice = r.read_bool()?;
+            let has_penalty_slice = r.read_bool()?;
             laws.push(ManifestLawEntry {
                 law_id,
                 law_sha256_pickle,
@@ -1024,6 +1059,9 @@ impl SemRecManifest {
                 sem_rows,
                 sem_byte_len,
                 sem_stamp,
+                shard_presence_bitmap,
+                has_typing_slice,
+                has_penalty_slice,
             });
         }
 
@@ -1067,9 +1105,10 @@ impl SemRecManifest {
         };
         r.ensure_eof()?;
 
-        Ok(Self {
+        let manifest = Self {
             pack_generation_nonce,
             pack_file_len,
+            code_build_sig,
             sem_version,
             rec_ver_pickle,
             json_style,
@@ -1085,7 +1124,103 @@ impl SemRecManifest {
             cached_coverage_base_json,
             cached_penalty_stats_json,
             cached_junyong,
-        })
+        };
+        manifest.validate_channel_completeness()?;
+        Ok(manifest)
+    }
+
+    /// 매니페스트에 수록된 모든 채널(`256` 샤드 + `typing` + `penalty` + `stats`)의 청크 프레임 범위가
+    /// `pack_file_len` 및 `MAX_CHUNK_FRAME_BYTES` 이내인지(`N2`), 그리고 각 법령의 비어 있지 않은 슬라이스 스팬이
+    /// 누락·중복 없이 1:1 대응하는지(`N1`) 검증한다 (`INV-07`).
+    pub fn validate_channel_completeness(&self) -> R<()> {
+        let n_laws = self.laws.len();
+        let check_one = |label: &str,
+                         ch: &ChannelMeta,
+                         expect_fn: &dyn Fn(&ManifestLawEntry) -> bool|
+         -> R<()> {
+            let mut seen = vec![false; n_laws];
+            let mut prev_last: Option<u32> = None;
+            for c in &ch.chunks {
+                if (c.frame_len as usize) < FRAME_HEADER_LEN || c.frame_len > MAX_CHUNK_FRAME_BYTES {
+                    return Err(format!(
+                        "segpack {label}: 손상된 frame_len={} (허용 범위 {FRAME_HEADER_LEN}..={MAX_CHUNK_FRAME_BYTES})",
+                        c.frame_len
+                    ));
+                }
+                if c.raw_len > MAX_CHUNK_RAW_BYTES {
+                    return Err(format!(
+                        "segpack {label}: raw_len 상한 초과 ({})",
+                        c.raw_len
+                    ));
+                }
+                let end_off = c
+                    .pack_offset
+                    .checked_add(c.frame_len as u64)
+                    .ok_or_else(|| format!("segpack {label}: pack_offset + frame_len 오버플로"))?;
+                if c.pack_offset < PACK_HEADER_LEN as u64 || end_off > self.pack_file_len {
+                    return Err(format!(
+                        "segpack {label}: 청크 프레임 범위({}..{end_off})가 Pack 길이({}B)를 벗어납니다",
+                        c.pack_offset, self.pack_file_len
+                    ));
+                }
+                if n_laws == 0 || (c.last_law_idx as usize) >= n_laws {
+                    return Err(format!(
+                        "segpack {label}: last_law_idx={} >= laws.len()={n_laws}",
+                        c.last_law_idx
+                    ));
+                }
+                if let Some(pl) = prev_last {
+                    if c.first_law_idx <= pl {
+                        return Err(format!(
+                            "segpack {label}: 청크 파티션 역전/중첩 ({pl} >= {})",
+                            c.first_law_idx
+                        ));
+                    }
+                }
+                prev_last = Some(c.last_law_idx);
+                for s in &c.spans {
+                    let li = s.law_order_idx as usize;
+                    if li >= n_laws || s.byte_len == 0 {
+                        return Err(format!(
+                            "segpack {label}: 유효하지 않은 스팬 (law_idx={li}, byte_len={})",
+                            s.byte_len
+                        ));
+                    }
+                    if seen[li] {
+                        return Err(format!(
+                            "segpack {label}: 중복 스팬 감지 (law_idx={li})"
+                        ));
+                    }
+                    seen[li] = true;
+                }
+            }
+            for (li, law) in self.laws.iter().enumerate() {
+                let want = expect_fn(law);
+                if seen[li] != want {
+                    return Err(format!(
+                        "segpack {label}: 법령 {} (idx={li}) 스팬 존재 불일치 (expected={want}, actual={})",
+                        law.law_id, seen[li]
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        if self.shard_channels.len() != NUM_SHARD_BUCKETS {
+            return Err(format!(
+                "segpack: 샤드 채널 개수 불일치 ({} != {NUM_SHARD_BUCKETS})",
+                self.shard_channels.len()
+            ));
+        }
+        for (b_idx, ch) in self.shard_channels.iter().enumerate() {
+            check_one(&shard_bucket_file_name(b_idx), ch, &|l| {
+                l.has_shard_slice(b_idx)
+            })?;
+        }
+        check_one("typing", &self.typing_channel, &|l| l.has_typing_slice)?;
+        check_one("penalty", &self.penalty_channel, &|l| l.has_penalty_slice)?;
+        check_one("stats", &self.stats_channel, &|_| true)?;
+        Ok(())
     }
 
     /// 디스크의 `_sem_rec_manifest.bin` 과 `_rec_blobs.pack` 쌍을 열어 세대 논스·파일 길이가
@@ -1200,14 +1335,14 @@ pub fn read_and_verify_chunk(pack_path: &Path, meta: &ChunkFrameMeta) -> R<Vec<u
     read_and_verify_chunk_from_file(&mut f, pack_path, meta)
 }
 
-pub fn read_and_verify_chunk_from_file(
-    f: &mut File,
+fn validate_chunk_bounds_against_file(
+    f: &File,
     pack_path: &Path,
     meta: &ChunkFrameMeta,
-) -> R<Vec<u8>> {
-    if (meta.frame_len as usize) < FRAME_HEADER_LEN {
+) -> R<()> {
+    if (meta.frame_len as usize) < FRAME_HEADER_LEN || meta.frame_len > MAX_CHUNK_FRAME_BYTES {
         return Err(format!(
-            "{}: 손상된 frame_len={} (< {FRAME_HEADER_LEN})",
+            "{}: 손상된 frame_len={} (허용 범위 {FRAME_HEADER_LEN}..={MAX_CHUNK_FRAME_BYTES})",
             pack_path.display(),
             meta.frame_len
         ));
@@ -1219,6 +1354,30 @@ pub fn read_and_verify_chunk_from_file(
             meta.raw_len
         ));
     }
+    let pack_file_len = f
+        .metadata()
+        .map_err(|e| format!("{}: metadata: {e}", pack_path.display()))?
+        .len();
+    let end_off = meta
+        .pack_offset
+        .checked_add(meta.frame_len as u64)
+        .ok_or_else(|| format!("{}: pack_offset + frame_len 오버플로", pack_path.display()))?;
+    if meta.pack_offset < PACK_HEADER_LEN as u64 || end_off > pack_file_len {
+        return Err(format!(
+            "{}: 청크 프레임 범위({}..{end_off})가 Pack 파일 길이({pack_file_len}B)를 벗어납니다",
+            pack_path.display(),
+            meta.pack_offset
+        ));
+    }
+    Ok(())
+}
+
+pub fn read_and_verify_chunk_from_file(
+    f: &mut File,
+    pack_path: &Path,
+    meta: &ChunkFrameMeta,
+) -> R<Vec<u8>> {
+    validate_chunk_bounds_against_file(f, pack_path, meta)?;
     f.seek(SeekFrom::Start(meta.pack_offset))
         .map_err(|e| format!("{}: seek {}: {e}", pack_path.display(), meta.pack_offset))?;
     let mut frame = vec![0u8; meta.frame_len as usize];
@@ -1254,13 +1413,7 @@ fn read_verified_raw_frame_for_cow(
     pack_path: &Path,
     meta: &ChunkFrameMeta,
 ) -> R<Vec<u8>> {
-    if (meta.frame_len as usize) < FRAME_HEADER_LEN {
-        return Err(format!(
-            "{}: CoW frame_len 손상 ({})",
-            pack_path.display(),
-            meta.frame_len
-        ));
-    }
+    validate_chunk_bounds_against_file(f, pack_path, meta)?;
     f.seek(SeekFrom::Start(meta.pack_offset))
         .map_err(|e| format!("{}: seek {}: {e}", pack_path.display(), meta.pack_offset))?;
     let mut frame = vec![0u8; meta.frame_len as usize];
@@ -1457,8 +1610,28 @@ pub fn extract_hit_slices_from_channel(
         for s in &chunk.spans {
             if wanted_old_indices.contains(&s.law_order_idx) {
                 let start = s.rel_offset as usize;
-                let end = start + s.byte_len as usize;
-                out.insert(s.law_order_idx, (raw[start..end].to_vec(), s.rows));
+                let end = start
+                    .checked_add(s.byte_len as usize)
+                    .filter(|&e| e <= raw.len())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: 스팬 범위 손상 (offset={}, len={}, raw={})",
+                            old_pack_path.display(),
+                            s.rel_offset,
+                            s.byte_len,
+                            raw.len()
+                        )
+                    })?;
+                if out
+                    .insert(s.law_order_idx, (raw[start..end].to_vec(), s.rows))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "{}: 동일 법령(old_idx={}) 중복 스팬 감지",
+                        old_pack_path.display(),
+                        s.law_order_idx
+                    ));
+                }
             }
         }
     }
@@ -1475,6 +1648,7 @@ fn build_or_cow_merge_channel<'a>(
     old_pack: Option<(&mut File, &Path, &ChannelMeta)>,
     allow_cow: bool,
     target_chunk_bytes: usize,
+    mut hit_expects_slice_fn: impl FnMut(&ManifestLawEntry) -> bool,
     mut fresh_slice_fn: impl FnMut(usize, &'a FreshLawPackData) -> Option<(&'a [u8], u32)>,
     mut sink: Option<&mut dyn Write>,
     stats: &mut PackMergeStats,
@@ -1634,9 +1808,28 @@ where
 
                 for idx in new_first..=new_last {
                     let slice_opt: Option<(&[u8], u32)> = match &plan[idx] {
-                        LawMergeSource::Hit { old_order_idx, .. } => extracted_hits
-                            .get(old_order_idx)
-                            .map(|(b, r)| (b.as_slice(), *r)),
+                        LawMergeSource::Hit {
+                            old_order_idx,
+                            updated_entry,
+                        } => {
+                            let expect_nonempty = hit_expects_slice_fn(updated_entry);
+                            match (expect_nonempty, extracted_hits.get(old_order_idx)) {
+                                (true, Some((b, r))) if !b.is_empty() => Some((b.as_slice(), *r)),
+                                (false, None) => None,
+                                (true, _) => {
+                                    return Err(format!(
+                                        "segpack: 히트 법령 {} (old_idx={old_order_idx}) 의 채널 슬라이스 스팬이 누락되었습니다",
+                                        updated_entry.law_id
+                                    ));
+                                }
+                                (false, Some(_)) => {
+                                    return Err(format!(
+                                        "segpack: 히트 법령 {} (old_idx={old_order_idx}) 에 예기치 않은 슬라이스 스팬이 존재합니다",
+                                        updated_entry.law_id
+                                    ));
+                                }
+                            }
+                        }
                         LawMergeSource::Fresh(fresh) => fresh_slice_fn(idx, fresh),
                     };
 
@@ -1722,6 +1915,7 @@ where
 
 pub struct CommitPackInputs<'a> {
     pub sem_dir: &'a Path,
+    pub code_build_sig: String,
     pub sem_version: &'a str,
     pub rec_ver_pickle: Vec<u8>,
     pub json_style: u8,
@@ -1856,6 +2050,7 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
                 old_arg,
                 stats.used_cow,
                 inp.opts.target_chunk_bytes,
+                |ent| ent.has_shard_slice(b_idx),
                 |law_idx, fresh| {
                     fresh_bucket_lookup[law_idx]
                         .get(&b_idx)
@@ -1890,6 +2085,7 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
             old_typing,
             stats.used_cow,
             inp.opts.target_chunk_bytes,
+            |ent| ent.has_typing_slice,
             |_, fresh| {
                 if fresh.typing_bytes.is_empty() {
                     None
@@ -1912,6 +2108,7 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
             old_penalty,
             stats.used_cow,
             inp.opts.target_chunk_bytes,
+            |ent| ent.has_penalty_slice,
             |_, fresh| {
                 if fresh.penalty_bytes.is_empty() {
                     None
@@ -1934,6 +2131,7 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
             old_stats,
             stats.used_cow,
             inp.opts.target_chunk_bytes,
+            |_| true,
             |law_idx, _| {
                 encoded_fresh_stats[law_idx]
                     .as_deref()
@@ -1977,13 +2175,25 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
         .iter()
         .map(|src| match src {
             LawMergeSource::Hit { updated_entry, .. } => updated_entry.clone(),
-            LawMergeSource::Fresh(f) => f.entry.clone(),
+            LawMergeSource::Fresh(f) => {
+                let mut ent = f.entry.clone();
+                ent.shard_presence_bitmap = [0u64; 4];
+                for &(b_idx, ref bytes, _) in &f.shard_slices {
+                    if !bytes.is_empty() {
+                        ent.set_shard_present(b_idx);
+                    }
+                }
+                ent.has_typing_slice = !f.typing_bytes.is_empty();
+                ent.has_penalty_slice = !f.penalty_bytes.is_empty();
+                ent
+            }
         })
         .collect();
 
     let manifest = SemRecManifest {
         pack_generation_nonce: nonce,
         pack_file_len,
+        code_build_sig: inp.code_build_sig,
         sem_version: inp.sem_version.to_string(),
         rec_ver_pickle: inp.rec_ver_pickle,
         json_style: inp.json_style,
@@ -2102,6 +2312,14 @@ pub fn load_hit_stats_blobs(
     let mut f = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
     let raw_map =
         extract_hit_slices_from_channel(&mut f, pack_path, stats_channel, wanted_old_indices)?;
+    for &want_idx in wanted_old_indices {
+        if !raw_map.contains_key(&want_idx) {
+            return Err(format!(
+                "{}: stats_channel 에서 히트 법령(old_idx={want_idx}) 스팬이 누락되었습니다",
+                pack_path.display()
+            ));
+        }
+    }
     let mut out = HashMap::with_capacity(raw_map.len());
     for (idx, (bytes, _)) in raw_map {
         out.insert(idx, LawStatsBlob::decode(&bytes)?);
@@ -2210,6 +2428,9 @@ mod tests {
                         dev: 1,
                         ino: i as u64 + 1,
                     },
+                    shard_presence_bitmap: [0; 4],
+                    has_typing_slice: true,
+                    has_penalty_slice: false,
                 },
                 shard_slices: vec![(b_idx, line, 1)],
                 typing_bytes: format!("{{\"t\":\"{lid}\",\"v\":{val}}}\n").into_bytes(),
@@ -2235,6 +2456,7 @@ mod tests {
         let mut typ1 = Vec::new();
         let out1 = commit_manifest_and_pack(CommitPackInputs {
             sem_dir: &dir,
+            code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
             rec_ver_pickle: b"rv1".to_vec(),
             json_style: 0,
@@ -2271,6 +2493,7 @@ mod tests {
         let mut typ2 = Vec::new();
         let out2 = commit_manifest_and_pack(CommitPackInputs {
             sem_dir: &dir,
+            code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
             rec_ver_pickle: b"rv1".to_vec(),
             json_style: 0,
@@ -2307,6 +2530,7 @@ mod tests {
         let mut typ_cold = Vec::new();
         commit_manifest_and_pack(CommitPackInputs {
             sem_dir: &dir_cold,
+            code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
             rec_ver_pickle: b"rv1".to_vec(),
             json_style: 0,
@@ -2350,6 +2574,135 @@ mod tests {
             .any(|ch| stream_channel_to_writer(&pack_p2, ch, &mut sink_err).is_err())
             || stream_channel_to_writer(&pack_p2, &loaded2.stats_channel, &mut sink_err).is_err();
         assert!(any_err, "corrupted pack payload must be detected");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n1_missing_hit_span_and_n2_oversized_frame_len_rejected_without_panic_or_oom() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_rec_segpack_n1_n2_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let b_idx = shard_bucket_index("norm", 0).unwrap();
+        let mut entry = ManifestLawEntry {
+            law_id: "L000".into(),
+            law_sha256_pickle: vec![1],
+            ctx_sig_pickle: vec![2],
+            law_input_sig: "sig0".into(),
+            knp_sig: LawKnpSig::default(),
+            sem_sha256_hex: "bb".repeat(32),
+            sem_rows: 1,
+            sem_byte_len: 16,
+            sem_stamp: SemFileStamp {
+                byte_len: 16,
+                mtime_sec: 10,
+                mtime_nsec: 0,
+                ctime_sec: 10,
+                ctime_nsec: 0,
+                dev: 1,
+                ino: 1,
+            },
+            shard_presence_bitmap: [0; 4],
+            has_typing_slice: false,
+            has_penalty_slice: false,
+        };
+        entry.set_shard_present(b_idx);
+        let plan = vec![LawMergeSource::Fresh(Box::new(FreshLawPackData {
+            entry,
+            shard_slices: vec![(b_idx, b"{\"law\":\"L000\"}\n".to_vec(), 1)],
+            typing_bytes: Vec::new(),
+            typing_rows: 0,
+            penalty_bytes: Vec::new(),
+            penalty_rows: 0,
+            stats_blob: LawStatsBlob {
+                st_json_bytes: b"{}".to_vec(),
+                expired_counts: [0; 5],
+                penalty_counter_pairs: vec![],
+            },
+        }))];
+
+        commit_manifest_and_pack(CommitPackInputs {
+            sem_dir: &dir,
+            code_build_sig: "csig".into(),
+            sem_version: "v1",
+            rec_ver_pickle: b"rv1".to_vec(),
+            json_style: 0,
+            np_enabled: false,
+            knp_env_sig: "k0".into(),
+            extra_ord_deleg_sig: String::new(),
+            line_scan_cache: vec![],
+            plan: &plan,
+            old_state: None,
+            allow_cow: false,
+            opts: PackBuildOptions::default(),
+            shards_out_dir: None,
+            typing_sink: None,
+            penalty_sink: None,
+            cached_coverage_base_json: None,
+            cached_penalty_stats_json: None,
+            cached_junyong: None,
+        })
+        .unwrap();
+
+        let (orig_m, pack_p) = SemRecManifest::try_load_pair(&dir).unwrap().unwrap();
+
+        // N2-a: frame_len = u32::MAX (4GiB) 조작 시 vec![0u8; 4GiB] 할당 전에 즉시 Err 반환
+        let mut huge_meta = orig_m.stats_channel.chunks[0].clone();
+        huge_meta.frame_len = u32::MAX;
+        assert!(read_and_verify_chunk(&pack_p, &huge_meta).is_err());
+
+        // N2-b: frame_len 은 상한 이내이지만 pack_offset + frame_len > pack_file_len 인 경우 할당 전 즉시 Err 반환
+        let mut overflow_file_meta = orig_m.stats_channel.chunks[0].clone();
+        overflow_file_meta.frame_len = (orig_m.pack_file_len as u32) + 64;
+        assert!(read_and_verify_chunk(&pack_p, &overflow_file_meta).is_err());
+        let mut bad_m_n2 = orig_m.clone();
+        bad_m_n2.stats_channel.chunks[0].frame_len = (orig_m.pack_file_len as u32) + 64;
+        let enc_n2 = bad_m_n2.encode_compressed(1).unwrap();
+        assert!(SemRecManifest::decode_compressed(&enc_n2).is_err());
+
+        // N1-a: 샤드 채널에서 비어 있지 않은 법령 스팬이 누락된 매니페스트는 decode 및 병합 모두 Err 반환
+        let mut bad_m_n1_shard = orig_m.clone();
+        bad_m_n1_shard.shard_channels[b_idx].chunks[0].spans.clear();
+        let enc_n1 = bad_m_n1_shard.encode_compressed(1).unwrap();
+        assert!(SemRecManifest::decode_compressed(&enc_n1).is_err());
+
+        let hit_plan = vec![LawMergeSource::Hit {
+            old_order_idx: 0,
+            updated_entry: orig_m.laws[0].clone(),
+        }];
+        let merge_err = commit_manifest_and_pack(CommitPackInputs {
+            sem_dir: &dir,
+            code_build_sig: "csig".into(),
+            sem_version: "v1",
+            rec_ver_pickle: b"rv1".to_vec(),
+            json_style: 0,
+            np_enabled: false,
+            knp_env_sig: "k0".into(),
+            extra_ord_deleg_sig: String::new(),
+            line_scan_cache: vec![],
+            plan: &hit_plan,
+            old_state: Some((&bad_m_n1_shard, &pack_p)),
+            allow_cow: false,
+            opts: PackBuildOptions::default(),
+            shards_out_dir: None,
+            typing_sink: None,
+            penalty_sink: None,
+            cached_coverage_base_json: None,
+            cached_penalty_stats_json: None,
+            cached_junyong: None,
+        });
+        assert!(merge_err.is_err(), "missing non-empty hit span must fail closed");
+
+        // N1-b: stats_channel 스팬 누락 시 load_hit_stats_blobs 가 패닉 없이 Err 반환
+        let mut bad_stats_ch = orig_m.stats_channel.clone();
+        bad_stats_ch.chunks[0].spans.clear();
+        let wanted: std::collections::HashSet<u32> = [0u32].into_iter().collect();
+        assert!(load_hit_stats_blobs(&pack_p, &bad_stats_ch, &wanted).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

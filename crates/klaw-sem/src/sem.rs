@@ -765,6 +765,16 @@ fn sem_dir_has_any_artifact_for_rules_ver(sem_dir: &Path, rules_ver: &str) -> bo
     if crate::unit_cas::cas_has_any_record_for_rules_ver(sem_dir, rules_ver) {
         return true;
     }
+    let seg_m = sem_dir.join(klaw_rec::segpack::SEM_REC_MANIFEST_FILE);
+    if std::fs::symlink_metadata(&seg_m).is_ok() {
+        let matches_or_corrupt = match klaw_rec::segpack::SemRecManifest::try_load_pair(sem_dir) {
+            Ok(Some((m, _))) => split_version_axes(&m.sem_version).1 == rules_ver,
+            Ok(None) | Err(_) => true,
+        };
+        if matches_or_corrupt {
+            return true;
+        }
+    }
     if let Ok(rd) = std::fs::read_dir(sem_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -807,9 +817,18 @@ fn purge_all_artifacts_for_rules_ver(sem_dir: &Path, rules_ver: &str) {
             }
         }
     }
-    if removed_any_law {
+    let seg_m = sem_dir.join(klaw_rec::segpack::SEM_REC_MANIFEST_FILE);
+    let manifest_matches_or_corrupt = if std::fs::symlink_metadata(&seg_m).is_ok() {
+        match klaw_rec::segpack::SemRecManifest::try_load_pair(sem_dir) {
+            Ok(Some((m, _))) => split_version_axes(&m.sem_version).1 == rules_ver,
+            Ok(None) | Err(_) => true,
+        }
+    } else {
+        false
+    };
+    if removed_any_law || manifest_matches_or_corrupt {
         let _ = std::fs::remove_file(sem_dir.join("_rec_index.pkl"));
-        let _ = std::fs::remove_file(sem_dir.join(klaw_rec::segpack::SEM_REC_MANIFEST_FILE));
+        let _ = std::fs::remove_file(seg_m);
         let _ = std::fs::remove_file(sem_dir.join(klaw_rec::segpack::REC_BLOBS_PACK_FILE));
     }
 }

@@ -1475,23 +1475,59 @@ fn cmd_run(o: Opts) {
         }
     }
 
-    // 0. 기존 `_sem_rec_manifest.bin` 의 줄 단위 스캔 캐시(`line_sha256`)를 먼저 읽어
-    //    `laws.jsonl` 단일 패스 중 미변경 줄의 전체 JSON 파싱과 조례 위임 추출을 생략한다 (#36).
+    let code_delta_arg = o.get("code-delta").cloned().or_else(|| {
+        std::env::var("KLAW_SEM_CODE_DELTA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let shared_sem = std::fs::symlink_metadata(&sem_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    // 기존 `out/sem` 디렉터리가 이미 존재하면 `pre_line_cache` 선조회보다 먼저 `prepare_sem_dir_for_run` 을 실행해
+    // 심볼릭 `rules_ver` 재바인딩·스냅샷 손상 시 디스크의 구버전 매니페스트/Pack 을 선축출한다 (`#54`·`#36` B1).
+    let mut sem_dir_prepared = false;
+    if sem_dir.is_dir() {
+        sem::prepare_sem_dir_for_run(
+            &sem_dir,
+            &version,
+            code_delta_arg.as_deref().map(Path::new),
+        )
+        .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
+        sem_dir_prepared = true;
+    }
+
+    // 0. 기존 `_sem_rec_manifest.bin` 의 줄 단위 스캔 캐시(`line_sha256`)를 읽어
+    //    `laws.jsonl` 단일 패스 중 미변경 줄의 전체 JSON 파싱과 조례 위임 추출을 생략하되,
+    //    `code_build_sig`, `sem_version`, `rec_ver`, `json_style` 및 기본 규칙표 바인딩이 모두 일치할 때만 허용한다 (#36 B1).
+    let pre_rec_ver_pickle: Option<Vec<u8>> = rec_ver.as_ref().map(klaw_rec::recpkl::dumps);
     let pre_line_cache: HashMap<[u8; 32], klaw_rec::segpack::CachedLawLineScan> =
-        if rec_ver.is_some() {
-            match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
-                Ok(Some((m, _))) => m
-                    .line_scan_cache
-                    .into_iter()
-                    .map(|c| (c.line_sha256, c))
-                    .collect(),
-                Ok(None) => HashMap::new(),
-                Err(e) => {
-                    eprintln!(
-                        "klaw-sem: 경고: 세그먼트 매니페스트/Pack 선조회 검증 실패 — 안전하게 재분석합니다: {e}"
-                    );
-                    HashMap::new()
+        if let Some(want_rv_pkl) = pre_rec_ver_pickle.as_ref() {
+            if sem_dir.is_dir() && sem::default_table_matches_version(&sem_dir, &version) {
+                match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
+                    Ok(Some((m, _)))
+                        if m.code_build_sig == junyong::JUNYONG_CODE_HASH
+                            && m.sem_version == version
+                            && m.rec_ver_pickle == *want_rv_pkl
+                            && m.json_style == style_u8 =>
+                    {
+                        m.line_scan_cache
+                            .into_iter()
+                            .map(|c| (c.line_sha256, c))
+                            .collect()
+                    }
+                    Ok(_) => HashMap::new(),
+                    Err(e) => {
+                        eprintln!(
+                            "klaw-sem: 경고: 세그먼트 매니페스트/Pack 선조회 검증 실패 — 손상된 Pack 을 폐기하고 안전하게 재분석합니다: {e}"
+                        );
+                        if !shared_sem {
+                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                        }
+                        HashMap::new()
+                    }
                 }
+            } else {
+                HashMap::new()
             }
         } else {
             HashMap::new()
@@ -1588,26 +1624,20 @@ fn cmd_run(o: Opts) {
     std::fs::create_dir_all(&sem_dir)
         .unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
     std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
-    let code_delta_arg = o.get("code-delta").cloned().or_else(|| {
-        std::env::var("KLAW_SEM_CODE_DELTA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-    sem::prepare_sem_dir_for_run(
-        &sem_dir,
-        &version,
-        code_delta_arg.as_deref().map(Path::new),
-    )
-    .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
+    if !sem_dir_prepared {
+        sem::prepare_sem_dir_for_run(
+            &sem_dir,
+            &version,
+            code_delta_arg.as_deref().map(Path::new),
+        )
+        .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
+    }
 
     let use_segpack = rec_ver.is_some() && !o.contains_key("knp-collect");
     let want_penalty = o.contains_key("penalty") || o.contains_key("penalty-stats");
-    let shared_sem = std::fs::symlink_metadata(&sem_dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
 
     if use_segpack {
-        for segpack_attempt in 0..2usize {
+        'segpack_retry: for segpack_attempt in 0..2usize {
         let mut pack_hits_count: u64 = 0;
         let mut pack_misses_count: u64 = 0;
         let _ = std::fs::remove_dir_all(&sd);
@@ -1638,6 +1668,7 @@ fn cmd_run(o: Opts) {
 
         let global_compat = prev_pair.as_ref().is_some_and(|(m, _)| {
             default_tbl_ok
+                && m.code_build_sig == junyong::JUNYONG_CODE_HASH
                 && m.sem_version == version
                 && m.rec_ver_pickle == rec_ver_pickle
                 && m.json_style == style_u8
@@ -2359,11 +2390,32 @@ fn cmd_run(o: Opts) {
                         };
                         src_laws.insert(lid.clone(), v);
                     }
-                    let blob = hit_stats_blobs
-                        .get(&old_order_idx)
-                        .expect("hit stats blob loaded");
-                    absorb_stats_blob_into_totals(blob, &mut total, &mut pen_counter)
-                        .unwrap_or_else(|e| die(&e));
+                    let Some(blob) = hit_stats_blobs.get(&old_order_idx) else {
+                        if segpack_attempt == 0 {
+                            eprintln!(
+                                "klaw-sem: 경고: 히트 법령({lid}, old_idx={old_order_idx}) 통계 슬라이스 누락 감지 — 손상된 Pack 을 폐기하고 재구축합니다"
+                            );
+                            if !shared_sem {
+                                klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                            }
+                            continue 'segpack_retry;
+                        }
+                        die(&format!(
+                            "segpack hit stats blob missing for {lid} (old_idx={old_order_idx})"
+                        ));
+                    };
+                    if let Err(e) = absorb_stats_blob_into_totals(blob, &mut total, &mut pen_counter) {
+                        if segpack_attempt == 0 {
+                            eprintln!(
+                                "klaw-sem: 경고: 히트 법령({lid}) 통계 블롭 역직렬화 손상 감지 — 손상된 Pack 을 폐기하고 재구축합니다: {e}"
+                            );
+                            if !shared_sem {
+                                klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                            }
+                            continue 'segpack_retry;
+                        }
+                        die(&e);
+                    }
                     sem_manifest_entries.push(klaw_sem::manifest::SemManifestEntry {
                         law_id: updated_entry.law_id.clone(),
                         sem_sha256: updated_entry.sem_sha256_hex.clone(),
@@ -2468,7 +2520,7 @@ fn cmd_run(o: Opts) {
                     }
 
                     let is_vol = scanned_items[ii].line_scan.volatile;
-                    let entry = klaw_rec::segpack::ManifestLawEntry {
+                    let mut entry = klaw_rec::segpack::ManifestLawEntry {
                         law_id: lid.clone(),
                         law_sha256_pickle: scanned_items[ii].line_scan.law_sha256_pickle.clone(),
                         ctx_sig_pickle: ctx_sig_pickle.unwrap_or_default(),
@@ -2482,7 +2534,15 @@ fn cmd_run(o: Opts) {
                         sem_rows: sm.rows,
                         sem_byte_len: sm.byte_len,
                         sem_stamp,
+                        shard_presence_bitmap: [0u64; 4],
+                        has_typing_slice: !typing_bytes.is_empty(),
+                        has_penalty_slice: !penalty_bytes.is_empty(),
                     };
+                    for &(b_idx, ref bytes, _) in &shard_slices {
+                        if !bytes.is_empty() {
+                            entry.set_shard_present(b_idx);
+                        }
+                    }
                     sem_manifest_entries.push(sm);
                     dirty_in_plan += 1;
                     merge_plan.push(klaw_rec::segpack::LawMergeSource::Fresh(Box::new(
@@ -2557,10 +2617,18 @@ fn cmd_run(o: Opts) {
             });
 
         // 변경 법령 비율이 10% 미만(`0 < dirty * 10 < total`)일 때 스트리밍 CoW 청크 병합 활성화 (#36 AC 2).
-        let allow_cow = prev_pair.is_some()
+        // `global_compat == false` 또는 히트 법령이 0건일 때는 워커가 `#54` 규칙 재바인딩으로 기존 Pack 을
+        // 축출했을 수 있으므로 `old_state` 를 열지 않고 즉시 클린 Pack 으로 커밋한다.
+        let allow_cow = global_compat
+            && pack_hits_count > 0
+            && prev_pair.is_some()
             && dirty_in_plan > 0
             && dirty_in_plan * 10 < merge_plan.len();
-        let old_state_ref = prev_pair.as_ref().map(|(m, p)| (m, p.as_path()));
+        let old_state_ref = if global_compat && pack_hits_count > 0 {
+            prev_pair.as_ref().map(|(m, p)| (m, p.as_path()))
+        } else {
+            None
+        };
 
         // 공용 심볼릭 링크 `out/sem` 에서 기존 매니페스트에 이번 실행 밖의 타 빌드 법령이 있는 경우에만
         // 임시 디렉터리에 Pack 을 커밋해 공용 캐시 덮어쓰기를 방지한다 (#911).
@@ -2583,6 +2651,7 @@ fn cmd_run(o: Opts) {
         let commit_out = match klaw_rec::segpack::commit_manifest_and_pack(
             klaw_rec::segpack::CommitPackInputs {
                 sem_dir: &pack_commit_dir,
+                code_build_sig: junyong::JUNYONG_CODE_HASH.to_string(),
                 sem_version: &version,
                 rec_ver_pickle,
                 json_style: style_u8,

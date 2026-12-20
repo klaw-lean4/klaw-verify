@@ -1105,3 +1105,166 @@ fn inv10_corrupt_truncated_pack_and_tampered_sem_self_heal_zero_diff() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #36 Round 1 리뷰 B1·N1·N2 INV-10 음성 시험:
+/// 1) `line_scan_cache` 파생값(`ord_result`, `law_input_sig`)이 `--version` 또는 `--rec-ver` 변경 시 절대 승계되지 않고 재계산되어야 한다.
+/// 2) 동일 `--version`/`--rec-ver` 라도 심볼릭 `rules_ver` 스냅샷(`_rules_snap_<rv>.json`) 손실·재바인딩 시
+///    `prepare_sem_dir_for_run` 축출이 `pre_line_cache` 선조회보다 먼저 실행되어 오염된 줄 캐시가 새 매니페스트에 부활하지 않아야 한다.
+/// 3) 매니페스트 내 히트 슬라이스 스팬 누락(`N1`) 또는 `frame_len = u32::MAX` 조작(`N2`) 시 패닉·무상한 할당 없이 자가 치유 재구축(`0-Diff`)되어야 한다.
+#[test]
+fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("inv10_b1_line_cache");
+    let laws_p = d.join("laws.jsonl");
+    let l1 = json!({
+        "id": "B1_LAW",
+        "name": "줄캐시검증법",
+        "kind": "법률",
+        "sha256": "sha_b1_law",
+        "articles": [
+            {"code": 1000, "title": "위임", "text": "제1조(위임) 필요한 사항은 조례로 정한다.", "paras": []},
+            {"code": 2000, "title": "의무", "text": "제2조(의무) 사업자는 10일 이내에 장관에게 신고하여야 한다.", "paras": []}
+        ]
+    });
+    std::fs::write(&laws_p, format!("{l1}\n")).unwrap();
+
+    let run_dir = |base: &Path, ver: &str, rec_ver: &str| -> (Value, std::collections::BTreeMap<String, Vec<u8>>, String) {
+        let out_dir = base.join("out");
+        let cov = base.join("coverage.json");
+        let typ = base.join("typing.jsonl");
+        let pen = base.join("penalty.jsonl");
+        let pen_st = base.join("penalty-stats.json");
+        let rep = base.join("report.json");
+        let st = Command::new(bin)
+            .args([
+                "run",
+                "--laws",
+                &laws_p.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+                "--version",
+                ver,
+                "--rec-ver",
+                rec_ver,
+                "--coverage",
+                &cov.to_string_lossy(),
+                "--typing",
+                &typ.to_string_lossy(),
+                "--penalty",
+                &pen.to_string_lossy(),
+                "--penalty-stats",
+                &pen_st.to_string_lossy(),
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "1",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(0));
+        let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
+        let ord_body = std::fs::read_to_string(out_dir.join("ordinance_delegations.jsonl")).unwrap();
+        (rep_v, snap, ord_body)
+    };
+
+    let inc = d.join("inc");
+    std::fs::create_dir_all(&inc).unwrap();
+    let sem_dir = inc.join("out").join("sem");
+
+    // 0. 초기 실행 (v_b1_1::symrv, r1)
+    run_dir(&inc, "v_b1_1::symrv", "[\"v_b1_1\",\"r1\",false]");
+
+    let poison_line_cache = |sem_d: &Path| {
+        let (mut m, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(sem_d)
+            .unwrap()
+            .expect("manifest pair exists");
+        assert_eq!(m.line_scan_cache.len(), 1);
+        m.line_scan_cache[0].law_input_sig = "POISONED_STALE_INPUT_SIG".to_string();
+        m.line_scan_cache[0].ord_result = Ok(vec![(
+            "POISONED_ORD_LAW".to_string(),
+            9999,
+            0,
+            b"{\"law\":\"POISONED_ORD_LAW\",\"code\":9999}\n".to_vec(),
+        )]);
+        m.save_manifest_only(sem_d, 1).unwrap();
+    };
+
+    // 1. `--version` 변경 시 오염된 `line_scan_cache` 가 무시되고 파생값이 새로 계산되어야 함 (B1)
+    poison_line_cache(&sem_dir);
+    let (_, snap_v2, ord_v2) = run_dir(&inc, "v_b1_2::symrv", "[\"v_b1_2\",\"r1\",false]");
+    assert!(
+        !ord_v2.contains("POISONED_ORD_LAW"),
+        "--version 변경 시 구버전 line_scan_cache 의 ord_result 가 승계되면 안 됨: {ord_v2}"
+    );
+    let (m_v2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+    assert_ne!(m_v2.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+    assert_ne!(m_v2.laws[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+
+    let cold_v2_dir = d.join("cold_v2");
+    std::fs::create_dir_all(&cold_v2_dir).unwrap();
+    let (_, cold_snap_v2, cold_ord_v2) = run_dir(&cold_v2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r1\",false]");
+    assert_eq!(ord_v2, cold_ord_v2);
+    assert_eq!(snap_v2, cold_snap_v2);
+
+    // 2. `--rec-ver` 만 변경되어도 오염된 `line_scan_cache` 가 무효화되어야 함 (B1)
+    poison_line_cache(&sem_dir);
+    let (_, snap_rv2, ord_rv2) = run_dir(&inc, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    assert!(
+        !ord_rv2.contains("POISONED_ORD_LAW"),
+        "--rec-ver 변경 시 구버전 line_scan_cache 가 승계되면 안 됨: {ord_rv2}"
+    );
+    let (m_rv2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+    assert_ne!(m_rv2.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+
+    let cold_rv2_dir = d.join("cold_rv2");
+    std::fs::create_dir_all(&cold_rv2_dir).unwrap();
+    let (_, cold_snap_rv2, cold_ord_rv2) = run_dir(&cold_rv2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    assert_eq!(ord_rv2, cold_ord_rv2);
+    assert_eq!(snap_rv2, cold_snap_rv2);
+
+    // 3. 동일 `--version`·`--rec-ver` 에서 심볼릭 규칙 스냅샷(`_rules_snap_symrv.json`)을 제거해
+    //    `#54` 재바인딩 축출을 유발했을 때, `prepare_sem_dir_for_run` 이 `pre_line_cache` 선조회보다 먼저
+    //    매니페스트를 축출하여 오염된 줄 캐시가 메모리에 살아남지 않아야 함 (B1 핵심 경합 축!)
+    poison_line_cache(&sem_dir);
+    let snap_file = sem_dir.join("_rules_snap_symrv.json");
+    assert!(snap_file.exists(), "심볼릭 rules_ver 스냅샷이 존재해야 함");
+    std::fs::remove_file(&snap_file).unwrap();
+    let (rep_rebind, snap_rebind, ord_rebind) =
+        run_dir(&inc, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    assert_eq!(rep_rebind["io"]["pack_misses"], json!(1));
+    assert!(
+        !ord_rebind.contains("POISONED_ORD_LAW"),
+        "심볼릭 rules_ver 재바인딩 축출 후 옛 line_scan_cache 가 부활하면 안 됨: {ord_rebind}"
+    );
+    let (m_rebind, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+    assert_ne!(m_rebind.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+    assert_eq!(ord_rebind, cold_ord_rv2);
+    assert_eq!(snap_rebind, cold_snap_rv2);
+
+    // 4. N1(스팬 누락 매니페스트) 및 N2(`frame_len = u32::MAX` 매니페스트) 주입 시 패닉/OOM 없이 자가 치유 0-Diff 복구
+    {
+        let (mut m_bad_span, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+        m_bad_span.stats_channel.chunks[0].spans.clear();
+        let raw_bytes = {
+            // encode_compressed 는 스팬 검증 없이 직렬화하므로 디스크에 직접 기록해 decode/load 자가치유 경로 검증
+            m_bad_span.encode_compressed(1).unwrap()
+        };
+        std::fs::write(sem_dir.join("_sem_rec_manifest.bin"), raw_bytes).unwrap();
+    }
+    let (rep_n1, snap_n1, _) = run_dir(&inc, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    assert_eq!(rep_n1["io"]["pack_misses"], json!(1));
+    assert_eq!(snap_n1, cold_snap_rv2);
+
+    {
+        let (mut m_huge_frame, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+        m_huge_frame.stats_channel.chunks[0].frame_len = u32::MAX;
+        let raw_bytes = m_huge_frame.encode_compressed(1).unwrap();
+        std::fs::write(sem_dir.join("_sem_rec_manifest.bin"), raw_bytes).unwrap();
+    }
+    let (rep_n2, snap_n2, _) = run_dir(&inc, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    assert_eq!(rep_n2["io"]["pack_misses"], json!(1));
+    assert_eq!(snap_n2, cold_snap_rv2);
+
+    let _ = std::fs::remove_dir_all(&d);
+}
