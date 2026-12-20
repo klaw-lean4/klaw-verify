@@ -607,12 +607,21 @@ pub fn persist_code_layers(sem_dir: &Path, rec: &CodeLayersRecord) -> Result<Pat
     Ok(dst)
 }
 
-pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersRecord> {
-    let p = code_layers_path(sem_dir, code_ver)?;
+#[derive(Debug, Clone)]
+pub enum CodeLayersLoad {
+    Valid(CodeLayersRecord),
+    CorruptOrUnreadable,
+    Absent,
+}
+
+pub fn load_code_layers_state(sem_dir: &Path, code_ver: &str) -> CodeLayersLoad {
+    let Some(p) = code_layers_path(sem_dir, code_ver) else {
+        return CodeLayersLoad::Absent;
+    };
     let key = (sem_dir.to_path_buf(), code_ver.to_string());
-    if !p.exists() {
+    if !p.exists() && fs::symlink_metadata(&p).is_err() {
         CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
-        return None;
+        return CodeLayersLoad::Absent;
     }
     let (bytes, digest) = match read_file_capped(&p, MAX_SMALL_SPEC_BYTES) {
         Ok(pair) => pair,
@@ -623,12 +632,12 @@ pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersReco
             );
             let _ = fs::remove_file(&p);
             CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
-            return None;
+            return CodeLayersLoad::CorruptOrUnreadable;
         }
     };
     if let Some((cached_digest, rec)) = CODE_LAYERS_CACHE.lock().unwrap().get(&key).cloned() {
         if cached_digest == digest {
-            return Some(rec);
+            return CodeLayersLoad::Valid(rec);
         }
     }
     let parsed = serde_json::from_slice::<Value>(&bytes)
@@ -641,7 +650,7 @@ pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersReco
                 cache.clear();
             }
             cache.insert(key, (digest, rec.clone()));
-            Some(rec)
+            CodeLayersLoad::Valid(rec)
         }
         Err(why) => {
             eprintln!(
@@ -650,8 +659,15 @@ pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersReco
             );
             let _ = fs::remove_file(&p);
             CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
-            None
+            CodeLayersLoad::CorruptOrUnreadable
         }
+    }
+}
+
+pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersRecord> {
+    match load_code_layers_state(sem_dir, code_ver) {
+        CodeLayersLoad::Valid(rec) => Some(rec),
+        CodeLayersLoad::CorruptOrUnreadable | CodeLayersLoad::Absent => None,
     }
 }
 
@@ -1151,6 +1167,36 @@ struct ShardState {
     map: ShardMap,
 }
 
+/// `sem_dir/_unit_cas/b_*.pack` (및 활성 배치 메모리 샤드)에 지정한 `target_code_ver` 레코드가 하나라도 존재하는지 검사한다 (`#54` Round 3 B-R3-2).
+pub fn cas_has_any_record_for_code_ver(sem_dir: &Path, target_code_ver: &str) -> bool {
+    if target_code_ver.is_empty() {
+        return false;
+    }
+    if let Some(batch) = lookup_active_batch(sem_dir) {
+        for sh in &batch.shards {
+            let g = sh.lock().unwrap();
+            if g.map.values().any(|rec| rec.code_ver == target_code_ver) {
+                return true;
+            }
+        }
+    }
+    let cas_dir = sem_dir.join("_unit_cas");
+    if !cas_dir.is_dir() {
+        return false;
+    }
+    for shard_idx in 0..NUM_SHARDS {
+        let p = shard_path(&cas_dir, shard_idx);
+        if !p.is_file() {
+            continue;
+        }
+        let m = decode_shard_file(&p, shard_idx);
+        if m.values().any(|rec| rec.code_ver == target_code_ver) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 256-샤드 디스크 영속 정규화 유닛 CAS (`<sem_dir>/_unit_cas/`).
 pub struct UnitCas {
     sem_dir: PathBuf,
@@ -1165,6 +1211,10 @@ impl UnitCas {
             cas_dir: sem_dir.join("_unit_cas"),
             shards: std::array::from_fn(|_| Mutex::new(ShardState::default())),
         }
+    }
+
+    pub fn sem_dir(&self) -> &Path {
+        &self.sem_dir
     }
 
     pub fn cas_dir(&self) -> &Path {
