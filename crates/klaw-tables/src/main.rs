@@ -2930,6 +2930,26 @@ mod tests {
             "glob import `use crate::*;` must conservatively depend on all 9 sibling subpasses"
         );
         assert!(!glob_found.contains("ksurch"));
+        // 공백·대괄호·중괄호·가짜 경로가 포함된 문자열/원시 문자열/문자 리터럴 속성 대조 검증 (#51 N3)
+        let lit_attr_src = r##"
+            use crate::{
+                #[cfg(feature = "a ] b")]
+                ktax,
+                #[doc = r#" ] } , crate::ktrty "#]
+                self::{#[cfg(feature = "x \" ] y")] kmirror, kquorum},
+            };
+            const SEP: char = ' ';
+        "##;
+        let lit_attr_norm = super::buildsig_for_test::normalize_rust_tokens(lit_attr_src);
+        let lit_attr_found = detect_deps(&lit_attr_norm, "ksurch");
+        assert_eq!(
+            lit_attr_found,
+            ["kmirror", "kquorum", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "whitespace/brackets inside string or raw-string attribute literals must not split tokens or hide ktax"
+        );
 
         // B. B2 검증 1: >4 MiB laws.jsonl + 빈 --files-list 에서도 부칙 XML 변경 시 khours 무효화 필수
         let xml_big = root.join("labor_big.xml");

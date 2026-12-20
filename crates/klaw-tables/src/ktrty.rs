@@ -695,20 +695,45 @@ fn walk_trty_dir_following_symlinks(
         for ent in rd {
             let ent = ent.ok()?;
             let p = ent.path();
-            // collect_xml_files_checked 와 동일하게 심볼릭 링크 파일·디렉터리 대상을 추적하되
-            // 깨진 심볼릭 링크나 읽기 불가 항목이 있으면 None 으로 캐시를 끈다 (과소 무효화 금지).
-            let md = fs::metadata(&p).ok()?;
-            if md.is_dir() {
+            // collect_xml_files_checked 와 대칭으로 symlink_metadata 로 먼저 분류한다 (#51 N1):
+            // 깨진/비정규 비-XML 항목은 수집 경로와 동일하게 무시해 캐시 영구 비활성화를 막고,
+            // 깨진/비정규 .xml 항목은 None 을 반환해 캐시를 끈다 (과소 무효화 금지).
+            let sym_md = fs::symlink_metadata(&p).ok()?;
+            let is_xml = is_xml_candidate_path(&p);
+            if sym_md.file_type().is_symlink() {
+                match fs::metadata(&p) {
+                    Ok(md) if md.is_dir() => {
+                        walk_trty_dir_following_symlinks(root, &p, ancestors, entries)?;
+                    }
+                    Ok(md) if is_xml => {
+                        if md.is_file() {
+                            let rel = p
+                                .strip_prefix(root)
+                                .ok()?
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            entries.push((rel, p));
+                        } else {
+                            return None;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) if is_xml => return None,
+                    Err(_) => {}
+                }
+            } else if sym_md.is_dir() {
                 walk_trty_dir_following_symlinks(root, &p, ancestors, entries)?;
-            } else if md.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .ok()?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                entries.push((rel, p));
-            } else {
-                return None;
+            } else if is_xml {
+                if sym_md.is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .ok()?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    entries.push((rel, p));
+                } else {
+                    return None;
+                }
             }
         }
         Some(())
@@ -760,7 +785,14 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
 
 const STALE_STAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn is_dead_stage_owner(pid: u32, stage_path: &Path) -> bool {
+/// 스테이지 디렉터리 소유 프로세스의 종료 여부를 보수적으로 판정한다 (`INV-07`, `#51` N2).
+///
+/// - `pid == 현재 프로세스`: 살아 있으므로 `false`.
+/// - `pid == 0`: 센티넬 죽은 스테이지이므로 즉시 `true`.
+/// - Linux `/proc/<pid>` 가 보이면 동일 PID 네임스페이스 내 생존이 확정되므로 경과 시간과 무관하게 `false` (장시간 실행 보호).
+/// - `/proc/<pid>` 가 보이지 않더라도 `hidepid` 마운트 또는 컨테이너 간 공유 볼륨(타 PID 네임스페이스)에서는
+///   살아 있는 프로세스의 `/proc/<pid>` 가 은닉될 수 있으므로, 최소 경과 시간(`STALE_STAGE_MAX_AGE`)을 함께 요구한다.
+fn is_dead_stage_owner_with_age(pid: u32, age: Option<std::time::Duration>) -> bool {
     if pid == std::process::id() {
         return false;
     }
@@ -769,15 +801,19 @@ fn is_dead_stage_owner(pid: u32, stage_path: &Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        if Path::new("/proc/self").exists() {
-            return !Path::new(&format!("/proc/{pid}")).exists();
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return false;
         }
     }
-    fs::metadata(stage_path)
+    age.is_some_and(|a| a >= STALE_STAGE_MAX_AGE)
+}
+
+fn is_dead_stage_owner(pid: u32, stage_path: &Path) -> bool {
+    let age = fs::metadata(stage_path)
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|mt| mt.elapsed().ok())
-        .is_some_and(|age| age >= STALE_STAGE_MAX_AGE)
+        .and_then(|mt| mt.elapsed().ok());
+    is_dead_stage_owner_with_age(pid, age)
 }
 
 fn parse_ktrty_stage_pid(name: &str) -> Option<u32> {
@@ -1312,18 +1348,36 @@ mod tests {
             );
             fs::remove_file(trty_dir.join("cycle_self")).unwrap();
         }
-        // Unix 비-XML 깨진 심볼릭 링크 무시 vs 깨진 XML 심볼릭 링크 실패 검증 (INV-05)
+        // Unix 비-XML 깨진 심볼릭 링크 무시 + 캐시 활성(콜드 미스 -> 웜 히트) 대조 검증 (INV-05/INV-10, #51 N1)
         #[cfg(unix)]
         {
             let broken_note = trty_dir.join("readme_dangling.bak");
             std::os::unix::fs::symlink(dir.join("missing_note.txt"), &broken_note).unwrap();
-            let out_nonxml_sym = dir.join("out_nonxml_sym");
-            run_trty_cached(&dirs, laws_s, refs_s, &out_nonxml_sym, None)
-                .expect("깨진 비-XML 심볼릭 링크는 조약 로드를 실패시키지 않아야 함");
+            assert!(
+                trty_input_sha(&dirs, laws_s, refs_s).is_some(),
+                "깨진 비-XML 심볼릭 링크는 trty_input_sha 캐시를 비활성화하지 않아야 함"
+            );
+            let cache_nonxml = dir.join("cache_nonxml_sym");
+            let out_nonxml_cold = dir.join("out_nonxml_cold");
+            let out_nonxml_warm = dir.join("out_nonxml_warm");
+            let (sum_nx_cold, hit_nx_cold) =
+                run_trty_cached(&dirs, laws_s, refs_s, &out_nonxml_cold, Some(&cache_nonxml))
+                    .expect(
+                        "깨진 비-XML 심볼릭 링크가 있어도 콜드 실행 및 캐시 저장이 성공해야 함",
+                    );
+            assert!(!hit_nx_cold);
+            let (sum_nx_warm, hit_nx_warm) =
+                run_trty_cached(&dirs, laws_s, refs_s, &out_nonxml_warm, Some(&cache_nonxml))
+                    .expect("깨진 비-XML 심볼릭 링크가 있어도 웜 캐시 히트가 성립해야 함");
+            assert!(
+                hit_nx_warm,
+                "깨진 비-XML 심볼릭 링크가 있어도 콜드 후 웜 캐시 히트가 성립해야 함"
+            );
+            assert_eq!(sum_nx_cold.dumps(), sum_nx_warm.dumps());
             fs::remove_file(&broken_note).unwrap();
         }
 
-        // 죽은 스테이지(pid=0) 정리 및 살아 있는 타 프로세스 스테이지 보존 대조 검증 (INV-07/INV-10)
+        // 죽은 스테이지(pid=0) 정리 및 살아 있는 타 프로세스 스테이지 보존 대조 검증 (INV-07/INV-10, #51 N2)
         #[cfg(unix)]
         let mut live_child = std::process::Command::new("sh")
             .args(["-c", "sleep 10"])
@@ -1341,6 +1395,15 @@ mod tests {
         fs::create_dir_all(&live_stage).unwrap();
         fs::create_dir_all(&dead_stage).unwrap();
 
+        #[cfg(target_os = "linux")]
+        assert!(
+            !is_dead_stage_owner_with_age(
+                live_pid,
+                Some(STALE_STAGE_MAX_AGE + std::time::Duration::from_secs(30))
+            ),
+            "Linux /proc/<pid> 가 보이는 장시간 실행 프로세스는 STALE_STAGE_MAX_AGE 경과 후에도 보호되어야 함"
+        );
+
         let (_, hit_clean) =
             run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
         assert!(hit_clean);
@@ -1354,15 +1417,36 @@ mod tests {
         );
         let _ = live_child.kill();
         let _ = live_child.wait();
+        // hidepid / 타 PID 네임스페이스 공유 볼륨 안전성: /proc/<pid> 가 보이지 않아도 신선한 스테이지는 즉시 지우지 않고 보류
+        assert!(
+            !is_dead_stage_owner_with_age(live_pid, Some(std::time::Duration::from_secs(5))),
+            "/proc/<pid> 미노출 환경(hidepid·타 PID 네임스페이스) 보호를 위해 신선한 스테이지는 보류되어야 함"
+        );
+        assert!(
+            is_dead_stage_owner_with_age(live_pid, Some(STALE_STAGE_MAX_AGE)),
+            "종료되어 /proc/<pid> 가 없고 STALE_STAGE_MAX_AGE 이상 경과한 스테이지는 정리 대상으로 판정되어야 함"
+        );
+        let (_, hit_fresh_after_exit) =
+            run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
+        assert!(hit_fresh_after_exit);
+        assert!(
+            live_stage.exists(),
+            "방금 생성된 스테이지는 hidepid/PID 네임스페이스 보호 유예 시간 동안 보존되어야 함"
+        );
         #[cfg(target_os = "linux")]
         {
-            // Linux /proc 기반 생존 판정에서는 자식 프로세스 종료 직후 해당 스테이지도 즉시 정리되어야 함
-            let (_, hit_after_exit) =
+            let stale_time = std::time::SystemTime::now()
+                - STALE_STAGE_MAX_AGE
+                - std::time::Duration::from_secs(10);
+            File::open(&live_stage)
+                .and_then(|f| f.set_modified(stale_time))
+                .expect("Linux 스테이지 디렉터리 mtime 역산 설정 성공");
+            let (_, hit_stale_after_exit) =
                 run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
-            assert!(hit_after_exit);
+            assert!(hit_stale_after_exit);
             assert!(
                 !live_stage.exists(),
-                "종료된 자식 프로세스(pid={live_pid})의 스테이지는 다음 복원 시 정리되어야 함"
+                "종료된 자식 프로세스(pid={live_pid})의 스테이지가 STALE_STAGE_MAX_AGE 경과 시 정리되어야 함"
             );
         }
         let _ = fs::remove_dir_all(&live_stage);
