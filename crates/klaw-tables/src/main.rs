@@ -35,6 +35,8 @@ mod pytables;
 mod re;
 mod specs;
 mod subpass_cache;
+#[cfg(test)]
+mod subpass_deps;
 
 use json::J;
 use law::{InputStats, Law, Line};
@@ -1064,69 +1066,143 @@ fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-fn khours_files_sig(laws_path: &str, laws_len: u64, files: &[String]) -> String {
+#[derive(serde::Deserialize, Default)]
+struct InnerLawFileProbe {
+    #[serde(default)]
+    file: String,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct LawFileProbe {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    law: Option<InnerLawFileProbe>,
+}
+
+/// 외부 부칙 XML 파일 입력의 바이트 해시를 계산한다 (`#51` B2: `INV-05`, `INV-06`).
+/// - 파일 수(`512`) 또는 `laws.jsonl` 크기(`4MiB`) 상한 단축을 두지 않고, `--files-list` 및
+///   `laws.jsonl` 의 모든 `file` 참조 경로를 항상 스트리밍 바이트 해시한다.
+/// - 디스크에 항목(깨진 심볼릭 링크·권한 거부·디렉터리 등)이 존재하나 내용 해시에 실패하면 `None` 을 반환해
+///   캐시를 비활성화한다(과잉 무효화 허용, 과소 무효화 금지).
+fn khours_files_sig(laws_path: &str, files: &[String]) -> Option<String> {
+    use rayon::prelude::*;
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"klaw-tables-khours-files-v1\0");
-    h.update((files.len() as u64).to_le_bytes());
-    if !files.is_empty() {
-        let hash_contents = files.len() <= 512;
-        for p in files {
-            h.update((p.len() as u64).to_le_bytes());
-            h.update(p.as_bytes());
-            let path = Path::new(p);
-            if hash_contents {
-                match sha256_file_streaming(path) {
-                    Ok(sha) => {
-                        h.update([1u8]);
-                        h.update(sha.as_bytes());
-                    }
-                    Err(_) => h.update([0u8]),
-                }
-            } else {
-                match std::fs::metadata(path) {
-                    Ok(md) => {
-                        h.update([2u8]);
-                        h.update(md.len().to_le_bytes());
-                        let ns = md
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        h.update(ns.to_le_bytes());
-                    }
-                    Err(_) => h.update([0u8]),
+
+    if laws_path == "-" {
+        return None;
+    }
+
+    let mut basename_has_cands: HashSet<String> = HashSet::new();
+    let mut unique_paths: Vec<String> = Vec::new();
+    let mut seen_unique: HashSet<String> = HashSet::new();
+    for p in files {
+        if let Some(bn) = Path::new(p).file_name().and_then(|s| s.to_str()) {
+            basename_has_cands.insert(bn.to_string());
+        }
+        if seen_unique.insert(p.clone()) {
+            unique_paths.push(p.clone());
+        }
+    }
+
+    // 크기 상한 없이 laws.jsonl 전체를 스트리밍 스캔해 khours::resolve_xml_bytes 가 직접 읽을 수 있는 모든 law.file 수집
+    let f = File::open(laws_path).ok()?;
+    let rd = BufReader::with_capacity(1 << 20, f);
+    let mut law_file_refs: Vec<String> = Vec::new();
+    for line_res in rd.lines() {
+        let line = line_res.ok()?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(probe) = serde_json::from_str::<LawFileProbe>(trimmed) {
+            let mut extracted = Vec::with_capacity(2);
+            if !probe.file.is_empty() {
+                extracted.push(probe.file);
+            }
+            if let Some(inner) = probe.law {
+                if !inner.file.is_empty() && !extracted.contains(&inner.file) {
+                    extracted.push(inner.file);
                 }
             }
-        }
-    } else if laws_path != "-" && laws_len <= 4 * 1024 * 1024 {
-        if let Ok(f) = File::open(laws_path) {
-            let rd = BufReader::new(f);
-            for line in rd.lines().map_while(Result::ok) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let fp_opt = v.get("file").and_then(|x| x.as_str()).or_else(|| {
-                        v.get("law")
-                            .and_then(|l| l.get("file"))
-                            .and_then(|x| x.as_str())
-                    });
-                    if let Some(fp) = fp_opt.filter(|s| !s.is_empty()) {
-                        h.update((fp.len() as u64).to_le_bytes());
-                        h.update(fp.as_bytes());
-                        match sha256_file_streaming(Path::new(fp)) {
-                            Ok(sha) => {
-                                h.update([1u8]);
-                                h.update(sha.as_bytes());
-                            }
-                            Err(_) => h.update([0u8]),
-                        }
-                    }
+            for fp in extracted {
+                // 래퍼 바깥 file 과 내부 law.file 을 모두 수집해 inner XML 단독 변경도 누락 없이 해시한다 (#51 Round 2 N1).
+                if !basename_has_cands.contains(&fp) && seen_unique.insert(fp.clone()) {
+                    unique_paths.push(fp.clone());
                 }
+                law_file_refs.push(fp);
             }
         }
     }
-    format!("{:x}", h.finalize())
+
+    let hash_one = |p: &String| -> Result<(String, Option<String>), ()> {
+        let path = Path::new(p);
+        match sha256_file_streaming(path) {
+            Ok(sha) => Ok((p.clone(), Some(sha))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 깨진 심볼릭 링크(symlink_metadata 존재 + open NotFound)는 캐시 비활성화로 거른다.
+                if std::fs::symlink_metadata(path).is_ok() {
+                    Err(())
+                } else {
+                    Ok((p.clone(), None))
+                }
+            }
+            Err(_) => Err(()),
+        }
+    };
+
+    let hashed_vec: Vec<Result<(String, Option<String>), ()>> = if unique_paths.len() >= 16 {
+        unique_paths.par_iter().map(hash_one).collect()
+    } else {
+        unique_paths.iter().map(hash_one).collect()
+    };
+
+    let mut digest_map: HashMap<String, Option<String>> =
+        HashMap::with_capacity(unique_paths.len());
+    for item in hashed_vec {
+        let (p, opt_sha) = item.ok()?;
+        digest_map.insert(p, opt_sha);
+    }
+
+    let mut h = Sha256::new();
+    h.update(b"klaw-tables-khours-files-v2\0");
+    h.update((files.len() as u64).to_le_bytes());
+    for p in files {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+        match digest_map.get(p).and_then(|x| x.as_deref()) {
+            Some(sha) => {
+                h.update([1u8]);
+                h.update(sha.as_bytes());
+            }
+            None => h.update([0u8]),
+        }
+    }
+    h.update((law_file_refs.len() as u64).to_le_bytes());
+    for fp in &law_file_refs {
+        h.update((fp.len() as u64).to_le_bytes());
+        h.update(fp.as_bytes());
+        if basename_has_cands.contains(fp) {
+            h.update([2u8]);
+        } else {
+            match digest_map.get(fp).and_then(|x| x.as_deref()) {
+                Some(sha) => {
+                    h.update([1u8]);
+                    h.update(sha.as_bytes());
+                }
+                None => h.update([0u8]),
+            }
+        }
+    }
+    Some(format!("{:x}", h.finalize()))
 }
+
+#[cfg(test)]
+type PostProbeHook = Box<dyn FnOnce(&Path, &[(&str, String)]) + Send>;
+
+#[cfg(test)]
+static POST_PROBE_RACE_HOOK: std::sync::Mutex<Vec<(PathBuf, PostProbeHook)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn format_no_laws_warning(laws_path: &str, stats: &InputStats) -> String {
     let what = if stats.lines == 0 {
@@ -1242,12 +1318,25 @@ pub(crate) fn run_all_with_hashes(
             return None;
         }
         let laws_p = Path::new(laws_path);
-        let laws_len = std::fs::metadata(laws_p).ok()?.len();
+        let _laws_len = std::fs::metadata(laws_p).ok()?.len();
         let laws_sha = sha256_file_streaming(laws_p).ok()?;
         let nl = if no_lean { "no_lean=1" } else { "no_lean=0" };
         let base_in = format!("{laws_sha}|{nl}");
-        let hours_files_sha = khours_files_sig(laws_path, laws_len, files);
+        let hours_files_sha = match khours_files_sig(laws_path, files) {
+            Some(sha) => sha,
+            None => {
+                eprintln!(
+                    "[주의] klaw-tables: khours 외부 XML 해시 계산 불가 — 과소 무효화 방지를 위해 비캐시 경로로 실행합니다"
+                );
+                return None;
+            }
+        };
+        // 서브패스 간 전이적 코드 의존 그래프 반영 (#51 B1: INV-06)
+        // kequiv <- ktax, kmirror <- ktax, ksurch <- ktax, kamend <- ktax + kmirror
         let kequiv_code = format!("{}|{}", hashes.ktax, hashes.kequiv);
+        let kmirror_code = format!("{}|{}", hashes.ktax, hashes.kmirror);
+        let ksurch_code = format!("{}|{}", hashes.ktax, hashes.ksurch);
+        let kamend_code = format!("{}|{}|{}", hashes.ktax, hashes.kmirror, hashes.kamend);
         let cdir = croot.join("tables_v1");
         if let Err(e) = std::fs::create_dir_all(&cdir) {
             eprintln!(
@@ -1260,9 +1349,9 @@ pub(crate) fn run_all_with_hashes(
         let keys = vec![
             ("ktax", subpass_key("ktax", hashes.ktax, &base_in)),
             ("kequiv", subpass_key("kequiv", &kequiv_code, &base_in)),
-            ("kmirror", subpass_key("kmirror", hashes.kmirror, &base_in)),
-            ("ksurch", subpass_key("ksurch", hashes.ksurch, &base_in)),
-            ("kamend", subpass_key("kamend", hashes.kamend, &base_in)),
+            ("kmirror", subpass_key("kmirror", &kmirror_code, &base_in)),
+            ("ksurch", subpass_key("ksurch", &ksurch_code, &base_in)),
+            ("kamend", subpass_key("kamend", &kamend_code, &base_in)),
             (
                 "kdeleg",
                 subpass_key("kdeleg", hashes.kdeleg, &format!("{base_in}|date={date}")),
@@ -1283,14 +1372,34 @@ pub(crate) fn run_all_with_hashes(
     });
 
     if let Some((cdir, keys)) = cache_setup {
-        // 어떤 서브패스가 미스인지 사전 프로브해 부분 히트 시 불필요한 ktax/kmirror 스캔까지 생략한다.
+        // 사전 프로브는 초기 스캔 힌트로만 사용하고, 본 실행 중 동시 삭제·손상으로 미스가 발생하면
+        // 필요한 스캔 플래그를 승격해 코퍼스를 재적재함으로써 빈 팩 캐시 오염을 원천 차단한다 (#51 B3: INV-03/06/07).
         let hit_names: HashSet<&str> = keys
             .iter()
-            .filter(|(name, sig)| load_subpass(&cdir, name, sig).is_some())
+            .filter(|(name, sig)| {
+                load_subpass(&cdir, name, sig)
+                    .is_some_and(|raw| *name == "ktrty" || SubpassPack::decode(&raw).is_ok())
+            })
             .map(|(name, _)| *name)
             .collect();
-        let need_ktax = !hit_names.contains("ktax") || !hit_names.contains("kequiv");
-        let need_kmirror = !hit_names.contains("kmirror");
+        let hint_ktax = !hit_names.contains("ktax") || !hit_names.contains("kequiv");
+        let hint_kmirror = !hit_names.contains("kmirror");
+
+        #[cfg(test)]
+        {
+            let matched_hook = {
+                let mut hooks = POST_PROBE_RACE_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                hooks
+                    .iter()
+                    .position(|(target_cdir, _)| target_cdir == &cdir)
+                    .map(|idx| hooks.remove(idx).1)
+            };
+            if let Some(hook) = matched_hook {
+                hook(&cdir, &keys);
+            }
+        }
 
         struct LoadedCorpus {
             laws: Vec<Law>,
@@ -1306,9 +1415,94 @@ pub(crate) fn run_all_with_hashes(
             unknown_keys: i64,
             code_problems: i64,
             empty_law: i64,
+            loaded_ktax: bool,
+            loaded_kmirror: bool,
             annexes_cleared: bool,
             amendment_cleared: bool,
         }
+
+        let load_corpus = |want_ktax: bool, want_kmirror: bool| -> LoadedCorpus {
+            let f = File::open(laws_path).unwrap_or_else(|e| {
+                die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}"))
+            });
+            let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
+            let box_before = ktax::box_problem_count();
+            let unk_before = law::unknown_key_count();
+            let code_before = law::code_problem_count();
+            let empty_before = law::empty_law_count();
+
+            let mut brackets_bytes: Vec<u8> = Vec::new();
+            let mut roles_bytes: Vec<u8> = Vec::new();
+            let mut tables: Vec<ktax::Table> = Vec::new();
+            let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
+            let mut keep: HashMap<String, Law> = HashMap::new();
+            let mut amend_kept: Vec<Law> = Vec::new();
+            let mut laws: Vec<Law> = Vec::new();
+            let mut seen = Seen::default();
+            let mut n_roles = 0i64;
+            let mut order = 0usize;
+
+            for_each_window(
+                &mut *input,
+                laws_path,
+                |line, linen| work_all_selective(line, linen, want_ktax, want_kmirror),
+                |item| {
+                    let d = match item {
+                        AllItem::Done(d) => d,
+                        AllItem::ErrSkip { file, err, linen } => {
+                            seen.note_err(linen, &file, &err);
+                            return;
+                        }
+                    };
+                    seen.note(&d.lname, &d.id, d.law.is_context());
+                    if want_ktax {
+                        brackets_bytes.extend_from_slice(d.brackets.as_bytes());
+                        tables.extend(d.tables);
+                    }
+                    if want_kmirror {
+                        roles_bytes.extend_from_slice(d.roles.as_bytes());
+                        n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
+                        if d.mirror_track {
+                            let e = by_first
+                                .entry(d.lname.clone())
+                                .or_insert((order, String::new()));
+                            e.1 = d.id.clone();
+                        }
+                        if d.mirror_keep {
+                            keep.insert(d.lname.clone(), d.law.clone());
+                        }
+                    }
+                    order += 1;
+                    if kamend::is_kept_law(&d.law) {
+                        amend_kept.push(d.law.clone());
+                    }
+                    laws.push(d.law);
+                },
+            );
+            if seen.stats.laws == 0 {
+                let w = format_no_laws_warning(laws_path, &seen.stats);
+                seen.emit_stderr(w);
+            }
+            LoadedCorpus {
+                laws,
+                amend_kept,
+                tables,
+                brackets_bytes,
+                roles_bytes,
+                n_roles,
+                by_first,
+                keep,
+                seen,
+                box_problems: ktax::box_problem_count() - box_before,
+                unknown_keys: law::unknown_key_count() - unk_before,
+                code_problems: law::code_problem_count() - code_before,
+                empty_law: law::empty_law_count() - empty_before,
+                loaded_ktax: want_ktax,
+                loaded_kmirror: want_kmirror,
+                annexes_cleared: false,
+                amendment_cleared: false,
+            }
+        };
 
         let stage = Stage::new(out);
         let mut corpus_opt: Option<LoadedCorpus> = None;
@@ -1322,88 +1516,31 @@ pub(crate) fn run_all_with_hashes(
             std::fs::create_dir_all(&sub_dir)
                 .map_err(|e| format!("mkdir {}: {e}", sub_dir.display()))?;
 
-            let c = corpus_opt.get_or_insert_with(|| {
-                let f = File::open(laws_path).unwrap_or_else(|e| {
-                    die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}"))
-                });
-                let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
-                let box_before = ktax::box_problem_count();
-                let unk_before = law::unknown_key_count();
-                let code_before = law::code_problem_count();
-                let empty_before = law::empty_law_count();
-
-                let mut brackets_bytes: Vec<u8> = Vec::new();
-                let mut roles_bytes: Vec<u8> = Vec::new();
-                let mut tables: Vec<ktax::Table> = Vec::new();
-                let mut by_first: HashMap<String, (usize, String)> = HashMap::new();
-                let mut keep: HashMap<String, Law> = HashMap::new();
-                let mut amend_kept: Vec<Law> = Vec::new();
-                let mut laws: Vec<Law> = Vec::new();
-                let mut seen = Seen::default();
-                let mut n_roles = 0i64;
-                let mut order = 0usize;
-
-                for_each_window(
-                    &mut *input,
-                    laws_path,
-                    |line, linen| work_all_selective(line, linen, need_ktax, need_kmirror),
-                    |item| {
-                        let d = match item {
-                            AllItem::Done(d) => d,
-                            AllItem::ErrSkip { file, err, linen } => {
-                                seen.note_err(linen, &file, &err);
-                                return;
-                            }
-                        };
-                        seen.note(&d.lname, &d.id, d.law.is_context());
-                        if need_ktax {
-                            brackets_bytes.extend_from_slice(d.brackets.as_bytes());
-                            tables.extend(d.tables);
-                        }
-                        if need_kmirror {
-                            roles_bytes.extend_from_slice(d.roles.as_bytes());
-                            n_roles += d.roles.bytes().filter(|&b| b == b'\n').count() as i64;
-                            if d.mirror_track {
-                                let e = by_first
-                                    .entry(d.lname.clone())
-                                    .or_insert((order, String::new()));
-                                e.1 = d.id.clone();
-                            }
-                            if d.mirror_keep {
-                                keep.insert(d.lname.clone(), d.law.clone());
-                            }
-                        }
-                        order += 1;
-                        if kamend::is_kept_law(&d.law) {
-                            amend_kept.push(d.law.clone());
-                        }
-                        laws.push(d.law);
-                    },
-                );
-                if seen.stats.laws == 0 {
-                    let w = format_no_laws_warning(laws_path, &seen.stats);
-                    seen.emit_stderr(w);
+            let req_ktax = hint_ktax || matches!(subpass, "ktax" | "kequiv");
+            let req_kmirror = hint_kmirror || subpass == "kmirror";
+            let must_reload = match corpus_opt.as_ref() {
+                None => true,
+                Some(ex) => {
+                    (req_ktax && !ex.loaded_ktax)
+                        || (req_kmirror && !ex.loaded_kmirror)
+                        || (subpass == "ksurch" && ex.annexes_cleared)
+                        || (subpass == "kamend" && ex.amendment_cleared)
                 }
-                LoadedCorpus {
-                    laws,
-                    amend_kept,
-                    tables,
-                    brackets_bytes,
-                    roles_bytes,
-                    n_roles,
-                    by_first,
-                    keep,
-                    seen,
-                    box_problems: ktax::box_problem_count() - box_before,
-                    unknown_keys: law::unknown_key_count() - unk_before,
-                    code_problems: law::code_problem_count() - code_before,
-                    empty_law: law::empty_law_count() - empty_before,
-                    annexes_cleared: false,
-                    amendment_cleared: false,
-                }
-            });
+            };
+            if must_reload {
+                let prev_ktax = corpus_opt.as_ref().is_some_and(|ex| ex.loaded_ktax);
+                let prev_kmirror = corpus_opt.as_ref().is_some_and(|ex| ex.loaded_kmirror);
+                corpus_opt = Some(load_corpus(
+                    req_ktax || prev_ktax,
+                    req_kmirror || prev_kmirror,
+                ));
+            }
+            let c = corpus_opt.as_mut().expect("loaded corpus");
             let pack = match subpass {
                 "ktax" => {
+                    if !c.loaded_ktax {
+                        return Err("internal invariant: ktax scan missing".into());
+                    }
                     let mut grades: BTreeMap<String, i64> = BTreeMap::new();
                     for t in &c.tables {
                         for f in &t.faults {
@@ -1470,6 +1607,9 @@ pub(crate) fn run_all_with_hashes(
                     }
                 }
                 "kequiv" => {
+                    if !c.loaded_ktax {
+                        return Err("internal invariant: ktax scan missing for kequiv".into());
+                    }
                     let eqs = kequiv::scan(&c.tables);
                     let cnt = |s: &str| J::I(eqs.iter().filter(|e| e.status == s).count() as i64);
                     let equiv = J::Obj(vec![
@@ -1501,6 +1641,9 @@ pub(crate) fn run_all_with_hashes(
                     }
                 }
                 "kmirror" => {
+                    if !c.loaded_kmirror {
+                        return Err("internal invariant: kmirror scan missing".into());
+                    }
                     let names = [kmirror::LOCAL, kmirror::NATIONAL[0], kmirror::NATIONAL[1]];
                     let have = names.iter().all(|n| c.keep.contains_key(*n))
                         && c.keep.get(kmirror::LOCAL).is_some_and(|l| !l.is_context());
@@ -2580,10 +2723,10 @@ mod tests {
             ref_tree
         );
 
-        // 5) ktax 서브해시 변경 시 ktax -> kequiv 의존성 연쇄 무효화 (8 히트 2 미스)
+        // 5) ktax 서브해시 변경 시 ktax -> {kequiv, kmirror, ksurch, kamend} 5개 전이 의존 연쇄 무효화 (5 히트 5 미스, #51 B1)
         let mut h_tax_v2 = h_quorum_v2;
         h_tax_v2.ktax = "KLW_TBL_KTAX_mutated_v2";
-        let (_, st_tax) = run_all_with_hashes(
+        let (sum_tax, st_tax) = run_all_with_hashes(
             &laws_str,
             &out_partial,
             "20260101",
@@ -2595,9 +2738,30 @@ mod tests {
         );
         assert_eq!(
             st_tax,
-            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 }),
-            "ktax change must invalidate both ktax and dependent kequiv"
+            Some(subpass_cache::SubpassStats { hits: 5, misses: 5 }),
+            "ktax change must invalidate ktax, kequiv, kmirror, ksurch, and kamend"
         );
+        assert_eq!(sum_tax.dumps(), sum_ref.dumps());
+
+        // 5b) kmirror 서브해시 변경 시 kmirror -> kamend 2개 의존 연쇄 무효화 (8 히트 2 미스, #51 B1)
+        let mut h_tax_v2 = h_tax_v2;
+        h_tax_v2.kmirror = "KLW_TBL_KMIRROR_mutated_v2";
+        let (sum_mir, st_mir) = run_all_with_hashes(
+            &laws_str,
+            &out_partial,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            h_tax_v2,
+        );
+        assert_eq!(
+            st_mir,
+            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 }),
+            "kmirror change must invalidate both kmirror and dependent kamend"
+        );
+        assert_eq!(sum_mir.dumps(), sum_ref.dumps());
 
         // 6) khours 부칙 XML 원문만 디스크에서 수정 시 khours 단독 무효화 (9 히트 1 미스) 및 새 콜드와 0-Diff
         std::fs::write(
@@ -2635,6 +2799,457 @@ mod tests {
         assert_eq!(
             subpass_cache::harvest_stage_files(&out_partial).unwrap(),
             subpass_cache::harvest_stage_files(&out_xml_cold).unwrap()
+        );
+
+        // 7) E2E 손상 팩 복구 및 비캐시 폴백 바이트 0-Diff (#51 Review B NB3)
+        let tdir = cache_dir.join("tables_v1");
+        let mut corrupted_any = false;
+        for ent in std::fs::read_dir(&tdir).unwrap().flatten() {
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if nm.starts_with("kdeleg_") && nm.ends_with(".pack") {
+                // 봉투는 유효하나 내부 SubpassPack 페이로드가 깨진 경우 -> decode 실패 후 비캐시 폴백 0-Diff 검증
+                let sig = nm
+                    .strip_prefix("kdeleg_")
+                    .unwrap()
+                    .strip_suffix(".pack")
+                    .unwrap();
+                subpass_cache::store_subpass(&tdir, "kdeleg", sig, b"KLWTPK1\0corrupt_inner")
+                    .unwrap();
+                corrupted_any = true;
+                break;
+            }
+        }
+        assert!(corrupted_any);
+        let out_corrupt_recover = root.join("out_corrupt_recover");
+        let (sum_corrupt, _st_corrupt) = run_all_with_hashes(
+            &laws_str,
+            &out_corrupt_recover,
+            "20260101",
+            "20260101",
+            &files,
+            false,
+            Some(&cache_dir),
+            h_tax_v2,
+        );
+        assert_eq!(sum_corrupt.dumps(), sum_xml_cold.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_corrupt_recover).unwrap(),
+            subpass_cache::harvest_stage_files(&out_xml_cold).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_issue51_cross_subpass_deps_gt4mib_gt512_files_and_probe_race() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_tables_51_guards_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A. B1 검증: build.rs 와 동일한 공백 분리 토큰 시퀀스 파서로 실제 10개 서브패스 소스의
+        //    직접 교차 의존 간선을 추출해 양성(실제 간선 정확히 발견) + 음성(가짜 간선·그룹 임포트 감지)을 모두 단언!
+        let sub_sources: [(&str, &str); 10] = [
+            ("ktax", include_str!("ktax.rs")),
+            ("kequiv", include_str!("kequiv.rs")),
+            ("ktrty", include_str!("ktrty.rs")),
+            ("kdeleg", include_str!("kdeleg.rs")),
+            ("ksurch", include_str!("ksurch.rs")),
+            ("klimit", include_str!("klimit.rs")),
+            ("kmirror", include_str!("kmirror.rs")),
+            ("kamend", include_str!("kamend.rs")),
+            ("kquorum", include_str!("kquorum.rs")),
+            ("khours", include_str!("khours.rs")),
+        ];
+        let known: Vec<&str> = sub_sources.iter().map(|(m, _)| *m).collect();
+        let detect_deps = |norm_tokens: &str, self_mod: &str| {
+            super::subpass_deps::detect_direct_subpass_deps(norm_tokens, self_mod, &known)
+        };
+
+        for (self_mod, src) in sub_sources {
+            let norm = super::buildsig_for_test::normalize_rust_tokens(src);
+            let found = detect_deps(&norm, self_mod);
+            let expected: std::collections::BTreeSet<String> = match self_mod {
+                "kequiv" | "ksurch" | "kmirror" => ["ktax"].into_iter().map(String::from).collect(),
+                "kamend" => ["kmirror", "ktax"].into_iter().map(String::from).collect(),
+                _ => std::collections::BTreeSet::new(),
+            };
+            assert_eq!(
+                found, expected,
+                "subpass {self_mod} direct cross-subpass dependency set mismatch (non-vacuous positive+negative guard)"
+            );
+        }
+        // 그룹 임포트 및 super:: 경로 양성/음성 대조 검증
+        let synth_src = r#"
+            use crate::{ktax::{krw, NUMK}, kdeleg as d, law::Law};
+            fn call_it() { let _ = super::khours::run; let s = "crate::kquorum::fake"; let _ = s; }
+            #[cfg(test)]
+            mod tests { use crate::ktrty; }
+        "#;
+        let synth_norm = super::buildsig_for_test::normalize_rust_tokens(synth_src);
+        let synth_found = detect_deps(&synth_norm, "ksurch");
+        assert_eq!(
+            synth_found,
+            ["kdeleg", "khours", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "grouped crate::{{...}}, super::, string-literal exclusion, and #[cfg(test)] exclusion must all work"
+        );
+        // 속성(`#[cfg(any(unix, windows))]`)이 붙은 그룹 항목, self 중첩 그룹, super::super::, 글로브(`use crate::*;`) 양성 대조 검증
+        let attr_group_src = r#"
+            use crate::{
+                #[cfg(any(unix, windows))]
+                ktax::{krw, NUMK},
+                #[allow(unused_imports)]
+                self::{kmirror, #[cfg(unix)] kquorum as q},
+                law::Law,
+            };
+            use super::super::khours::run;
+        "#;
+        let attr_norm = super::buildsig_for_test::normalize_rust_tokens(attr_group_src);
+        let attr_found = detect_deps(&attr_norm, "ksurch");
+        assert_eq!(
+            attr_found,
+            ["khours", "kmirror", "kquorum", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "attributes with commas inside grouped imports and nested self::{{...}} groups must preserve item-head discovery"
+        );
+        let glob_norm = super::buildsig_for_test::normalize_rust_tokens("use crate::*;");
+        let glob_found = detect_deps(&glob_norm, "ksurch");
+        assert_eq!(
+            glob_found.len(),
+            9,
+            "glob import `use crate::*;` must conservatively depend on all 9 sibling subpasses"
+        );
+        assert!(!glob_found.contains("ksurch"));
+        // 공백·대괄호·중괄호·가짜 경로가 포함된 문자열/원시 문자열/문자 리터럴 속성 대조 검증 (#51 N3)
+        let lit_attr_src = r##"
+            use crate::{
+                #[cfg(feature = "a ] b")]
+                ktax,
+                #[doc = r#" ] } , crate::ktrty "#]
+                self::{#[cfg(feature = "x \" ] y")] kmirror, kquorum},
+            };
+            const SEP: char = ' ';
+        "##;
+        let lit_attr_norm = super::buildsig_for_test::normalize_rust_tokens(lit_attr_src);
+        let lit_attr_found = detect_deps(&lit_attr_norm, "ksurch");
+        assert_eq!(
+            lit_attr_found,
+            ["kmirror", "kquorum", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "whitespace/brackets inside string or raw-string attribute literals must not split tokens or hide ktax"
+        );
+
+        // B. B2 검증 1: >4 MiB laws.jsonl + 빈 --files-list 에서도 부칙 XML 변경 시 khours 무효화 필수
+        let xml_big = root.join("labor_big.xml");
+        let xml_v1 = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>002001</법령ID><법령명_한글>대형근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2025년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#;
+        let xml_v2 = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>002001</법령ID><법령명_한글>대형근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2029년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#;
+        assert_eq!(
+            xml_v1.len(),
+            xml_v2.len(),
+            "동일 바이트 길이 교체 대조 보장"
+        );
+        std::fs::write(&xml_big, xml_v1).unwrap();
+
+        let big_laws_path = root.join("big_laws.jsonl");
+        let pad_note = "가".repeat(1_500_000); // > 4.5 MiB UTF-8
+        let big_law = serde_json::json!({
+            "id": "002001",
+            "file": xml_big.to_string_lossy(),
+            "sha256": "cccc",
+            "name": "대형근로법",
+            "kind": "법률",
+            "effective": "20260101",
+            "context": false,
+            "amendment": "",
+            "annexes": [],
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "근로시간",
+                    "text": "제1조(근로시간) 1주간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": format!("① 100만원 이하의 과태료를 부과한다. 비고: {pad_note}"),
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "1. 과세표준이 1,000만원 이하인 경우: 과세표준의 100분의 10", "deleted": false, "subs": []},
+                                {"no": 2, "text": "2. 과세표준이 1,000만원 초과인 경우: 100만원+1,000만원을 초과하는 금액의 100분의 20", "deleted": false, "subs": []}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        std::fs::write(&big_laws_path, format!("{big_law}\n")).unwrap();
+        assert!(
+            std::fs::metadata(&big_laws_path).unwrap().len() > 4 * 1024 * 1024,
+            "laws.jsonl must exceed 4 MiB"
+        );
+        let big_laws_str = big_laws_path.to_string_lossy().into_owned();
+        let empty_files: Vec<String> = Vec::new();
+        let cache_big = root.join("cache_big");
+        let out_big = root.join("out_big");
+        let base_h = SubHashes::compiled();
+
+        let (_, st_b0) = run_all_with_hashes(
+            &big_laws_str,
+            &out_big,
+            "20260101",
+            "20260101",
+            &empty_files,
+            false,
+            Some(&cache_big),
+            base_h,
+        );
+        assert_eq!(
+            st_b0,
+            Some(subpass_cache::SubpassStats {
+                hits: 0,
+                misses: 10
+            })
+        );
+        let (_, st_b1) = run_all_with_hashes(
+            &big_laws_str,
+            &out_big,
+            "20260101",
+            "20260101",
+            &empty_files,
+            false,
+            Some(&cache_big),
+            base_h,
+        );
+        assert_eq!(
+            st_b1,
+            Some(subpass_cache::SubpassStats {
+                hits: 10,
+                misses: 0
+            })
+        );
+
+        // >4 MiB laws.jsonl 상태에서 부칙 XML 만 수정 -> khours 반드시 미스 (9 히트 1 미스) 및 비캐시 0-Diff
+        std::fs::write(&xml_big, xml_v2).unwrap();
+        let out_big_ref = root.join("out_big_ref");
+        let (sum_big_ref, _) = run_all_with_hashes(
+            &big_laws_str,
+            &out_big_ref,
+            "20260101",
+            "20260101",
+            &empty_files,
+            false,
+            None,
+            base_h,
+        );
+        let (sum_big_inc, st_b2) = run_all_with_hashes(
+            &big_laws_str,
+            &out_big,
+            "20260101",
+            "20260101",
+            &empty_files,
+            false,
+            Some(&cache_big),
+            base_h,
+        );
+        assert_eq!(
+            st_b2,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 }),
+            ">4 MiB laws.jsonl with empty --files-list must still invalidate khours on XML change"
+        );
+        assert_eq!(sum_big_inc.dumps(), sum_big_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_big).unwrap(),
+            subpass_cache::harvest_stage_files(&out_big_ref).unwrap()
+        );
+
+        // C. B2 검증 2: >512 개 --files-list + 동일 파일 크기 + 동일 mtime 복원 시에도 바이트 내용 해시로 무효화 필수
+        let many_dir = root.join("many_xmls");
+        std::fs::create_dir_all(&many_dir).unwrap();
+        let mut many_files = Vec::with_capacity(520);
+        let active_xml = many_dir.join("labor_big.xml");
+        let fixed_mt =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_123_456);
+        std::fs::write(&active_xml, xml_v1).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&active_xml)
+            .unwrap()
+            .set_modified(fixed_mt)
+            .unwrap();
+        many_files.push(active_xml.to_string_lossy().into_owned());
+        for idx in 1..520 {
+            let p = many_dir.join(format!("dummy_{idx:04}.xml"));
+            std::fs::write(&p, b"<dummy/>").unwrap();
+            many_files.push(p.to_string_lossy().into_owned());
+        }
+        assert!(many_files.len() > 512);
+
+        let many_laws_path = root.join("many_laws.jsonl");
+        let mut basename_law = big_law.clone();
+        basename_law["file"] = serde_json::Value::String("labor_big.xml".into());
+        basename_law["articles"][0]["paras"][0]["text"] =
+            serde_json::Value::String("① 100만원 이하의 과태료를 부과한다.".into());
+        std::fs::write(&many_laws_path, format!("{basename_law}\n")).unwrap();
+        let many_laws_str = many_laws_path.to_string_lossy().into_owned();
+        let cache_many = root.join("cache_many");
+        let out_many = root.join("out_many");
+
+        let (_, st_m0) = run_all_with_hashes(
+            &many_laws_str,
+            &out_many,
+            "20260101",
+            "20260101",
+            &many_files,
+            false,
+            Some(&cache_many),
+            base_h,
+        );
+        assert_eq!(
+            st_m0,
+            Some(subpass_cache::SubpassStats {
+                hits: 0,
+                misses: 10
+            })
+        );
+
+        // 동일 길이 xml_v2 로 덮어쓰고 mtime 까지 이전 시각으로 완전히 되돌림 (rsync -t / 스냅샷 복원 시뮬레이션)
+        std::fs::write(&active_xml, xml_v2).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&active_xml)
+            .unwrap()
+            .set_modified(fixed_mt)
+            .unwrap();
+        let (_, st_m1) = run_all_with_hashes(
+            &many_laws_str,
+            &out_many,
+            "20260101",
+            "20260101",
+            &many_files,
+            false,
+            Some(&cache_many),
+            base_h,
+        );
+        assert_eq!(
+            st_m1,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 }),
+            ">512 files with identical len and mtime must still invalidate khours via content hash"
+        );
+
+        // D. B3 검증: 사전 프로브(10/10 히트 -> hint_ktax=false, hint_kmirror=false) 직후 동시 프로세스가
+        //    ktax 및 kmirror 팩을 삭제하더라도 코퍼스를 ktax+kmirror 스캔 모드로 승격 재적재해
+        //    비어 있지 않은 정상 산출물(brackets.jsonl, number_roles.jsonl)을 복원·재저장해야 함!
+        let out_race_ref = root.join("out_race_ref");
+        let (sum_race_ref, _) = run_all_with_hashes(
+            &many_laws_str,
+            &out_race_ref,
+            "20260101",
+            "20260101",
+            &many_files,
+            false,
+            None,
+            base_h,
+        );
+        let ref_race_tree = subpass_cache::harvest_stage_files(&out_race_ref).unwrap();
+        let ref_brackets = std::fs::read(out_race_ref.join("brackets.jsonl")).unwrap();
+        let ref_roles = std::fs::read(out_race_ref.join("number_roles.jsonl")).unwrap();
+        assert!(
+            !ref_brackets.is_empty() && !ref_roles.is_empty(),
+            "테스트 픽스처의 brackets.jsonl 및 number_roles.jsonl 은 반드시 비어 있지 않아야 빈 팩 독성 회귀를 증명할 수 있음"
+        );
+
+        // N1 추가 대조: 래퍼 형태 {"file": "dummy_0001.xml", "law": {"file": "<real_inner_path>", ...}} 에서
+        // 바깥 file 이 --files-list 베이스네임 후보에 있더라도 inner law.file 바이트 변경 시 시그니처가 반드시 달라져야 함!
+        let inner_only_xml = root.join("wrapper_inner_only.xml");
+        std::fs::write(&inner_only_xml, xml_v1).unwrap();
+        let wrapper_laws_path = root.join("wrapper_laws.jsonl");
+        let wrapper_row = serde_json::json!({
+            "file": "dummy_0001.xml",
+            "law": {
+                "id": "002999",
+                "file": inner_only_xml.to_string_lossy(),
+                "name": "래퍼내부파일법",
+                "kind": "법률",
+                "articles": []
+            }
+        });
+        std::fs::write(&wrapper_laws_path, format!("{wrapper_row}\n")).unwrap();
+        let sig_wrap_1 =
+            super::khours_files_sig(wrapper_laws_path.to_str().unwrap(), &many_files).unwrap();
+        std::fs::write(&inner_only_xml, xml_v2).unwrap();
+        let sig_wrap_2 =
+            super::khours_files_sig(wrapper_laws_path.to_str().unwrap(), &many_files).unwrap();
+        assert_ne!(
+            sig_wrap_1, sig_wrap_2,
+            "wrapper inner law.file XML edit must change khours_files_sig even when outer file matches --files-list"
+        );
+
+        super::POST_PROBE_RACE_HOOK.lock().unwrap().push((
+            cache_many.join("tables_v1"),
+            Box::new(|cdir, keys| {
+                for (name, sig) in keys {
+                    if *name == "ktax" || *name == "kmirror" {
+                        std::fs::remove_file(subpass_cache::subpass_path(cdir, name, sig)).unwrap();
+                    }
+                }
+            }),
+        ));
+        let out_race_inc = root.join("out_race_inc");
+        let (sum_race_inc, st_race) = run_all_with_hashes(
+            &many_laws_str,
+            &out_race_inc,
+            "20260101",
+            "20260101",
+            &many_files,
+            false,
+            Some(&cache_many),
+            base_h,
+        );
+        assert_eq!(
+            st_race,
+            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 })
+        );
+        assert_eq!(sum_race_inc.dumps(), sum_race_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_race_inc).unwrap(),
+            ref_race_tree
+        );
+
+        // 재저장된 ktax/kmirror 팩이 독성 빈 팩이 아닌 정상 팩인지 후속 10/10 웜 히트로 교차 검증
+        let out_race_warm = root.join("out_race_warm");
+        let (sum_race_warm, st_race_warm) = run_all_with_hashes(
+            &many_laws_str,
+            &out_race_warm,
+            "20260101",
+            "20260101",
+            &many_files,
+            false,
+            Some(&cache_many),
+            base_h,
+        );
+        assert_eq!(
+            st_race_warm,
+            Some(subpass_cache::SubpassStats {
+                hits: 10,
+                misses: 0
+            })
+        );
+        assert_eq!(sum_race_warm.dumps(), sum_race_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_race_warm).unwrap(),
+            ref_race_tree
         );
 
         let _ = std::fs::remove_dir_all(&root);

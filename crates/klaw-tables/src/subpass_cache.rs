@@ -286,13 +286,24 @@ fn validate_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_json_text(label: &str, s: &str) -> Result<(), String> {
+    if s.trim().is_empty() {
+        return Err(format!("empty {label} in subpass pack"));
+    }
+    serde_json::from_str::<serde::de::IgnoredAny>(s)
+        .map(|_| ())
+        .map_err(|e| format!("invalid JSON in {label} of subpass pack: {e}"))
+}
+
 impl SubpassPack {
     pub fn encode(&self) -> Result<Vec<u8>, String> {
+        validate_json_text("summary_json", &self.summary_json)?;
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(PACK_MAGIC);
         put_bytes(&mut out, self.summary_json.as_bytes())?;
         put_u32(&mut out, self.extra_jsons.len())?;
         for s in &self.extra_jsons {
+            validate_json_text("extra_json", s)?;
             put_bytes(&mut out, s.as_bytes())?;
         }
         put_u32(&mut out, self.mods.len())?;
@@ -304,8 +315,12 @@ impl SubpassPack {
             put_bytes(&mut out, w.as_bytes())?;
         }
         put_u32(&mut out, self.files.len())?;
+        let mut seen_rels: HashSet<&str> = HashSet::with_capacity(self.files.len());
         for (rel, bytes) in &self.files {
             validate_rel_path(rel)?;
+            if !seen_rels.insert(rel.as_str()) {
+                return Err(format!("duplicate relative path in subpass pack: {rel:?}"));
+            }
             put_bytes(&mut out, rel.as_bytes())?;
             put_bytes(&mut out, bytes)?;
         }
@@ -314,17 +329,20 @@ impl SubpassPack {
 
     pub fn decode(buf: &[u8]) -> Result<Self, String> {
         if buf.is_empty() {
-            return Ok(Self::default());
+            return Err("empty subpass pack".into());
         }
         if buf.len() < 8 || &buf[..8] != PACK_MAGIC {
             return Err("subpass pack magic mismatch".into());
         }
         let mut cur = 8usize;
         let summary_json = take_str(buf, &mut cur)?;
+        validate_json_text("summary_json", &summary_json)?;
         let n_extra = take_u32(buf, &mut cur)?;
         let mut extra_jsons = Vec::with_capacity(n_extra.min(64));
         for _ in 0..n_extra {
-            extra_jsons.push(take_str(buf, &mut cur)?);
+            let ej = take_str(buf, &mut cur)?;
+            validate_json_text("extra_json", &ej)?;
+            extra_jsons.push(ej);
         }
         let n_mods = take_u32(buf, &mut cur)?;
         let mut mods = Vec::with_capacity(n_mods.min(1024));
@@ -338,9 +356,13 @@ impl SubpassPack {
         }
         let n_files = take_u32(buf, &mut cur)?;
         let mut files = Vec::with_capacity(n_files.min(1024));
+        let mut seen_rels: HashSet<String> = HashSet::with_capacity(n_files.min(1024));
         for _ in 0..n_files {
             let rel = take_str(buf, &mut cur)?;
             validate_rel_path(&rel)?;
+            if !seen_rels.insert(rel.clone()) {
+                return Err(format!("duplicate relative path in subpass pack: {rel:?}"));
+            }
             let b = take_bytes(buf, &mut cur)?.to_vec();
             files.push((rel, b));
         }
@@ -357,35 +379,50 @@ impl SubpassPack {
     }
 }
 
-pub fn harvest_stage_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if !dir.exists() {
-        return Ok(Vec::new());
+fn harvest_walk(
+    root: &Path,
+    cur: &Path,
+    ancestors: &mut HashSet<PathBuf>,
+    paths: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(cur).map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
+    if !ancestors.insert(canon.clone()) {
+        return Err(format!("symlink directory cycle in stage dir: {}", cur.display()));
     }
-    let mut paths = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let rd = fs::read_dir(&d).map_err(|e| format!("read_dir {}: {e}", d.display()))?;
+    let res = (|| -> Result<(), String> {
+        let rd = fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))?;
         for ent in rd {
-            let ent = ent.map_err(|e| format!("read_dir entry {}: {e}", d.display()))?;
-            let ft = ent
-                .file_type()
-                .map_err(|e| format!("file_type {}: {e}", ent.path().display()))?;
-            if ft.is_dir() {
-                stack.push(ent.path());
-            } else if ft.is_file() {
-                let rel = ent
-                    .path()
-                    .strip_prefix(dir)
+            let ent = ent.map_err(|e| format!("read_dir entry {}: {e}", cur.display()))?;
+            let p = ent.path();
+            // fs::metadata 로 심볼릭 링크 대상까지 일관되게 추적하며 깨진 링크는 오류로 거른다 (#51 N3).
+            let md = fs::metadata(&p).map_err(|e| format!("metadata {}: {e}", p.display()))?;
+            if md.is_dir() {
+                harvest_walk(root, &p, ancestors, paths)?;
+            } else if md.is_file() {
+                let rel = p
+                    .strip_prefix(root)
                     .map_err(|e| e.to_string())?
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("/");
                 validate_rel_path(&rel)?;
-                paths.push((rel, ent.path()));
+                paths.push((rel, p));
             }
         }
+        Ok(())
+    })();
+    ancestors.remove(&canon);
+    res
+}
+
+pub fn harvest_stage_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
     }
+    let mut paths = Vec::new();
+    let mut ancestors = HashSet::new();
+    harvest_walk(dir, dir, &mut ancestors, &mut paths)?;
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = Vec::with_capacity(paths.len());
     for (rel, p) in paths {
@@ -399,13 +436,45 @@ pub fn materialize_stage_files(
     stage_dir: &Path,
     files: &[(String, Vec<u8>)],
 ) -> Result<(), String> {
-    for (rel, bytes) in files {
+    let mut seen_rels: HashSet<&str> = HashSet::with_capacity(files.len());
+    for (rel, _) in files {
         validate_rel_path(rel)?;
-        let dst = stage_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        if !seen_rels.insert(rel.as_str()) {
+            return Err(format!("duplicate relative path in materialize_stage_files: {rel:?}"));
         }
-        fs::write(&dst, bytes).map_err(|e| format!("write {}: {e}", dst.display()))?;
+    }
+    for (rel, bytes) in files {
+        let dst = stage_dir.join(rel);
+        let parent = dst
+            .parent()
+            .ok_or_else(|| format!("missing parent for {}", dst.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "out".into());
+        let tmp = parent.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> Result<(), String> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", dst.display()));
+        }
     }
     Ok(())
 }
@@ -611,6 +680,72 @@ mod tests {
             .collect();
         assert!(run_subpasses_cached(&inc_dir, &err_keys, |_| Err("subpass fail".into())).is_err());
         assert!(!subpass_path(&inc_dir, err_keys[0].0, &err_keys[0].1).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv03_empty_pack_invalid_json_duplicate_rel_and_symlink_harvest() {
+        // 빈 버퍼 디코드 공허 통과 차단 (#51 N1 / INV-03)
+        assert!(SubpassPack::decode(&[]).is_err());
+
+        let empty_sum = SubpassPack {
+            summary_json: String::new(),
+            ..Default::default()
+        };
+        assert!(empty_sum.encode().is_err());
+
+        let bad_json = SubpassPack {
+            summary_json: "{broken".into(),
+            ..Default::default()
+        };
+        assert!(bad_json.encode().is_err());
+
+        let dup_files = SubpassPack {
+            summary_json: "{\"ok\":1}".into(),
+            extra_jsons: Vec::new(),
+            mods: Vec::new(),
+            warnings: Vec::new(),
+            files: vec![
+                ("a.jsonl".into(), b"1\n".to_vec()),
+                ("a.jsonl".into(), b"2\n".to_vec()),
+            ],
+        };
+        assert!(dup_files.encode().is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_tbl_pack_strict_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(materialize_stage_files(&dir, &dup_files.files).is_err());
+
+        let ok_pack = SubpassPack {
+            summary_json: "{\"rows\":2}".into(),
+            extra_jsons: vec!["[]".into()],
+            mods: vec!["KLawC.Tables.T0".into()],
+            warnings: Vec::new(),
+            files: vec![("sub/out.jsonl".into(), b"{\"r\":1}\n".to_vec())],
+        };
+        let enc = ok_pack.encode().unwrap();
+        let dec = SubpassPack::decode(&enc).unwrap();
+        assert_eq!(dec, ok_pack);
+
+        let stage_in = dir.join("stage_in");
+        fs::create_dir_all(&stage_in).unwrap();
+        materialize_stage_files(&stage_in, &dec.files).unwrap();
+        #[cfg(unix)]
+        {
+            let ext_target = dir.join("external_sym.txt");
+            fs::write(&ext_target, b"from-symlink\n").unwrap();
+            std::os::unix::fs::symlink(&ext_target, stage_in.join("linked.txt")).unwrap();
+        }
+        let harvested = harvest_stage_files(&stage_in).unwrap();
+        assert!(harvested.iter().any(|(r, b)| r == "sub/out.jsonl" && b == b"{\"r\":1}\n"));
+        #[cfg(unix)]
+        assert!(harvested.iter().any(|(r, b)| r == "linked.txt" && b == b"from-symlink\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }
