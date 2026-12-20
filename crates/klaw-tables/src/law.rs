@@ -768,10 +768,35 @@ impl Law {
                         l.amendment = String::new();
                     }
                 }
+                if !l.is_context()
+                    && !l.articles.is_empty()
+                    && !l.has_any_text()
+                    && Self::has_context_typo(line)
+                {
+                    return Err(format!(
+                        "본문이 모두 비어 있는데 context 가 아닙니다 (골격이면 context: true) — 「{}」 id {}",
+                        l.name,
+                        l.id_str()
+                    ));
+                }
                 l.check()?;
                 Ok(Line::Law(Box::new(l)))
             }
             Parsed::ErrLine { file, err } => Ok(Line::ErrLine { file, err }),
+        }
+    }
+
+    /// 최상위 또는 래퍼 `law` 안에 `context` 오타로 보이는 키가 있는가 (#56).
+    fn has_context_typo(line: &str) -> bool {
+        fn scan(v: &Value) -> bool {
+            v.as_object().is_some_and(|o| {
+                o.keys()
+                    .any(|k| k != "context" && is_one_edit(k, "context"))
+            })
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(v) => scan(&v) || v.get("law").is_some_and(scan),
+            Err(_) => false,
         }
     }
 
@@ -845,14 +870,19 @@ impl Law {
                 ),
             );
         }
-        // 조·항 구조는 있는데 본문이 한 글자도 없는 법령은 문맥 골격이다. `context` 가 아니면
-        // mirror·표 검사가 빈 본문으로 성립해 버리므로(`conext` 오타 같은 경로) 멈춘다.
+        // 조·항 구조는 있는데 본문이 한 글자도 없는 비문맥 문서: 실코퍼스에는 본문이
+        // 통째로 빈 별표·서식 문서가 주 입력으로 들어온다 (#56). 1건 때문에 단계 전체를
+        // 죽이지 않고 빈 법령 진단으로 명시 기록한다. `conext` 오타 경로는 read_line 이
+        // 키를 직접 보고 여전히 멈춘다 (빈 본문으로 검사가 성립하는 공허 통과 방지).
         if !self.is_context() && !self.articles.is_empty() && !self.has_any_text() {
-            return Err(format!(
-                "본문이 모두 비어 있는데 context 가 아닙니다 (골격이면 context: true) — 「{}」 id {}",
-                self.name,
-                self.id_str()
-            ));
+            note_law_problem(
+                &EMPTY_LAWS,
+                &format!(
+                    "조 구조는 있으나 본문이 모두 빈 비문맥 문서입니다: 「{}」 id {}",
+                    self.name,
+                    self.id_str()
+                ),
+            );
         }
         Ok(())
     }
@@ -1403,13 +1433,17 @@ mod tests {
             );
             assert!(law_of(&line, true).amendment.is_empty(), "{name}");
         }
-        // 생산자가 없는 plain_text 를 본문으로 치지 않는다: 본문이 빈 골격 모순은 거부된다.
-        let e = Law::read_line(
+        // 생산자가 없는 plain_text 를 본문으로 치지 않는다: 본문이 빈 비문맥 문서는
+        // 거부 대신 빈 법령 진단으로 기록되고 읽힌다 (#56).
+        match Law::read_line(
             r#"{"id":"P1","name":"수제법","kind":"법률","plain_text":"제1조 제1항 시험.","articles":[{"code":1000,"text":"","paras":[]}]}"#,
             false,
         )
-        .unwrap_err();
-        assert!(e.contains("본문이 모두 비어 있는데"), "{e}");
+        .unwrap()
+        {
+            Line::Law(l) => assert!(!l.has_any_text()),
+            Line::ErrLine { .. } => panic!("빈 본문 문서가 err 줄로 읽힘"),
+        }
     }
 
     #[test]
