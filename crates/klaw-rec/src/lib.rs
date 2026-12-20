@@ -8,15 +8,27 @@ pub mod pyre;
 pub mod qty;
 pub mod rec;
 pub mod recpkl;
+pub mod segpack;
 pub mod stats;
 pub mod text;
 pub mod util;
 
 use md5::{Digest, Md5};
-use rec::{law_ctx, law_records, KnpTable, Records};
+use rec::{law_ctx, KnpTable, LawKnpSig, Records};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicU64, Ordering};
 use util::*;
+
+static READ_SEM_OPENS: AtomicU64 = AtomicU64::new(0);
+
+pub fn read_sem_open_count() -> u64 {
+    READ_SEM_OPENS.load(Ordering::Relaxed)
+}
+
+pub fn reset_read_sem_open_count() {
+    READ_SEM_OPENS.store(0, Ordering::Relaxed);
+}
 
 pub const NSHARD: u32 = 64;
 
@@ -77,6 +89,7 @@ pub fn safe_law_id(id: &str) -> bool {
 /// - `_meta.ast` 가 `law_input_sig(law)` 와 같다 (다른 입력의 캐시를 거부한다)
 /// - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아니다
 pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
+    READ_SEM_OPENS.fetch_add(1, Ordering::Relaxed);
     let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
@@ -171,10 +184,22 @@ pub fn process_rows(
     knp: Option<&KnpTable>,
     ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
 ) -> R<(Value, Records)> {
-    let ctx = law_ctx(law, chains, ord_deleg)?;
-    let recs = law_records(law, res, &ctx, knp)?;
-    let st = stats::stats(law, res, ctx.level, &recs)?;
+    let (st, recs, _) = process_rows_with_knp_sig(law, res, chains, knp, ord_deleg)?;
     Ok((st, recs))
+}
+
+/// `process_rows` 와 동일하되 법령별 고유 명사구 질의 목록 `NP_queries(L)` 및 결과 해시 `knp_res_hash(L)` 을 함께 반환한다 (#36).
+pub fn process_rows_with_knp_sig(
+    law: &Value,
+    res: &[Value],
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> R<(Value, Records, LawKnpSig)> {
+    let ctx = law_ctx(law, chains, ord_deleg)?;
+    let (recs, knp_sig) = rec::law_records_with_knp_sig(law, res, &ctx, knp)?;
+    let st = stats::stats(law, res, ctx.level, &recs)?;
+    Ok((st, recs, knp_sig))
 }
 
 pub fn process_law(

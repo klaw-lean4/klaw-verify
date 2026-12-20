@@ -12,7 +12,7 @@
   `QTY_DROPPED` 법령별 증가분), `UnionFind`
 - `_stats`, `def_flow`, `ksem_label`, `new_stats`
 - `law_ctx`, `family_key`, `level_of`, `_SKIP_TITLE_RX`
-- `shard_of`, `_dumps_bytes_line`(orjson 호환 출력), 샤드 줄 쓰기(법령 순서, norm → qty → def → dl) 및 레코드 캐시(`--rec-dir`·`src/recpkl.rs`)
+- `shard_of`, `_dumps_bytes_line`(orjson 호환 출력), 샤드 줄 쓰기(법령 순서, norm → qty → def → dl), 단독 레코드 캐시(`--rec-dir`·`src/recpkl.rs`), 그리고 `klaw-sem run --rec-ver` 용 단일 매니페스트 + Zstd 세그먼트 Pack(`src/segpack.rs`: `_sem_rec_manifest.bin` + `_rec_blobs.pack`, 법령별 `LawKnpSig` 및 `<10%` 스트리밍 CoW 병합, `#36`)
 
 역할 분담: 문장 파싱은 `klaw-parser` 의 `ksem-front`, 명사구 형태소·CYK 분석은 `klaw-parser` 의 `klaw-knp`(`--kiwi-model` 지정 시 라이브러리로 직접 호출), 전체 문장층 오케스트레이션·커버리지·준용 전파·위임 사슬은 [`crates/klaw-sem`](../klaw-sem/README.md), 7단계 샤드 검사는 [`crates/klaw-norm`](../klaw-norm/README.md) 이 담당합니다.
 
@@ -101,7 +101,11 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem --sem-versio
 
 ## 환경변수
 
-`klaw-rec` 자체 소스는 환경변수를 직접 읽지 않습니다. 다만 `--kiwi-model` / `--kiwi-lib` 옵션으로 인라인 명사구 분석을 활성화하면 내장 `klaw-knp` 라이브러리가 `KLAW_KIWI_LIB`, `KLAW_KIWI_MODEL`, `KLAW_KNP_CACHE`, `XDG_CACHE_HOME`, `HOME`, `KLAW_GPU_BIN` 을 참조합니다.
+| 환경변수 | 참조 위치 | 설명 |
+|---|---|---|
+| `KLAW_REC_PACK_CHUNK_BYTES` | `src/segpack.rs` | `_rec_blobs.pack` 의 Zstd 청크 분할 목표 비압축 바이트 크기 (`64..=67108864`, 기본 `262144`) |
+
+또한 `--kiwi-model` / `--kiwi-lib` 옵션으로 인라인 명사구 분석을 활성화하면 내장 `klaw-knp` 라이브러리가 `KLAW_KIWI_LIB`, `KLAW_KIWI_MODEL`, `KLAW_KNP_CACHE`, `XDG_CACHE_HOME`, `HOME`, `KLAW_GPU_BIN` 을 참조합니다.
 
 ## 현행 검증
 

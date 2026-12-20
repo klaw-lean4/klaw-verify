@@ -25,6 +25,35 @@ thread_local! {
 }
 pub static UNIT_CAS_HITS: AtomicU64 = AtomicU64::new(0);
 pub static UNIT_CAS_MISSES: AtomicU64 = AtomicU64::new(0);
+static SEM_FILE_OPENS: AtomicU64 = AtomicU64::new(0);
+static LAWS_FILE_OPENS: AtomicU64 = AtomicU64::new(0);
+
+/// 이번 프로세스 구간에서 개별 `sem/<id>.jsonl` 파일을 디스크에서 연 총 횟수 (#36 INV-10).
+pub fn sem_file_open_count() -> u64 {
+    SEM_FILE_OPENS.load(Ordering::Relaxed) + klaw_rec::read_sem_open_count()
+}
+
+pub fn reset_sem_file_open_count() {
+    SEM_FILE_OPENS.store(0, Ordering::Relaxed);
+    klaw_rec::reset_read_sem_open_count();
+}
+
+pub(crate) fn record_sem_file_open() {
+    SEM_FILE_OPENS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 이번 프로세스 구간에서 `laws.jsonl` 입력 파일을 디스크에서 연 총 횟수 (#36).
+pub fn laws_file_open_count() -> u64 {
+    LAWS_FILE_OPENS.load(Ordering::Relaxed)
+}
+
+pub fn reset_laws_file_open_count() {
+    LAWS_FILE_OPENS.store(0, Ordering::Relaxed);
+}
+
+pub fn record_laws_file_open() {
+    LAWS_FILE_OPENS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// 문장층 6개 세부 구간 누적 시간(나노초) 및 정규화 문장 캐시 집계 (`#456` Track `GPU-A`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,6 +107,8 @@ pub fn reset_phase_stats() {
     UNIT_PARSE_CALLS.store(0, Ordering::Relaxed);
     UNIT_CAS_HITS.store(0, Ordering::Relaxed);
     UNIT_CAS_MISSES.store(0, Ordering::Relaxed);
+    reset_sem_file_open_count();
+    reset_laws_file_open_count();
 }
 
 const NORM_SHARDS: usize = 64;
@@ -734,6 +765,16 @@ fn sem_dir_has_any_artifact_for_rules_ver(sem_dir: &Path, rules_ver: &str) -> bo
     if crate::unit_cas::cas_has_any_record_for_rules_ver(sem_dir, rules_ver) {
         return true;
     }
+    let seg_m = sem_dir.join(klaw_rec::segpack::SEM_REC_MANIFEST_FILE);
+    if std::fs::symlink_metadata(&seg_m).is_ok() {
+        let matches_or_corrupt = match klaw_rec::segpack::SemRecManifest::try_load_pair(sem_dir) {
+            Ok(Some((m, _))) => split_version_axes(&m.sem_version).1 == rules_ver,
+            Ok(None) | Err(_) => true,
+        };
+        if matches_or_corrupt {
+            return true;
+        }
+    }
     if let Ok(rd) = std::fs::read_dir(sem_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
@@ -776,8 +817,19 @@ fn purge_all_artifacts_for_rules_ver(sem_dir: &Path, rules_ver: &str) {
             }
         }
     }
-    if removed_any_law {
+    let seg_m = sem_dir.join(klaw_rec::segpack::SEM_REC_MANIFEST_FILE);
+    let manifest_matches_or_corrupt = if std::fs::symlink_metadata(&seg_m).is_ok() {
+        match klaw_rec::segpack::SemRecManifest::try_load_pair(sem_dir) {
+            Ok(Some((m, _))) => split_version_axes(&m.sem_version).1 == rules_ver,
+            Ok(None) | Err(_) => true,
+        }
+    } else {
+        false
+    };
+    if removed_any_law || manifest_matches_or_corrupt {
         let _ = std::fs::remove_file(sem_dir.join("_rec_index.pkl"));
+        let _ = std::fs::remove_file(seg_m);
+        let _ = std::fs::remove_file(sem_dir.join(klaw_rec::segpack::REC_BLOBS_PACK_FILE));
     }
 }
 
@@ -2272,7 +2324,10 @@ fn read_cache_state_with_filter(
         }
     }
     let f = match std::fs::File::open(path) {
-        Ok(f) => f,
+        Ok(f) => {
+            record_sem_file_open();
+            f
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SemCacheState::Miss),
         Err(e) => return Err(format!("OSError: {e}")),
     };
@@ -2478,6 +2533,7 @@ const MAX_META_FIRST_LINE_BYTES: u64 = 64 * 1024;
 fn peek_cached_file_version_axes(path: &Path) -> Option<(String, String)> {
     use std::io::Read;
     let f = std::fs::File::open(path).ok()?;
+    record_sem_file_open();
     let mut rd = BufReader::new(Read::take(f, MAX_META_FIRST_LINE_BYTES + 1));
     let mut line = String::new();
     if rd.read_line(&mut line).ok()? == 0 {
@@ -2505,6 +2561,8 @@ pub struct WorkOut {
     pub cached: bool,
     pub penalty: Option<(Vec<Value>, crate::total::Counter)>,
     pub sem_meta: Option<crate::manifest::SemManifestEntry>,
+    pub sem_stamp: Option<klaw_rec::segpack::SemFileStamp>,
+    pub knp_sig: klaw_rec::rec::LawKnpSig,
     pub err: Option<String>,
 }
 
@@ -2665,6 +2723,8 @@ fn work_inner_with_ctx(
                                 cached: true,
                                 penalty: None,
                                 sem_meta: Some(sm),
+                                sem_stamp: klaw_rec::segpack::SemFileStamp::from_path(&path),
+                                knp_sig: klaw_rec::rec::LawKnpSig::default(),
                                 err: None,
                             });
                         }
@@ -2698,13 +2758,21 @@ fn work_inner_with_ctx(
     let mut processed = None;
     let mut pre_penalty: Option<(Vec<Value>, crate::total::Counter)> = None;
     let mut sem_meta: Option<crate::manifest::SemManifestEntry> = None;
+    let mut sem_stamp: Option<klaw_rec::segpack::SemFileStamp> = None;
     match &cache_state {
         SemCacheState::Exact(res) => {
             match (
-                klaw_rec::process_rows(law, res, env.chains, env.knp, env.ord_deleg),
+                klaw_rec::process_rows_with_knp_sig(
+                    law,
+                    res,
+                    env.chains,
+                    env.knp,
+                    env.ord_deleg,
+                ),
                 crate::manifest::hash_sem_file(&id, &path),
+                klaw_rec::segpack::SemFileStamp::from_path(&path),
             ) {
-                (Ok(pair), Ok(sm)) => {
+                (Ok(triple), Ok(sm), Some(stmp)) => {
                     let pen = if env.compute_penalty {
                         let name_v = normalized_law_name(law);
                         Some(crate::penalty::law_targets_from_rows(
@@ -2718,12 +2786,20 @@ fn work_inner_with_ctx(
                     cached = true;
                     pre_penalty = pen;
                     sem_meta = Some(sm);
-                    processed = Some(pair);
+                    sem_stamp = Some(stmp);
+                    processed = Some(triple);
                 }
-                (r_res, h_res) => {
+                (r_res, h_res, s_opt) => {
                     let why = r_res
                         .err()
                         .or_else(|| h_res.err())
+                        .or_else(|| {
+                            if s_opt.is_none() {
+                                Some("sem 파일 메타데이터 스탬프 조회 실패".to_string())
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or_else(|| "unknown".to_string());
                     eprintln!(
                         "klaw-sem: 경고: 오염·손상된 sem 캐시 폐기 후 재분석합니다 ({}): {why}",
@@ -2739,8 +2815,8 @@ fn work_inner_with_ctx(
             let _ = std::fs::remove_file(&path);
         }
     }
-    let (st, recs) = match processed {
-        Some(pair) => pair,
+    let (st, recs, knp_sig) = match processed {
+        Some(triple) => triple,
         None => {
             let prev_map = match &cache_state {
                 SemCacheState::Partial(m) => Some(m),
@@ -2866,6 +2942,7 @@ fn work_inner_with_ctx(
                 rows: res.len() as u64,
                 byte_len,
             });
+            sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&path);
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if env.compute_penalty {
                 let name_v = normalized_law_name(law);
@@ -2875,7 +2952,7 @@ fn work_inner_with_ctx(
                     &name_v,
                 )?);
             }
-            klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?
+            klaw_rec::process_rows_with_knp_sig(law, &res, env.chains, env.knp, env.ord_deleg)?
         }
     };
     let t_out = std::time::Instant::now();
@@ -2902,6 +2979,8 @@ fn work_inner_with_ctx(
         cached,
         penalty: pre_penalty,
         sem_meta,
+        sem_stamp,
+        knp_sig,
         err: None,
     })
 }
@@ -2947,6 +3026,8 @@ pub fn worker_with_ctx(law: &Value, env: &Env, ctx: Option<&SemExecCtx<'_>>) -> 
                 cached: false,
                 penalty: None,
                 sem_meta: None,
+                sem_stamp: None,
+                knp_sig: klaw_rec::rec::LawKnpSig::default(),
                 err: Some(e),
             }
         }
