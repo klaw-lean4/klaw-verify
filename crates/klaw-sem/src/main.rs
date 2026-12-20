@@ -959,6 +959,8 @@ fn rec_hit(
             sig.clone(),
         ]))
         && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), ver, sha, cs)
+        && !sem::has_unbound_table_marker(sem_dir, lid)
+        && sem::sem_file_matches_default_table(sem_dir, lid)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
 
@@ -1088,6 +1090,7 @@ fn cmd_run(o: Opts) {
             ))
             .unwrap_or_else(|e| die(&format!("rec-todo json: {e}")))
         });
+        let default_tbl_ok = sem::default_table_matches_version(&sem_dir, &version);
         let mut order: Vec<String> = vec![];
         let scan = for_each_law_par_map(
             &laws_path,
@@ -1114,7 +1117,8 @@ fn cmd_run(o: Opts) {
                     sem::law_input_sig(&l),
                     opt_sig_text(&rec_sig)
                 ));
-                let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
+                let hit = default_tbl_ok
+                    && rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
                 let is_todo = match &given {
                     Some(g) => g.contains(&lid) || !hit,
                     None => !hit,

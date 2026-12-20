@@ -655,9 +655,44 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
     assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    // #54 Round 4 B-B1 / B-B2: 비바인딩 커스텀 표 마커(일반 파일 및 깨진 심볼릭 링크)가 있으면 rec_hit 는 반드시 미스여야 함
+    let marker_p = sem_dir.join("_unbound_tbl_L1.marker");
+    std::fs::write(&marker_p, b"1").unwrap();
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "비바인딩 커스텀 표 마커 존재 시 rec_hit 는 반드시 false 여야 함"
+    );
+    std::fs::remove_file(&marker_p).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(sem_dir.join("nonexistent_target"), &marker_p).unwrap();
+        assert!(
+            !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+            "깨진 심볼릭 링크 마커 존재 시에도 symlink_metadata 기준으로 rec_hit 는 false 여야 함"
+        );
+        std::fs::remove_file(&marker_p).unwrap();
+    }
+    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    // #54 Round 4 A-B1 / B-B1: sem/<lid>.jsonl 의 rules_ver 스냅샷이 활성 기본 표(kterm::TABLE)와 다른 커스텀 표에 바인딩돼 있으면 rec_hit 는 반드시 미스여야 함
+    std::fs::write(
+        sem_dir.join("L1.jsonl"),
+        "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+    )
+    .unwrap();
+    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    sem::persist_rules_snapshot(
+        &sem_dir,
+        "prv_custom",
+        None,
+        Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#),
+    )
+    .unwrap();
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "커스텀 표 스냅샷에 바인딩된 sem 파일에 대해 기본 표 CLI rec_hit 가 true 이면 안 됨 (A-B1/B-B1)"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
-
 /// #36 INV-10 대조 시험:
 /// 1) 양성(0-Diff): 워커 선계산(`compute_penalty: true`) 경로의 rows·stats 바이트 산출물이 기존 디스크
 ///    `run_penalty`(`precomputed: None`) 산출물과 바이트 단위로 완전히 일치해야 한다.
