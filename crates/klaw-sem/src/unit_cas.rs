@@ -4,32 +4,93 @@
 //! - L2: 정규화 어절 품사 격자 해시(`token_lattice_hash`, 태거 변경 시 실시간 어휘 격자 재검증)
 //! - L3: 사용된 CFG 단말 비트마스크(`used_cfg_terminals_mask`)
 //! - 폴백 불변성: `all_primary_invariant == true` 유닛은 `rules_ver` 변경과 무관하게 즉시 재사용하며,
-//!   폴백/실패 유닛은 `rules_ver` 일치 또는 `DeltaRuleFilter` 미매칭(`!may_affect`)일 때만 재사용한다.
-//! - 무결성(`INV-03`/`INV-06`/`INV-07`): `KLWUC01\0` 매직 + 32 MiB 상한 + 정렬 인코딩 + SHA-256 봉투,
-//!   버전·체크섬 바인딩된 schema-v2 `CodeDeltaSpec`, 세대 번호(`gen_id`) 배치 가드, 손상 샤드 경고·격리.
+//!   폴백/실패 유닛은 레코드 자신의 `(rec.rules_ver -> want_rules_ver)` 에 바인딩된 `DeltaRuleFilter` 미매칭(`!may_affect`)일 때만 재사용한다.
+//! - 무결성(`INV-03`/`INV-06`/`INV-07`): `KLWUC01\0` 매직 + 32 MiB 상한 + 정렬 인코딩 + 결정적 축출 + SHA-256 봉투,
+//!   레코드별 `(rec.code_ver -> want_code_ver)` 바인딩된 schema-v2 `CodeDeltaSpec` 및 `_code_layers_<code_ver>.json`,
+//!   디스크 메타데이터(`FileStamp`) 실시간 재검증, 세대 번호(`gen_id`) 배치 가드, 손상 샤드 경고·격리.
 
 use indexmap::IndexMap;
 use ksem_front::{DeltaRuleFilter, Provenance12, UnitProvenanceSummary};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::SystemTime;
 
 pub const NUM_SHARDS: usize = 256;
 pub const MAX_ENTRIES_PER_SHARD: usize = 4096;
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 /// 단일 샤드 파일 크기 상한(32 MiB, `#54` N4): 비정상 거대 파일로 인한 메모리 폭증을 차단한다.
 pub const MAX_SHARD_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// 소형 메타데이터·명세 JSON(`_code_delta_*`, `_code_layers_*`, `_active_sem_state.json`, `--code-delta`) 크기 상한(256 KiB).
+pub const MAX_SMALL_SPEC_BYTES: u64 = 256 * 1024;
 
 const PACK_MAGIC: &[u8; 8] = b"KLWUC01\0";
 const HEADER_LEN: usize = 8 + 4 + 8 + 32;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static BATCH_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 디스크 파일 크기·수정 시각 지문 (`#54` A-N3 / B-N2): 인프로세스 캐시 히트 시 외부 파일 교체·변조를 즉시 감지한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub fn of(path: &Path) -> Option<Self> {
+        let md = fs::metadata(path).ok()?;
+        if !md.is_file() {
+            return None;
+        }
+        Some(Self {
+            len: md.len(),
+            modified: md.modified().ok(),
+        })
+    }
+}
+
+/// 파일 크기를 `max_bytes` 이하로 강제하며 읽어 손상·비정상 거대 파일로 인한 메모리 폭증을 차단한다 (`INV-07`).
+pub(crate) fn read_file_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, FileStamp), String> {
+    let f = File::open(path).map_err(|e| e.to_string())?;
+    let md = f.metadata().map_err(|e| e.to_string())?;
+    if !md.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    if md.len() > max_bytes {
+        return Err(format!(
+            "file exceeds size cap ({}B > {}B): {}",
+            md.len(),
+            max_bytes,
+            path.display()
+        ));
+    }
+    let stamp = FileStamp {
+        len: md.len(),
+        modified: md.modified().ok(),
+    };
+    let mut buf = Vec::with_capacity((md.len() as usize).min(64 * 1024));
+    f.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "file grew past size cap ({}B > {}B): {}",
+            buf.len(),
+            max_bytes,
+            path.display()
+        ));
+    }
+    Ok((buf, stamp))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UnitKind {
@@ -152,22 +213,89 @@ impl CodeDeltaSpec {
         })
     }
 
-    /// `--code-delta <SPEC.json>` 외부 입력 파일 파싱용(schema 1 또는 2 허용, 이후 버전 바인딩·서명해 저장).
-    pub fn from_cli_json_value(v: &Value) -> Result<(Self, Option<String>), String> {
+    /// `--code-delta <SPEC.json>` 외부 입력 파일 파싱용 (`#54` A-B3 / B-N1):
+    /// - schema 2 바운드 명세는 `old_code_ver`, `new_code_ver`, `spec_sha256` 무결성 및 `expect_new_code_ver` 일치를 모두 강제해
+    ///   다른 전이용 바운드 명세 파일이 현재 전이로 오용·재서명되는 것을 원천 차단한다.
+    /// - schema 1 비바운드 명세도 선택적 `new_code_ver`/`spec_sha256` 가 있으면 동일하게 대조한다.
+    pub fn from_cli_json_value(
+        v: &Value,
+        expect_new_code_ver: Option<&str>,
+    ) -> Result<(Self, Option<String>), String> {
         let obj = v
             .as_object()
             .ok_or_else(|| "code_delta JSON must be object".to_string())?;
-        match obj.get("schema").and_then(|x| x.as_u64()) {
-            Some(1 | 2) => {}
-            other => return Err(format!("unsupported code_delta schema: {other:?}")),
-        }
+        let schema = obj
+            .get("schema")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| "missing code_delta schema".to_string())?;
         let spec = Self::parse_core_fields(obj)?;
-        let old_cv = match obj.get("old_code_ver") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if is_safe_ver_token(s) => Some(s.clone()),
-            Some(_) => return Err("invalid old_code_ver in code_delta JSON".into()),
-        };
-        Ok((spec, old_cv))
+        match schema {
+            2 => {
+                let old_cv = obj
+                    .get("old_code_ver")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| is_safe_ver_token(s))
+                    .ok_or_else(|| "schema-2 code_delta requires valid old_code_ver".to_string())?;
+                let new_cv = obj
+                    .get("new_code_ver")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| is_safe_ver_token(s))
+                    .ok_or_else(|| "schema-2 code_delta requires valid new_code_ver".to_string())?;
+                if let Some(want_new) = expect_new_code_ver {
+                    if new_cv != want_new {
+                        return Err(format!(
+                            "schema-2 code_delta new_code_ver mismatch ({new_cv} != {want_new})"
+                        ));
+                    }
+                }
+                let stored_sha = obj
+                    .get("spec_sha256")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| "schema-2 code_delta missing spec_sha256".to_string())?;
+                let want_sha = compute_code_delta_sha256(old_cv, new_cv, &spec);
+                if stored_sha != want_sha {
+                    return Err("schema-2 code_delta spec_sha256 mismatch".into());
+                }
+                Ok((spec, Some(old_cv.to_string())))
+            }
+            1 => {
+                let old_cv = match obj.get("old_code_ver") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if is_safe_ver_token(s) => Some(s.clone()),
+                    Some(_) => return Err("invalid old_code_ver in code_delta JSON".into()),
+                };
+                let new_cv = match obj.get("new_code_ver") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if is_safe_ver_token(s) => Some(s.as_str()),
+                    Some(_) => return Err("invalid new_code_ver in code_delta JSON".into()),
+                };
+                if let (Some(nc), Some(want_new)) = (new_cv, expect_new_code_ver) {
+                    if nc != want_new {
+                        return Err(format!(
+                            "code_delta new_code_ver mismatch ({nc} != {want_new})"
+                        ));
+                    }
+                }
+                if let Some(sha_val) = obj.get("spec_sha256") {
+                    if !sha_val.is_null() {
+                        let stored_sha = sha_val
+                            .as_str()
+                            .ok_or_else(|| "invalid spec_sha256 in code_delta JSON".to_string())?;
+                        let (Some(oc), Some(nc)) = (old_cv.as_deref(), new_cv) else {
+                            return Err(
+                                "code_delta spec_sha256 requires both old_code_ver and new_code_ver"
+                                    .into(),
+                            );
+                        };
+                        if stored_sha != compute_code_delta_sha256(oc, nc, &spec) {
+                            return Err("code_delta spec_sha256 mismatch".into());
+                        }
+                    }
+                }
+                Ok((spec, old_cv))
+            }
+            other => Err(format!("unsupported code_delta schema: {other}")),
+        }
     }
 
     pub fn to_bound_json_value(&self, old_code_ver: &str, new_code_ver: &str) -> Value {
@@ -230,7 +358,7 @@ pub fn code_delta_path(sem_dir: &Path, old_code_ver: &str, new_code_ver: &str) -
 }
 
 type SpecCacheKey = (PathBuf, String, String);
-static CODE_DELTA_SPEC_CACHE: LazyLock<Mutex<HashMap<SpecCacheKey, CodeDeltaSpec>>> =
+static CODE_DELTA_SPEC_CACHE: LazyLock<Mutex<HashMap<SpecCacheKey, (FileStamp, CodeDeltaSpec)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn evict_cached_code_delta(sem_dir: &Path, old_code_ver: &str, new_code_ver: &str) {
@@ -242,27 +370,15 @@ fn evict_cached_code_delta(sem_dir: &Path, old_code_ver: &str, new_code_ver: &st
     CODE_DELTA_SPEC_CACHE.lock().unwrap().remove(&key);
 }
 
-fn get_cached_code_delta(
-    sem_dir: &Path,
-    old_code_ver: &str,
-    new_code_ver: &str,
-) -> Option<CodeDeltaSpec> {
-    let key = (
-        sem_dir.to_path_buf(),
-        old_code_ver.to_string(),
-        new_code_ver.to_string(),
-    );
-    CODE_DELTA_SPEC_CACHE.lock().unwrap().get(&key).copied()
-}
-
 fn read_verified_code_delta_from_disk(
     p: &Path,
     old_code_ver: &str,
     new_code_ver: &str,
-) -> Result<CodeDeltaSpec, String> {
-    let bytes = fs::read(p).map_err(|e| e.to_string())?;
+) -> Result<(CodeDeltaSpec, FileStamp), String> {
+    let (bytes, stamp) = read_file_capped(p, MAX_SMALL_SPEC_BYTES)?;
     let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?;
-    CodeDeltaSpec::from_bound_json_value(&v, old_code_ver, new_code_ver)
+    let spec = CodeDeltaSpec::from_bound_json_value(&v, old_code_ver, new_code_ver)?;
+    Ok((spec, stamp))
 }
 
 pub fn persist_code_delta_spec(
@@ -275,7 +391,9 @@ pub fn persist_code_delta_spec(
         format!("안전하지 않은 code_ver 토큰: {old_code_ver:?} -> {new_code_ver:?}")
     })?;
     if dst.is_file() {
-        if let Ok(existing) = read_verified_code_delta_from_disk(&dst, old_code_ver, new_code_ver) {
+        if let Ok((existing, stamp)) =
+            read_verified_code_delta_from_disk(&dst, old_code_ver, new_code_ver)
+        {
             if &existing == spec {
                 CODE_DELTA_SPEC_CACHE.lock().unwrap().insert(
                     (
@@ -283,7 +401,7 @@ pub fn persist_code_delta_spec(
                         old_code_ver.to_string(),
                         new_code_ver.to_string(),
                     ),
-                    *spec,
+                    (stamp, *spec),
                 );
                 return Ok(dst);
             }
@@ -293,18 +411,22 @@ pub fn persist_code_delta_spec(
     let bytes = serde_json::to_vec(&spec.to_bound_json_value(old_code_ver, new_code_ver))
         .map_err(|e| e.to_string())?;
     atomic_write_bytes(&dst, &bytes)?;
-    let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
-    if cache.len() >= 4096 {
-        cache.clear();
+    if let Some(stamp) = FileStamp::of(&dst) {
+        let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            (
+                sem_dir.to_path_buf(),
+                old_code_ver.to_string(),
+                new_code_ver.to_string(),
+            ),
+            (stamp, *spec),
+        );
+    } else {
+        evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
     }
-    cache.insert(
-        (
-            sem_dir.to_path_buf(),
-            old_code_ver.to_string(),
-            new_code_ver.to_string(),
-        ),
-        *spec,
-    );
     Ok(dst)
 }
 
@@ -314,30 +436,33 @@ pub fn load_code_delta_spec(
     new_code_ver: &str,
 ) -> Option<CodeDeltaSpec> {
     let p = code_delta_path(sem_dir, old_code_ver, new_code_ver)?;
-    if let Some(hit) = get_cached_code_delta(sem_dir, old_code_ver, new_code_ver) {
-        if p.is_file() {
-            return Some(hit);
+    let cur_stamp = match FileStamp::of(&p) {
+        Some(st) => st,
+        None => {
+            evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+            return None;
         }
-        evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
-        return None;
-    }
-    if !p.exists() {
-        return None;
+    };
+    let key = (
+        sem_dir.to_path_buf(),
+        old_code_ver.to_string(),
+        new_code_ver.to_string(),
+    );
+    if let Some((cached_stamp, spec)) = CODE_DELTA_SPEC_CACHE.lock().unwrap().get(&key).copied() {
+        if cached_stamp == cur_stamp {
+            return Some(spec);
+        }
     }
     match read_verified_code_delta_from_disk(&p, old_code_ver, new_code_ver) {
-        Ok(spec) => {
+        Ok((spec, stamp)) => {
             let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
             if cache.len() >= 4096 {
                 cache.clear();
             }
-            cache.insert(
-                (
-                    sem_dir.to_path_buf(),
-                    old_code_ver.to_string(),
-                    new_code_ver.to_string(),
-                ),
-                spec,
-            );
+            cache.insert(key, (stamp, spec));
             Some(spec)
         }
         Err(e) => {
@@ -349,6 +474,214 @@ pub fn load_code_delta_spec(
             evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
             None
         }
+    }
+}
+
+/// 각 `code_ver` 세대의 서브컴포넌트 해시 계층과 영(0)-델타 동치 에포크를 기록하는 영속 레코드 (`_code_layers_<code_ver>.json`, `#54` AC 3 / B-B3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeLayersRecord {
+    pub code_ver: String,
+    pub unit_core_hash: String,
+    pub worker_hash: String,
+    pub rec_hash: String,
+    pub junyong_hash: String,
+    pub chains_hash: String,
+    pub penalty_hash: String,
+    /// 유닛 코어 변경 및 비-영(non-zero) 명시 `--code-delta` 가 한 번도 개입하지 않은 연속 세대만 공유하는 동치 에포크.
+    pub auto_zero_epoch: String,
+}
+
+impl CodeLayersRecord {
+    pub fn compute_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"klaw-sem-code-layers-v2\0");
+        for field in [
+            self.code_ver.as_str(),
+            self.unit_core_hash.as_str(),
+            self.worker_hash.as_str(),
+            self.rec_hash.as_str(),
+            self.junyong_hash.as_str(),
+            self.chains_hash.as_str(),
+            self.penalty_hash.as_str(),
+            self.auto_zero_epoch.as_str(),
+        ] {
+            h.update((field.len() as u32).to_le_bytes());
+            h.update(field.as_bytes());
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        json!({
+            "schema": 2,
+            "code_ver": self.code_ver,
+            "unit_core_hash": self.unit_core_hash,
+            "worker_hash": self.worker_hash,
+            "rec_hash": self.rec_hash,
+            "junyong_hash": self.junyong_hash,
+            "chains_hash": self.chains_hash,
+            "penalty_hash": self.penalty_hash,
+            "auto_zero_epoch": self.auto_zero_epoch,
+            "layers_sha256": self.compute_sha256(),
+        })
+    }
+
+    pub fn from_json_value(v: &Value, expect_code_ver: &str) -> Result<Self, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "code_layers JSON must be object".to_string())?;
+        if obj.get("schema").and_then(|x| x.as_u64()) != Some(2) {
+            return Err("code_layers schema != 2".into());
+        }
+        let get_tok = |k: &str| -> Result<String, String> {
+            let s = obj
+                .get(k)
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| format!("missing {k}"))?;
+            if !is_safe_ver_token(s) {
+                return Err(format!("invalid token in {k}"));
+            }
+            Ok(s.to_string())
+        };
+        let code_ver = get_tok("code_ver")?;
+        if code_ver != expect_code_ver {
+            return Err(format!(
+                "code_layers code_ver mismatch ({code_ver} != {expect_code_ver})"
+            ));
+        }
+        let rec = Self {
+            code_ver,
+            unit_core_hash: get_tok("unit_core_hash")?,
+            worker_hash: get_tok("worker_hash")?,
+            rec_hash: get_tok("rec_hash")?,
+            junyong_hash: get_tok("junyong_hash")?,
+            chains_hash: get_tok("chains_hash")?,
+            penalty_hash: get_tok("penalty_hash")?,
+            auto_zero_epoch: get_tok("auto_zero_epoch")?,
+        };
+        let stored_sha = obj
+            .get("layers_sha256")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "missing layers_sha256".to_string())?;
+        if stored_sha != rec.compute_sha256() {
+            return Err("code_layers layers_sha256 mismatch".into());
+        }
+        Ok(rec)
+    }
+}
+
+pub fn code_layers_path(sem_dir: &Path, code_ver: &str) -> Option<PathBuf> {
+    if !is_safe_ver_token(code_ver) {
+        return None;
+    }
+    Some(sem_dir.join(format!("_code_layers_{code_ver}.json")))
+}
+
+type LayersCacheKey = (PathBuf, String);
+static CODE_LAYERS_CACHE: LazyLock<Mutex<HashMap<LayersCacheKey, (FileStamp, CodeLayersRecord)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn persist_code_layers(sem_dir: &Path, rec: &CodeLayersRecord) -> Result<PathBuf, String> {
+    let dst = code_layers_path(sem_dir, &rec.code_ver)
+        .ok_or_else(|| format!("안전하지 않은 code_ver 토큰: {:?}", rec.code_ver))?;
+    if dst.is_file() {
+        if let Ok((bytes, stamp)) = read_file_capped(&dst, MAX_SMALL_SPEC_BYTES) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Ok(existing) = CodeLayersRecord::from_json_value(&v, &rec.code_ver) {
+                    if &existing == rec {
+                        CODE_LAYERS_CACHE.lock().unwrap().insert(
+                            (sem_dir.to_path_buf(), rec.code_ver.clone()),
+                            (stamp, rec.clone()),
+                        );
+                        return Ok(dst);
+                    }
+                }
+            }
+        }
+    }
+    fs::create_dir_all(sem_dir).map_err(|e| format!("mkdir {}: {e}", sem_dir.display()))?;
+    let bytes = serde_json::to_vec(&rec.to_json_value()).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&dst, &bytes)?;
+    if let Some(stamp) = FileStamp::of(&dst) {
+        let mut cache = CODE_LAYERS_CACHE.lock().unwrap();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(
+            (sem_dir.to_path_buf(), rec.code_ver.clone()),
+            (stamp, rec.clone()),
+        );
+    }
+    Ok(dst)
+}
+
+pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersRecord> {
+    let p = code_layers_path(sem_dir, code_ver)?;
+    let key = (sem_dir.to_path_buf(), code_ver.to_string());
+    let cur_stamp = match FileStamp::of(&p) {
+        Some(st) => st,
+        None => {
+            CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+            return None;
+        }
+    };
+    if let Some((cached_stamp, rec)) = CODE_LAYERS_CACHE.lock().unwrap().get(&key).cloned() {
+        if cached_stamp == cur_stamp {
+            return Some(rec);
+        }
+    }
+    let parsed = read_file_capped(&p, MAX_SMALL_SPEC_BYTES).and_then(|(bytes, stamp)| {
+        let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?;
+        let rec = CodeLayersRecord::from_json_value(&v, code_ver)?;
+        Ok((rec, stamp))
+    });
+    match parsed {
+        Ok((rec, stamp)) => {
+            let mut cache = CODE_LAYERS_CACHE.lock().unwrap();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(key, (stamp, rec.clone()));
+            Some(rec)
+        }
+        Err(why) => {
+            eprintln!(
+                "klaw-sem: 경고: _code_layers 손상({}) — 폐기합니다: {why}",
+                p.display()
+            );
+            let _ = fs::remove_file(&p);
+            CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
+            None
+        }
+    }
+}
+
+/// CAS 레코드 자신의 `rec_code_ver -> want_code_ver` 에 정확히 바인딩된 `CodeDeltaSpec` 만 해소한다 (`#54` A-B1 / B-B1 / B-B3).
+/// 1) `_code_delta_<rec_code_ver>_to_<want_code_ver>.json` 이 디스크에 존재하고 서명 검증되면 이를 반환한다.
+/// 2) 그렇지 않으면 `_code_layers_<rec_code_ver>.json` 과 `_code_layers_<want_code_ver>.json` 이 모두 검증되고
+///    `unit_core_hash` 및 `auto_zero_epoch` 가 일치할 때만 영(0)-델타를 반환한다 (중간 세대에 코어 변경이나 비-영 명시 델타가 있었다면 불일치하여 `None`).
+pub fn resolve_code_delta_for_record(
+    sem_dir: &Path,
+    rec_code_ver: &str,
+    want_code_ver: &str,
+) -> Option<CodeDeltaSpec> {
+    if rec_code_ver.is_empty() || want_code_ver.is_empty() || rec_code_ver == want_code_ver {
+        return None;
+    }
+    if let Some(spec) = load_code_delta_spec(sem_dir, rec_code_ver, want_code_ver) {
+        return Some(spec);
+    }
+    let old_l = load_code_layers(sem_dir, rec_code_ver)?;
+    let new_l = load_code_layers(sem_dir, want_code_ver)?;
+    if old_l.unit_core_hash == new_l.unit_core_hash
+        && old_l.auto_zero_epoch == new_l.auto_zero_epoch
+    {
+        Some(CodeDeltaSpec::default())
+    } else {
+        None
     }
 }
 
@@ -662,6 +995,24 @@ fn take_str(buf: &[u8], cur: &mut usize) -> Result<String, String> {
 
 type ShardMap = IndexMap<(UnitKind, String), UnitCasRecord>;
 
+/// 상한(`MAX_ENTRIES_PER_SHARD`) 초과 시 스레드 삽입 순서와 무관하게 사전순(`(UnitKind, String)`)으로 축출 대상을 결정하며,
+/// 이번 세션에서 갱신된 `dirty_keys` 를 비-dirty 엔트리보다 우선 보호한다 (`INV-06`, `#54` A-N4).
+fn evict_deterministic(map: &mut ShardMap, dirty_keys: &mut BTreeSet<(UnitKind, String)>) {
+    while map.len() > MAX_ENTRIES_PER_SHARD {
+        let victim = map
+            .keys()
+            .filter(|k| !dirty_keys.contains(*k))
+            .min()
+            .cloned()
+            .or_else(|| map.keys().min().cloned());
+        let Some(k) = victim else {
+            break;
+        };
+        map.swap_remove(&k);
+        dirty_keys.remove(&k);
+    }
+}
+
 /// 병렬 워커 삽입 순서와 무관하게 항상 `(kind, cleaned)` 사전순으로 정렬해 결정적 바이트를 생성한다 (`INV-06`, `#54` N4).
 fn encode_shard(shard_idx: usize, map: &ShardMap) -> Result<Vec<u8>, String> {
     let mut sorted: Vec<(&(UnitKind, String), &UnitCasRecord)> = map.iter().collect();
@@ -747,6 +1098,7 @@ fn decode_shard_file(path: &Path, shard_idx: usize) -> ShardMap {
         }
         let mut cur = 0usize;
         let mut map = IndexMap::with_capacity((count as usize).min(MAX_ENTRIES_PER_SHARD));
+        let mut no_dirty = BTreeSet::new();
         for _ in 0..count {
             let kind = UnitKind::from_u8(take_u8(body, &mut cur)?)?;
             let cleaned = take_str(body, &mut cur)?;
@@ -759,9 +1111,6 @@ fn decode_shard_file(path: &Path, shard_idx: usize) -> ShardMap {
             let payload = take_bytes(body, &mut cur)?.to_vec();
             if payload.len() <= MAX_PAYLOAD_BYTES {
                 let key = (kind, cleaned);
-                if map.len() >= MAX_ENTRIES_PER_SHARD && !map.contains_key(&key) {
-                    map.swap_remove_index(0);
-                }
                 map.insert(
                     key,
                     UnitCasRecord {
@@ -776,6 +1125,9 @@ fn decode_shard_file(path: &Path, shard_idx: usize) -> ShardMap {
                         payload_json: payload,
                     },
                 );
+                if map.len() > MAX_ENTRIES_PER_SHARD {
+                    evict_deterministic(&mut map, &mut no_dirty);
+                }
             }
         }
         if cur != body.len() {
@@ -799,7 +1151,7 @@ fn decode_shard_file(path: &Path, shard_idx: usize) -> ShardMap {
 #[derive(Default)]
 struct ShardState {
     loaded: bool,
-    dirty_keys: HashSet<(UnitKind, String)>,
+    dirty_keys: BTreeSet<(UnitKind, String)>,
     map: ShardMap,
 }
 
@@ -832,61 +1184,88 @@ impl UnitCas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lookup_raw<F>(
+    fn lookup_raw<F, FR>(
         &self,
         kind: UnitKind,
         cleaned: &str,
         want_code_ver: &str,
         want_rules_ver: &str,
-        delta_filter: Option<&DeltaRuleFilter>,
-        code_delta: Option<&CodeDeltaSpec>,
+        explicit_delta_filter: Option<&DeltaRuleFilter>,
+        explicit_code_delta: Option<&CodeDeltaSpec>,
         rules_may_affect: F,
+        resolve_rules_filter: FR,
     ) -> Option<Vec<u8>>
     where
         F: Fn(&str, &DeltaRuleFilter) -> bool,
+        FR: Fn(&Path, &str, &str) -> Option<Arc<DeltaRuleFilter>>,
     {
         let idx = shard_index_for(kind, cleaned);
         let key = (kind, cleaned.to_string());
         let mut st = self.shards[idx].lock().unwrap();
         self.ensure_loaded(idx, &mut st);
-        let need_disk_spec = {
+        let (need_code_axis, need_rules_axis) = {
             let rec = st.map.get(&key)?;
-            if code_delta.is_none() && !rec.code_ver.is_empty() && rec.code_ver != want_code_ver {
-                match get_cached_code_delta(&self.sem_dir, &rec.code_ver, want_code_ver) {
-                    Some(_) => None,
-                    None => Some(rec.code_ver.clone()),
-                }
+            let cv = if explicit_code_delta.is_none()
+                && !rec.code_ver.is_empty()
+                && rec.code_ver != want_code_ver
+            {
+                Some(rec.code_ver.clone())
+            } else {
+                None
+            };
+            let rv = if explicit_delta_filter.is_none()
+                && !rec.meta.all_primary_invariant
+                && !rec.rules_ver.is_empty()
+                && !want_rules_ver.is_empty()
+                && rec.rules_ver != want_rules_ver
+            {
+                Some(rec.rules_ver.clone())
+            } else {
+                None
+            };
+            (cv, rv)
+        };
+
+        // 디스크 명세·스냅샷 적재 및 체크섬 재검증은 샤드 잠금 밖에서 레코드 자신의 축 기준으로 수행한다 (#54 A-B1 / B-B1 / B-B2 / N3).
+        let (per_rec_code_delta, per_rec_rules_filter) =
+            if need_code_axis.is_some() || need_rules_axis.is_some() {
+                drop(st);
+                let cd = need_code_axis.as_deref().and_then(|rcv| {
+                    resolve_code_delta_for_record(&self.sem_dir, rcv, want_code_ver)
+                });
+                let rf = need_rules_axis
+                    .as_deref()
+                    .and_then(|rrv| resolve_rules_filter(&self.sem_dir, rrv, want_rules_ver));
+                st = self.shards[idx].lock().unwrap();
+                self.ensure_loaded(idx, &mut st);
+                (cd, rf)
+            } else {
+                (None, None)
+            };
+
+        let rec = st.map.get_mut(&key)?;
+        let bound_code_delta = explicit_code_delta.or_else(|| {
+            if need_code_axis.as_deref() == Some(rec.code_ver.as_str()) {
+                per_rec_code_delta.as_ref()
             } else {
                 None
             }
-        };
-        // 디스크 I/O 가 필요한 경우 샤드 잠금을 먼저 해제한 뒤 명세를 적재해 잠금 경합을 제거한다 (#54 N3).
-        let disk_loaded = if let Some(old_cv) = need_disk_spec {
-            drop(st);
-            let loaded = load_code_delta_spec(&self.sem_dir, &old_cv, want_code_ver);
-            st = self.shards[idx].lock().unwrap();
-            self.ensure_loaded(idx, &mut st);
-            loaded
-        } else {
-            None
-        };
+        });
+        let bound_rules_filter = explicit_delta_filter.or_else(|| {
+            if need_rules_axis.as_deref() == Some(rec.rules_ver.as_str()) {
+                per_rec_rules_filter.as_deref()
+            } else {
+                None
+            }
+        });
 
-        let cached_spec = {
-            let rec = st.map.get(&key)?;
-            code_delta
-                .copied()
-                .or(disk_loaded)
-                .or_else(|| get_cached_code_delta(&self.sem_dir, &rec.code_ver, want_code_ver))
-        };
-
-        let rec = st.map.get_mut(&key)?;
         if !rec.can_reuse(
             kind,
             cleaned,
             want_code_ver,
             want_rules_ver,
-            delta_filter,
-            cached_spec.as_ref(),
+            bound_rules_filter,
+            bound_code_delta,
             rules_may_affect,
         ) {
             return None;
@@ -908,7 +1287,7 @@ impl UnitCas {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn lookup_text<F>(
+    pub fn lookup_text<F, FR>(
         &self,
         cleaned: &str,
         want_code_ver: &str,
@@ -916,9 +1295,11 @@ impl UnitCas {
         delta_filter: Option<&DeltaRuleFilter>,
         code_delta: Option<&CodeDeltaSpec>,
         rules_may_affect: F,
+        resolve_rules_filter: FR,
     ) -> Option<Vec<Value>>
     where
         F: Fn(&str, &DeltaRuleFilter) -> bool,
+        FR: Fn(&Path, &str, &str) -> Option<Arc<DeltaRuleFilter>>,
     {
         let payload = self.lookup_raw(
             UnitKind::Text,
@@ -928,12 +1309,13 @@ impl UnitCas {
             delta_filter,
             code_delta,
             rules_may_affect,
+            resolve_rules_filter,
         )?;
         serde_json::from_slice::<Vec<Value>>(&payload).ok()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn lookup_item<F>(
+    pub fn lookup_item<F, FR>(
         &self,
         cleaned: &str,
         want_code_ver: &str,
@@ -941,9 +1323,11 @@ impl UnitCas {
         delta_filter: Option<&DeltaRuleFilter>,
         code_delta: Option<&CodeDeltaSpec>,
         rules_may_affect: F,
+        resolve_rules_filter: FR,
     ) -> Option<(bool, Value)>
     where
         F: Fn(&str, &DeltaRuleFilter) -> bool,
+        FR: Fn(&Path, &str, &str) -> Option<Arc<DeltaRuleFilter>>,
     {
         let payload = self.lookup_raw(
             UnitKind::Item,
@@ -953,6 +1337,7 @@ impl UnitCas {
             delta_filter,
             code_delta,
             rules_may_affect,
+            resolve_rules_filter,
         )?;
         serde_json::from_slice::<(bool, Value)>(&payload).ok()
     }
@@ -1027,9 +1412,6 @@ impl UnitCas {
         let mut st = self.shards[idx].lock().unwrap();
         self.ensure_loaded(idx, &mut st);
         let key = (kind, cleaned.to_string());
-        if st.map.len() >= MAX_ENTRIES_PER_SHARD && !st.map.contains_key(&key) {
-            st.map.swap_remove_index(0);
-        }
         st.map.insert(
             key.clone(),
             UnitCasRecord {
@@ -1040,6 +1422,11 @@ impl UnitCas {
             },
         );
         st.dirty_keys.insert(key);
+        if st.map.len() > MAX_ENTRIES_PER_SHARD {
+            let mut dirty = std::mem::take(&mut st.dirty_keys);
+            evict_deterministic(&mut st.map, &mut dirty);
+            st.dirty_keys = dirty;
+        }
     }
 
     pub fn flush_dirty(&self) -> Result<usize, String> {
@@ -1052,16 +1439,17 @@ impl UnitCas {
             fs::create_dir_all(&self.cas_dir)
                 .map_err(|e| format!("mkdir {}: {e}", self.cas_dir.display()))?;
             let p = shard_path(&self.cas_dir, idx);
-            // 이번 세션에서 실제 수정·승격된 `dirty_keys` 만 최신 디스크 샤드 위에 덮어써서
-            // 타 프로세스가 갱신·축출한 엔트리를 낡은 비수정 복사본으로 되살리지 않는다 (#54 N4).
+            // 이번 세션에서 실제 수정·승격된 `dirty_keys`(`BTreeSet` 정렬 순서)만 최신 디스크 샤드 위에 덮어쓰고
+            // 상한 초과 시 결정적 사전순 축출을 적용해 병렬 스케줄링과 무관한 동일 바이트를 보장한다 (#54 A-N4).
             let mut merged = decode_shard_file(&p, idx);
             for k in &st.dirty_keys {
                 if let Some(v) = st.map.get(k) {
-                    if merged.len() >= MAX_ENTRIES_PER_SHARD && !merged.contains_key(k) {
-                        merged.swap_remove_index(0);
-                    }
                     merged.insert(k.clone(), v.clone());
                 }
+            }
+            if merged.len() > MAX_ENTRIES_PER_SHARD {
+                let mut dirty_keep = st.dirty_keys.clone();
+                evict_deterministic(&mut merged, &mut dirty_keep);
             }
             let bytes = encode_shard(idx, &merged)?;
             atomic_write_bytes(&p, &bytes)?;
@@ -1124,4 +1512,55 @@ pub fn lookup_active_batch(sem_dir: &Path) -> Option<Arc<UnitCas>> {
         .unwrap()
         .get(sem_dir)
         .and_then(|(_, w)| w.upgrade())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inv06_evict_deterministic_protects_dirty_and_is_order_independent() {
+        let mk_rec = |cv: &str| UnitCasRecord {
+            code_ver: cv.to_string(),
+            rules_ver: "rv0".to_string(),
+            meta: UnitProvenanceMeta {
+                all_primary_invariant: true,
+                has_arith: false,
+                has_any_fail: false,
+                pred_rules_mask: 0,
+                token_lattice_hash: 0,
+                used_cfg_terminals_mask: 0,
+            },
+            payload_json: b"[]".to_vec(),
+        };
+        let mut map_fwd = ShardMap::new();
+        let mut map_rev = ShardMap::new();
+        let total = MAX_ENTRIES_PER_SHARD + 4;
+        for idx in 0..total {
+            let k = (UnitKind::Text, format!("u_{idx:05}"));
+            map_fwd.insert(k, mk_rec("cv_base"));
+        }
+        for idx in (0..total).rev() {
+            let k = (UnitKind::Text, format!("u_{idx:05}"));
+            map_rev.insert(k, mk_rec("cv_base"));
+        }
+        // 가장 앞 사전순 키 2개(`u_00000`, `u_00001`)를 dirty 로 보호하면 비-dirty 최소 키(`u_00002..u_00005`)가 결정적으로 축출되어야 함
+        let mut dirty_fwd = BTreeSet::new();
+        dirty_fwd.insert((UnitKind::Text, "u_00000".to_string()));
+        dirty_fwd.insert((UnitKind::Text, "u_00001".to_string()));
+        let mut dirty_rev = dirty_fwd.clone();
+
+        evict_deterministic(&mut map_fwd, &mut dirty_fwd);
+        evict_deterministic(&mut map_rev, &mut dirty_rev);
+        assert_eq!(map_fwd.len(), MAX_ENTRIES_PER_SHARD);
+        assert_eq!(map_rev.len(), MAX_ENTRIES_PER_SHARD);
+        assert!(map_fwd.contains_key(&(UnitKind::Text, "u_00000".to_string())));
+        assert!(map_fwd.contains_key(&(UnitKind::Text, "u_00001".to_string())));
+        assert!(!map_fwd.contains_key(&(UnitKind::Text, "u_00002".to_string())));
+        assert_eq!(
+            encode_shard(0, &map_fwd).unwrap(),
+            encode_shard(0, &map_rev).unwrap(),
+            "삽입 순서와 무관하게 축출 후 샤드 직렬화 바이트가 100% 일치해야 함"
+        );
+    }
 }
