@@ -15,7 +15,8 @@ fn main() {
     rels.extend(rec_rels.iter().cloned());
     rels.push("klaw-sem/Cargo.toml".to_string());
     rels.push("klaw-rec/Cargo.toml".to_string());
-    if rust_root.join("../Cargo.lock").is_file() {
+    let has_lock = rust_root.join("../Cargo.lock").is_file();
+    if has_lock {
         rels.push("../Cargo.lock".to_string());
     }
     rels.sort();
@@ -24,8 +25,9 @@ fn main() {
     let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
     let sem = buildsig::hash_files(rust_root, &rel_refs, "KLW_SEM_ALL");
 
-    let worker_files = [
+    let mut worker_files = vec![
         "klaw-sem/src/lib.rs",
+        "klaw-sem/src/main.rs",
         "klaw-sem/src/sem.rs",
         "klaw-sem/src/unit_cas.rs",
         "klaw-sem/src/manifest.rs",
@@ -33,7 +35,25 @@ fn main() {
         "klaw-sem/src/total.rs",
         "klaw-sem/Cargo.toml",
     ];
+    if has_lock {
+        worker_files.push("../Cargo.lock");
+    }
     let worker_hash = buildsig::hash_files(rust_root, &worker_files, "KLW_SEM_WORKER");
+
+    // 유닛 단위 문장 분석(Earley·품사 격자·IR 직렬화)에 영향을 주는 코어 해시 (#54 B3):
+    // `junyong`/`chains`/`penalty`/`klaw-rec`/`main.rs` 글루만 바뀐 경우에는 이 해시가 불변이므로
+    // `prepare_sem_dir_for_run` 이 영(0) 델타 `CodeDeltaSpec` 을 안전하게 자동 파생할 수 있다.
+    let mut unit_core_files = vec![
+        "klaw-sem/src/lib.rs",
+        "klaw-sem/src/sem.rs",
+        "klaw-sem/src/pyjson.rs",
+        "klaw-sem/Cargo.toml",
+    ];
+    if has_lock {
+        unit_core_files.push("../Cargo.lock");
+    }
+    let unit_core_hash = buildsig::hash_files(rust_root, &unit_core_files, "KLW_SEM_UNIT_CORE");
+
     let rec_refs: Vec<&str> = rec_rels.iter().map(String::as_str).collect();
     let rec_hash = buildsig::hash_files(rust_root, &rec_refs, "KLW_SEM_REC");
     let junyong_hash = buildsig::hash_files(
@@ -55,6 +75,7 @@ fn main() {
     println!("cargo:rustc-env=KLAW_JUNYONG_SRC_HASH={sem}");
     println!("cargo:rustc-env=KLAW_SEM_CODE_SEM_HASH={sem}");
     println!("cargo:rustc-env=KLAW_SEM_SUB_WORKER_HASH={worker_hash}");
+    println!("cargo:rustc-env=KLAW_SEM_UNIT_CORE_HASH={unit_core_hash}");
     println!("cargo:rustc-env=KLAW_SEM_SUB_REC_HASH={rec_hash}");
     println!("cargo:rustc-env=KLAW_SEM_SUB_JUNYONG_HASH={junyong_hash}");
     println!("cargo:rustc-env=KLAW_SEM_SUB_CHAINS_HASH={chains_hash}");

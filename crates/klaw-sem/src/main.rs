@@ -110,6 +110,7 @@ const RUN_OPTS: &[(&str, bool)] = &[
     ("rec-ver", true),
     ("rec-todo", true),
     ("rec-todo-out", true),
+    ("code-delta", true),
 ];
 const ORD_DELEG_OPTS: &[(&str, bool)] = &[("laws", true), ("out", true)];
 const CHAINS_OPTS: &[(&str, bool)] = &[("laws", true), ("refs", true), ("out", true)];
@@ -958,6 +959,8 @@ fn rec_hit(
             sig.clone(),
         ]))
         && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), ver, sha, cs)
+        && !sem::has_unbound_table_marker(sem_dir, lid)
+        && sem::sem_file_matches_default_table(sem_dir, lid)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
 
@@ -1087,6 +1090,7 @@ fn cmd_run(o: Opts) {
             ))
             .unwrap_or_else(|e| die(&format!("rec-todo json: {e}")))
         });
+        let default_tbl_ok = sem::default_table_matches_version(&sem_dir, &version);
         let mut order: Vec<String> = vec![];
         let scan = for_each_law_par_map(
             &laws_path,
@@ -1113,7 +1117,8 @@ fn cmd_run(o: Opts) {
                     sem::law_input_sig(&l),
                     opt_sig_text(&rec_sig)
                 ));
-                let hit = rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
+                let hit = default_tbl_ok
+                    && rec_hit(vol, &idx, &rec_dir, &sem_dir, &lid, ver, &sha, &cs, &sig);
                 let is_todo = match &given {
                     Some(g) => g.contains(&lid) || !hit,
                     None => !hit,
@@ -1227,9 +1232,18 @@ fn cmd_run(o: Opts) {
     std::fs::create_dir_all(&sem_dir)
         .unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
     std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
-    sem::persist_active_rules_snapshot(&sem_dir, &version);
+    let code_delta_arg = o.get("code-delta").cloned().or_else(|| {
+        std::env::var("KLAW_SEM_CODE_DELTA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    sem::prepare_sem_dir_for_run(
+        &sem_dir,
+        &version,
+        code_delta_arg.as_deref().map(Path::new),
+    )
+    .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
     let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
-    let _ = _unit_cas_batch.cas();
     let rec_out = match &rec_ver {
         Some(ver) if !o.contains_key("knp-collect") => Some(sem::RecOut {
             dir: &rec_dir,
@@ -1811,6 +1825,9 @@ fn write_shards_complete(dir: &Path, n_laws: u64, n_shard_files: usize) -> Resul
     Ok(())
 }
 
+/// `--cache-sig` 출력 JSON (`#38` / `#54` N5).
+/// `data_hashes.kb_term_rules` 는 의도적으로 `code_ver::rules_ver` 2축 버전의 우측 축과 동일한
+/// 정준 16자리 `rules_ver`(`rules_ver_from_kb_bytes`)를 방출해 `klaw-build` 의 버전 조립과 1:1 정합시킨다.
 fn cache_sig_json() -> String {
     let data_hashes = match ksem_front::kterm::active_rules_bytes() {
         Some(kb) => json!({ "kb_term_rules": klaw_sem::rules_ver_from_kb_bytes(&kb) }),

@@ -618,7 +618,9 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     let sem_dir = d.join("sem");
     std::fs::create_dir_all(&rec_dir).unwrap();
     std::fs::create_dir_all(&sem_dir).unwrap();
-    std::fs::write(sem_dir.join("L1.jsonl"), "{}\n").unwrap();
+    // 실제 산출물과 같이 첫 줄 `_meta`(단일 축 version)를 둔다. 손상·메타 부재 파일은 이제
+    // 기본 표 호환으로 보지 않으므로(아래 Round 6 B-B1) 기준선은 정상 메타 파일로 둔다.
+    std::fs::write(sem_dir.join("L1.jsonl"), "{\"_meta\":true,\"version\":\"ver\"}\n").unwrap();
     let ver: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ver".into());
     let sha: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sha-current".into());
     let cs: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ctx".into());
@@ -655,9 +657,101 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     ]);
     std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
     assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    // #54 Round 4 B-B1 / B-B2: 비바인딩 커스텀 표 마커(일반 파일 및 깨진 심볼릭 링크)가 있으면 rec_hit 는 반드시 미스여야 함
+    let marker_p = sem_dir.join("_unbound_tbl_L1.marker");
+    std::fs::write(&marker_p, b"1").unwrap();
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "비바인딩 커스텀 표 마커 존재 시 rec_hit 는 반드시 false 여야 함"
+    );
+    std::fs::remove_file(&marker_p).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(sem_dir.join("nonexistent_target"), &marker_p).unwrap();
+        assert!(
+            !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+            "깨진 심볼릭 링크 마커 존재 시에도 symlink_metadata 기준으로 rec_hit 는 false 여야 함"
+        );
+        std::fs::remove_file(&marker_p).unwrap();
+    }
+    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    // #54 Round 4/5 A-B1 / A-B2 / B-B1:
+    // 심볼릭 rules_ver 가 기록된 sem/<lid>.jsonl 은 스냅샷이 부재(삭제)이거나 다른 커스텀 표에 바인딩돼 있으면 rec_hit 가 반드시 false 여야 하며,
+    // 활성 기본 표(kterm::TABLE) 원문과 일치하는 스냅샷이 존재할 때만 rec_hit 가 true 여야 함.
+    std::fs::write(
+        sem_dir.join("L1.jsonl"),
+        "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+    )
+    .unwrap();
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "심볼릭 rules_ver 스냅샷이 부재/삭제된 상태에서 기존 sem 파일이 있으면 rec_hit 는 false 여야 함 (Round 5 B-B1)"
+    );
+    if let Some(active_kb_bytes) = ksem_front::kterm::active_rules_bytes() {
+        if let Ok(active_kb_str) = std::str::from_utf8(&active_kb_bytes) {
+            let snap_p = sem::persist_rules_snapshot(&sem_dir, "prv_custom", None, Some(active_kb_str)).unwrap();
+            std::fs::write(
+                sem_dir.join("L1.jsonl"),
+                "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+            )
+            .unwrap();
+            std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
+            assert!(
+                rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+                "활성 기본 표 스냅샷에 바인딩된 경우에는 rec_hit 가 true 여야 함"
+            );
+            std::fs::remove_file(&snap_p).unwrap();
+            assert!(
+                !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+                "스냅샷 삭제 직후 rec_hit 는 반드시 false(과잉 무효화)로 떨어져야 함 (Round 5 B-B1)"
+            );
+        }
+    }
+    sem::persist_rules_snapshot(
+        &sem_dir,
+        "prv_custom",
+        None,
+        Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        sem_dir.join("L1.jsonl"),
+        "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+    )
+    .unwrap();
+    std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "커스텀 표 스냅샷에 바인딩된 sem 파일에 대해 기본 표 CLI rec_hit 가 true 이면 안 됨 (A-B1/B-B1)"
+    );
+    // #54 Round 6 B-B1: 스냅샷 삭제 + 법령 sem 파일 첫 줄 메타 손상이 겹치면 읽기 전용 격리가
+    // 열려 오염 산출물이 기본 표 히트로 재사용됐다. 파싱 불가 메타도 산출물 증거로 세고,
+    // `sem_file_matches_default_table` 는 메타 파싱 불가 파일을 미스(false)로 떨어뜨려야 한다.
+    let snap_p = sem::rules_snapshot_path(&sem_dir, "prv_custom").unwrap();
+    assert!(snap_p.is_file(), "prv_custom 스냅샷 파일이 있어야 함");
+    std::fs::remove_file(&snap_p).unwrap();
+    std::fs::write(sem_dir.join("L1.jsonl"), "{\"_meta\":true,\"version\":\n").unwrap();
+    assert!(
+        !sem::sem_file_matches_default_table(&sem_dir, "L1"),
+        "손상 메타 sem 파일을 기본 표 호환으로 판정하면 안 됨 (Round 6 B-B1)"
+    );
+    assert!(
+        !sem::default_table_matches_version(&sem_dir, "test::prv_custom"),
+        "스냅샷 삭제 + 손상 메타에서 읽기 전용 기본 표 호환 판정은 false 여야 함 (Round 6 B-B1)"
+    );
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "스냅샷 삭제 + 손상 메타에서 rec_hit 는 반드시 false 여야 함 (Round 6 B-B1)"
+    );
+    // 양성 대조: 산출물·스냅샷이 아예 없는 새 디렉터리는 종전대로 기본 표 호환(true)이다.
+    let fresh_dir = d.join("fresh_sem_for_contrast");
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    assert!(
+        sem::default_table_matches_version(&fresh_dir, "test::prv_custom"),
+        "미사용 디렉터리(스냅샷·산출물 부재)는 기본 표 호환(양성 대조)이어야 함"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
-
 /// #36 INV-10 대조 시험:
 /// 1) 양성(0-Diff): 워커 선계산(`compute_penalty: true`) 경로의 rows·stats 바이트 산출물이 기존 디스크
 ///    `run_penalty`(`precomputed: None`) 산출물과 바이트 단위로 완전히 일치해야 한다.

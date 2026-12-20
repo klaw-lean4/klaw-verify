@@ -19,6 +19,10 @@ pub static CACHE_IO_NS: AtomicU64 = AtomicU64::new(0);
 pub static NORM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 pub static NORM_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 pub static UNIT_PARSE_CALLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static THREAD_UNIT_PARSE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 pub static UNIT_CAS_HITS: AtomicU64 = AtomicU64::new(0);
 pub static UNIT_CAS_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -165,12 +169,28 @@ pub struct SemExecStats {
     pub cas_misses: AtomicU64,
 }
 
-/// 문장층 실행 컨텍스트 (`#37`): 커스텀 `TermTable`, `DeltaRuleFilter`, `CodeDeltaSpec`, 영속 256-샤드 `UnitCas` 연동.
+pub use crate::unit_cas::{BoundCodeDeltaSpec, BoundDeltaRuleFilter};
+
+/// 문장층 실행 컨텍스트 (`#37` / `#54`): 커스텀 `TermTable`, 축 바인딩된 `BoundDeltaRuleFilter`/`BoundCodeDeltaSpec`, 영속 256-샤드 `UnitCas` 연동.
+///
+/// 캐시 격리 및 축 바인딩 계약 (`#54` N2 / Round 2 B-B1 / Round 3 B-R3-1 / Round 4 A-B1, B-B1, B-B2, A-N1, A-N3):
+/// - 커스텀 `term_table: Some(tbl)` 은 프로세스 전역 `NORM_*_CACHE` 를 항상 우회하고, 기본 표(`term_table: None`, `kterm::TABLE`)도
+///   `rules_ver` 가 활성 기본 규칙 해시(`active_default_rules_ver()`) 또는 그에 바인딩된 스냅샷과 일치할 때만 공유 캐시 계층을 사용한다.
+/// - `UnitCas` 및 법령별 `sem/<id>.jsonl`/`_rec` 캐시는 `sem_dir/_rules_snap_<rules_ver>.json` 원문(단일 읽기 원문 바이트 `memcmp` 재검증)에서
+///   재구성한 기준 표(`ref_tbl`)와 호출 표(`tbl` 또는 `kterm::TABLE`)가 명사 집합 및 실제 분석 대상 유닛/법령 표면(`apply`·`match_nouns`)에서
+///   동치임이 검증될 때만 허용된다(가변 공개 필드 `report.loaded_subs` 변조에 의존하지 않음).
+/// - 비바인딩 표(또는 스냅샷과 불일치하는 기본 표) 실행은 `UnitCas`·법령 캐시·`main::rec_hit` 재사용을 모두 우회하며,
+///   산출물 교체 전 원자적 fail-closed 방식으로 `_unbound_tbl_<id>.marker` 사이드카를 기록(`symlink_metadata` 기반 감지)해 후속 오염 재사용을 원천 차단한다.
+/// - 명시 `delta_filter`(`BoundDeltaRuleFilter`)와 `code_delta`(`BoundCodeDeltaSpec`)는 타입 수준에서 `(old_*, new_*)` 축을 필수 보유하며,
+///   CAS 레코드(또는 법령 파일 `_meta`)의 실제 축이 `old_*` 와 일치하고 목표 축이 `new_*` 와 일치할 때만 적용된다.
+///   축이 다른 혼합 연령 레코드는 오버라이드를 무시하고 레코드 자신의 축 기준 디스크 명세·스냅샷으로만 해소한다.
+/// - 다수 법령을 연속 처리할 때는 `cmd_run` 과 동일하게 `begin_unit_cas_batch(sem_dir)` 가드를 유지해야
+///   법령별 `owned_cas` 재디코드·재인코딩 I/O 증폭 없이 256-샤드를 단일 배치 플러시로 수렴시킨다 (`#54` B-N4).
 pub struct SemExecCtx<'a> {
     pub version: &'a str,
     pub term_table: Option<&'a ksem_front::kterm::TermTable>,
-    pub delta_filter: Option<&'a ksem_front::DeltaRuleFilter>,
-    pub code_delta: Option<crate::unit_cas::CodeDeltaSpec>,
+    pub delta_filter: Option<BoundDeltaRuleFilter<'a>>,
+    pub code_delta: Option<BoundCodeDeltaSpec<'a>>,
     pub unit_cas: Option<&'a crate::unit_cas::UnitCas>,
     pub stats: Option<&'a SemExecStats>,
 }
@@ -307,14 +327,7 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
 fn mem_cache_key(ctx: Option<&SemExecCtx<'_>>, cleaned: &str) -> String {
     match ctx {
         None => format!("default\0{cleaned}"),
-        Some(c) => {
-            let tag = if c.term_table.is_some() {
-                "custom"
-            } else {
-                "global"
-            };
-            format!("{}\0{tag}\0{cleaned}", c.version)
-        }
+        Some(c) => format!("{}\0global\0{cleaned}", c.version),
     }
 }
 
@@ -323,6 +336,8 @@ fn parse_text_raw_with_prov(
     term_table: Option<&ksem_front::kterm::TermTable>,
 ) -> R<(Vec<Value>, Vec<ksem_front::Provenance12>)> {
     UNIT_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_UNIT_PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let pairs: Vec<(V, ksem_front::Provenance12)> = match term_table {
         Some(tbl) => ksem_front::analyze_text_with_prov_table(cleaned, false, tbl),
         None => ksem_front::analyze_cleaned_text(cleaned)
@@ -347,6 +362,8 @@ fn parse_item_raw_with_prov(
     term_table: Option<&ksem_front::kterm::TermTable>,
 ) -> R<(bool, Value, ksem_front::Provenance12)> {
     UNIT_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_UNIT_PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let (ok, r, p) = match term_table {
         Some(tbl) => ksem_front::analyze_item_with_prov_table(cleaned, tbl),
         None => {
@@ -358,8 +375,547 @@ fn parse_item_raw_with_prov(
     Ok((ok, v_to_json(r)?, p))
 }
 
+fn active_default_rules_ver() -> &'static str {
+    static RV: LazyLock<String> = LazyLock::new(|| {
+        ksem_front::kterm::active_rules_bytes()
+            .map(|b| crate::rules_ver_from_kb_bytes(&b))
+            .unwrap_or_default()
+    });
+    RV.as_str()
+}
+
+fn active_default_kb_str() -> Option<&'static str> {
+    static KB: LazyLock<Option<String>> = LazyLock::new(|| {
+        ksem_front::kterm::active_rules_bytes().and_then(|b| String::from_utf8(b).ok())
+    });
+    KB.as_deref()
+}
+
+struct SnapExpectedTable {
+    kb_sha16: String,
+    ref_tbl: ksem_front::kterm::TermTable,
+    subs_count: usize,
+    probe_corpus: String,
+    expected_probe: (String, Vec<String>),
+    fallback_singles: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SnapFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    unix_id: (u64, u64, i64, i64),
+}
+
+impl SnapFileStamp {
+    fn from_symlink_meta(md: &std::fs::Metadata) -> Option<Self> {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let unix_id = {
+            use std::os::unix::fs::MetadataExt;
+            (md.dev(), md.ino(), md.ctime(), md.ctime_nsec())
+        };
+        Some(Self {
+            len: md.len(),
+            modified: md.modified().ok(),
+            created: md.created().ok(),
+            #[cfg(unix)]
+            unix_id,
+        })
+    }
+}
+
+type SnapExpectedCacheMap =
+    HashMap<(std::path::PathBuf, String), (SnapFileStamp, Arc<SnapExpectedTable>)>;
+
+static SNAP_EXPECTED_TABLE_CACHE: LazyLock<Mutex<SnapExpectedCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 스냅샷 부재·손상 시 축출+재바인딩을 프로세스 내에서 직렬화한다 (`#54` Round 5 B2).
+static RULES_REBIND_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn read_bytes_capped_no_hash(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if let Ok(md) = f.metadata() {
+        if md.len() > max_bytes {
+            return Err(format!("file exceeds cap ({} > {max_bytes})", md.len()));
+        }
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(f, max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds cap ({} > {max_bytes})", buf.len()));
+    }
+    Ok(buf)
+}
+
+fn load_snap_expected_table(sem_dir: &Path, rules_ver: &str) -> Option<Arc<SnapExpectedTable>> {
+    if rules_ver.is_empty() || !crate::unit_cas::is_safe_ver_token(rules_ver) {
+        return None;
+    }
+    let p = rules_snapshot_path(sem_dir, rules_ver)?;
+    let key = (sem_dir.to_path_buf(), rules_ver.to_string());
+    let Ok(md) = std::fs::symlink_metadata(&p) else {
+        SNAP_EXPECTED_TABLE_CACHE.lock().unwrap().remove(&key);
+        return None;
+    };
+    let stamp = SnapFileStamp::from_symlink_meta(&md);
+    if let Some(st) = &stamp {
+        if let Some((cached_st, arc)) = SNAP_EXPECTED_TABLE_CACHE.lock().unwrap().get(&key).cloned()
+        {
+            if &cached_st == st {
+                return Some(arc);
+            }
+        }
+    }
+    let bytes = read_bytes_capped_no_hash(&p, MAX_RULES_SNAPSHOT_BYTES).ok()?;
+    parse_and_verify_rules_snapshot_bytes(&bytes, rules_ver).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = v.as_object()?;
+    match obj.get("norm_json") {
+        None | Some(Value::Null) => {}
+        _ => return None,
+    }
+    let exp = match obj.get("kb_json") {
+        None | Some(Value::Null) => SnapExpectedTable {
+            kb_sha16: String::new(),
+            ref_tbl: ksem_front::kterm::TermTable::empty(),
+            subs_count: 0,
+            probe_corpus: String::new(),
+            expected_probe: (String::new(), Vec::new()),
+            fallback_singles: Vec::new(),
+        },
+        Some(Value::String(kb_str)) => {
+            let kb_sha16 = crate::rules_ver_from_kb_bytes(kb_str.as_bytes());
+            let ref_tbl = ksem_front::kterm::TermTable::from_json(kb_str).ok()?;
+            let kb_val: Value =
+                serde_json::from_str(kb_str.strip_prefix('\u{feff}').unwrap_or(kb_str)).ok()?;
+            let subs_count = ref_tbl.report.loaded_subs;
+            let mut valid_pairs = Vec::with_capacity(subs_count);
+            let mut seen_f = std::collections::HashSet::new();
+            if let Some(arr) = kb_val.get("substitutions").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let Some(io) = item.as_object() else { continue };
+                    let (Some(f), Some(t)) = (
+                        io.get("find").and_then(|x| x.as_str()),
+                        io.get("to").and_then(|x| x.as_str()),
+                    ) else {
+                        continue;
+                    };
+                    if !seen_f.insert(f.to_string()) {
+                        continue;
+                    }
+                    let want_lbl = format!("S:{f}->{t}");
+                    let (got_t, got_lbls) = ref_tbl.apply(f);
+                    if got_t == t && got_lbls.len() == 1 && got_lbls[0] == want_lbl {
+                        valid_pairs.push((f.to_string(), t.to_string(), want_lbl));
+                    }
+                }
+            }
+            if valid_pairs.len() != subs_count {
+                return None;
+            }
+            let probe_corpus = valid_pairs
+                .iter()
+                .map(|(f, _, _)| f.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected_probe = ref_tbl.apply(&probe_corpus);
+            let covered: std::collections::HashSet<&str> =
+                expected_probe.1.iter().map(String::as_str).collect();
+            let fallback_singles: Vec<(String, String, String)> = valid_pairs
+                .into_iter()
+                .filter(|(_, _, lbl)| !covered.contains(lbl.as_str()))
+                .collect();
+            SnapExpectedTable {
+                kb_sha16,
+                ref_tbl,
+                subs_count,
+                probe_corpus,
+                expected_probe,
+                fallback_singles,
+            }
+        }
+        _ => return None,
+    };
+    let arc = Arc::new(exp);
+    let post_stamp = std::fs::symlink_metadata(&p)
+        .ok()
+        .and_then(|m| SnapFileStamp::from_symlink_meta(&m));
+    // 읽기 전후 스탬프가 일치할 때만 캐시에 넣어 동시 파일 교체 TOCTOU 경합을 원천 차단한다 (`#54` Round 5 B-N2).
+    if let (Some(pre_st), Some(post_st)) = (&stamp, post_stamp) {
+        if pre_st == &post_st {
+            let mut cache = SNAP_EXPECTED_TABLE_CACHE.lock().unwrap();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(key, (post_st, arc.clone()));
+        }
+    }
+    Some(arc)
+}
+
+#[inline]
+fn surface_equiv_one(
+    s: &str,
+    tbl: &ksem_front::kterm::TermTable,
+    ref_tbl: &ksem_front::kterm::TermTable,
+) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let (ta, ua) = tbl.apply(s);
+    let (tb, ub) = ref_tbl.apply(s);
+    ta == tb && ua == ub && tbl.match_nouns(&ta) == ref_tbl.match_nouns(&tb)
+}
+
+/// 가변 공개 필드 `tbl.report.loaded_subs` 에 의존하지 않고, `ksem-front` 가 `TermTable` 을 호출하는
+/// 모든 유닛 표면(원문·`knorm`·문장·단서·절·쉼표/세미콜론 분할 조각)에서 `tbl` 과 스냅샷 기준 표(`ref_tbl`)의
+/// `apply` 및 `match_nouns` 결과가 100% 동일한지 O(|cleaned|) 에 직접 검증한다 (`#54` Round 4 A-N1 / A-N3).
+fn unit_surfaces_equiv(
+    cleaned: &str,
+    tbl: &ksem_front::kterm::TermTable,
+    ref_tbl: &ksem_front::kterm::TermTable,
+) -> bool {
+    if std::ptr::eq(tbl, ref_tbl) {
+        return true;
+    }
+    if tbl.nouns.len() != ref_tbl.nouns.len() {
+        return false;
+    }
+    if !surface_equiv_one(cleaned, tbl, ref_tbl) {
+        return false;
+    }
+    let (normed, _) = ksem_front::knorm::TABLE.apply(cleaned);
+    if normed != cleaned && !surface_equiv_one(&normed, tbl, ref_tbl) {
+        return false;
+    }
+    for sent in ksem_front::lexer::sentences(cleaned) {
+        let body = ksem_front::lexer::strip_proviso(&sent).unwrap_or(sent.as_str());
+        for cl in ksem_front::lexer::clauses(body) {
+            if !surface_equiv_one(&cl, tbl, ref_tbl) {
+                return false;
+            }
+            let (ncl, _) = ksem_front::knorm::TABLE.apply(&cl);
+            if ncl != cl && !surface_equiv_one(&ncl, tbl, ref_tbl) {
+                return false;
+            }
+            if cl.contains([',', ';']) {
+                for seg in cl.split([',', ';']) {
+                    let seg = seg.trim();
+                    if !seg.is_empty() {
+                        if !surface_equiv_one(seg, tbl, ref_tbl) {
+                            return false;
+                        }
+                        let (nseg, _) = ksem_front::knorm::TABLE.apply(seg);
+                        if nseg != seg && !surface_equiv_one(&nseg, tbl, ref_tbl) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn law_surfaces_equiv(
+    law: &Value,
+    tbl: &ksem_front::kterm::TermTable,
+    ref_tbl: &ksem_front::kterm::TermTable,
+) -> bool {
+    let Some(arts) = law.get("articles").and_then(|v| v.as_array()) else {
+        return true;
+    };
+    for art in arts {
+        if let Some(at) = art.get("text").and_then(|v| v.as_str()) {
+            let ct = ksem_front::clean(at, true);
+            if !unit_surfaces_equiv(&ct, tbl, ref_tbl) {
+                return false;
+            }
+        }
+        if let Some(paras) = art.get("paras").and_then(|v| v.as_array()) {
+            for p in paras {
+                if let Some(pt) = p.get("text").and_then(|v| v.as_str()) {
+                    let ct = ksem_front::clean(pt, false);
+                    if !unit_surfaces_equiv(&ct, tbl, ref_tbl) {
+                        return false;
+                    }
+                }
+                if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
+                    for it in items {
+                        if let Some(itx) = it.get("text").and_then(|v| v.as_str()) {
+                            let ct = ksem_front::clean(itx, false);
+                            if !unit_surfaces_equiv(&ct, tbl, ref_tbl) {
+                                return false;
+                            }
+                        }
+                        if let Some(subs) = it.get("subs").and_then(|v| v.as_array()) {
+                            for sb in subs {
+                                if let Some(stx) = sb.get("text").and_then(|v| v.as_str()) {
+                                    let ct = ksem_front::clean(stx, false);
+                                    if !unit_surfaces_equiv(&ct, tbl, ref_tbl) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// 법령 단위(1회/법령)에서 커스텀 `TermTable` 이 `_rules_snap_<rules_ver>.json` 과 전역 일치하고
+/// 대상 법령의 모든 유닛 표면에서도 기준 표(`ref_tbl`)와 100% 동일하게 동작하는지 검증한다 (`#54` Round 3/4 B-R3-1, A-N3).
+fn term_table_matches_rules_snapshot_for_law(
+    sem_dir: &Path,
+    rules_ver: &str,
+    tbl: &ksem_front::kterm::TermTable,
+    law: &Value,
+) -> bool {
+    let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) else {
+        return false;
+    };
+    if std::ptr::eq(tbl, &*ksem_front::kterm::TABLE) {
+        return exp.kb_sha16 == active_default_rules_ver();
+    }
+    if tbl.nouns.len() != exp.ref_tbl.nouns.len()
+        || tbl.report.loaded_subs != exp.subs_count
+        || tbl.nouns != exp.ref_tbl.nouns
+    {
+        return false;
+    }
+    if !exp.probe_corpus.is_empty() && tbl.apply(&exp.probe_corpus) != exp.expected_probe {
+        return false;
+    }
+    if !exp.fallback_singles.iter().all(|(f, want_t, want_lbl)| {
+        let (got_t, got_lbls) = tbl.apply(f);
+        &got_t == want_t && got_lbls.len() == 1 && &got_lbls[0] == want_lbl
+    }) {
+        return false;
+    }
+    law_surfaces_equiv(law, tbl, &exp.ref_tbl)
+}
+
+/// 디스크 부작용 없이 현재 `sem_dir` 의 스냅샷 기준으로 기본 표(`kterm::TABLE`)가 `version` 의 `rules_ver` 축과 호환되는지 검사한다 (`#54` Round 4 A-B1 / B-B1).
+pub fn default_table_matches_version(sem_dir: &Path, version: &str) -> bool {
+    let Some((_, rules_ver)) = split_version_axes_checked(version) else {
+        return false;
+    };
+    default_table_matches_rules_ver_readonly(sem_dir, rules_ver)
+}
+
+/// `sem/<lid>.jsonl` 첫 줄 메타에 `version` 이 기록돼 있을 때 그 `rules_ver` 스냅샷이 활성 기본 표(`kterm::TABLE`)와 호환되는지 검사한다 (`#54` Round 4 A-B1 / B-B1).
+pub fn sem_file_matches_default_table(sem_dir: &Path, lid: &str) -> bool {
+    let p = sem_dir.join(format!("{lid}.jsonl"));
+    match peek_cached_file_version_axes(&p) {
+        Some((_, rules_ver)) => default_table_matches_rules_ver_readonly(sem_dir, &rules_ver),
+        // 법령 파일이 아예 없으면 호출자(`rec_hit`)의 존재 검사에 맡긴다. 파일이 존재하는데
+        // 첫 줄 `_meta` 를 읽을 수 없으면(손상·절단·상한 초과) 어느 `rules_ver` 축의 산출물인지
+        // 단정할 수 없으므로 기본 표 호환으로 보지 않는다(fail-closed, `#54` Round 6 B-B1).
+        None => matches!(
+            std::fs::symlink_metadata(&p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+    }
+}
+
+fn sem_dir_has_any_artifact_for_rules_ver(sem_dir: &Path, rules_ver: &str) -> bool {
+    if crate::unit_cas::cas_has_any_record_for_rules_ver(sem_dir, rules_ver) {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(sem_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // 첫 줄 메타를 파싱할 수 없는 `*.jsonl` 도 활성 축출 경로(`purge_all_artifacts_for_rules_ver`,
+            // `map_or(true, ..)`)와 같은 기준으로 산출물 증거에 포함해 과잉 무효화(미스) 방향으로만
+            // 떨어뜨린다 (`#54` Round 6 B-B1, INV-03/INV-05).
+            if !name.starts_with('_')
+                && name.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&p).map_or(true, |(_, rv)| rv == rules_ver)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn purge_all_artifacts_for_rules_ver(sem_dir: &Path, rules_ver: &str) {
+    crate::unit_cas::cas_purge_rules_ver(sem_dir, rules_ver);
+    let rec_dir = sem_dir.join("_rec");
+    let mut removed_any_law = false;
+    if let Ok(rd) = std::fs::read_dir(sem_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with('_')
+                && name.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&p).map_or(true, |(_, rv)| rv == rules_ver)
+            {
+                let _ = std::fs::remove_file(&p);
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, stem));
+                }
+                removed_any_law = true;
+            }
+        }
+    }
+    if removed_any_law {
+        let _ = std::fs::remove_file(sem_dir.join("_rec_index.pkl"));
+    }
+}
+
+fn default_table_matches_rules_ver_readonly(sem_dir: &Path, rules_ver: &str) -> bool {
+    if rules_ver.is_empty() {
+        return true;
+    }
+    let active_rv = active_default_rules_ver();
+    if !active_rv.is_empty() && rules_ver == active_rv {
+        return true;
+    }
+    if is_16_lower_hex(rules_ver) {
+        return false;
+    }
+    if !crate::unit_cas::is_safe_ver_token(rules_ver) {
+        return false;
+    }
+    let Some(snap_p) = rules_snapshot_path(sem_dir, rules_ver) else {
+        return false;
+    };
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
+    }
+    // 스냅샷 파일이 손상/깨진 링크로 존재하거나, 스냅샷이 삭제된 상태에서 이미 해당 `rules_ver` 산출물이 남아 있으면
+    // 읽기 전용 검사(`rec_hit` 등)에서는 절대 기본 표 호환으로 단정하지 않고 미스(과잉 무효화)로 떨어뜨린다 (`#54` Round 5 A-B2 / B-B1).
+    if std::fs::symlink_metadata(&snap_p).is_ok() {
+        return false;
+    }
+    !sem_dir_has_any_artifact_for_rules_ver(sem_dir, rules_ver)
+}
+
+/// 기본 표(`term_table: None`, `kterm::TABLE`)가 지정한 `(sem_dir, rules_ver)` 캐시 축과 일치하는지 검증하고,
+/// 심볼릭 `rules_ver` 스냅샷이 부재·손상일 때는 해당 `rules_ver` 의 기존 CAS·법령·`_rec` 잔재를 먼저 전수 축출한 뒤
+/// 활성 기본 표 스냅샷을 원자적으로 바인딩한다 (`#54` Round 4/5 A-B1, A-B2, B-B1).
+fn default_table_matches_rules_ver(sem_dir: &Path, rules_ver: &str) -> bool {
+    if rules_ver.is_empty() {
+        return true;
+    }
+    let active_rv = active_default_rules_ver();
+    if !active_rv.is_empty() && rules_ver == active_rv {
+        return true;
+    }
+    if is_16_lower_hex(rules_ver) || !crate::unit_cas::is_safe_ver_token(rules_ver) {
+        return false;
+    }
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
+    }
+    // 락 획득 후 스냅샷을 다시 확인해, 다른 작업자가 이미 바인딩한 스냅샷과 새로 쓴 법령 파일을
+    // 뒤늦게 축출하는 병렬 작업자 경합을 막는다 (`#54` Round 5 B2).
+    let _g = RULES_REBIND_LOCK.lock().unwrap();
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
+    }
+    // 스냅샷이 부재하거나 손상된 경우: 이전 바인딩 커스텀 표가 남겼을 수 있는 동일 `rules_ver` 산출물을 무조건 축출한다.
+    purge_all_artifacts_for_rules_ver(sem_dir, rules_ver);
+    if sem_dir.is_dir() {
+        let Some(kb_s) = active_default_kb_str() else {
+            return false;
+        };
+        if let Some(snap_p) = rules_snapshot_path(sem_dir, rules_ver) {
+            if std::fs::symlink_metadata(&snap_p).is_ok() {
+                let _ = std::fs::remove_file(&snap_p);
+            }
+        }
+        return persist_rules_snapshot(sem_dir, rules_ver, None, Some(kb_s)).is_ok();
+    }
+    true
+}
+
+fn unbound_table_marker_path(sem_dir: &Path, law_id: &str) -> std::path::PathBuf {
+    sem_dir.join(format!("_unbound_tbl_{law_id}.marker"))
+}
+
+/// 깨진 심볼릭 링크를 포함해 비바인딩 커스텀 표 사이드카 마커가 파일시스템 엔트리로 존재하는지 확인한다 (`#54` Round 4 B-B1 / B-B2).
+pub fn has_unbound_table_marker(sem_dir: &Path, law_id: &str) -> bool {
+    std::fs::symlink_metadata(unbound_table_marker_path(sem_dir, law_id)).is_ok()
+}
+
+fn cas_allowed_for_unit(
+    cleaned: &str,
+    c: &SemExecCtx<'_>,
+    cas: &crate::unit_cas::UnitCas,
+    rules_ver: &str,
+) -> bool {
+    match c.term_table {
+        None => default_table_matches_rules_ver(cas.sem_dir(), rules_ver),
+        Some(tbl) => {
+            let Some(exp) = load_snap_expected_table(cas.sem_dir(), rules_ver) else {
+                return false;
+            };
+            if std::ptr::eq(tbl, &*ksem_front::kterm::TABLE) {
+                return exp.kb_sha16 == active_default_rules_ver();
+            }
+            if tbl.nouns.len() != exp.ref_tbl.nouns.len()
+                || tbl.report.loaded_subs != exp.subs_count
+            {
+                return false;
+            }
+            if exp.subs_count <= 64 {
+                if tbl.nouns != exp.ref_tbl.nouns {
+                    return false;
+                }
+                if !exp.probe_corpus.is_empty()
+                    && tbl.apply(&exp.probe_corpus) != exp.expected_probe
+                {
+                    return false;
+                }
+                if !exp.fallback_singles.iter().all(|(f, want_t, want_lbl)| {
+                    let (got_t, got_lbls) = tbl.apply(f);
+                    &got_t == want_t && got_lbls.len() == 1 && &got_lbls[0] == want_lbl
+                }) {
+                    return false;
+                }
+            }
+            unit_surfaces_equiv(cleaned, tbl, &exp.ref_tbl)
+        }
+    }
+}
+
+fn mem_cache_allowed_for_ctx(ctx: Option<&SemExecCtx<'_>>) -> bool {
+    if !norm_unit_cache_enabled() {
+        return false;
+    }
+    match ctx {
+        None => true,
+        Some(c) => {
+            if c.term_table.is_some() {
+                return false;
+            }
+            let (_, rv) = split_version_axes(c.version);
+            rv.is_empty() || rv == active_default_rules_ver()
+        }
+    }
+}
+
 fn analyze_text_cached_with_ctx(cleaned: &str, ctx: Option<&SemExecCtx<'_>>) -> R<Arc<Vec<Value>>> {
-    let use_mem = norm_unit_cache_enabled();
+    let use_mem = mem_cache_allowed_for_ctx(ctx);
     let mkey = if use_mem {
         let k = mem_cache_key(ctx, cleaned);
         if let Some(hit) = NORM_TEXT_CACHE.get(&k) {
@@ -371,17 +927,20 @@ fn analyze_text_cached_with_ctx(cleaned: &str, ctx: Option<&SemExecCtx<'_>>) -> 
         None
     };
 
+    let mut allow_cas_store = false;
     if let Some(c) = ctx {
         if let Some(cas) = c.unit_cas {
             let (want_code, want_rules) = split_version_axes(c.version);
-            if !want_code.is_empty() {
+            if !want_code.is_empty() && cas_allowed_for_unit(cleaned, c, cas, want_rules) {
+                allow_cas_store = true;
                 if let Some(rows) = cas.lookup_text(
                     cleaned,
                     want_code,
                     want_rules,
                     c.delta_filter,
-                    c.code_delta.as_ref(),
+                    c.code_delta,
                     unit_may_be_affected_by_delta,
+                    resolve_delta_filter_for_sem_dir,
                 ) {
                     UNIT_CAS_HITS.fetch_add(1, Ordering::Relaxed);
                     if let Some(st) = c.stats {
@@ -409,11 +968,13 @@ fn analyze_text_cached_with_ctx(cleaned: &str, ctx: Option<&SemExecCtx<'_>>) -> 
         st.parse_calls.fetch_add(1, Ordering::Relaxed);
     }
     let (vals, provs) = parse_text_raw_with_prov(cleaned, ctx.and_then(|c| c.term_table))?;
-    if let Some(c) = ctx {
-        if let Some(cas) = c.unit_cas {
-            let (code_ver, rules_ver) = split_version_axes(c.version);
-            if !code_ver.is_empty() {
-                cas.store_text(cleaned, code_ver, rules_ver, &provs, &vals);
+    if allow_cas_store {
+        if let Some(c) = ctx {
+            if let Some(cas) = c.unit_cas {
+                let (code_ver, rules_ver) = split_version_axes(c.version);
+                if !code_ver.is_empty() {
+                    cas.store_text(cleaned, code_ver, rules_ver, &provs, &vals);
+                }
             }
         }
     }
@@ -428,7 +989,7 @@ fn analyze_item_cached_with_ctx(
     cleaned: &str,
     ctx: Option<&SemExecCtx<'_>>,
 ) -> R<Arc<(bool, Value)>> {
-    let use_mem = norm_unit_cache_enabled();
+    let use_mem = mem_cache_allowed_for_ctx(ctx);
     let mkey = if use_mem {
         let k = mem_cache_key(ctx, cleaned);
         if let Some(hit) = NORM_ITEM_CACHE.get(&k) {
@@ -440,17 +1001,20 @@ fn analyze_item_cached_with_ctx(
         None
     };
 
+    let mut allow_cas_store = false;
     if let Some(c) = ctx {
         if let Some(cas) = c.unit_cas {
             let (want_code, want_rules) = split_version_axes(c.version);
-            if !want_code.is_empty() {
+            if !want_code.is_empty() && cas_allowed_for_unit(cleaned, c, cas, want_rules) {
+                allow_cas_store = true;
                 if let Some(pair) = cas.lookup_item(
                     cleaned,
                     want_code,
                     want_rules,
                     c.delta_filter,
-                    c.code_delta.as_ref(),
+                    c.code_delta,
                     unit_may_be_affected_by_delta,
+                    resolve_delta_filter_for_sem_dir,
                 ) {
                     UNIT_CAS_HITS.fetch_add(1, Ordering::Relaxed);
                     if let Some(st) = c.stats {
@@ -478,11 +1042,13 @@ fn analyze_item_cached_with_ctx(
         st.parse_calls.fetch_add(1, Ordering::Relaxed);
     }
     let (ok, val, prov) = parse_item_raw_with_prov(cleaned, ctx.and_then(|c| c.term_table))?;
-    if let Some(c) = ctx {
-        if let Some(cas) = c.unit_cas {
-            let (code_ver, rules_ver) = split_version_axes(c.version);
-            if !code_ver.is_empty() {
-                cas.store_item(cleaned, code_ver, rules_ver, prov, ok, &val);
+    if allow_cas_store {
+        if let Some(c) = ctx {
+            if let Some(cas) = c.unit_cas {
+                let (code_ver, rules_ver) = split_version_axes(c.version);
+                if !code_ver.is_empty() {
+                    cas.store_item(cleaned, code_ver, rules_ver, prov, ok, &val);
+                }
             }
         }
     }
@@ -500,27 +1066,157 @@ pub fn rules_snapshot_path(sem_dir: &Path, rules_ver: &str) -> Option<std::path:
     Some(sem_dir.join(format!("_rules_snap_{rules_ver}.json")))
 }
 
-/// 지정한 `rules_ver` 의 규칙표 원문(`norm_json`, `kb_json`)을 원자적으로 `sem_dir/_rules_snap_<rules_ver>.json` 에 영속화한다 (#37).
+fn is_16_lower_hex(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+pub fn rules_snapshot_content_sha256(
+    rules_ver: &str,
+    norm_json: Option<&str>,
+    kb_json: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw-rules-snap-v2\0");
+    h.update((rules_ver.len() as u32).to_le_bytes());
+    h.update(rules_ver.as_bytes());
+    match norm_json {
+        Some(n) => {
+            h.update([1u8]);
+            h.update((n.len() as u64).to_le_bytes());
+            h.update(n.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    match kb_json {
+        Some(k) => {
+            h.update([1u8]);
+            h.update((k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn clear_delta_filter_cache() {
+    let mut g = DELTA_FILTER_CACHE.lock().unwrap();
+    g.map.clear();
+    g.order.clear();
+}
+
+fn parse_and_verify_rules_snapshot_bytes(
+    bytes: &[u8],
+    rules_ver: &str,
+) -> Result<(ksem_front::RuleTableSnapshot, String), String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "snapshot must be JSON object".to_string())?;
+    if obj.get("schema").and_then(|x| x.as_u64()) != Some(2) {
+        return Err("snapshot schema != 2".into());
+    }
+    if obj.get("rules_ver").and_then(|x| x.as_str()) != Some(rules_ver) {
+        return Err("snapshot rules_ver mismatch".into());
+    }
+    let stored_sha = obj
+        .get("content_sha256")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "missing content_sha256".to_string())?;
+    let norm_opt = match obj.get("norm_json") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("norm_json must be string or null".into()),
+    };
+    let kb_opt = match obj.get("kb_json") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("kb_json must be string or null".into()),
+    };
+    let want_sha = rules_snapshot_content_sha256(rules_ver, norm_opt, kb_opt);
+    if stored_sha != want_sha {
+        return Err("snapshot content_sha256 mismatch".into());
+    }
+    // 프로덕션 16자리 소문자 hex `rules_ver`(`rules_ver_from_kb_bytes`)에 대해서는
+    // `norm_json` 추가 우회를 금지(`norm_opt.is_none()` 강제)하고 `kb_json` 원문 해시와 `rules_ver` 의 직접 일치를 강제한다 (#54 A-B2).
+    if is_16_lower_hex(rules_ver) {
+        if norm_opt.is_some() {
+            return Err("16-hex rules_ver prohibits non-null norm_json".into());
+        }
+        let kb_s =
+            kb_opt.ok_or_else(|| "16-hex rules_ver requires non-null kb_json".to_string())?;
+        let actual_rv = crate::rules_ver_from_kb_bytes(kb_s.as_bytes());
+        if actual_rv != rules_ver {
+            return Err(format!(
+                "kb_json hash mismatch ({actual_rv} != {rules_ver})"
+            ));
+        }
+    }
+    let snap = ksem_front::RuleTableSnapshot::from_json_pair(norm_opt, kb_opt)?;
+    Ok((snap, want_sha))
+}
+
+const MAX_RULES_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 지정한 `rules_ver` 의 규칙표 원문(`norm_json`, `kb_json`)을 원자적으로 `sem_dir/_rules_snap_<rules_ver>.json` 에 영속화한다 (#37 / #54).
+/// 기존 파일이 있더라도 무결성 및 `content_sha256` 대조에 실패하면 즉시 원자적으로 재기록한다 (`INV-03`/`INV-07`).
 pub fn persist_rules_snapshot(
     sem_dir: &Path,
     rules_ver: &str,
     norm_json: Option<&str>,
     kb_json: Option<&str>,
 ) -> Result<std::path::PathBuf, String> {
+    if is_16_lower_hex(rules_ver) {
+        if norm_json.is_some() {
+            return Err(
+                "persist_rules_snapshot: 16-hex rules_ver prohibits non-null norm_json".into(),
+            );
+        }
+        let kb_s =
+            kb_json.ok_or_else(|| "16-hex rules_ver requires non-null kb_json".to_string())?;
+        let actual_rv = crate::rules_ver_from_kb_bytes(kb_s.as_bytes());
+        if actual_rv != rules_ver {
+            return Err(format!(
+                "persist_rules_snapshot kb_json hash mismatch ({actual_rv} != {rules_ver})"
+            ));
+        }
+    }
     let _ = ksem_front::RuleTableSnapshot::from_json_pair(norm_json, kb_json)?;
     let dst = rules_snapshot_path(sem_dir, rules_ver)
         .ok_or_else(|| format!("유효하지 않은 rules_ver 토큰: {rules_ver:?}"))?;
+    let want_sha = rules_snapshot_content_sha256(rules_ver, norm_json, kb_json);
     if dst.is_file() {
-        return Ok(dst);
+        if let Ok((existing_bytes, _)) =
+            crate::unit_cas::read_file_capped(&dst, MAX_RULES_SNAPSHOT_BYTES)
+        {
+            if let Ok((_, existing_sha)) =
+                parse_and_verify_rules_snapshot_bytes(&existing_bytes, rules_ver)
+            {
+                if existing_sha == want_sha {
+                    return Ok(dst);
+                }
+            }
+        }
     }
+    // 기존 스냅샷과 해시가 다르거나 기존 스냅샷이 삭제·손상된 뒤 새로 바인딩할 때는 해당 `rules_ver` 의 기존 CAS·법령·`_rec` 잔재를 전수 축출한다 (`#54` Round 4/5 A-B1, A-B2, B-B1).
+    if !is_16_lower_hex(rules_ver) {
+        purge_all_artifacts_for_rules_ver(sem_dir, rules_ver);
+    }
+    SNAP_EXPECTED_TABLE_CACHE
+        .lock()
+        .unwrap()
+        .remove(&(sem_dir.to_path_buf(), rules_ver.to_string()));
     let payload = serde_json::to_vec(&json!({
-        "schema": 1,
+        "schema": 2,
         "rules_ver": rules_ver,
         "norm_json": norm_json,
         "kb_json": kb_json,
+        "content_sha256": want_sha,
     }))
     .map_err(|e| e.to_string())?;
     crate::unit_cas::atomic_write_bytes(&dst, &payload)?;
+    clear_delta_filter_cache();
     Ok(dst)
 }
 
@@ -555,35 +1251,152 @@ pub fn load_rules_snapshot(
     rules_ver: &str,
 ) -> Option<ksem_front::RuleTableSnapshot> {
     let p = rules_snapshot_path(sem_dir, rules_ver)?;
-    let bytes = std::fs::read(&p).ok()?;
-    let parsed = (|| -> Result<ksem_front::RuleTableSnapshot, String> {
-        let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| "snapshot must be JSON object".to_string())?;
-        if obj.get("schema").and_then(|x| x.as_u64()) != Some(1) {
-            return Err("snapshot schema != 1".into());
+    if !p.exists() {
+        return None;
+    }
+    let (bytes, _) = match crate::unit_cas::read_file_capped(&p, MAX_RULES_SNAPSHOT_BYTES) {
+        Ok(pair) => pair,
+        Err(why) => {
+            eprintln!(
+                "klaw-sem: 경고: 규칙 스냅샷 읽기/상한 검증 실패({}) — 폐기 후 폴백합니다: {why}",
+                p.display()
+            );
+            let _ = std::fs::remove_file(&p);
+            clear_delta_filter_cache();
+            return None;
         }
-        if obj.get("rules_ver").and_then(|x| x.as_str()) != Some(rules_ver) {
-            return Err("snapshot rules_ver mismatch".into());
-        }
-        let norm_opt = match obj.get("norm_json") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(_) => return Err("norm_json must be string or null".into()),
-        };
-        let kb_opt = match obj.get("kb_json") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(_) => return Err("kb_json must be string or null".into()),
-        };
-        ksem_front::RuleTableSnapshot::from_json_pair(norm_opt, kb_opt)
-    })();
-    match parsed {
-        Ok(snap) => Some(snap),
+    };
+    match parse_and_verify_rules_snapshot_bytes(&bytes, rules_ver) {
+        Ok((snap, _)) => Some(snap),
         Err(why) => {
             eprintln!(
                 "klaw-sem: 경고: 규칙 스냅샷 손상({}) — 폐기 후 비-A 조문 전체 재파싱으로 폴백합니다: {why}",
+                p.display()
+            );
+            let _ = std::fs::remove_file(&p);
+            clear_delta_filter_cache();
+            None
+        }
+    }
+}
+
+const MAX_SEEN_CODE_VERS: usize = 512;
+
+#[derive(Debug, Clone)]
+struct ActiveSemState {
+    code_ver: String,
+    rules_ver: String,
+    unit_core_hash: String,
+    auto_zero_epoch: String,
+    seen_code_vers: Vec<String>,
+}
+
+impl ActiveSemState {
+    fn compute_sha256(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"klaw-active-sem-state-v2\0");
+        for f in [
+            self.code_ver.as_str(),
+            self.rules_ver.as_str(),
+            self.unit_core_hash.as_str(),
+            self.auto_zero_epoch.as_str(),
+        ] {
+            h.update((f.len() as u32).to_le_bytes());
+            h.update(f.as_bytes());
+        }
+        if !self.seen_code_vers.is_empty() {
+            h.update((self.seen_code_vers.len() as u32).to_le_bytes());
+            for cv in &self.seen_code_vers {
+                h.update((cv.len() as u32).to_le_bytes());
+                h.update(cv.as_bytes());
+            }
+        }
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+fn active_sem_state_path(sem_dir: &Path) -> std::path::PathBuf {
+    sem_dir.join("_active_sem_state.json")
+}
+
+fn read_active_sem_state(sem_dir: &Path) -> Option<ActiveSemState> {
+    let p = active_sem_state_path(sem_dir);
+    if !p.exists() {
+        return None;
+    }
+    let parsed = crate::unit_cas::read_file_capped(&p, crate::unit_cas::MAX_SMALL_SPEC_BYTES)
+        .and_then(|(bytes, _)| {
+            let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let obj = v
+                .as_object()
+                .ok_or_else(|| "active_sem_state must be object".to_string())?;
+            if obj.get("schema").and_then(|x| x.as_u64()) != Some(2) {
+                return Err("active_sem_state schema != 2".into());
+            }
+            let code_ver = obj
+                .get("code_ver")
+                .and_then(|x| x.as_str())
+                .filter(|s| crate::unit_cas::is_safe_ver_token(s))
+                .ok_or_else(|| "invalid code_ver".to_string())?
+                .to_string();
+            let rules_ver = obj
+                .get("rules_ver")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "missing rules_ver".to_string())?;
+            if !rules_ver.is_empty() && !crate::unit_cas::is_safe_ver_token(rules_ver) {
+                return Err("invalid rules_ver".into());
+            }
+            let unit_core_hash = obj
+                .get("unit_core_hash")
+                .and_then(|x| x.as_str())
+                .filter(|s| crate::unit_cas::is_safe_ver_token(s))
+                .ok_or_else(|| "invalid unit_core_hash".to_string())?
+                .to_string();
+            let auto_zero_epoch = obj
+                .get("auto_zero_epoch")
+                .and_then(|x| x.as_str())
+                .filter(|s| crate::unit_cas::is_safe_ver_token(s))
+                .ok_or_else(|| "invalid auto_zero_epoch".to_string())?
+                .to_string();
+            let mut seen_code_vers = Vec::new();
+            if let Some(sv) = obj.get("seen_code_vers") {
+                let arr = sv
+                    .as_array()
+                    .ok_or_else(|| "seen_code_vers must be array".to_string())?;
+                if arr.len() > MAX_SEEN_CODE_VERS {
+                    return Err("seen_code_vers exceeds MAX_SEEN_CODE_VERS".into());
+                }
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .filter(|s| crate::unit_cas::is_safe_ver_token(s))
+                        .ok_or_else(|| "invalid token in seen_code_vers".to_string())?;
+                    if !seen_code_vers.iter().any(|x| x == s) {
+                        seen_code_vers.push(s.to_string());
+                    }
+                }
+            }
+            let st = ActiveSemState {
+                code_ver,
+                rules_ver: rules_ver.to_string(),
+                unit_core_hash,
+                auto_zero_epoch,
+                seen_code_vers,
+            };
+            let stored_sha = obj
+                .get("state_sha256")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| "missing state_sha256".to_string())?;
+            if stored_sha != st.compute_sha256() {
+                return Err("active_sem_state state_sha256 mismatch".into());
+            }
+            Ok(st)
+        });
+    match parsed {
+        Ok(st) => Some(st),
+        Err(why) => {
+            eprintln!(
+                "klaw-sem: 경고: _active_sem_state.json 손상({}) — 폐기합니다: {why}",
                 p.display()
             );
             let _ = std::fs::remove_file(&p);
@@ -592,8 +1405,353 @@ pub fn load_rules_snapshot(
     }
 }
 
-type FilterCacheKey = (std::path::PathBuf, String, String);
-static DELTA_FILTER_CACHE: LazyLock<Mutex<BoundedMap<ksem_front::DeltaRuleFilter>>> =
+fn mint_epoch_token(seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw-auto-zero-epoch-v2\0");
+    h.update(seed.as_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("ep_{}", &hex[..32])
+}
+
+/// `_code_layers_<cur>.json` 손상·유실 상태에서 과거 등장 증거가 발견되거나 비명시 중단 복구가 필요할 때
+/// 기존 어느 세대 에포크와도 절대 충돌하지 않는 고유 복구 에포크를 발급해 과잉 무효화(미스)로만 수렴시킨다 (`#54` Round 3 B-R3-2).
+fn mint_unique_recovery_epoch(cur_unit_core: &str, cur_code_ver: &str) -> String {
+    static RECOVERY_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = RECOVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    mint_epoch_token(&format!(
+        "recovery:{cur_unit_core}:{cur_code_ver}:{}:{nanos}:{seq}",
+        std::process::id()
+    ))
+}
+
+/// 지정한 도착 세대(`cur_code_ver`)를 목표로 하는 기존 디스크 `_code_delta_*_to_<cur>.json` 중
+/// 비-영(non-zero) 명세가 하나라도 존재하는지 검사한다 (`#54` Round 2 B-N2 중단 복구 보호).
+fn has_any_nonzero_incoming_code_delta(sem_dir: &Path, cur_code_ver: &str) -> bool {
+    let suffix = format!("_to_{cur_code_ver}.json");
+    let Ok(rd) = std::fs::read_dir(sem_dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        let Some(old_cv) = s
+            .strip_prefix("_code_delta_")
+            .and_then(|rest| rest.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        if let Some(sp) = crate::unit_cas::load_code_delta_spec(sem_dir, old_cv, cur_code_ver) {
+            if sp != crate::unit_cas::CodeDeltaSpec::default() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `_code_layers_<cur_code_ver>.json` 이 부재/손상일 때 디스크(`_active_sem_state.json`, 입·출력 `_code_delta_*`,
+/// 법령별 `*.jsonl` 첫 줄 메타 전수, `_unit_cas/b_*.pack` 원장/무할당 오프셋 스캔)에 `cur_code_ver` 가 이미 등장했던 흔적이 있는지 검사한다 (`#54` Round 3..5).
+fn has_prior_generation_evidence(
+    sem_dir: &Path,
+    cur_code_ver: &str,
+    prev: Option<&ActiveSemState>,
+) -> bool {
+    if prev.is_some_and(|p| {
+        p.code_ver == cur_code_ver || p.seen_code_vers.iter().any(|x| x == cur_code_ver)
+    }) {
+        return true;
+    }
+    let out_prefix = format!("_code_delta_{cur_code_ver}_to_");
+    let in_suffix = format!("_to_{cur_code_ver}.json");
+    if let Ok(rd) = std::fs::read_dir(sem_dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            if (s.starts_with(&out_prefix) && s.ends_with(".json"))
+                || (s.starts_with("_code_delta_") && s.ends_with(&in_suffix))
+            {
+                return true;
+            }
+            if !s.starts_with('_')
+                && s.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&ent.path())
+                    .is_some_and(|(cv, _)| cv == cur_code_ver)
+            {
+                return true;
+            }
+        }
+    }
+    crate::unit_cas::cas_has_any_record_for_code_ver(sem_dir, cur_code_ver)
+}
+
+fn prepare_sem_dir_for_run_inner(
+    sem_dir: &Path,
+    version: &str,
+    code_delta_json_path: Option<&Path>,
+    cur_unit_core: &str,
+) -> Result<(), String> {
+    std::fs::create_dir_all(sem_dir).map_err(|e| format!("mkdir {}: {e}", sem_dir.display()))?;
+    persist_active_rules_snapshot(sem_dir, version);
+    let (cur_code_ver, cur_rules_ver) = split_version_axes_checked(version)
+        .ok_or_else(|| format!("유효하지 않은 version 형식: {version:?}"))?;
+    if cur_code_ver.is_empty() {
+        if code_delta_json_path.is_some() {
+            return Err("명시 --code-delta 는 비어 있지 않은 code_ver 축을 요구합니다".into());
+        }
+        return Ok(());
+    }
+    if !crate::unit_cas::is_safe_ver_token(cur_code_ver) {
+        return Err(format!("안전하지 않은 code_ver 토큰: {cur_code_ver:?}"));
+    }
+    let prev = read_active_sem_state(sem_dir);
+    let (existing_cur_layers, layers_was_corrupt) =
+        match crate::unit_cas::load_code_layers_state(sem_dir, cur_code_ver) {
+            crate::unit_cas::CodeLayersLoad::Valid(rec) => (Some(rec), false),
+            crate::unit_cas::CodeLayersLoad::CorruptOrUnreadable => (None, true),
+            crate::unit_cas::CodeLayersLoad::Absent => (None, false),
+        };
+
+    // 1. 디스크 상태를 변경하기 전에 명시 `--code-delta` 입력을 먼저 검증한다 (`A-B3`/`A-N1`/`B-N2`).
+    let pending_explicit = if let Some(spec_path) = code_delta_json_path {
+        let (raw, _) =
+            crate::unit_cas::read_file_capped(spec_path, crate::unit_cas::MAX_SMALL_SPEC_BYTES)
+                .map_err(|e| format!("{} 읽기 실패: {e}", spec_path.display()))?;
+        let val: Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("{} JSON 파싱 실패: {e}", spec_path.display()))?;
+        let (spec, explicit_old) =
+            crate::unit_cas::CodeDeltaSpec::from_cli_json_value(&val, Some(cur_code_ver))?;
+        let old_cv = match explicit_old {
+            Some(oc) => {
+                if let Some(p) = &prev {
+                    if p.code_ver != cur_code_ver && p.code_ver != oc {
+                        eprintln!(
+                            "klaw-sem: 경고: 명시 --code-delta 의 old_code_ver({oc})가 직전 활성 상태({})와 다릅니다 — {oc} -> {cur_code_ver} 전이에만 바인딩합니다",
+                            p.code_ver
+                        );
+                    }
+                }
+                oc
+            }
+            None => prev
+                .as_ref()
+                .map(|p| p.code_ver.clone())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "명시 --code-delta 에 old_code_ver 가 없고 직전 _active_sem_state.json 도 없습니다"
+                        .to_string()
+                })?,
+        };
+        if old_cv == cur_code_ver {
+            return Err(format!(
+                "명시 --code-delta 의 old_code_ver({old_cv})가 현재 code_ver({cur_code_ver})와 동일합니다"
+            ));
+        }
+        Some((old_cv, spec))
+    } else {
+        None
+    };
+
+    let lost_prior_layers = existing_cur_layers.is_none()
+        && (layers_was_corrupt
+            || has_prior_generation_evidence(sem_dir, cur_code_ver, prev.as_ref()));
+    let explicit_nonzero = pending_explicit
+        .as_ref()
+        .filter(|(_, sp)| *sp != crate::unit_cas::CodeDeltaSpec::default());
+    let crash_nonzero_recovery = pending_explicit.is_none()
+        && existing_cur_layers.is_none()
+        && has_any_nonzero_incoming_code_delta(sem_dir, cur_code_ver);
+
+    // 2. 에포크 결정, 손상·유실 롤백 보호 및 명시 델타 멱등성 (`#54` Round 2/3 A-B1, B-R3-2, N-R3-1):
+    // - 명시 비-영 `--code-delta` 는 `(old_cv -> cur_code_ver, spec_sha256, old_epoch)` 기반 결정적 에포크를 발급하고,
+    //   동일 전이를 재실행하면 기존 분리 에포크를 그대로 유지해 후속 세대 동치를 흔들지 않는다 (`N-R3-1`).
+    // - `_code_layers_<cur>.json` 이 손상·삭제되었으나 과거 등장 흔적(`seen_code_vers`, 입·출력 `_code_delta_*`,
+    //   법령 `*.jsonl`, CAS 샤드)이 존재하는 롤백에서는 직전 에포크 승계·자동 영-델타를 금지하고 고유 복구 에포크를 발급해
+    //   항상 과잉 무효화(미스)로만 수렴시킨다 (`B-R3-2`).
+    // - 정상 기존 `_code_layers_<cur>.json` 존재 시 에포크를 보존하고, 처음 등장한 신규 세대는 무재해시 승계한다.
+    let (epoch_tok, allow_auto_zero_from_prev) = if let Some((old_cv, spec)) = explicit_nonzero {
+        let old_ep = crate::unit_cas::load_code_layers(sem_dir, old_cv).map(|l| l.auto_zero_epoch);
+        let spec_sha = crate::unit_cas::compute_code_delta_sha256(old_cv, cur_code_ver, spec);
+        let det_tok = mint_epoch_token(&format!(
+            "exp:{cur_unit_core}:{old_cv}->{cur_code_ver}:{spec_sha}:{}",
+            old_ep.as_deref().unwrap_or("none")
+        ));
+        if let Some(ex) = &existing_cur_layers {
+            let persisted = crate::unit_cas::load_code_delta_spec(sem_dir, old_cv, cur_code_ver);
+            let same_transition_rerun = ex.unit_core_hash == cur_unit_core
+                && old_ep.as_deref() != Some(ex.auto_zero_epoch.as_str())
+                && (persisted.as_ref() == Some(spec)
+                    || (persisted.is_none() && ex.auto_zero_epoch == det_tok));
+            if same_transition_rerun {
+                (ex.auto_zero_epoch.clone(), false)
+            } else {
+                (
+                    mint_epoch_token(&format!(
+                        "exp_rot:{cur_unit_core}:{old_cv}->{cur_code_ver}:{spec_sha}:{}",
+                        ex.auto_zero_epoch
+                    )),
+                    false,
+                )
+            }
+        } else if lost_prior_layers {
+            (
+                mint_unique_recovery_epoch(cur_unit_core, cur_code_ver),
+                false,
+            )
+        } else {
+            (det_tok, false)
+        }
+    } else if crash_nonzero_recovery || lost_prior_layers {
+        (
+            mint_unique_recovery_epoch(cur_unit_core, cur_code_ver),
+            false,
+        )
+    } else if let Some(ex) = &existing_cur_layers {
+        if ex.unit_core_hash == cur_unit_core {
+            let same_ep_as_prev = pending_explicit.is_none()
+                && prev.as_ref().is_some_and(|p| {
+                    p.code_ver != cur_code_ver
+                        && p.unit_core_hash == cur_unit_core
+                        && p.auto_zero_epoch == ex.auto_zero_epoch
+                });
+            (ex.auto_zero_epoch.clone(), same_ep_as_prev)
+        } else {
+            (
+                mint_epoch_token(&format!(
+                    "rehash:{cur_unit_core}:{cur_code_ver}:{}",
+                    ex.auto_zero_epoch
+                )),
+                false,
+            )
+        }
+    } else if let Some(p) = &prev {
+        let explicit_matches_prev = pending_explicit
+            .as_ref()
+            .is_none_or(|(oc, _)| oc == &p.code_ver);
+        if p.unit_core_hash == cur_unit_core
+            && explicit_matches_prev
+            && crate::unit_cas::is_safe_ver_token(&p.auto_zero_epoch)
+        {
+            (p.auto_zero_epoch.clone(), pending_explicit.is_none())
+        } else {
+            (
+                mint_epoch_token(&format!("base:{cur_unit_core}:{cur_code_ver}")),
+                false,
+            )
+        }
+    } else {
+        (
+            mint_epoch_token(&format!("base:{cur_unit_core}:{cur_code_ver}")),
+            false,
+        )
+    };
+
+    // 3. 중단 안전 기록 순서 (`B-N2`): `_code_layers` 와 `_active_sem_state` 에 분리된 에포크를 먼저 기록한 뒤
+    //    마지막에 `_code_delta_<old>_to_<cur>.json` 을 기록해 중간 중단 시에도 에포크 오염이 발생하지 않게 한다.
+    let layers = crate::unit_cas::CodeLayersRecord {
+        code_ver: cur_code_ver.to_string(),
+        unit_core_hash: cur_unit_core.to_string(),
+        worker_hash: env!("KLAW_SEM_SUB_WORKER_HASH").to_string(),
+        rec_hash: env!("KLAW_SEM_SUB_REC_HASH").to_string(),
+        junyong_hash: env!("KLAW_SEM_SUB_JUNYONG_HASH").to_string(),
+        chains_hash: env!("KLAW_SEM_SUB_CHAINS_HASH").to_string(),
+        penalty_hash: env!("KLAW_SEM_SUB_PENALTY_HASH").to_string(),
+        auto_zero_epoch: epoch_tok.clone(),
+    };
+    crate::unit_cas::persist_code_layers(sem_dir, &layers)?;
+
+    let mut seen_code_vers = prev
+        .as_ref()
+        .map(|p| p.seen_code_vers.clone())
+        .unwrap_or_default();
+    let mut push_seen = |tok: &str| {
+        if !crate::unit_cas::is_safe_ver_token(tok) {
+            return;
+        }
+        if let Some(pos) = seen_code_vers.iter().position(|x| x == tok) {
+            seen_code_vers.remove(pos);
+        }
+        seen_code_vers.push(tok.to_string());
+        if seen_code_vers.len() > MAX_SEEN_CODE_VERS {
+            let overflow = seen_code_vers.len() - MAX_SEEN_CODE_VERS;
+            seen_code_vers.drain(0..overflow);
+        }
+    };
+    if let Some(p) = &prev {
+        push_seen(&p.code_ver);
+    }
+    push_seen(cur_code_ver);
+
+    let new_state = ActiveSemState {
+        code_ver: cur_code_ver.to_string(),
+        rules_ver: cur_rules_ver.to_string(),
+        unit_core_hash: cur_unit_core.to_string(),
+        auto_zero_epoch: epoch_tok,
+        seen_code_vers,
+    };
+    let seen_vec: Vec<&str> = new_state
+        .seen_code_vers
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let state_payload = serde_json::to_vec(&json!({
+        "schema": 2,
+        "code_ver": new_state.code_ver,
+        "rules_ver": new_state.rules_ver,
+        "unit_core_hash": new_state.unit_core_hash,
+        "auto_zero_epoch": new_state.auto_zero_epoch,
+        "seen_code_vers": seen_vec,
+        "state_sha256": new_state.compute_sha256(),
+    }))
+    .map_err(|e| e.to_string())?;
+    crate::unit_cas::atomic_write_bytes(&active_sem_state_path(sem_dir), &state_payload)?;
+
+    if let Some((old_cv, spec)) = pending_explicit {
+        crate::unit_cas::persist_code_delta_spec(sem_dir, &old_cv, cur_code_ver, &spec)?;
+    } else if allow_auto_zero_from_prev {
+        if let Some(p) = &prev {
+            if !p.code_ver.is_empty()
+                && p.code_ver != cur_code_ver
+                && crate::unit_cas::code_delta_path(sem_dir, &p.code_ver, cur_code_ver)
+                    .is_some_and(|dp| !dp.is_file())
+            {
+                let zero_delta = crate::unit_cas::CodeDeltaSpec::default();
+                crate::unit_cas::persist_code_delta_spec(
+                    sem_dir,
+                    &p.code_ver,
+                    cur_code_ver,
+                    &zero_delta,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 프로덕션 `klaw-sem run` 시작 시 활성 규칙 스냅샷, `_code_layers_<code_ver>.json`, `_active_sem_state.json`,
+/// 그리고 `code_ver` 델타 명세를 원자적으로 준비한다 (`#37` AC (d) / `#54` AC 3).
+pub fn prepare_sem_dir_for_run(
+    sem_dir: &Path,
+    version: &str,
+    code_delta_json_path: Option<&Path>,
+) -> Result<(), String> {
+    prepare_sem_dir_for_run_inner(
+        sem_dir,
+        version,
+        code_delta_json_path,
+        env!("KLAW_SEM_UNIT_CORE_HASH"),
+    )
+}
+
+type DigestedDeltaFilter = (
+    crate::unit_cas::RawFileDigest,
+    crate::unit_cas::RawFileDigest,
+    Arc<ksem_front::DeltaRuleFilter>,
+);
+static DELTA_FILTER_CACHE: LazyLock<Mutex<BoundedMap<DigestedDeltaFilter>>> =
     LazyLock::new(|| Mutex::new(BoundedMap::new()));
 
 pub fn resolve_delta_filter_for_sem_dir(
@@ -604,24 +1762,62 @@ pub fn resolve_delta_filter_for_sem_dir(
     if old_rules_ver.is_empty() || new_rules_ver.is_empty() || old_rules_ver == new_rules_ver {
         return None;
     }
-    let key_tuple: FilterCacheKey = (
-        sem_dir.to_path_buf(),
-        old_rules_ver.to_string(),
-        new_rules_ver.to_string(),
-    );
+    let old_p = rules_snapshot_path(sem_dir, old_rules_ver)?;
+    let new_p = rules_snapshot_path(sem_dir, new_rules_ver)?;
+    if !old_p.exists() || !new_p.exists() {
+        return None;
+    }
+    let read_or_quarantine = |p: &Path| -> Option<(Vec<u8>, crate::unit_cas::RawFileDigest)> {
+        match crate::unit_cas::read_file_capped(p, MAX_RULES_SNAPSHOT_BYTES) {
+            Ok(pair) => Some(pair),
+            Err(why) => {
+                eprintln!(
+                    "klaw-sem: 경고: 규칙 스냅샷 읽기/상한 검증 실패({}) — 폐기 후 폴백합니다: {why}",
+                    p.display()
+                );
+                let _ = std::fs::remove_file(p);
+                clear_delta_filter_cache();
+                None
+            }
+        }
+    };
+    let (old_bytes, old_digest) = read_or_quarantine(&old_p)?;
+    let (new_bytes, new_digest) = read_or_quarantine(&new_p)?;
     let cache_key = format!(
         "{}\0{}\0{}",
-        key_tuple.0.display(),
-        key_tuple.1,
-        key_tuple.2
+        sem_dir.display(),
+        old_rules_ver,
+        new_rules_ver
     );
     if let Some(hit) = DELTA_FILTER_CACHE.lock().unwrap().get(&cache_key) {
-        return Some(hit);
+        if hit.0 == old_digest && hit.1 == new_digest {
+            return Some(hit.2.clone());
+        }
+        DELTA_FILTER_CACHE.lock().unwrap().map.remove(&cache_key);
     }
-    let old_snap = load_rules_snapshot(sem_dir, old_rules_ver)?;
-    let new_snap = load_rules_snapshot(sem_dir, new_rules_ver)?;
+    let verify_or_quarantine = |p: &Path,
+                                bytes: &[u8],
+                                rv: &str|
+     -> Option<ksem_front::RuleTableSnapshot> {
+        match parse_and_verify_rules_snapshot_bytes(bytes, rv) {
+            Ok((snap, _)) => Some(snap),
+            Err(why) => {
+                eprintln!(
+                        "klaw-sem: 경고: 규칙 스냅샷 손상({}) — 폐기 후 비-A 조문 전체 재파싱으로 폴백합니다: {why}",
+                        p.display()
+                    );
+                let _ = std::fs::remove_file(p);
+                clear_delta_filter_cache();
+                None
+            }
+        }
+    };
+    let old_snap = verify_or_quarantine(&old_p, &old_bytes, old_rules_ver)?;
+    let new_snap = verify_or_quarantine(&new_p, &new_bytes, new_rules_ver)?;
     let filter = Arc::new(ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap));
-    Some(DELTA_FILTER_CACHE.lock().unwrap().insert(cache_key, filter))
+    let entry = Arc::new((old_digest, new_digest, filter.clone()));
+    let _ = DELTA_FILTER_CACHE.lock().unwrap().insert(cache_key, entry);
+    Some(filter)
 }
 
 /// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300).
@@ -1068,8 +2264,13 @@ fn read_cache_state_with_filter(
     law: &Value,
     version: &str,
     sig: &str,
-    explicit_filter: Option<&ksem_front::DeltaRuleFilter>,
+    explicit_filter: Option<BoundDeltaRuleFilter<'_>>,
 ) -> R<SemCacheState> {
+    if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
+        if has_unbound_table_marker(parent, stem) {
+            return Ok(SemCacheState::Miss);
+        }
+    }
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SemCacheState::Miss),
@@ -1095,6 +2296,7 @@ fn read_cache_state_with_filter(
     if mo.get("_meta") != Some(&Value::Bool(true)) {
         return Ok(SemCacheState::Miss);
     }
+
     let Some(meta_ver_str) = mo.get("version").and_then(|v| v.as_str()) else {
         return Ok(SemCacheState::Miss);
     };
@@ -1211,13 +2413,16 @@ fn read_cache_state_with_filter(
             cursor += cnt;
         }
         if valid_index && cursor == rows.len() {
-            let auto_filter = if rules_only_diff && explicit_filter.is_none() {
+            let matched_explicit = explicit_filter
+                .filter(|bf| bf.old_rules_ver == ver_rules && bf.new_rules_ver == want_rules_ver)
+                .map(|bf| bf.filter);
+            let auto_filter = if rules_only_diff && matched_explicit.is_none() {
                 path.parent()
                     .and_then(|sd| resolve_delta_filter_for_sem_dir(sd, ver_rules, want_rules_ver))
             } else {
                 None
             };
-            let active_filter = explicit_filter.or_else(|| auto_filter.as_deref());
+            let active_filter = matched_explicit.or_else(|| auto_filter.as_deref());
             let mut curr_arts_by_csig: HashMap<String, &Value> = HashMap::new();
             if rules_only_diff && active_filter.is_some() {
                 if let (Ok(law_id), Ok(curr_arts)) = (key(law, "id"), list_of(law, "articles")) {
@@ -1231,26 +2436,31 @@ fn read_cache_state_with_filter(
 
             let mut by_csig = HashMap::with_capacity(slices.len());
             for (csig, start, cnt, dep_flags, used_hash) in slices {
+                let slice_rows = &rows[start..start + cnt];
                 if rules_only_diff {
-                    let is_sealed_class_a = dep_flags == Some(ART_DEP_CLASS_A as u64)
-                        && used_hash.as_deref() == Some(ART_USED_RULES_NONE);
+                    // `_meta` 자기신고 값을 그대로 믿지 않고 슬라이스 행에서 실제 `dep_flags`·`used_hash` 를
+                    // 재계산해 일치할 때만 부류 A 또는 ΔR 재사용을 허용한다 (`INV-03`, `#54` B2).
+                    let actual_df = classify_art_dep_flags(slice_rows);
+                    let actual_uh = compute_art_used_rules_hash(slice_rows, actual_df);
+                    if dep_flags != Some(actual_df as u64)
+                        || used_hash.as_deref() != Some(actual_uh.as_str())
+                    {
+                        continue;
+                    }
+                    let is_sealed_class_a =
+                        actual_df == ART_DEP_CLASS_A && actual_uh == ART_USED_RULES_NONE;
                     if !is_sealed_class_a {
-                        let has_valid_8tuple = dep_flags.is_some()
-                            && used_hash.as_deref().is_some_and(|u| !u.is_empty());
-                        let reusable_via_delta = has_valid_8tuple
-                            && active_filter.is_some_and(|flt| {
-                                curr_arts_by_csig.get(&csig).is_some_and(|cart| {
-                                    !article_may_be_affected_by_delta(cart, flt)
-                                })
-                            });
+                        let reusable_via_delta = active_filter.is_some_and(|flt| {
+                            curr_arts_by_csig
+                                .get(&csig)
+                                .is_some_and(|cart| !article_may_be_affected_by_delta(cart, flt))
+                        });
                         if !reusable_via_delta {
                             continue;
                         }
                     }
                 }
-                by_csig
-                    .entry(csig)
-                    .or_insert_with(|| rows[start..start + cnt].to_vec());
+                by_csig.entry(csig).or_insert_with(|| slice_rows.to_vec());
             }
             if !by_csig.is_empty() {
                 return Ok(SemCacheState::Partial(by_csig));
@@ -1258,6 +2468,32 @@ fn read_cache_state_with_filter(
         }
     }
     Ok(SemCacheState::Miss)
+}
+
+/// `sem/<lid>.jsonl` 첫 줄 `_meta` 읽기 상한. 정상 메타는 수백 바이트고, 이 상한을 넘는
+/// 첫 줄은 개행 없는 손상·절단 파일로 간주해 메타 없음(`None`)으로 처리한다 (`#54` Round 6 N1, INV-07).
+const MAX_META_FIRST_LINE_BYTES: u64 = 64 * 1024;
+
+#[allow(dead_code)]
+fn peek_cached_file_version_axes(path: &Path) -> Option<(String, String)> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut rd = BufReader::new(Read::take(f, MAX_META_FIRST_LINE_BYTES + 1));
+    let mut line = String::new();
+    if rd.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    if line.len() as u64 > MAX_META_FIRST_LINE_BYTES {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line.trim_end()).ok()?;
+    let mo = v.as_object()?;
+    if mo.get("_meta") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let ver_s = mo.get("version")?.as_str()?;
+    let (cv, rv) = split_version_axes_checked(ver_s)?;
+    Some((cv.to_string(), rv.to_string()))
 }
 
 /// 작업자 하나의 결과 (`_worker` 가 돌려주는 것에서 부모가 쓰는 것)
@@ -1374,8 +2610,35 @@ fn work_inner_with_ctx(
     crate::check_law_id(&id)?;
     let path = env.sem_dir.join(format!("{id}.jsonl"));
     let vol = volatile(law);
-    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으면 sem/<id>.jsonl 역직렬화와 process_rows 를 건너뛰고 즉시 복원한다.
-    if !vol {
+    let run_ctx_ver = explicit_ctx.map(|c| c.version).unwrap_or(env.version);
+    persist_active_rules_snapshot(env.sem_dir, env.version);
+    let (_, env_rules_ver) = split_version_axes(env.version);
+    let (_, ctx_rules_ver) = split_version_axes(run_ctx_ver);
+    let has_custom_table = match explicit_ctx.and_then(|c| c.term_table) {
+        Some(tbl) => {
+            let ok_env =
+                term_table_matches_rules_snapshot_for_law(env.sem_dir, env_rules_ver, tbl, law);
+            let ok_ctx = if ctx_rules_ver == env_rules_ver {
+                ok_env
+            } else {
+                term_table_matches_rules_snapshot_for_law(env.sem_dir, ctx_rules_ver, tbl, law)
+            };
+            !(ok_env && ok_ctx)
+        }
+        None => {
+            let ok_env = default_table_matches_rules_ver(env.sem_dir, env_rules_ver);
+            let ok_ctx = if ctx_rules_ver == env_rules_ver {
+                ok_env
+            } else {
+                default_table_matches_rules_ver(env.sem_dir, ctx_rules_ver)
+            };
+            !(ok_env && ok_ctx)
+        }
+    };
+    let unbound_marker = unbound_table_marker_path(env.sem_dir, &id);
+    let prev_was_unbound = has_unbound_table_marker(env.sem_dir, &id);
+    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으며 비바인딩 커스텀 표가 아닐 때만 즉시 복원한다.
+    if !vol && !has_custom_table && !prev_was_unbound {
         if let Some(r) = &env.rec {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
@@ -1418,15 +2681,18 @@ fn work_inner_with_ctx(
         }
     }
     let t_rd = std::time::Instant::now();
-    persist_active_rules_snapshot(env.sem_dir, env.version);
     let sig = law_input_sig(law);
-    let cache_state = read_cache_state_with_filter(
-        &path,
-        law,
-        env.version,
-        &sig,
-        explicit_ctx.and_then(|c| c.delta_filter),
-    )?;
+    let cache_state = if has_custom_table || prev_was_unbound {
+        SemCacheState::Miss
+    } else {
+        read_cache_state_with_filter(
+            &path,
+            law,
+            env.version,
+            &sig,
+            explicit_ctx.and_then(|c| c.delta_filter),
+        )?
+    };
     CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut cached = false;
     let mut processed = None;
@@ -1480,13 +2746,16 @@ fn work_inner_with_ctx(
                 SemCacheState::Partial(m) => Some(m),
                 _ => None,
             };
-            let batch_cas =
-                if explicit_ctx.and_then(|c| c.unit_cas).is_none() && disk_unit_cas_enabled() {
-                    crate::unit_cas::lookup_active_batch(env.sem_dir)
-                } else {
-                    None
-                };
-            let owned_cas = if explicit_ctx.and_then(|c| c.unit_cas).is_none()
+            let batch_cas = if !has_custom_table
+                && explicit_ctx.and_then(|c| c.unit_cas).is_none()
+                && disk_unit_cas_enabled()
+            {
+                crate::unit_cas::lookup_active_batch(env.sem_dir)
+            } else {
+                None
+            };
+            let owned_cas = if !has_custom_table
+                && explicit_ctx.and_then(|c| c.unit_cas).is_none()
                 && batch_cas.is_none()
                 && disk_unit_cas_enabled()
             {
@@ -1494,12 +2763,21 @@ fn work_inner_with_ctx(
             } else {
                 None
             };
-            let eff_cas = explicit_ctx
-                .and_then(|c| c.unit_cas)
-                .or(batch_cas.as_deref())
-                .or(owned_cas.as_ref());
+            let eff_cas = if has_custom_table {
+                None
+            } else {
+                explicit_ctx
+                    .and_then(|c| c.unit_cas)
+                    .or(batch_cas.as_deref())
+                    .or(owned_cas.as_ref())
+            };
+            // 주의(`#54` A-B1 / B-B1 / B-B2): 법령 캐시 파일(`prev_file_axes`)의 이전 버전 축을
+            // `UnitCas` 전체에 일괄 주입하면 더 오래된 세대(`rec.code_ver` / `rec.rules_ver`)에서 저장된
+            // 혼합 연령 CAS 레코드가 중간 세대의 코드·규칙 변경을 건너뛰는 과소 무효화가 발생한다.
+            // 따라서 `explicit_ctx` 에 명시 오버라이드가 없을 때는 `None` 을 전달해 `UnitCas::lookup_raw` 가
+            // 반드시 각 CAS 레코드 자신의 `(rec.code_ver -> want_code_ver)` 및 `(rec.rules_ver -> want_rules_ver)` 로만 해소하게 한다.
             let run_ctx = SemExecCtx {
-                version: explicit_ctx.map(|c| c.version).unwrap_or(env.version),
+                version: run_ctx_ver,
                 term_table: explicit_ctx.and_then(|c| c.term_table),
                 delta_filter: explicit_ctx.and_then(|c| c.delta_filter),
                 code_delta: explicit_ctx.and_then(|c| c.code_delta),
@@ -1537,6 +2815,15 @@ fn work_inner_with_ctx(
             let mut hasher = Sha256::new();
             let mut byte_len: u64 = 0;
             let write_res = (|| -> R<()> {
+                if has_custom_table {
+                    // `B-B2`: 산출물 교체 전에 고유 임시 파일 기반 원자적 쓰기로 마커를 먼저 기록하고,
+                    // 실패하면 법령 파일 교체를 중단하고 기존 산출물을 제거해 fail-closed 를 보장한다.
+                    crate::unit_cas::atomic_write_bytes(&unbound_marker, b"1")
+                        .map_err(|e| format!("OSError: unbound marker write failed: {e}"))?;
+                    if let Some(r) = &env.rec {
+                        let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
+                    }
+                }
                 let f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1560,10 +2847,17 @@ fn work_inner_with_ctx(
                 let file = f.into_inner().map_err(|e| e.to_string())?;
                 file.sync_all().map_err(|e| format!("OSError: {e}"))?;
                 std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                if !has_custom_table && prev_was_unbound {
+                    std::fs::remove_file(&unbound_marker)
+                        .map_err(|e| format!("OSError: unbound marker cleanup failed: {e}"))?;
+                }
                 Ok(())
             })();
             if let Err(e) = write_res {
                 let _ = std::fs::remove_file(&tmp);
+                if has_custom_table {
+                    let _ = std::fs::remove_file(&path);
+                }
                 return Err(e);
             }
             sem_meta = Some(crate::manifest::SemManifestEntry {
@@ -1585,10 +2879,12 @@ fn work_inner_with_ctx(
         }
     };
     let t_out = std::time::Instant::now();
-    if let Some(r) = &env.rec {
-        if r.todo.contains(&id) {
-            let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
-            klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
+    if !has_custom_table {
+        if let Some(r) = &env.rec {
+            if r.todo.contains(&id) {
+                let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
+                klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
+            }
         }
     }
     let (lines, exp) = shard_lines(&recs, env.style)?;
@@ -2970,14 +4266,20 @@ mod tests {
                 SemCacheState::Partial(m) => Some(m),
                 _ => None,
             };
-            let flt =
-                prev_kb.and_then(|(prv, _)| resolve_delta_filter_for_sem_dir(&inc_sem, prv, rv));
+            let flt_pair = prev_kb.and_then(|(prv, _)| {
+                resolve_delta_filter_for_sem_dir(&inc_sem, prv, rv).map(|f| (prv, f))
+            });
+            let bound_flt = flt_pair.as_ref().map(|(prv, f)| BoundDeltaRuleFilter {
+                old_rules_ver: prv,
+                new_rules_ver: rv,
+                filter: f.as_ref(),
+            });
             let step_stats = SemExecStats::default();
             let probe_ver = format!("code37abc_probe::{rv}");
             let probe_ctx = SemExecCtx {
                 version: &probe_ver,
                 term_table: Some(&tbl),
-                delta_filter: flt.as_deref(),
+                delta_filter: bound_flt,
                 code_delta: None,
                 unit_cas: None,
                 stats: Some(&step_stats),
@@ -2990,7 +4292,7 @@ mod tests {
             let ctx = SemExecCtx {
                 version: &ver,
                 term_table: Some(&tbl),
-                delta_filter: flt.as_deref(),
+                delta_filter: bound_flt,
                 code_delta: None,
                 unit_cas: Some(&cas),
                 stats: None,
@@ -3308,6 +4610,2163 @@ mod tests {
         );
         assert!(w_recov.err.is_none());
         assert!(st4.parse_calls.load(Ordering::Relaxed) >= 1);
+        // 손상 샤드 폐기 복구 후 콜드 빌드와 바이트 단위 0-Diff 검증 (#54 N1)
+        let cold_sem4 = dir.join("cold_v4");
+        std::fs::create_dir_all(&cold_sem4).unwrap();
+        let cold_ctx4 = SemExecCtx {
+            version: "cas_code_v4_cold::cas_rules_v1",
+            term_table: None,
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: None,
+        };
+        let w4_cold = worker_with_ctx(
+            &law,
+            &Env {
+                sem_dir: &cold_sem4,
+                version: "cas_code_v4::cas_rules_v1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&cold_ctx4),
+        );
+        assert!(w4_cold.err.is_none());
+        assert_eq!(
+            std::fs::read(sem_dir.join("L37CAS.jsonl")).unwrap(),
+            std::fs::read(cold_sem4.join("L37CAS.jsonl")).unwrap(),
+            "손상 샤드 복구 후 콜드 대비 바이트 0-Diff 필수"
+        );
+        assert_eq!(w_recov.shard_lines, w4_cold.shard_lines);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_issue54_snapshot_tamper_meta_spoof_prod_wiring_l3_arith_rescue_rule_del_noun_and_guards(
+    ) {
+        let dir = tmp_dir("inv10_54_hardening");
+
+        // 1. 스냅샷 무결성(B1): 손상-유효-JSON 재기록 수리, 디스크 변조 거부, 16-hex rules_ver 해시 불일치 차단
+        let snap_sem = dir.join("snap_sem");
+        std::fs::create_dir_all(&snap_sem).unwrap();
+        let kb_good = r#"{"version":1,"nouns":[{"noun":"특수신탁재산"}],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#;
+        let real_rv16 = crate::rules_ver_from_kb_bytes(kb_good.as_bytes());
+        assert!(is_16_lower_hex(&real_rv16));
+        assert!(
+            persist_rules_snapshot(
+                &snap_sem,
+                &real_rv16,
+                None,
+                Some(r#"{"version":1,"nouns":[],"substitutions":[]}"#)
+            )
+            .is_err(),
+            "16-hex rules_ver 와 kb_json 해시가 다르면 기록 단계에서 즉시 거부해야 함"
+        );
+        // 미리 오염된 유효 JSON 파일이 있어도 persist_rules_snapshot 이 검증 후 원자적으로 덮어써 수리해야 함
+        let snap_p = rules_snapshot_path(&snap_sem, &real_rv16).unwrap();
+        std::fs::write(
+            &snap_p,
+            serde_json::to_vec(&json!({
+                "schema": 2,
+                "rules_ver": real_rv16,
+                "norm_json": null,
+                "kb_json": r#"{"version":1,"nouns":[],"substitutions":[]}"#,
+                "content_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        persist_rules_snapshot(&snap_sem, &real_rv16, None, Some(kb_good)).unwrap();
+        assert!(
+            load_rules_snapshot(&snap_sem, &real_rv16).is_some(),
+            "오염된 기존 스냅샷은 정상 내용으로 원자 재기록되어야 함"
+        );
+        // 기록 후 디스크에서 kb_json 의 find 어간을 변조(문법은 유효한 JSON)하면 load_rules_snapshot 이 거부·삭제해야 함
+        let tampered_kb = r#"{"version":1,"nouns":[{"noun":"특수신탁재산"}],"substitutions":[{"find":"엉뚱한어간","to":"명칭"}]}"#;
+        let fake_sha = rules_snapshot_content_sha256(&real_rv16, None, Some(tampered_kb));
+        std::fs::write(
+            &snap_p,
+            serde_json::to_vec(&json!({
+                "schema": 2,
+                "rules_ver": real_rv16,
+                "norm_json": null,
+                "kb_json": tampered_kb,
+                "content_sha256": fake_sha
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_rules_snapshot(&snap_sem, &real_rv16).is_none(),
+            "content_sha256 까지 위조해도 16-hex rules_ver 와 kb_json 해시가 어긋나면 즉시 거부해야 함"
+        );
+        assert!(
+            !snap_p.exists(),
+            "거부된 손상 스냅샷은 즉시 격리·삭제되어야 함"
+        );
+
+        // CodeDeltaSpec 유효-JSON 마스크 변조 거부 검증(B1)
+        let cd_p = crate::unit_cas::persist_code_delta_spec(
+            &snap_sem,
+            "cd_old",
+            "cd_new",
+            &crate::unit_cas::CodeDeltaSpec::for_pred_rule(7, true),
+        )
+        .unwrap();
+        // 별도 디렉터리로 복제 후 마스크를 0으로 변조(유효 JSON)
+        let tamper_sem = dir.join("tamper_cd_sem");
+        std::fs::create_dir_all(&tamper_sem).unwrap();
+        let mut cd_val: Value = serde_json::from_slice(&std::fs::read(&cd_p).unwrap()).unwrap();
+        cd_val["changed_pred_rules_mask_hex"] = json!("00000000000000000000000000000000");
+        let tamper_cd_p =
+            crate::unit_cas::code_delta_path(&tamper_sem, "cd_old", "cd_new").unwrap();
+        std::fs::write(&tamper_cd_p, serde_json::to_vec(&cd_val).unwrap()).unwrap();
+        assert!(
+            crate::unit_cas::load_code_delta_spec(&tamper_sem, "cd_old", "cd_new").is_none(),
+            "마스크가 0으로 변조된 유효 JSON code_delta 명세는 spec_sha256 불일치로 거부되어야 함"
+        );
+        assert!(!tamper_cd_p.exists());
+
+        // 2. `_meta` 8-튜플 부류 A 위조 거부 검증(B2) + 규칙 삭제 및 명사(noun) ΔR 검증(N1) + 커스텀 TermTable 키 격리(N2)
+        let law_mix = json!({
+            "id": "L54MIX",
+            "sha256": "sha_54_mix",
+            "name": "무결성대조법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {
+                    "code": 2000,
+                    "text": "제2조(등기)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 등기하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 회사의 쪼개거나 또는 변경"}]
+                    }]
+                },
+                {"code": 3000, "text": "제3조(신탁) 수탁자는 특수신탁재산을 관리하여야 한다.", "paras": []}
+            ]
+        });
+        let kb_with_rule =
+            r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#;
+        let kb_deleted_rule = r#"{"version":1,"nouns":[],"substitutions":[]}"#;
+        let kb_with_noun = r#"{"version":1,"nouns":[{"noun":"특수신탁재산"}],"substitutions":[]}"#;
+        let tbl_with_rule = ksem_front::kterm::TermTable::from_json(kb_with_rule).unwrap();
+        let tbl_deleted = ksem_front::kterm::TermTable::from_json(kb_deleted_rule).unwrap();
+        let tbl_noun = ksem_front::kterm::TermTable::from_json(kb_with_noun).unwrap();
+
+        // 동일 version 문자열에 서로 다른 TermTable 을 전달해도 인메모리 캐시가 절대 충돌하지 않음을 검증(N2)
+        let shared_ver = "same_ver_54::same_rv_54";
+        let ctx_t1 = SemExecCtx {
+            version: shared_ver,
+            term_table: Some(&tbl_with_rule),
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: None,
+        };
+        let ctx_t2 = SemExecCtx {
+            version: shared_ver,
+            term_table: Some(&tbl_deleted),
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: None,
+        };
+        let r_t1 =
+            analyze_item_cached_with_ctx("1. 회사의 쪼개거나 또는 변경", Some(&ctx_t1)).unwrap();
+        let r_t2 =
+            analyze_item_cached_with_ctx("1. 회사의 쪼개거나 또는 변경", Some(&ctx_t2)).unwrap();
+        assert_ne!(
+            r_t1.0, r_t2.0,
+            "동일 version 이라도 TermTable 치환 규칙이 다르면 인메모리 캐시 키가 분리되어야 함"
+        );
+
+        let mix_sem = dir.join("mix_sem");
+        std::fs::create_dir_all(&mix_sem).unwrap();
+        persist_rules_snapshot(&mix_sem, "mrv1", None, Some(kb_with_rule)).unwrap();
+        persist_rules_snapshot(&mix_sem, "mrv2", None, Some(kb_deleted_rule)).unwrap();
+        persist_rules_snapshot(&mix_sem, "mrv3", None, Some(kb_with_noun)).unwrap();
+
+        let w_m1 = worker_with_ctx(
+            &law_mix,
+            &Env {
+                sem_dir: &mix_sem,
+                version: "mc54::mrv1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mc54::mrv1",
+                term_table: Some(&tbl_with_rule),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_m1.err.is_none());
+
+        // B2 공격 대조: 제2조(폴백 구제 행, kb_term 마커 포함)의 `_meta.arts[1]` 을 `[..., 0, "none"]`(부류 A)으로 위조!
+        let mix_file = mix_sem.join("L54MIX.jsonl");
+        let raw_lines: Vec<String> = std::fs::read_to_string(&mix_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let mut meta_v: Value = serde_json::from_str(&raw_lines[0]).unwrap();
+        meta_v["arts"][1][6] = json!(0);
+        meta_v["arts"][1][7] = json!("none");
+        let mut spoofed_content = serde_json::to_string(&meta_v).unwrap();
+        spoofed_content.push('\n');
+        for row_l in &raw_lines[1..] {
+            spoofed_content.push_str(row_l);
+            spoofed_content.push('\n');
+        }
+        std::fs::write(&mix_file, spoofed_content.as_bytes()).unwrap();
+
+        // 규칙 삭제(mrv1 -> mrv2): 위조된 제2조 부류 A 가 거부되고 재파싱되어 콜드 빌드와 0-Diff 여야 함!
+        let sig_mix = law_input_sig(&law_mix);
+        let st_after_spoof = read_cache_state(&mix_file, &law_mix, "mc54::mrv2", &sig_mix).unwrap();
+        match &st_after_spoof {
+            SemCacheState::Partial(m) => {
+                let art2_csig =
+                    art_content_sig(&Value::String("L54MIX".into()), &law_mix["articles"][1]);
+                assert!(
+                    !m.contains_key(&art2_csig),
+                    "부류 A 로 위조된 폴백 의존 조문 슬라이스는 행 재계산 대조에서 즉시 거부되어야 함"
+                );
+            }
+            _ => panic!("expected Partial(art1/art3)"),
+        }
+
+        let w_m2 = worker_with_ctx(
+            &law_mix,
+            &Env {
+                sem_dir: &mix_sem,
+                version: "mc54::mrv2",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mc54::mrv2",
+                term_table: Some(&tbl_deleted),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_m2.err.is_none());
+        let cold_m2_dir = dir.join("cold_m2");
+        std::fs::create_dir_all(&cold_m2_dir).unwrap();
+        let w_m2_cold = worker_with_ctx(
+            &law_mix,
+            &Env {
+                sem_dir: &cold_m2_dir,
+                version: "mc54::mrv2",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mc54_cold::mrv2",
+                term_table: Some(&tbl_deleted),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_m2_cold.err.is_none());
+        assert_eq!(
+            std::fs::read(&mix_file).unwrap(),
+            std::fs::read(cold_m2_dir.join("L54MIX.jsonl")).unwrap(),
+            "규칙 삭제 + 위조 _meta 거부 후 콜드 빌드와 0-Diff 필수"
+        );
+
+        // 명사(noun) ΔR 추가(mrv2 -> mrv3): `특수신탁재산` 을 포함한 제3조가 ΔR 매칭으로 재파싱 대상이 되는지 검증
+        let flt_noun = resolve_delta_filter_for_sem_dir(&mix_sem, "mrv2", "mrv3").unwrap();
+        assert!(article_may_be_affected_by_delta(
+            &law_mix["articles"][2],
+            &flt_noun
+        ));
+        assert!(!article_may_be_affected_by_delta(
+            &law_mix["articles"][0],
+            &flt_noun
+        ));
+        let _ = &tbl_noun;
+
+        // 3. L3(실제 used_cfg_terminals_mask 적중/비적중), arith_changed, may_rescue_failures,
+        //    그리고 프로덕션 `worker(&law, &env)`(`explicit_ctx = None`) + `prepare_sem_dir_for_run` 자동 배선 검증(B3, N1, N4)
+        let prod_sem = dir.join("prod_sem");
+        std::fs::create_dir_all(&prod_sem).unwrap();
+        let law_gates = json!({
+            "id": "L54GATES",
+            "sha256": "sha_54_gates",
+            "name": "삼단게이트검증법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {
+                    "code": 2000,
+                    "text": "제2조(산식)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 세액의 산식은 다음 각 호와 같다.",
+                        "items": [{"no": 1, "text": "1. 세액 = 기준금액 × 100분의 10"}]
+                    }]
+                },
+                {
+                    "code": 3000,
+                    "text": "제3조(미결)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 신고하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 자본의 줄이거나 또는 증액"}]
+                    }]
+                }
+            ]
+        });
+
+        // 중첩/연속 begin_unit_cas_batch 가드 drop 이 새 가드를 지우지 않음을 검증(N4 / B-N3)
+        let g_old = begin_unit_cas_batch(&prod_sem);
+        let g_new = begin_unit_cas_batch(&prod_sem);
+        drop(g_old);
+        assert!(
+            crate::unit_cas::lookup_active_batch(&prod_sem).is_some(),
+            "이전 세대 UnitCasBatchGuard 의 Drop 이 새 세대 활성 배치를 제거하면 안 됨"
+        );
+
+        let active_rv = ksem_front::kterm::active_rules_bytes()
+            .map(|b| crate::rules_ver_from_kb_bytes(&b))
+            .unwrap_or_else(|| "prod_rv1".to_string());
+        let pver1 = format!("prod_c1_54::{active_rv}");
+        prepare_sem_dir_for_run(&prod_sem, &pver1, None).unwrap();
+        let w_p1 = worker(
+            &law_gates,
+            &Env {
+                sem_dir: &prod_sem,
+                version: &pver1,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_p1.err.is_none());
+        g_new.flush();
+
+        // 프로덕션 자동 영(0) 델타 파생: unit_core_hash 불변 상태에서 code_ver 만 회전(prod_c1_54 -> prod_c2_54)
+        // explicit_ctx = None 인 순수 프로덕션 `worker(&law, &env)` 호출에서 100% CAS 재사용(파서 0회) 확인!
+        let pver2 = format!("prod_c2_54::{active_rv}");
+        prepare_sem_dir_for_run(&prod_sem, &pver2, None).unwrap();
+        let before_p2 = THREAD_UNIT_PARSE_CALLS.with(|c| c.get());
+        let w_p2 = worker(
+            &law_gates,
+            &Env {
+                sem_dir: &prod_sem,
+                version: &pver2,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_p2.err.is_none());
+        let after_p2 = THREAD_UNIT_PARSE_CALLS.with(|c| c.get());
+        assert_eq!(
+            after_p2 - before_p2,
+            0,
+            "unit_core_hash 불변 시 프로덕션 worker(&law, &env) 는 자동 영-델타 명세로 파서 0회 재실행을 달성해야 함"
+        );
+
+        // 명시적 `--code-delta <SPEC.json>` CLI 입력 경로로 arith_changed=true 주입 -> 산술 호(제2조 1호)만 재파싱!
+        let arith_spec_file = dir.join("cli_arith_delta.json");
+        std::fs::write(
+            &arith_spec_file,
+            serde_json::to_vec(&json!({
+                "schema": 1,
+                "changed_pred_rules_mask_hex": "00000000000000000000000000000000",
+                "arith_changed": true,
+                "tagger_changed": false,
+                "changed_cfg_terminals_mask": 0,
+                "may_rescue_failures": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pver3 = format!("prod_c3_54::{active_rv}");
+        prepare_sem_dir_for_run(&prod_sem, &pver3, Some(&arith_spec_file)).unwrap();
+        let st_arith = SemExecStats::default();
+        let w_p3 = worker_with_ctx(
+            &law_gates,
+            &Env {
+                sem_dir: &prod_sem,
+                version: &pver3,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: &pver3,
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_arith),
+            }),
+        );
+        assert!(w_p3.err.is_none());
+        assert_eq!(
+            st_arith.parse_calls.load(Ordering::Relaxed),
+            1,
+            "arith_changed=true 시 산술 유닛 1건만 재파싱하고 비산술 유닛은 모두 CAS 적중해야 함"
+        );
+        assert!(st_arith.cas_hits.load(Ordering::Relaxed) >= 3);
+
+        // may_rescue_failures=true 주입 -> 실패(`!ok`) 유닛만 재파싱하고 성공(`ok`) 유닛은 CAS 적중!
+        let rescue_spec_file = dir.join("cli_rescue_delta.json");
+        std::fs::write(
+            &rescue_spec_file,
+            serde_json::to_vec(&json!({
+                "schema": 1,
+                "changed_pred_rules_mask_hex": "00000000000000000000000000000000",
+                "arith_changed": false,
+                "tagger_changed": false,
+                "changed_cfg_terminals_mask": 0,
+                "may_rescue_failures": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pver4 = format!("prod_c4_54::{active_rv}");
+        prepare_sem_dir_for_run(&prod_sem, &pver4, Some(&rescue_spec_file)).unwrap();
+        let st_rescue = SemExecStats::default();
+        let w_p4 = worker_with_ctx(
+            &law_gates,
+            &Env {
+                sem_dir: &prod_sem,
+                version: &pver4,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: &pver4,
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_rescue),
+            }),
+        );
+        assert!(w_p4.err.is_none());
+        assert!(
+            st_rescue.parse_calls.load(Ordering::Relaxed) >= 1,
+            "may_rescue_failures=true 시 기존 실패 유닛은 재파싱되어야 함"
+        );
+        assert!(
+            st_rescue.cas_hits.load(Ordering::Relaxed) >= 2,
+            "may_rescue_failures=true 여도 기존 성공 유닛은 CAS 적중해야 함"
+        );
+
+        // L3 실제 used_cfg_terminals_mask 양성 차단 검증: 제1조가 실제 사용한 CFG 단말 비트를 지정하면 CAS 미스 후 재파싱!
+        let cl_art1 = ksem_front::clean("제1조(계획) 시장은 계획을 수립하여야 한다.", true);
+        let art1_pv = ksem_front::analyze_text_with_prov(&cl_art1, false)[0].1;
+        let art1_used_cfg =
+            ksem_front::UnitProvenanceSummary::from_text_and_prov12(&cl_art1, art1_pv)
+                .used_cfg_terminals_mask;
+        assert_ne!(
+            art1_used_cfg, 0,
+            "제1조는 비공허 CFG 단말 비트마스크를 가져야 함"
+        );
+        let l3_hit_bit = 1u32 << art1_used_cfg.trailing_zeros();
+        let pver5 = format!("prod_c5_54::{active_rv}");
+        crate::unit_cas::persist_code_delta_spec(
+            &prod_sem,
+            "prod_c4_54",
+            "prod_c5_54",
+            &crate::unit_cas::CodeDeltaSpec::for_cfg_terminals(l3_hit_bit, false),
+        )
+        .unwrap();
+        let st_l3 = SemExecStats::default();
+        let w_p5 = worker_with_ctx(
+            &law_gates,
+            &Env {
+                sem_dir: &prod_sem,
+                version: &pver5,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: &pver5,
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_l3),
+            }),
+        );
+        assert!(w_p5.err.is_none());
+        assert!(
+            st_l3.cas_misses.load(Ordering::Relaxed) >= 1
+                && st_l3.parse_calls.load(Ordering::Relaxed) >= 1,
+            "L3 실제 사용 단말 비트 변경 시 해당 유닛이 반드시 CAS 미스·재파싱되어야 함"
+        );
+        g_new.flush();
+        drop(g_new);
+
+        // 콜드 빌드 대비 최종 바이트 0-Diff 검증
+        let cold_p5 = dir.join("cold_p5");
+        std::fs::create_dir_all(&cold_p5).unwrap();
+        let w_p5_cold = worker(
+            &law_gates,
+            &Env {
+                sem_dir: &cold_p5,
+                version: &pver5,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_p5_cold.err.is_none());
+        assert_eq!(
+            std::fs::read(prod_sem.join("L54GATES.jsonl")).unwrap(),
+            std::fs::read(cold_p5.join("L54GATES.jsonl")).unwrap(),
+            "프로덕션 다단계 code_ver 전이 후 콜드 빌드와 바이트 0-Diff 필수"
+        );
+
+        // 4. N4 추가 검증: 32 MiB 초과 비정상 샤드 파일 격리·거부 및 병렬 삽입 순서 무관 결정적 `.pack` 바이트(INV-06)
+        let det_a = dir.join("det_a");
+        let det_b = dir.join("det_b");
+        std::fs::create_dir_all(&det_a).unwrap();
+        std::fs::create_dir_all(&det_b).unwrap();
+        let cas_a = crate::unit_cas::UnitCas::open(&det_a);
+        let cas_b = crate::unit_cas::UnitCas::open(&det_b);
+        // 같은 샤드에 매핑되는 두 키를 찾아 역순으로 삽입해도 직렬화 바이트가 100% 동일해야 함
+        let mut bucket0_keys = Vec::new();
+        for idx_k in 0..2000u32 {
+            let cand = format!("결정론검증문장_{idx_k}");
+            let mut h = Sha256::new();
+            h.update([crate::unit_cas::UnitKind::Text as u8]);
+            h.update(cand.as_bytes());
+            if h.finalize()[0] == 0 {
+                bucket0_keys.push(cand);
+                if bucket0_keys.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(bucket0_keys.len(), 2);
+        cas_a.store_text(&bucket0_keys[0], "cv1", "rv1", &[], &[json!({"k": 1})]);
+        cas_a.store_text(&bucket0_keys[1], "cv1", "rv1", &[], &[json!({"k": 2})]);
+        cas_b.store_text(&bucket0_keys[1], "cv1", "rv1", &[], &[json!({"k": 2})]);
+        cas_b.store_text(&bucket0_keys[0], "cv1", "rv1", &[], &[json!({"k": 1})]);
+        cas_a.flush_dirty().unwrap();
+        cas_b.flush_dirty().unwrap();
+        let pack_a0 = crate::unit_cas::shard_path(cas_a.cas_dir(), 0);
+        let pack_b0 = crate::unit_cas::shard_path(cas_b.cas_dir(), 0);
+        assert_eq!(
+            std::fs::read(&pack_a0).unwrap(),
+            std::fs::read(&pack_b0).unwrap(),
+            "삽입 순서가 달라도 encode_shard 직렬화 바이트는 100% 동일해야 함(INV-06)"
+        );
+
+        // 32 MiB 상한 초과 샤드 파일은 OOM 없이 즉시 격리·삭제되어야 함
+        {
+            let f_huge = std::fs::File::create(&pack_a0).unwrap();
+            f_huge
+                .set_len(crate::unit_cas::MAX_SHARD_FILE_BYTES + 1024)
+                .unwrap();
+        }
+        let cas_reopen = crate::unit_cas::UnitCas::open(&det_a);
+        assert!(cas_reopen
+            .lookup_text(
+                &bucket0_keys[0],
+                "cv1",
+                "rv1",
+                None,
+                None,
+                |_, _| false,
+                |_, _, _| None
+            )
+            .is_none());
+        assert!(
+            !pack_a0.exists(),
+            "32 MiB 상한 초과 샤드 파일은 즉시 삭제·격리되어야 함"
+        );
+
+        // 5. Round 1 적대적 리뷰 회귀 대조 테스트 (A-B1..B3, B-B1..B3, A-N1..N6, B-N1..N5):
+        // (5a) 16-hex rules_ver 에 norm_json 을 추가해 kb_json 바인딩을 우회하려는 변조 스냅샷 거부 (A-B2)
+        let bypass_sem = dir.join("bypass_16hex_sem");
+        std::fs::create_dir_all(&bypass_sem).unwrap();
+        assert!(
+            persist_rules_snapshot(&bypass_sem, &real_rv16, Some("{}"), Some(kb_good)).is_err(),
+            "16-hex rules_ver 에 non-null norm_json 기록은 즉시 거부되어야 함"
+        );
+        let bypass_p = rules_snapshot_path(&bypass_sem, &real_rv16).unwrap();
+        let bypass_sha = rules_snapshot_content_sha256(&real_rv16, Some("{}"), Some(tampered_kb));
+        std::fs::write(
+            &bypass_p,
+            serde_json::to_vec(&json!({
+                "schema": 2,
+                "rules_ver": real_rv16,
+                "norm_json": "{}",
+                "kb_json": tampered_kb,
+                "content_sha256": bypass_sha
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_rules_snapshot(&bypass_sem, &real_rv16).is_none(),
+            "16-hex rules_ver 스냅샷에 norm_json 을 추가해 kb_json 해시 검사를 우회하는 변조는 거부·삭제되어야 함"
+        );
+        assert!(!bypass_p.exists());
+
+        // (5b) CLI schema-2 바운드 명세의 new_code_ver 불일치·spec_sha256 변조·명시 명세 침묵 폐기 차단 (A-B3, A-N1, B-N1)
+        let cli_sem = dir.join("cli_bound_sem");
+        std::fs::create_dir_all(&cli_sem).unwrap();
+        let wrong_bound_p = dir.join("wrong_bound_v2.json");
+        let bound_v2 = crate::unit_cas::CodeDeltaSpec::for_pred_rule(3, false)
+            .to_bound_json_value("cv_a", "cv_b");
+        std::fs::write(&wrong_bound_p, serde_json::to_vec(&bound_v2).unwrap()).unwrap();
+        assert!(
+            prepare_sem_dir_for_run(&cli_sem, "cv_c::rv0", Some(&wrong_bound_p)).is_err(),
+            "다른 전이(cv_a -> cv_b)용 schema-2 바운드 명세를 cv_c 실행에 재사용하면 오류로 거부해야 함"
+        );
+        assert!(
+            !active_sem_state_path(&cli_sem).exists(),
+            "명시 --code-delta 검증 실패 시 _active_sem_state.json 이 선행 갱신되면 안 됨"
+        );
+        let mut bad_sha_v2 = crate::unit_cas::CodeDeltaSpec::for_pred_rule(3, false)
+            .to_bound_json_value("cv_a", "cv_c");
+        bad_sha_v2["changed_pred_rules_mask_hex"] = json!("00000000000000000000000000000000");
+        let bad_sha_p = dir.join("bad_sha_v2.json");
+        std::fs::write(&bad_sha_p, serde_json::to_vec(&bad_sha_v2).unwrap()).unwrap();
+        assert!(
+            prepare_sem_dir_for_run(&cli_sem, "cv_c::rv0", Some(&bad_sha_p)).is_err(),
+            "spec_sha256 가 깨진 schema-2 CLI 입력은 오류로 거부해야 함"
+        );
+        // old_code_ver 없고 직전 _active_sem_state 도 없을 때 명시 --code-delta 침묵 폐기 금지
+        assert!(
+            prepare_sem_dir_for_run(&cli_sem, "cv_c::rv0", Some(&arith_spec_file)).is_err(),
+            "직전 상태도 old_code_ver 도 없는 명시 --code-delta 는 침묵 무시 대신 오류를 반환해야 함"
+        );
+
+        // (5c) 다세대 혼합 연령 `code_ver` 음성 대조 (A-B1 / B-B1 / B-B3):
+        //      유닛 U_old 는 `mc1`(코어 해시 H1)에서 CAS 저장 -> `mc2`(코어 해시 H2 != H1, 코어 변경!)에서는
+        //      U_mid 만 담긴 법령 L_multi 가 실행되어 법령 파일 `_meta` 가 `mc2` 가 됨 ->
+        //      `mc3`(코어 해시 H2, `mc2 -> mc3` 비코어 변경으로 자동 영-델타 파생!)에서 L_multi 가 U_old + U_mid 를 모두 포함할 때:
+        //      U_mid(`mc2 -> mc3`)는 CAS 히트하되, U_old(`mc1 -> mc3`)는 반드시 CAS 미스·재파싱되어야 함!
+        let mcode_sem = dir.join("multi_gen_code_sem");
+        std::fs::create_dir_all(&mcode_sem).unwrap();
+        let mg_guard = begin_unit_cas_batch(&mcode_sem);
+        let law_c1_only = json!({
+            "id": "L_ONLY_C1",
+            "sha256": "sha_c1_only",
+            "name": "일세대전용법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(보고) 도지사는 현황을 보고하여야 한다.", "paras": []}
+            ]
+        });
+        prepare_sem_dir_for_run_inner(
+            &mcode_sem,
+            &format!("mc1::{active_rv}"),
+            None,
+            "KLW_SEM_UNIT_CORE_H1_OLD",
+        )
+        .unwrap();
+        assert!(
+            crate::unit_cas::code_layers_path(&mcode_sem, "mc1")
+                .unwrap()
+                .is_file(),
+            "prepare_sem_dir_for_run 은 _code_layers_<code_ver>.json 을 영속화해야 함 (#54 AC 3)"
+        );
+        let w_mc1 = worker(
+            &law_c1_only,
+            &Env {
+                sem_dir: &mcode_sem,
+                version: &format!("mc1::{active_rv}"),
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_mc1.err.is_none());
+        mg_guard.flush();
+
+        // mc2: 코어 해시가 H2_NEW 로 변경됨! L_MULTI 는 제2조(U_mid)만 가진 채 mc2 로 실행됨.
+        let law_multi_c2 = json!({
+            "id": "L_MULTI",
+            "sha256": "sha_multi_v2",
+            "name": "다세대혼합법",
+            "kind": "법률",
+            "articles": [
+                {"code": 2000, "text": "제2조(승인) 장관은 계획을 승인하여야 한다.", "paras": []}
+            ]
+        });
+        prepare_sem_dir_for_run_inner(
+            &mcode_sem,
+            &format!("mc2::{active_rv}"),
+            None,
+            "KLW_SEM_UNIT_CORE_H2_NEW",
+        )
+        .unwrap();
+        let w_mc2 = worker(
+            &law_multi_c2,
+            &Env {
+                sem_dir: &mcode_sem,
+                version: &format!("mc2::{active_rv}"),
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_mc2.err.is_none());
+        mg_guard.flush();
+
+        // mc3: 코어 해시 H2_NEW 유지 (mc2 -> mc3 자동 영-델타 파생!). L_MULTI 에 mc1 시절 제1조(U_old)가 재등장!
+        let law_multi_c3 = json!({
+            "id": "L_MULTI",
+            "sha256": "sha_multi_v3",
+            "name": "다세대혼합법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(보고) 도지사는 현황을 보고하여야 한다.", "paras": []},
+                {"code": 2000, "text": "제2조(승인) 장관은 계획을 승인하여야 한다.", "paras": []}
+            ]
+        });
+        prepare_sem_dir_for_run_inner(
+            &mcode_sem,
+            &format!("mc3::{active_rv}"),
+            None,
+            "KLW_SEM_UNIT_CORE_H2_NEW",
+        )
+        .unwrap();
+        assert!(
+            crate::unit_cas::code_delta_path(&mcode_sem, "mc2", "mc3")
+                .unwrap()
+                .is_file(),
+            "mc2 -> mc3 영-델타 파일이 존재해야 함"
+        );
+        clear_in_memory_norm_caches();
+        let st_mc3 = SemExecStats::default();
+        let w_mc3 = worker_with_ctx(
+            &law_multi_c3,
+            &Env {
+                sem_dir: &mcode_sem,
+                version: &format!("mc3::{active_rv}"),
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: &format!("mc3::{active_rv}"),
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_mc3),
+            }),
+        );
+        assert!(w_mc3.err.is_none());
+        assert_eq!(
+            st_mc3.cas_hits.load(Ordering::Relaxed),
+            1,
+            "mc2 레코드(제2조) 1건만 mc2->mc3 영-델타로 CAS 적중해야 함"
+        );
+        assert_eq!(
+            st_mc3.cas_misses.load(Ordering::Relaxed),
+            1,
+            "mc1 레코드(제1조)는 mc2->mc3 영-델타가 적용되지 않고 반드시 CAS 미스되어야 함 (과소 무효화 차단)"
+        );
+        assert_eq!(
+            st_mc3.parse_calls.load(Ordering::Relaxed),
+            1,
+            "mc1 레코드(제1조)는 반드시 재파싱되어야 함"
+        );
+        drop(mg_guard);
+
+        // (5d) 다세대 혼합 연령 `rules_ver` 음성 대조 (A-B1 / B-B2):
+        //      폴백/실패 호 유닛 `1. 회사의 쪼개거나 또는 변경` 이 `mgrv1`(규칙 없음)에서 CAS 저장 ->
+        //      `mgrv2` 에서 `쪼개거나 -> 명칭` 치환이 추가되고 다른 법령 L_R2 가 `mgrv2` 로 실행되어 파일 `_meta` 가 `mgrv2` 가 됨 ->
+        //      `mgrv3` 에서 무관 명사(`무관특수명사`)만 추가(`mgrv2 -> mgrv3` 필터는 `쪼개거나` 미포함!)된 뒤 L_R2 에 해당 호 유닛이 등장할 때:
+        //      `UnitCas` 는 법령 파일의 `mgrv2 -> mgrv3` 가 아니라 레코드 자신의 `mgrv1 -> mgrv3` 필터를 해소해 반드시 CAS 미스·재파싱해야 함!
+        let mrules_sem = dir.join("multi_gen_rules_sem");
+        std::fs::create_dir_all(&mrules_sem).unwrap();
+        let kb_mgrv1 = r#"{"version":1,"nouns":[],"substitutions":[]}"#;
+        let kb_mgrv2 =
+            r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#;
+        let kb_mgrv3 = r#"{"version":1,"nouns":[{"noun":"무관특수명사"}],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#;
+        persist_rules_snapshot(&mrules_sem, "mgrv1", None, Some(kb_mgrv1)).unwrap();
+        persist_rules_snapshot(&mrules_sem, "mgrv2", None, Some(kb_mgrv2)).unwrap();
+        persist_rules_snapshot(&mrules_sem, "mgrv3", None, Some(kb_mgrv3)).unwrap();
+        let tbl_mgrv1 = ksem_front::kterm::TermTable::from_json(kb_mgrv1).unwrap();
+        let tbl_mgrv2 = ksem_front::kterm::TermTable::from_json(kb_mgrv2).unwrap();
+        let tbl_mgrv3 = ksem_front::kterm::TermTable::from_json(kb_mgrv3).unwrap();
+
+        let mr_guard = begin_unit_cas_batch(&mrules_sem);
+        let law_r1_seed = json!({
+            "id": "L_R1_SEED",
+            "sha256": "sha_r1_seed",
+            "name": "일세대규칙시드법",
+            "kind": "법률",
+            "articles": [{
+                "code": 1000,
+                "text": "제1조(등기)",
+                "no_sem": true,
+                "paras": [{
+                    "no": 1,
+                    "text": "① 다음 각 호의 사항을 등기하여야 한다.",
+                    "items": [{"no": 1, "text": "1. 회사의 쪼개거나 또는 변경"}]
+                }]
+            }]
+        });
+        let w_mr1 = worker_with_ctx(
+            &law_r1_seed,
+            &Env {
+                sem_dir: &mrules_sem,
+                version: "mcv::mgrv1",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mcv::mgrv1",
+                term_table: Some(&tbl_mgrv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_mr1.err.is_none());
+        mr_guard.flush();
+
+        // mgrv2 에서 L_R2 는 무관한 조문만 가진 채 실행되어 L_R2.jsonl 의 `_meta.rules_ver` 가 mgrv2 로 기록됨
+        let law_r2_v2 = json!({
+            "id": "L_R2",
+            "sha256": "sha_r2_v2",
+            "name": "다세대규칙검증법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []}
+            ]
+        });
+        let w_mr2 = worker_with_ctx(
+            &law_r2_v2,
+            &Env {
+                sem_dir: &mrules_sem,
+                version: "mcv::mgrv2",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mcv::mgrv2",
+                term_table: Some(&tbl_mgrv2),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_mr2.err.is_none());
+        mr_guard.flush();
+
+        // mgrv3 에서 L_R2 에 `1. 회사의 쪼개거나 또는 변경` 조문이 추가됨 (`prev_file_axes` 는 mgrv2, CAS 레코드는 mgrv1!)
+        let law_r2_v3 = json!({
+            "id": "L_R2",
+            "sha256": "sha_r2_v3",
+            "name": "다세대규칙검증법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "제1조(계획) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {
+                    "code": 2000,
+                    "text": "제2조(등기)",
+                    "no_sem": true,
+                    "paras": [{
+                        "no": 1,
+                        "text": "① 다음 각 호의 사항을 등기하여야 한다.",
+                        "items": [{"no": 1, "text": "1. 회사의 쪼개거나 또는 변경"}]
+                    }]
+                }
+            ]
+        });
+        clear_in_memory_norm_caches();
+        let st_mr3 = SemExecStats::default();
+        let w_mr3 = worker_with_ctx(
+            &law_r2_v3,
+            &Env {
+                sem_dir: &mrules_sem,
+                version: "mcv::mgrv3",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mcv::mgrv3",
+                term_table: Some(&tbl_mgrv3),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_mr3),
+            }),
+        );
+        assert!(w_mr3.err.is_none());
+        drop(mr_guard);
+
+        let cold_mr3_dir = dir.join("cold_mr3");
+        std::fs::create_dir_all(&cold_mr3_dir).unwrap();
+        let w_mr3_cold = worker_with_ctx(
+            &law_r2_v3,
+            &Env {
+                sem_dir: &cold_mr3_dir,
+                version: "mcv::mgrv3",
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: "mcv::mgrv3",
+                term_table: Some(&tbl_mgrv3),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_mr3_cold.err.is_none());
+        assert_eq!(
+            std::fs::read(mrules_sem.join("L_R2.jsonl")).unwrap(),
+            std::fs::read(cold_mr3_dir.join("L_R2.jsonl")).unwrap(),
+            "다세대 rules_ver 혼합 연령 CAS 실행은 콜드 mgrv3 실행과 바이트 0-Diff 여야 함 (mgrv1 !ok 오염 재사용 금지)"
+        );
+
+        // (5e) 커스텀 TermTable 전역 NORM_*_CACHE 우회 격리 검증 (Round 2 A-N4):
+        //      동일 version·동일 report·동일 빈 nouns 에 치환 `to` 만 다른 두 TermTable 연속 호출 시 전역 캐시 오염 제로
+        let tbl_sub_a = ksem_front::kterm::TermTable::from_entries(
+            vec![],
+            vec![("쪼개거나".into(), "명칭".into())],
+        );
+        let tbl_sub_b = ksem_front::kterm::TermTable::from_entries(
+            vec![],
+            vec![("쪼개거나".into(), "존립기간".into())],
+        );
+        let sub_only_a = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_a),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        )
+        .unwrap();
+        let sub_only_b = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_b),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_ne!(
+            sub_only_a.1, sub_only_b.1,
+            "커스텀 TermTable 은 전역 NORM_*_CACHE 를 우회하므로 치환 대상(to)만 달라도 결과가 절대 충돌하지 않아야 함"
+        );
+
+        // (5f) 동일 바이트 길이 + 동일 mtime 보존 교체 실시간 재검증 (Round 2 B-N1 / A-N3)
+        //      및 _active_sem_state.json 체크섬 변조 격리 (A-N6 / B-N4)
+        let live_sem = dir.join("live_reval_sem");
+        std::fs::create_dir_all(&live_sem).unwrap();
+        let live_cd_p = crate::unit_cas::persist_code_delta_spec(
+            &live_sem,
+            "lv_old",
+            "lv_new",
+            &crate::unit_cas::CodeDeltaSpec::default(),
+        )
+        .unwrap();
+        let orig_bytes = std::fs::read(&live_cd_p).unwrap();
+        let orig_mtime = std::fs::metadata(&live_cd_p).unwrap().modified().unwrap();
+        assert_eq!(
+            crate::unit_cas::load_code_delta_spec(&live_sem, "lv_old", "lv_new"),
+            Some(crate::unit_cas::CodeDeltaSpec::default())
+        );
+        // 정확히 동일한 바이트 길이 + 동일한 mtime 으로 교체해도 원문 SHA-256 다이제스트 재검증이 즉시 감지해야 함!
+        let updated_spec = crate::unit_cas::CodeDeltaSpec::for_pred_rule(9, true);
+        let updated_same_len =
+            serde_json::to_vec(&updated_spec.to_bound_json_value("lv_old", "lv_new")).unwrap();
+        // `false` (5B) vs `true` (4B): 공백 1바이트 패딩으로 정확히 동일 바이트 길이 맞춤!
+        let mut padded_same_len = updated_same_len;
+        while padded_same_len.len() < orig_bytes.len() {
+            padded_same_len.push(b' ');
+        }
+        assert_eq!(
+            padded_same_len.len(),
+            orig_bytes.len(),
+            "동일 바이트 길이 교체 대조 보장"
+        );
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&live_cd_p)
+                .unwrap();
+            f.write_all(&padded_same_len).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        assert_eq!(
+            crate::unit_cas::load_code_delta_spec(&live_sem, "lv_old", "lv_new"),
+            Some(updated_spec),
+            "동일 바이트 길이·동일 mtime 으로 교체되어도 원문 SHA-256 재검증이 새 명세를 즉시 적재해야 함"
+        );
+
+        prepare_sem_dir_for_run(&live_sem, &format!("lv_s1::{active_rv}"), None).unwrap();
+        let st_p = active_sem_state_path(&live_sem);
+        let mut st_json: Value = serde_json::from_slice(&std::fs::read(&st_p).unwrap()).unwrap();
+        st_json["code_ver"] = json!("forged_older_cv");
+        std::fs::write(&st_p, serde_json::to_vec(&st_json).unwrap()).unwrap();
+        assert!(
+            read_active_sem_state(&live_sem).is_none(),
+            "변조된 _active_sem_state.json 은 state_sha256 불일치로 거부·삭제되어야 함"
+        );
+        assert!(!st_p.exists());
+
+        // (5g) Round 2 A-B1 & A-N2: 세대 역행(롤백 `ra -> rb[비-영 명시] -> rc -> ra[롤백] -> rc`) 과소 무효화 차단
+        //      + 다세대 비코어 전이(`z1 -> z2 -> z3`) 에포크 무재해시 동치 검증
+        let rb_sem = dir.join("rollback_sem");
+        std::fs::create_dir_all(&rb_sem).unwrap();
+        // 다세대 비코어 전이 z1 -> z2 -> z3: 재해시 없이 동일 auto_zero_epoch 가 승계되어 z1 -> z3 도 영-델타 해소!
+        prepare_sem_dir_for_run(&rb_sem, &format!("z1::{active_rv}"), None).unwrap();
+        prepare_sem_dir_for_run(&rb_sem, &format!("z2::{active_rv}"), None).unwrap();
+        prepare_sem_dir_for_run(&rb_sem, &format!("z3::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&rb_sem, "z1", "z3"),
+            Some(crate::unit_cas::CodeDeltaSpec::default()),
+            "다세대 비코어 전이(z1 -> z2 -> z3)에서 _code_layers auto_zero_epoch 동치로 z1 -> z3 영-델타가 해소되어야 함 (A-N2)"
+        );
+
+        // 이제 롤백 시나리오: ra 준비 -> ra->rb 비-영 명시 명세(arith_changed=true) -> rc 준비 -> ra 롤백 준비 -> rc 재전진 준비
+        let rb_sem2 = dir.join("rollback_attack_sem");
+        std::fs::create_dir_all(&rb_sem2).unwrap();
+        let rb_batch = begin_unit_cas_batch(&rb_sem2);
+        prepare_sem_dir_for_run(&rb_sem2, &format!("ra::{active_rv}"), None).unwrap();
+        let w_ra_seed = worker(
+            &law_gates,
+            &Env {
+                sem_dir: &rb_sem2,
+                version: &format!("ra::{active_rv}"),
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+        );
+        assert!(w_ra_seed.err.is_none());
+        rb_batch.flush();
+
+        let ra_rb_spec_p = dir.join("ra_to_rb_nonzero.json");
+        std::fs::write(
+            &ra_rb_spec_p,
+            serde_json::to_vec(
+                &crate::unit_cas::CodeDeltaSpec {
+                    arith_changed: true,
+                    ..Default::default()
+                }
+                .to_bound_json_value("ra", "rb"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        prepare_sem_dir_for_run(&rb_sem2, &format!("rb::{active_rv}"), Some(&ra_rb_spec_p))
+            .unwrap();
+        prepare_sem_dir_for_run(&rb_sem2, &format!("rc::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&rb_sem2, "ra", "rc"),
+            None,
+            "롤백 전 ra -> rc 는 중간 비-영 변경(ra->rb) 때문에 None 이어야 함"
+        );
+
+        // ra 로 롤백 준비!
+        prepare_sem_dir_for_run(&rb_sem2, &format!("ra::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&rb_sem2, "rc", "ra"),
+            None,
+            "ra 롤백 시 rc -> ra 영-델타가 자동 생성되면 절대 안 됨 (A-B1)"
+        );
+        // 롤백 중 rc 레코드 하나를 CAS 에 넣고 ra 에서 조회하면 반드시 미스되어야 함
+        rb_batch.cas().store_text(
+            "롤백전용문장 시장은 계획을 수립하여야 한다",
+            "rc",
+            &active_rv,
+            &[],
+            &[json!({"from": "rc"})],
+        );
+        assert!(
+            rb_batch
+                .cas()
+                .lookup_text(
+                    "롤백전용문장 시장은 계획을 수립하여야 한다",
+                    "ra",
+                    &active_rv,
+                    None,
+                    None,
+                    unit_may_be_affected_by_delta,
+                    resolve_delta_filter_for_sem_dir,
+                )
+                .is_none(),
+            "롤백 실행 중 rc 레코드가 ra 에서 재사용되면 안 됨 (A-B1)"
+        );
+
+        // 다시 rc 로 재전진 준비!
+        prepare_sem_dir_for_run(&rb_sem2, &format!("rc::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&rb_sem2, "ra", "rc"),
+            None,
+            "ra 롤백 후 rc 재전진 시에도 ra -> rc 영-델타가 생성되면 절대 안 됨 (A-B1)"
+        );
+        clear_in_memory_norm_caches();
+        let st_rb_rc = SemExecStats::default();
+        // L54GATES.jsonl 을 지워 조문 캐시 Exact 를 피하고 CAS 경로를 직접 타게 함
+        let _ = std::fs::remove_file(rb_sem2.join("L54GATES.jsonl"));
+        let w_rc_after_rb = worker_with_ctx(
+            &law_gates,
+            &Env {
+                sem_dir: &rb_sem2,
+                version: &format!("rc::{active_rv}"),
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: &format!("rc::{active_rv}"),
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: Some(&st_rb_rc),
+            }),
+        );
+        assert!(w_rc_after_rb.err.is_none());
+        assert_eq!(
+            st_rb_rc.cas_hits.load(Ordering::Relaxed),
+            0,
+            "롤백 왕복 후에도 ra 레코드들은 rc 에서 영-델타로 적중하면 안 됨 (A-B1)"
+        );
+        assert!(st_rb_rc.cas_misses.load(Ordering::Relaxed) >= 3);
+        drop(rb_batch);
+
+        // (5h) Round 2 B-B1 & B-N2:
+        //      - 혼합 연령 CAS 레코드(`mc1` / `mgrv1`)에 다른 전이용 명시 `BoundCodeDeltaSpec(mc2->mc3)` /
+        //        `BoundDeltaRuleFilter(mgrv2->mgrv3)` 를 `SemExecCtx` 로 주입해도 축 불일치로 거부·미스 검증 (B-B1)
+        //      - 비-영 `_code_delta_c1_to_c2.json` 영속화 직후 상태 기록 전 프로세스 중단 모사 후 `--code-delta` 없이 재실행 시
+        //        에포크 오염 없이 분리되어 `c0 -> c2` 영-델타 재사용이 차단됨을 검증 (B-N2)
+        let exp_ovr_cas = crate::unit_cas::UnitCas::open(&mcode_sem);
+        exp_ovr_cas.store_text(
+            "명시오버라이드검증 도지사는 현황을 보고하여야 한다",
+            "ov_c1",
+            "ov_rv1",
+            &[],
+            &[json!({"stale": true})],
+        );
+        let empty_flt = ksem_front::DeltaRuleFilter::between(
+            &ksem_front::RuleTableSnapshot::from_json_pair(None, Some(kb_mgrv2)).unwrap(),
+            &ksem_front::RuleTableSnapshot::from_json_pair(None, Some(kb_mgrv2)).unwrap(),
+        );
+        assert!(
+            exp_ovr_cas
+                .lookup_text(
+                    "명시오버라이드검증 도지사는 현황을 보고하여야 한다",
+                    "ov_c3",
+                    "ov_rv1",
+                    None,
+                    Some(BoundCodeDeltaSpec {
+                        old_code_ver: "ov_c2",
+                        new_code_ver: "ov_c3",
+                        spec: crate::unit_cas::CodeDeltaSpec::default(),
+                    }),
+                    unit_may_be_affected_by_delta,
+                    resolve_delta_filter_for_sem_dir,
+                )
+                .is_none(),
+            "ov_c2->ov_c3 바인딩 명시 code_delta 가 ov_c1 CAS 레코드에 적용되면 절대 안 됨 (B-B1)"
+        );
+        assert!(
+            exp_ovr_cas
+                .lookup_text(
+                    "명시오버라이드검증 도지사는 현황을 보고하여야 한다",
+                    "ov_c1",
+                    "ov_rv3",
+                    Some(BoundDeltaRuleFilter {
+                        old_rules_ver: "ov_rv2",
+                        new_rules_ver: "ov_rv3",
+                        filter: &empty_flt,
+                    }),
+                    None,
+                    unit_may_be_affected_by_delta,
+                    |_, _, _| None,
+                )
+                .is_none(),
+            "ov_rv2->ov_rv3 바인딩 명시 delta_filter 가 ov_rv1 비불변 CAS 레코드에 적용되면 절대 안 됨 (B-B1)"
+        );
+
+        let crash_sem = dir.join("crash_epoch_sem");
+        std::fs::create_dir_all(&crash_sem).unwrap();
+        prepare_sem_dir_for_run(&crash_sem, &format!("cr0::{active_rv}"), None).unwrap();
+        prepare_sem_dir_for_run(&crash_sem, &format!("cr1::{active_rv}"), None).unwrap();
+        // cr1 -> cr2 비-영 디스크 명세가 기록된 뒤 _code_layers_cr2 / _active_sem_state 기록 전 중단된 상태 모사
+        crate::unit_cas::persist_code_delta_spec(
+            &crash_sem,
+            "cr1",
+            "cr2",
+            &crate::unit_cas::CodeDeltaSpec::for_pred_rule(5, false),
+        )
+        .unwrap();
+        // 이후 `--code-delta` 없이 cr2 재실행 준비
+        prepare_sem_dir_for_run(&crash_sem, &format!("cr2::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&crash_sem, "cr0", "cr2"),
+            None,
+            "중단 복구 후 재실행에서 cr0 -> cr2 영-델타 에포크 오염이 발생하면 절대 안 됨 (B-N2)"
+        );
+
+        // (5i) Round 3 B-R3-1: 커스텀 TermTable + UnitCas (`unit_cas: Some(_)`) 및 `worker_with_ctx` 법령 파일 캐시 완전 격리 검증
+        let custom_cas_sem = dir.join("custom_table_cas_sem");
+        std::fs::create_dir_all(&custom_cas_sem).unwrap();
+        prepare_sem_dir_for_run(&custom_cas_sem, shared_ver, None).unwrap();
+        let shared_cas = crate::unit_cas::UnitCas::open(&custom_cas_sem);
+
+        let item_cas_a = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_a),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&shared_cas),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        let item_cas_b = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_b),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&shared_cas),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        let item_cas_default = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&shared_cas),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_ne!(
+            item_cas_a.1, item_cas_b.1,
+            "동일 UnitCas + 동일 version 에서도 치환 대상이 다른 두 TermTable 호출 결과가 절대 충돌하면 안 됨 (B-R3-1)"
+        );
+        assert_ne!(
+            item_cas_default.1, item_cas_a.1,
+            "커스텀 TermTable 호출이 공유 UnitCas 를 오염시켜 후속 기본 표 호출에 재사용되면 안 됨 (B-R3-1)"
+        );
+
+        let law_custom_tbl = json!({
+            "id": "L54TBL",
+            "name": "커스텀용어표격리법",
+            "kind": "법률",
+            "sha256": "f".repeat(64),
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 1000,
+                    "no_sem": true,
+                    "text": "제1조(정관 기재사항) 정관에는 다음 각 호의 사항을 적어야 한다.",
+                    "paras": [{
+                        "no": 1,
+                        "text": "정관에는 다음 각 호의 사항을 적어야 한다.",
+                        "items": [{"no": 1, "text": "1. 회사의 쪼개거나 또는 변경"}]
+                    }]
+                }
+            ]
+        });
+        let env_custom = Env {
+            sem_dir: &custom_cas_sem,
+            version: shared_ver,
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: false,
+        };
+        let w_tbl_a = worker_with_ctx(
+            &law_custom_tbl,
+            &env_custom,
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_a),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(w_tbl_a.err.is_none() && !w_tbl_a.cached);
+        let bytes_tbl_a = std::fs::read_to_string(custom_cas_sem.join("L54TBL.jsonl")).unwrap();
+
+        let w_tbl_b = worker_with_ctx(
+            &law_custom_tbl,
+            &env_custom,
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_b),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(
+            w_tbl_b.err.is_none() && !w_tbl_b.cached,
+            "커스텀 TermTable worker_with_ctx 는 직전 표 산출물을 Exact/Partial 로 재사용하면 안 됨 (B-R3-1)"
+        );
+        let bytes_tbl_b = std::fs::read_to_string(custom_cas_sem.join("L54TBL.jsonl")).unwrap();
+        assert_ne!(bytes_tbl_a, bytes_tbl_b);
+
+        let w_tbl_def = worker_with_ctx(&law_custom_tbl, &env_custom, None);
+        assert!(
+            w_tbl_def.err.is_none() && !w_tbl_def.cached,
+            "기본 표 실행도 custom_term_table 산출물을 Exact/Partial 로 재사용하면 안 됨 (B-R3-1)"
+        );
+        let bytes_tbl_def = std::fs::read_to_string(custom_cas_sem.join("L54TBL.jsonl")).unwrap();
+        assert_ne!(bytes_tbl_def, bytes_tbl_b);
+
+        // (5j) Round 3 B-R3-2: `_code_layers_<cur>.json` 손상 및 삭제 상태에서의 롤백 시 영-델타 파생·승계 원천 차단
+        for mode in ["corrupt", "delete", "shard_only"] {
+            let c_rb_dir = dir.join(format!("rollback_corrupt_{mode}"));
+            std::fs::create_dir_all(&c_rb_dir).unwrap();
+            prepare_sem_dir_for_run(&c_rb_dir, &format!("cra::{active_rv}"), None).unwrap();
+            if mode == "shard_only" {
+                let cas_s = crate::unit_cas::UnitCas::open(&c_rb_dir);
+                cas_s.store_text(
+                    "샤드증거전용문장 장관은 기준을 정하여야 한다",
+                    "cra",
+                    &active_rv,
+                    &[],
+                    &[json!({"v": "cra"})],
+                );
+                cas_s.flush_dirty().unwrap();
+                // 메타데이터 파일들을 전부 지운 뒤 crb -> crc 진행 모사
+                let _ = std::fs::remove_file(active_sem_state_path(&c_rb_dir));
+                let _ = std::fs::remove_file(
+                    crate::unit_cas::code_layers_path(&c_rb_dir, "cra").unwrap(),
+                );
+                prepare_sem_dir_for_run(&c_rb_dir, &format!("crb::{active_rv}"), None).unwrap();
+                prepare_sem_dir_for_run(&c_rb_dir, &format!("crc::{active_rv}"), None).unwrap();
+            } else {
+                let cra_crb_p = dir.join(format!("cra_to_crb_{mode}.json"));
+                std::fs::write(
+                    &cra_crb_p,
+                    serde_json::to_vec(
+                        &crate::unit_cas::CodeDeltaSpec {
+                            arith_changed: true,
+                            ..Default::default()
+                        }
+                        .to_bound_json_value("cra", "crb"),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                prepare_sem_dir_for_run(&c_rb_dir, &format!("crb::{active_rv}"), Some(&cra_crb_p))
+                    .unwrap();
+                prepare_sem_dir_for_run(&c_rb_dir, &format!("crc::{active_rv}"), None).unwrap();
+                assert_eq!(
+                    crate::unit_cas::resolve_code_delta_for_record(&c_rb_dir, "cra", "crc"),
+                    None
+                );
+                let cra_layers_p = crate::unit_cas::code_layers_path(&c_rb_dir, "cra").unwrap();
+                if mode == "corrupt" {
+                    std::fs::write(&cra_layers_p, b"{corrupt_json").unwrap();
+                } else {
+                    std::fs::remove_file(&cra_layers_p).unwrap();
+                }
+            }
+
+            // cra 로 롤백 준비 -> 손상/삭제 상태에서도 crc 에포크 승계나 영-델타 파생이 절대 일어나면 안 됨!
+            prepare_sem_dir_for_run(&c_rb_dir, &format!("cra::{active_rv}"), None).unwrap();
+            assert_eq!(
+                crate::unit_cas::resolve_code_delta_for_record(&c_rb_dir, "crc", "cra"),
+                None,
+                "mode={mode}: _code_layers 손상·유실 롤백 시 crc -> cra 영-델타가 생성되면 안 됨 (B-R3-2)"
+            );
+            assert_eq!(
+                crate::unit_cas::resolve_code_delta_for_record(&c_rb_dir, "cra", "crc"),
+                None,
+                "mode={mode}: _code_layers 손상·유실 롤백 직후 cra -> crc 영-델타가 해소되면 안 됨 (B-R3-2)"
+            );
+            // 다시 crc 로 재전진 후에도 cra <-> crc 는 반드시 None 유지!
+            prepare_sem_dir_for_run(&c_rb_dir, &format!("crc::{active_rv}"), None).unwrap();
+            assert_eq!(
+                crate::unit_cas::resolve_code_delta_for_record(&c_rb_dir, "cra", "crc"),
+                None,
+                "mode={mode}: 재전진 후에도 cra -> crc 영-델타가 생성되면 안 됨 (B-R3-2)"
+            );
+        }
+
+        // (5k) Round 3 N-R3-1: 동일 명시 비-영 `--code-delta` 재실행 시 에포크 멱등성 및 후속 세대 동치 보존 검증
+        let idm_dir = dir.join("idempotent_explicit_delta_sem");
+        std::fs::create_dir_all(&idm_dir).unwrap();
+        prepare_sem_dir_for_run(&idm_dir, &format!("idm_a::{active_rv}"), None).unwrap();
+        let idm_spec_p = dir.join("idm_a_to_b.json");
+        std::fs::write(
+            &idm_spec_p,
+            serde_json::to_vec(
+                &crate::unit_cas::CodeDeltaSpec::for_pred_rule(4, false)
+                    .to_bound_json_value("idm_a", "idm_b"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        prepare_sem_dir_for_run(&idm_dir, &format!("idm_b::{active_rv}"), Some(&idm_spec_p))
+            .unwrap();
+        let ep_b_first = crate::unit_cas::load_code_layers(&idm_dir, "idm_b")
+            .unwrap()
+            .auto_zero_epoch;
+        // 후속 비코어 세대 idm_c 가 idm_b 의 에포크를 승계
+        prepare_sem_dir_for_run(&idm_dir, &format!("idm_c::{active_rv}"), None).unwrap();
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&idm_dir, "idm_b", "idm_c"),
+            Some(crate::unit_cas::CodeDeltaSpec::default())
+        );
+        // 동일 명시 --code-delta 로 idm_b 연속 재실행 -> 에포크 불변(멱등) & idm_b -> idm_c 동치 유지!
+        prepare_sem_dir_for_run(&idm_dir, &format!("idm_b::{active_rv}"), Some(&idm_spec_p))
+            .unwrap();
+        prepare_sem_dir_for_run(&idm_dir, &format!("idm_b::{active_rv}"), Some(&idm_spec_p))
+            .unwrap();
+        let ep_b_rerun = crate::unit_cas::load_code_layers(&idm_dir, "idm_b")
+            .unwrap()
+            .auto_zero_epoch;
+        assert_eq!(
+            ep_b_first, ep_b_rerun,
+            "동일 명시 비-영 --code-delta 재실행 시 auto_zero_epoch 가 회전하지 않고 멱등 유지되어야 함 (N-R3-1)"
+        );
+        assert_eq!(
+            crate::unit_cas::resolve_code_delta_for_record(&idm_dir, "idm_b", "idm_c"),
+            Some(crate::unit_cas::CodeDeltaSpec::default()),
+            "동일 명시 --code-delta 재실행 후에도 후속 세대(idm_c)와의 에포크 동치가 유지되어야 함 (N-R3-1)"
+        );
+
+        // (5l) Round 4 A-B1 / B-B2 / A-N1 / A-N2 / A-N3 / B-N1:
+        //      - 바인딩 커스텀 표 <-> 기본 표(`term_table: None`) 양방향 동일 version CAS·파일 격리 (A-B1)
+        //      - 마커 경로 디렉터리 차단 시 fail-closed 및 깨진 심볼릭 링크 격리 (B-B2)
+        //      - `report.loaded_subs` 수동 위조 + 숨긴 추가 치환 규칙 거부 (A-N3)
+        //      - `seen_code_vers` 512개 상한 바운드 및 649 KiB 스냅샷 200회·대량 CAS 세대 스캔 성능 예산 (A-N1 / A-N2 / B-N1)
+        let bidir_dir1 = dir.join("bidir_bound_to_default");
+        std::fs::create_dir_all(&bidir_dir1).unwrap();
+        let kb_prv1 =
+            r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#;
+        let tbl_prv1 = ksem_front::kterm::TermTable::from_json(kb_prv1).unwrap();
+        persist_rules_snapshot(&bidir_dir1, "prv1", None, Some(kb_prv1)).unwrap();
+        let cas_bd1 = crate::unit_cas::UnitCas::open(&bidir_dir1);
+        let cold_default_item =
+            analyze_item_cached_with_ctx("1. 회사의 쪼개거나 또는 변경", None).unwrap();
+        let bound_first = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&tbl_prv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd1),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        let default_after_bound = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd1),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_ne!(
+            bound_first.1, default_after_bound.1,
+            "바인딩 커스텀 표 실행 뒤 동일 version 으로 기본 표(None) 호출 시 커스텀 CAS 결과가 반환되면 절대 안 됨 (A-B1)"
+        );
+        assert_eq!(
+            default_after_bound.1, cold_default_item.1,
+            "기본 표(None) 호출은 반드시 콜드 기본 표 결과와 일치해야 함 (A-B1)"
+        );
+
+        // 역방향 1 (커스텀 스냅샷 먼저 영속화 -> 기본 표 None 먼저 실행 -> 동일 version 바인딩 커스텀 표 실행)
+        let bidir_dir2_pre = dir.join("bidir_presnap_default_to_bound");
+        std::fs::create_dir_all(&bidir_dir2_pre).unwrap();
+        persist_rules_snapshot(&bidir_dir2_pre, "prv1", None, Some(kb_prv1)).unwrap();
+        let cas_bd2_pre = crate::unit_cas::UnitCas::open(&bidir_dir2_pre);
+        let def_on_presnap = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd2_pre),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(def_on_presnap.1, cold_default_item.1);
+        let bound_after_def_presnap = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&tbl_prv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd2_pre),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bound_after_def_presnap.1, bound_first.1,
+            "커스텀 스냅샷 영속화 상태에서 기본 표(None) 먼저 실행 후 바인딩 커스텀 표 실행 시 기본 표 결과가 CAS 에 오염되면 안 됨 (A-B1)"
+        );
+
+        // 역방향 2 (스냅샷 없는 상태에서 기본 표 None 먼저 -> 이후 커스텀 스냅샷 재바인딩 -> 동일 version 바인딩 커스텀 표)
+        let bidir_dir2 = dir.join("bidir_default_to_bound");
+        std::fs::create_dir_all(&bidir_dir2).unwrap();
+        let cas_bd2 = crate::unit_cas::UnitCas::open(&bidir_dir2);
+        let default_first = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: None,
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd2),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(default_first.1, cold_default_item.1);
+        let unbound_after_def = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&tbl_prv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd2),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(unbound_after_def.1, bound_first.1);
+        persist_rules_snapshot(&bidir_dir2, "prv1", None, Some(kb_prv1)).unwrap();
+        let rebound_after_def = analyze_item_cached_with_ctx(
+            "1. 회사의 쪼개거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&tbl_prv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd2),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            rebound_after_def.1, bound_first.1,
+            "기본 표 실행 뒤 동일 심볼릭 rules_ver 를 커스텀 스냅샷으로 바인딩해도 기본 표 CAS 오염이 남아 있으면 안 됨 (A-B1)"
+        );
+
+        // A-N3: 공개 가변 필드 `report.loaded_subs` 를 스냅샷 개수로 위조하고 숨긴 추가 치환을 넣은 표 거부 검증
+        let mut forged_tbl = ksem_front::kterm::TermTable::from_entries(
+            vec![],
+            vec![
+                ("쪼개거나".into(), "명칭".into()),
+                ("나누거나".into(), "존립기간".into()),
+            ],
+        );
+        forged_tbl.report.loaded_subs = 1;
+        let forged_res = analyze_item_cached_with_ctx(
+            "1. 회사의 나누거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&forged_tbl),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd1),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        let clean_bound_res = analyze_item_cached_with_ctx(
+            "1. 회사의 나누거나 또는 변경",
+            Some(&SemExecCtx {
+                version: "pcode1::prv1",
+                term_table: Some(&tbl_prv1),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: Some(&cas_bd1),
+                stats: None,
+            }),
+        )
+        .unwrap();
+        assert_ne!(
+            forged_res.1, clean_bound_res.1,
+            "report.loaded_subs 를 위조한 표가 UnitCas 를 오염시키거나 바인딩 표와 혼동되면 안 됨 (A-N3)"
+        );
+
+        // B-B2: 마커 기록 실패(비어 있지 않은 디렉터리 차단) 시 fail-closed 검증 및 Unix 깨진 심볼릭 링크 교체 검증
+        let fail_closed_sem = dir.join("marker_fail_closed_sem");
+        std::fs::create_dir_all(&fail_closed_sem).unwrap();
+        let blocker_dir = unbound_table_marker_path(&fail_closed_sem, "L54TBL");
+        std::fs::create_dir_all(blocker_dir.join("child")).unwrap();
+        let w_blocked = worker_with_ctx(
+            &law_custom_tbl,
+            &Env {
+                sem_dir: &fail_closed_sem,
+                version: shared_ver,
+                style: Style::Std,
+                chains: None,
+                knp: None,
+                ord_deleg: None,
+                rec: None,
+                compute_penalty: false,
+            },
+            Some(&SemExecCtx {
+                version: shared_ver,
+                term_table: Some(&tbl_sub_a),
+                delta_filter: None,
+                code_delta: None,
+                unit_cas: None,
+                stats: None,
+            }),
+        );
+        assert!(
+            w_blocked.err.is_some(),
+            "비바인딩 마커 기록 실패 시 fail-closed 오류를 반환해야 함 (B-B2)"
+        );
+        assert!(
+            !fail_closed_sem.join("L54TBL.jsonl").exists(),
+            "마커 기록 실패 시 마커 없는 커스텀 산출물 파일이 디스크에 남으면 안 됨 (B-B2)"
+        );
+        std::fs::remove_dir_all(&blocker_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                fail_closed_sem.join("nonexistent_dir/target"),
+                &blocker_dir,
+            )
+            .unwrap();
+            let w_dangling_custom = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &fail_closed_sem,
+                    version: shared_ver,
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                Some(&SemExecCtx {
+                    version: shared_ver,
+                    term_table: Some(&tbl_sub_a),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: None,
+                    stats: None,
+                }),
+            );
+            assert!(w_dangling_custom.err.is_none());
+            let w_dangling_def = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &fail_closed_sem,
+                    version: shared_ver,
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                None,
+            );
+            assert!(
+                w_dangling_def.err.is_none() && !w_dangling_def.cached,
+                "미리 놓인 깨진 심볼릭 링크 마커가 있어도 후속 기본 표 실행은 절대 커스텀 산출물을 Exact 로 재사용하면 안 됨 (B-B2)"
+            );
+            assert_eq!(
+                std::fs::read_to_string(fail_closed_sem.join("L54TBL.jsonl")).unwrap(),
+                bytes_tbl_def
+            );
+        }
+
+        // A-N2: seen_code_vers 512개 상한 바운드 검증 (256 KiB 상한 미만 유지 및 정상 재적재)
+        let cap_sem = dir.join("seen_cap_sem");
+        std::fs::create_dir_all(&cap_sem).unwrap();
+        let mut many_seen = Vec::with_capacity(600);
+        for idx in 0..600usize {
+            many_seen.push(format!("gen_long_code_version_token_{idx:04}"));
+        }
+        many_seen.drain(0..(many_seen.len() - MAX_SEEN_CODE_VERS));
+        let seeded_st = ActiveSemState {
+            code_ver: "gen_long_code_version_token_0599".into(),
+            rules_ver: active_rv.clone(),
+            unit_core_hash: "core_h".into(),
+            auto_zero_epoch: mint_epoch_token("cap_seed"),
+            seen_code_vers: many_seen,
+        };
+        let seeded_bytes = serde_json::to_vec(&json!({
+            "schema": 2,
+            "code_ver": seeded_st.code_ver,
+            "rules_ver": seeded_st.rules_ver,
+            "unit_core_hash": seeded_st.unit_core_hash,
+            "auto_zero_epoch": seeded_st.auto_zero_epoch,
+            "seen_code_vers": seeded_st.seen_code_vers,
+            "state_sha256": seeded_st.compute_sha256(),
+        }))
+        .unwrap();
+        std::fs::write(active_sem_state_path(&cap_sem), &seeded_bytes).unwrap();
+        for idx in 600..610usize {
+            prepare_sem_dir_for_run(
+                &cap_sem,
+                &format!("gen_long_code_version_token_{idx:04}::{active_rv}"),
+                None,
+            )
+            .unwrap();
+        }
+        let reloaded_st =
+            read_active_sem_state(&cap_sem).expect("bounded _active_sem_state must reload cleanly");
+        assert_eq!(reloaded_st.seen_code_vers.len(), MAX_SEEN_CODE_VERS);
+        assert!(
+            std::fs::metadata(active_sem_state_path(&cap_sem))
+                .unwrap()
+                .len()
+                < crate::unit_cas::MAX_SMALL_SPEC_BYTES
+        );
+
+        // A-N1 & B-N1: 대형(649 KiB) 바인딩 스냅샷 200회 유닛 호출 및 다수 CAS 레코드 신규 세대 prepare 성능 검증
+        if let Some(full_kb_s) = active_default_kb_str() {
+            let perf_sem = dir.join("perf_649kb_sem");
+            std::fs::create_dir_all(&perf_sem).unwrap();
+            persist_rules_snapshot(&perf_sem, &active_rv, None, Some(full_kb_s)).unwrap();
+            let full_tbl = ksem_front::kterm::TermTable::from_json(full_kb_s).unwrap();
+            let perf_cas = crate::unit_cas::UnitCas::open(&perf_sem);
+            // worker_with_ctx 법령 파일 양방향 격리 검증 (바인딩 커스텀 -> 기본 표 None, 기본 표 None -> 바인딩 커스텀)
+            let w_bidir1 = dir.join("worker_bidir_bound_to_def");
+            std::fs::create_dir_all(&w_bidir1).unwrap();
+            persist_rules_snapshot(&w_bidir1, "prv1", None, Some(kb_prv1)).unwrap();
+            let w_b1 = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &w_bidir1,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: Some(&tbl_prv1),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: None,
+                    stats: None,
+                }),
+            );
+            assert!(w_b1.err.is_none() && !w_b1.cached);
+            let bytes_w_bound = std::fs::read_to_string(w_bidir1.join("L54TBL.jsonl")).unwrap();
+            let w_d_after_b = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &w_bidir1,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                None,
+            );
+            assert!(
+                w_d_after_b.err.is_none() && !w_d_after_b.cached,
+                "바인딩 커스텀 worker_with_ctx 산출물을 기본 표(None)가 Exact 캐시 히트하면 절대 안 됨 (A-B1)"
+            );
+            let bytes_w_def_after = std::fs::read_to_string(w_bidir1.join("L54TBL.jsonl")).unwrap();
+            assert_ne!(bytes_w_bound, bytes_w_def_after);
+
+            for idx in 0..20_000usize {
+                perf_cas.store_text(
+                    &format!("성능검증문장 {idx} 시장은 계획을 수립하여야 한다"),
+                    "perf_c0",
+                    &active_rv,
+                    &[],
+                    &[json!({"i": idx})],
+                );
+            }
+            perf_cas.flush_dirty().unwrap();
+            let perf_ver = format!("perf_c0::{active_rv}");
+            let t_200 = std::time::Instant::now();
+            for _ in 0..200usize {
+                let _ = analyze_item_cached_with_ctx(
+                    "1. 회사의 명칭 또는 변경",
+                    Some(&SemExecCtx {
+                        version: &perf_ver,
+                        term_table: Some(&full_tbl),
+                        delta_filter: None,
+                        code_delta: None,
+                        unit_cas: Some(&perf_cas),
+                        stats: None,
+                    }),
+                )
+                .unwrap();
+            }
+            let elapsed_200_ms = t_200.elapsed().as_secs_f64() * 1000.0;
+            let t_prep = std::time::Instant::now();
+            prepare_sem_dir_for_run(&perf_sem, &format!("perf_c1_brand_new::{active_rv}"), None)
+                .unwrap();
+            let elapsed_prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "[54-perf] bound_649kb_200_calls_ms={elapsed_200_ms:.2} new_gen_prepare_20k_cas_ms={elapsed_prep_ms:.2}"
+            );
+            assert!(
+                elapsed_200_ms < 2500.0,
+                "649 KiB 바인딩 스냅샷 200회 호출이 과도하게 느림: {elapsed_200_ms:.2}ms (A-N1)"
+            );
+            assert!(
+                elapsed_prep_ms < 1000.0,
+                "20,000건 CAS 신규 세대 prepare_sem_dir_for_run 이 과도하게 느림: {elapsed_prep_ms:.2}ms (A-N1/B-N1)"
+            );
+        }
+
+        // (5m) Round 5 A-B1/B-B2, A-B2/B-B1, A-N2, A-N3:
+        //      - 원장 삭제(레거시 CAS) 및 cas_purge_rules_ver 후 다른 샤드 부분 플러시에서도 기존 세대 증거 보존 (A-B1 / B-B2)
+        //      - 스냅샷 삭제/손상 후 동일 심볼릭 version 기본 표(None) 호출 시 바인딩 커스텀 CAS·법령 파일 오염 재사용 차단 및 콜드 일치 (A-B2 / B-B1)
+        //      - `_unit_cas` 존재 + 20번째 법령 메타에만 과거 세대 증거가 있을 때 롤백 영-델타 차단 (A-N2)
+        {
+            let ledger_dir = dir.join("ledger_partial_flush_sem");
+            std::fs::create_dir_all(&ledger_dir).unwrap();
+            {
+                let cas1 = crate::unit_cas::UnitCas::open(&ledger_dir);
+                cas1.store_text(
+                    "원장검증문장 알파 장관은 고시한다",
+                    "c_old",
+                    &active_rv,
+                    &[],
+                    &[json!({"g":"old"})],
+                );
+                cas1.flush_dirty().unwrap();
+            }
+            assert!(crate::unit_cas::cas_has_any_record_for_code_ver(
+                &ledger_dir,
+                "c_old"
+            ));
+            // 원장 삭제(레거시 _unit_cas 모사) 후 새 UnitCas 인스턴스로 다른 샤드에 c_new 만 부분 플러시
+            let ledger_file = ledger_dir.join("_unit_cas").join("_cas_code_vers.json");
+            std::fs::remove_file(&ledger_file).unwrap();
+            {
+                let cas2 = crate::unit_cas::UnitCas::open(&ledger_dir);
+                cas2.store_text(
+                    "원장검증문장 베타 시장은 보고한다",
+                    "c_new",
+                    &active_rv,
+                    &[],
+                    &[json!({"g":"new"})],
+                );
+                cas2.flush_dirty().unwrap();
+            }
+            assert!(
+                crate::unit_cas::cas_has_any_record_for_code_ver(&ledger_dir, "c_old"),
+                "원장 삭제/레거시 상태에서 부분 플러시 후에도 기존 샤드의 c_old 세대 증거가 반드시 검출되어야 함 (Round 5 A-B1/B-B2)"
+            );
+            assert!(crate::unit_cas::cas_has_any_record_for_code_ver(
+                &ledger_dir,
+                "c_new"
+            ));
+
+            // 스냅샷 삭제 후 기본 표(None) 호출 대조 (UnitCas + worker_with_ctx 법령 파일 모두 콜드 기본 표와 일치해야 함)
+            let del_snap_dir = dir.join("deleted_snap_bound_to_default");
+            std::fs::create_dir_all(&del_snap_dir).unwrap();
+            let snap_prv1_p =
+                persist_rules_snapshot(&del_snap_dir, "prv1", None, Some(kb_prv1)).unwrap();
+            let cas_del = crate::unit_cas::UnitCas::open(&del_snap_dir);
+            let bound_before_del = analyze_item_cached_with_ctx(
+                "1. 회사의 쪼개거나 또는 변경",
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: Some(&tbl_prv1),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            )
+            .unwrap();
+            let w_bound_del = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &del_snap_dir,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: Some(&tbl_prv1),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            );
+            assert!(w_bound_del.err.is_none());
+            let bound_law_bytes =
+                std::fs::read_to_string(del_snap_dir.join("L54TBL.jsonl")).unwrap();
+
+            // _rules_snap_prv1.json 삭제!
+            std::fs::remove_file(&snap_prv1_p).unwrap();
+            assert!(
+                !default_table_matches_version(&del_snap_dir, "pcode1::prv1"),
+                "스냅샷 삭제 상태에서 기존 산출물이 남아 있으면 읽기 전용 기본 표 호환 판정은 반드시 false 여야 함 (Round 5 B-B1)"
+            );
+            let def_after_snap_del = analyze_item_cached_with_ctx(
+                "1. 회사의 쪼개거나 또는 변경",
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: None,
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            )
+            .unwrap();
+            assert_ne!(def_after_snap_del.1, bound_before_del.1);
+            assert_eq!(
+                def_after_snap_del.1, cold_default_item.1,
+                "스냅샷 삭제 후 기본 표(None) 호출은 바인딩 커스텀 CAS 를 축출하고 콜드 기본 표 결과와 일치해야 함 (Round 5 A-B2/B-B1)"
+            );
+            let w_def_after_del = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &del_snap_dir,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                None,
+            );
+            assert!(
+                w_def_after_del.err.is_none() && !w_def_after_del.cached,
+                "스냅샷 삭제 후 기본 표 worker_with_ctx 는 옛 바인딩 커스텀 법령 파일을 재사용하면 안 됨 (Round 5 A-B2/B-B1)"
+            );
+            assert_ne!(
+                std::fs::read_to_string(del_snap_dir.join("L54TBL.jsonl")).unwrap(),
+                bound_law_bytes
+            );
+
+            // A-N2: _unit_cas 디렉터리가 존재하고 25번째 법령 메타에만 과거 세대 증거가 있어도 전수 스캔으로 검출되어야 함
+            let law25_dir = dir.join("law25_evidence_sem");
+            std::fs::create_dir_all(law25_dir.join("_unit_cas")).unwrap();
+            for i in 0..24usize {
+                std::fs::write(
+                    law25_dir.join(format!("L{i:03}.jsonl")),
+                    format!("{{\"_meta\":true,\"version\":\"other_cv::{active_rv}\"}}\n"),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                law25_dir.join("L999.jsonl"),
+                format!("{{\"_meta\":true,\"version\":\"target_cv25::{active_rv}\"}}\n"),
+            )
+            .unwrap();
+            assert!(
+                has_prior_generation_evidence(&law25_dir, "target_cv25", None),
+                "_unit_cas 디렉터리 존재 시에도 16개 이후 법령 메타의 과거 세대 증거가 누락되면 안 됨 (Round 5 A-N2)"
+            );
+        }
+
+        // Round 5 B2 동시 호출: 스냅샷 부재 시 병렬 작업자의 축출·재바인딩이 직렬화되어
+        // 한 작업자가 만든 스냅샷을 다른 작업자가 뒤늦게 지우거나 새 파일을 축출하지 않는다.
+        let conc_dir = dir.join("concurrent_rebind");
+        std::fs::create_dir_all(&conc_dir).unwrap();
+        persist_rules_snapshot(&conc_dir, "prv1", None, Some(kb_prv1)).unwrap();
+        std::fs::write(
+            conc_dir.join("L54CONC.jsonl"),
+            "{\"_meta\":true,\"version\":\"pcode1::prv1\"}\n",
+        )
+        .unwrap();
+        std::fs::remove_file(rules_snapshot_path(&conc_dir, "prv1").unwrap()).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = conc_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                default_table_matches_rules_ver(&d, "prv1")
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap(), "동시 기본 표 재바인딩이 모두 성공해야 함");
+        }
+        assert!(
+            !conc_dir.join("L54CONC.jsonl").exists(),
+            "스냅샷 삭제 후 기존 바인딩 커스텀 법령 파일이 축출되어야 함"
+        );
+        assert!(default_table_matches_version(&conc_dir, "pcode1::prv1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #54 Round 6 N1: `peek_cached_file_version_axes` 첫 줄 읽기는 상한(`MAX_META_FIRST_LINE_BYTES`)을
+    /// 넘기면 메모리를 계속 키우지 않고 메타 없음(`None`)으로 처리해야 한다(INV-07).
+    #[test]
+    fn round6_peek_meta_first_line_read_is_capped() {
+        let dir = tmp_dir("peek_meta_cap");
+        let ok = dir.join("ok.jsonl");
+        std::fs::write(
+            &ok,
+            "{\"_meta\":true,\"version\":\"codeA::prv_ok\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&ok),
+            Some(("codeA".to_string(), "prv_ok".to_string()))
+        );
+
+        // 상한 이하의 정상 메타는 그대로 파싱된다.
+        let edge = dir.join("edge.jsonl");
+        let pad = "x".repeat((MAX_META_FIRST_LINE_BYTES as usize) - 80);
+        let edge_line = format!(
+            "{{\"_meta\":true,\"version\":\"codeB::prv_edge\",\"pad\":\"{pad}\"}}\n"
+        );
+        std::fs::write(&edge, &edge_line).unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&edge),
+            Some(("codeB".to_string(), "prv_edge".to_string()))
+        );
+
+        // 상한을 넘는 첫 줄(개행 없음·거대 패딩)은 읽지 않고 None 으로 거부한다.
+        let huge = dir.join("huge.jsonl");
+        let huge_pad = "y".repeat((MAX_META_FIRST_LINE_BYTES as usize) + 1024);
+        let huge_line = format!(
+            "{{\"_meta\":true,\"version\":\"codeC::prv_huge\",\"pad\":\"{huge_pad}\"}}\n"
+        );
+        std::fs::write(&huge, &huge_line).unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&huge),
+            None,
+            "상한 초과 첫 줄은 메타로 인정하지 않아야 함 (Round 6 N1)"
+        );
+        // 상한 초과 메타 파일은 산출물 증거로는 잡히고(과잉 무효화 방향) 기본 표 호환으로는 판정하지 않는다.
+        assert!(!sem_file_matches_default_table(&dir, "huge"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
