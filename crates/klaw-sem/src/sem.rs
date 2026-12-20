@@ -435,6 +435,9 @@ type SnapExpectedCacheMap =
 static SNAP_EXPECTED_TABLE_CACHE: LazyLock<Mutex<SnapExpectedCacheMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// 스냅샷 부재·손상 시 축출+재바인딩을 프로세스 내에서 직렬화한다 (`#54` Round 5 B2).
+static RULES_REBIND_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn read_bytes_capped_no_hash(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -811,6 +814,12 @@ fn default_table_matches_rules_ver(sem_dir: &Path, rules_ver: &str) -> bool {
     if is_16_lower_hex(rules_ver) || !crate::unit_cas::is_safe_ver_token(rules_ver) {
         return false;
     }
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
+    }
+    // 락 획득 후 스냅샷을 다시 확인해, 다른 작업자가 이미 바인딩한 스냅샷과 새로 쓴 법령 파일을
+    // 뒤늦게 축출하는 병렬 작업자 경합을 막는다 (`#54` Round 5 B2).
+    let _g = RULES_REBIND_LOCK.lock().unwrap();
     if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
         return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
     }
@@ -6668,6 +6677,33 @@ mod tests {
                 "_unit_cas 디렉터리 존재 시에도 16개 이후 법령 메타의 과거 세대 증거가 누락되면 안 됨 (Round 5 A-N2)"
             );
         }
+
+        // Round 5 B2 동시 호출: 스냅샷 부재 시 병렬 작업자의 축출·재바인딩이 직렬화되어
+        // 한 작업자가 만든 스냅샷을 다른 작업자가 뒤늦게 지우거나 새 파일을 축출하지 않는다.
+        let conc_dir = dir.join("concurrent_rebind");
+        std::fs::create_dir_all(&conc_dir).unwrap();
+        persist_rules_snapshot(&conc_dir, "prv1", None, Some(kb_prv1)).unwrap();
+        std::fs::write(
+            conc_dir.join("L54CONC.jsonl"),
+            "{\"_meta\":true,\"version\":\"pcode1::prv1\"}\n",
+        )
+        .unwrap();
+        std::fs::remove_file(rules_snapshot_path(&conc_dir, "prv1").unwrap()).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = conc_dir.clone();
+            handles.push(std::thread::spawn(move || {
+                default_table_matches_rules_ver(&d, "prv1")
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap(), "동시 기본 표 재바인딩이 모두 성공해야 함");
+        }
+        assert!(
+            !conc_dir.join("L54CONC.jsonl").exists(),
+            "스냅샷 삭제 후 기존 바인딩 커스텀 법령 파일이 축출되어야 함"
+        );
+        assert!(default_table_matches_version(&conc_dir, "pcode1::prv1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
