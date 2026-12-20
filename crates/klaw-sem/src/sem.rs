@@ -720,7 +720,13 @@ pub fn sem_file_matches_default_table(sem_dir: &Path, lid: &str) -> bool {
     let p = sem_dir.join(format!("{lid}.jsonl"));
     match peek_cached_file_version_axes(&p) {
         Some((_, rules_ver)) => default_table_matches_rules_ver_readonly(sem_dir, &rules_ver),
-        None => true,
+        // 법령 파일이 아예 없으면 호출자(`rec_hit`)의 존재 검사에 맡긴다. 파일이 존재하는데
+        // 첫 줄 `_meta` 를 읽을 수 없으면(손상·절단·상한 초과) 어느 `rules_ver` 축의 산출물인지
+        // 단정할 수 없으므로 기본 표 호환으로 보지 않는다(fail-closed, `#54` Round 6 B-B1).
+        None => matches!(
+            std::fs::symlink_metadata(&p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
     }
 }
 
@@ -734,9 +740,12 @@ fn sem_dir_has_any_artifact_for_rules_ver(sem_dir: &Path, rules_ver: &str) -> bo
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // 첫 줄 메타를 파싱할 수 없는 `*.jsonl` 도 활성 축출 경로(`purge_all_artifacts_for_rules_ver`,
+            // `map_or(true, ..)`)와 같은 기준으로 산출물 증거에 포함해 과잉 무효화(미스) 방향으로만
+            // 떨어뜨린다 (`#54` Round 6 B-B1, INV-03/INV-05).
             if !name.starts_with('_')
                 && name.ends_with(".jsonl")
-                && peek_cached_file_version_axes(&p).is_some_and(|(_, rv)| rv == rules_ver)
+                && peek_cached_file_version_axes(&p).map_or(true, |(_, rv)| rv == rules_ver)
             {
                 return true;
             }
@@ -2461,12 +2470,20 @@ fn read_cache_state_with_filter(
     Ok(SemCacheState::Miss)
 }
 
+/// `sem/<lid>.jsonl` 첫 줄 `_meta` 읽기 상한. 정상 메타는 수백 바이트고, 이 상한을 넘는
+/// 첫 줄은 개행 없는 손상·절단 파일로 간주해 메타 없음(`None`)으로 처리한다 (`#54` Round 6 N1, INV-07).
+const MAX_META_FIRST_LINE_BYTES: u64 = 64 * 1024;
+
 #[allow(dead_code)]
 fn peek_cached_file_version_axes(path: &Path) -> Option<(String, String)> {
+    use std::io::Read;
     let f = std::fs::File::open(path).ok()?;
-    let mut rd = BufReader::new(f);
+    let mut rd = BufReader::new(Read::take(f, MAX_META_FIRST_LINE_BYTES + 1));
     let mut line = String::new();
     if rd.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    if line.len() as u64 > MAX_META_FIRST_LINE_BYTES {
         return None;
     }
     let v: Value = serde_json::from_str(line.trim_end()).ok()?;
@@ -6704,6 +6721,52 @@ mod tests {
             "스냅샷 삭제 후 기존 바인딩 커스텀 법령 파일이 축출되어야 함"
         );
         assert!(default_table_matches_version(&conc_dir, "pcode1::prv1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #54 Round 6 N1: `peek_cached_file_version_axes` 첫 줄 읽기는 상한(`MAX_META_FIRST_LINE_BYTES`)을
+    /// 넘기면 메모리를 계속 키우지 않고 메타 없음(`None`)으로 처리해야 한다(INV-07).
+    #[test]
+    fn round6_peek_meta_first_line_read_is_capped() {
+        let dir = tmp_dir("peek_meta_cap");
+        let ok = dir.join("ok.jsonl");
+        std::fs::write(
+            &ok,
+            "{\"_meta\":true,\"version\":\"codeA::prv_ok\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&ok),
+            Some(("codeA".to_string(), "prv_ok".to_string()))
+        );
+
+        // 상한 이하의 정상 메타는 그대로 파싱된다.
+        let edge = dir.join("edge.jsonl");
+        let pad = "x".repeat((MAX_META_FIRST_LINE_BYTES as usize) - 80);
+        let edge_line = format!(
+            "{{\"_meta\":true,\"version\":\"codeB::prv_edge\",\"pad\":\"{pad}\"}}\n"
+        );
+        std::fs::write(&edge, &edge_line).unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&edge),
+            Some(("codeB".to_string(), "prv_edge".to_string()))
+        );
+
+        // 상한을 넘는 첫 줄(개행 없음·거대 패딩)은 읽지 않고 None 으로 거부한다.
+        let huge = dir.join("huge.jsonl");
+        let huge_pad = "y".repeat((MAX_META_FIRST_LINE_BYTES as usize) + 1024);
+        let huge_line = format!(
+            "{{\"_meta\":true,\"version\":\"codeC::prv_huge\",\"pad\":\"{huge_pad}\"}}\n"
+        );
+        std::fs::write(&huge, &huge_line).unwrap();
+        assert_eq!(
+            peek_cached_file_version_axes(&huge),
+            None,
+            "상한 초과 첫 줄은 메타로 인정하지 않아야 함 (Round 6 N1)"
+        );
+        // 상한 초과 메타 파일은 산출물 증거로는 잡히고(과잉 무효화 방향) 기본 표 호환으로는 판정하지 않는다.
+        assert!(!sem_file_matches_default_table(&dir, "huge"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

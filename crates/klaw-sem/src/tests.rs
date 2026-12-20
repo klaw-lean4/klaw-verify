@@ -618,7 +618,9 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     let sem_dir = d.join("sem");
     std::fs::create_dir_all(&rec_dir).unwrap();
     std::fs::create_dir_all(&sem_dir).unwrap();
-    std::fs::write(sem_dir.join("L1.jsonl"), "{}\n").unwrap();
+    // 실제 산출물과 같이 첫 줄 `_meta`(단일 축 version)를 둔다. 손상·메타 부재 파일은 이제
+    // 기본 표 호환으로 보지 않으므로(아래 Round 6 B-B1) 기준선은 정상 메타 파일로 둔다.
+    std::fs::write(sem_dir.join("L1.jsonl"), "{\"_meta\":true,\"version\":\"ver\"}\n").unwrap();
     let ver: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ver".into());
     let sha: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("sha-current".into());
     let cs: klaw_rec::recpkl::P = klaw_rec::recpkl::P::Str("ctx".into());
@@ -721,6 +723,32 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
     assert!(
         !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
         "커스텀 표 스냅샷에 바인딩된 sem 파일에 대해 기본 표 CLI rec_hit 가 true 이면 안 됨 (A-B1/B-B1)"
+    );
+    // #54 Round 6 B-B1: 스냅샷 삭제 + 법령 sem 파일 첫 줄 메타 손상이 겹치면 읽기 전용 격리가
+    // 열려 오염 산출물이 기본 표 히트로 재사용됐다. 파싱 불가 메타도 산출물 증거로 세고,
+    // `sem_file_matches_default_table` 는 메타 파싱 불가 파일을 미스(false)로 떨어뜨려야 한다.
+    let snap_p = sem::rules_snapshot_path(&sem_dir, "prv_custom").unwrap();
+    assert!(snap_p.is_file(), "prv_custom 스냅샷 파일이 있어야 함");
+    std::fs::remove_file(&snap_p).unwrap();
+    std::fs::write(sem_dir.join("L1.jsonl"), "{\"_meta\":true,\"version\":\n").unwrap();
+    assert!(
+        !sem::sem_file_matches_default_table(&sem_dir, "L1"),
+        "손상 메타 sem 파일을 기본 표 호환으로 판정하면 안 됨 (Round 6 B-B1)"
+    );
+    assert!(
+        !sem::default_table_matches_version(&sem_dir, "test::prv_custom"),
+        "스냅샷 삭제 + 손상 메타에서 읽기 전용 기본 표 호환 판정은 false 여야 함 (Round 6 B-B1)"
+    );
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "스냅샷 삭제 + 손상 메타에서 rec_hit 는 반드시 false 여야 함 (Round 6 B-B1)"
+    );
+    // 양성 대조: 산출물·스냅샷이 아예 없는 새 디렉터리는 종전대로 기본 표 호환(true)이다.
+    let fresh_dir = d.join("fresh_sem_for_contrast");
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    assert!(
+        sem::default_table_matches_version(&fresh_dir, "test::prv_custom"),
+        "미사용 디렉터리(스냅샷·산출물 부재)는 기본 표 호환(양성 대조)이어야 함"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
