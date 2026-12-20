@@ -45,6 +45,8 @@ pub struct Article {
     /// 삭제된 항 번호. 문맥 골격에서 빈 항 트리를 버릴 때도 `fine_text.paras` 로
     /// 삭제된 항의 본문이 되살아나지 않게 남겨 둔다(#817).
     pub deleted_paras: Vec<i64>,
+    /// 문맥 골격이 버린 빈 트리의 삭제 호·목이 속한 항 (#33).
+    pub non_live_fine_paras: Vec<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -370,6 +372,12 @@ impl Law {
                 .into_iter()
                 .filter(|no| !non_deleted_paras.contains(no))
                 .collect();
+            let non_live_fine_paras: Vec<i64> = raw_paras.iter().filter_map(|p| {
+                let has_deleted_child = arr(p.get("items"), "항 items").iter().any(|it| {
+                    truthy(it.get("deleted")) || arr(it.get("subs"), "호 subs").iter().any(|s| truthy(s.get("deleted")))
+                });
+                has_deleted_child.then(|| i_of(p.get("no"), "항 번호"))
+            }).collect();
             // 문맥 골격(`context: true`)에서 조·항·호·목 본문이 모두 비어 있으면
             // `codes_sorted` 와 `fine_text` 만 보존하고 빈 `Para`/`Item` 트리는 적재하지 않는다 (#576).
             if context && text.as_deref().unwrap_or("").is_empty() && !para_array_has_text(raw_paras) {
@@ -384,6 +392,7 @@ impl Law {
                         paras: Vec::new(),
                         fine_text,
                         deleted_paras,
+                        non_live_fine_paras,
                     });
                 }
                 continue;
@@ -468,6 +477,7 @@ impl Law {
                 paras,
                 fine_text,
                 deleted_paras,
+                non_live_fine_paras,
             });
         }
         // `kcap` 은 별표를 읽지 않고 `kfine::law_fines` 는 `l.context` 이면 즉시 반환하므로 문맥 법령의 빈 별표는 생략한다 (#576).
