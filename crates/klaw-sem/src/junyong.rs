@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 const JUNYONG_SRC_HASH: &str = env!("KLAW_JUNYONG_SRC_HASH");
+pub const JUNYONG_CODE_HASH: &str = JUNYONG_SRC_HASH;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 순환 판정 노드: 법령 id · 조 · 항 · 호. 조 단위로 묶으면 같은 조의 다른 항을 준용하는 간선도
@@ -430,7 +431,10 @@ const KNOWN_UNITS: [&str; 5] = ["article", "para", "item", "mok", "subitem"];
 /// 받고, 모르는 `unit` 행은 세어서 보고한다 (#760).
 fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<DstLoad>> {
     let f = match File::open(path) {
-        Ok(f) => f,
+        Ok(f) => {
+            crate::sem::record_sem_file_open();
+            f
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
@@ -612,6 +616,140 @@ pub fn propagate(
     Ok(propagate_with_stats(edges, src_laws, dst_expired, env)?.moved)
 }
 
+#[derive(Debug, Clone)]
+pub struct JunyongSnapshotOut {
+    pub stats: JunyongStats,
+    pub shard_appends: Vec<(u32, Vec<u8>)>,
+    pub audit_bytes: Vec<u8>,
+}
+
+/// 캐시된 준용 전파 스냅샷(`norm-NN.jsonl` 추가 바이트 + `junyong_audit.jsonl`)을 롤백 안전하게 반영한다 (#36).
+pub fn apply_cached_junyong_snapshot(
+    out: &Path,
+    shard_appends: &[(u32, Vec<u8>)],
+    audit_bytes: &[u8],
+) -> R<()> {
+    let shard_buf: BTreeMap<u32, Vec<u8>> = shard_appends.iter().cloned().collect();
+    commit_junyong_outputs(out, &shard_buf, audit_bytes)
+}
+
+fn commit_junyong_outputs(
+    out_dir: &Path,
+    shard_buf: &BTreeMap<u32, Vec<u8>>,
+    audit_body: &[u8],
+) -> R<()> {
+    let audit_path = out_dir.join("junyong_audit.jsonl");
+    let mut undo: Vec<(std::path::PathBuf, Option<u64>)> = vec![];
+    let write_all = |undo: &mut Vec<(std::path::PathBuf, Option<u64>)>| -> R<()> {
+        for (sk, body) in shard_buf {
+            let p = out_dir.join("shards").join(format!("norm-{sk:02}.jsonl"));
+            let existed = match std::fs::metadata(&p) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            };
+            let mut f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&p)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            let mut existing = Vec::new();
+            if !existed {
+                undo.push((p.clone(), None));
+            } else if let Err(e) = f.read_to_end(&mut existing) {
+                return Err(e.to_string());
+            } else {
+                let cut = existing
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                if cut != existing.len() {
+                    f.set_len(cut as u64).map_err(|e| e.to_string())?;
+                    existing.truncate(cut);
+                }
+                undo.push((p.clone(), Some(cut as u64)));
+            }
+            let cut = existing.len();
+            let have: HashSet<&[u8]> = existing
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut add = Vec::new();
+            for line in body.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                if !have.contains(line) {
+                    add.extend_from_slice(line);
+                    add.push(b'\n');
+                }
+            }
+            if !add.is_empty() {
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(cut as u64))
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&add).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+            }
+            f.flush().map_err(|e| e.to_string())?;
+        }
+        if !audit_body.is_empty() {
+            static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = out_dir.join(format!(
+                "junyong_audit.jsonl.tmp-{}-{seq}",
+                std::process::id()
+            ));
+            let staged = (|| -> R<()> {
+                let f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)
+                    .map_err(|e| format!("{}: {e}", tmp.display()))?;
+                let mut f = BufWriter::new(f);
+                f.write_all(audit_body).map_err(|e| e.to_string())?;
+                f.flush().map_err(|e| e.to_string())?;
+                f.get_ref().sync_all().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &audit_path)
+                    .map_err(|e| format!("{}: {e}", audit_path.display()))?;
+                if let Ok(df) = std::fs::File::open(out_dir) {
+                    let _ = df.sync_all();
+                }
+                Ok(())
+            })();
+            if let Err(e) = staged {
+                return Err(match std::fs::remove_file(&tmp) {
+                    Ok(()) => e,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => e,
+                    Err(e2) => format!("{e}; 임시 파일 {} 삭제 실패: {e2}", tmp.display()),
+                });
+            }
+        } else if std::fs::symlink_metadata(&audit_path).is_ok() {
+            std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write_all(&mut undo) {
+        let mut notes: Vec<String> = vec![];
+        for (p, prev) in undo.iter().rev() {
+            let restored = match prev {
+                Some(len) => OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .and_then(|f| f.set_len(*len)),
+                None => std::fs::remove_file(p),
+            };
+            if let Err(e2) = restored {
+                notes.push(format!("{} 롤백 실패: {e2}", p.display()));
+            }
+        }
+        if notes.is_empty() {
+            return Err(e);
+        }
+        return Err(format!("{e}; {}", notes.join("; ")));
+    }
+    Ok(())
+}
+
 /// develop 쪽 이름 (#760). 같은 전파다.
 pub fn propagate_reported(
     edges: &[Value],
@@ -622,6 +760,15 @@ pub fn propagate_reported(
     propagate_with_stats(edges, src_laws, dst_expired, env)
 }
 
+pub fn propagate_with_stats(
+    edges: &[Value],
+    src_laws: &HashMap<String, Value>,
+    dst_expired: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>,
+    env: &JunyongEnv,
+) -> R<JunyongStats> {
+    Ok(propagate_reported_with_snapshot(edges, src_laws, dst_expired, env)?.stats)
+}
+
 /// `#388` Part 3 비국소 계약 2:
 /// - 전역 64K Tarjan SCC(`edges()`), 1-hop `dst` 조·항 sem 줄, `dst_expired`, `src` AST·`chains`·`expired`·`ord_deleg`, `knp` 서명을
 ///   간선별 내용주소 키로 검증해 미변경 준용 간선의 치환·`law_records` 재계산을 생략하고,
@@ -629,12 +776,12 @@ pub fn propagate_reported(
 ///
 /// 샤드에 쓰는 일은 모든 간선이 끝난 뒤 한 번에 한다: 도중에 오류가 나면 이전 실행이 남긴
 /// 규범도, 이번에 덧붙인 규범도 남지 않는다 (#760).
-pub fn propagate_with_stats(
+pub fn propagate_reported_with_snapshot(
     edges: &[Value],
     src_laws: &HashMap<String, Value>,
     dst_expired: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>,
     env: &JunyongEnv,
-) -> R<JunyongStats> {
+) -> R<JunyongSnapshotOut> {
     let caching_allowed = klaw_rec::rec::KNP_COLLECT.get().is_none();
     let bucket_dir = if caching_allowed {
         env.cache_dir.and_then(|root| {
@@ -860,107 +1007,19 @@ pub fn propagate_with_stats(
             n_moved += 1;
         }
     }
-    // 모든 간선이 끝난 뒤에 한 번에 쓴다. 쓰기 도중 오류가 나면 이미 덧붙인 샤드를 원래 길이로
-    // 되돌리고 감사 기록도 건드리지 않는다: 부분 반영이 남으면 재실행에서 규범이 중복된다 (#760 리뷰).
-    let audit_path = env.out.join("junyong_audit.jsonl");
-    let audit_body: Vec<u8> = audit.iter().flat_map(|e| pyjson::line(&Value::Object(e.clone()), env.style)).collect();
-    // 덧붙이기 전 길이(없던 파일은 None)를 기록해 롤백에 쓴다
-    let mut undo: Vec<(std::path::PathBuf, Option<u64>)> = vec![];
-    let write_all = |undo: &mut Vec<(std::path::PathBuf, Option<u64>)>| -> R<()> {
-        for (sk, body) in &shard_buf {
-            let p = env.out.join("shards").join(format!("norm-{sk:02}.jsonl"));
-            let existed = match std::fs::metadata(&p) {
-                Ok(_) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(format!("{}: {e}", p.display())),
-            };
-            // 중단 뒤 다시 실행해도 같은 규범이 중복되지 않게, 기존 줄과 같은 내용은 다시 쓰지 않는다.
-            // 마지막 줄이 잘려 있으면 그 조각을 먼저 버리고 완전한 줄 경계 길이만 롤백 기준에 기록한다.
-            // 잘리기 전 길이를 롤백 기준으로 두면 이후 실패 시 set_len 이 NUL 바이트로 꼬리를 늘린다 (#911).
-            let mut f = OpenOptions::new().create(true).read(true).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let mut existing = Vec::new();
-            if !existed {
-                undo.push((p.clone(), None));
-            } else if let Err(e) = f.read_to_end(&mut existing) {
-                return Err(e.to_string());
-            } else {
-                let cut = existing.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-                if cut != existing.len() {
-                    f.set_len(cut as u64).map_err(|e| e.to_string())?;
-                    existing.truncate(cut);
-                }
-                undo.push((p.clone(), Some(cut as u64)));
-            }
-            let cut = existing.len();
-            let have: HashSet<&[u8]> = existing
-                .split(|&b| b == b'\n')
-                .filter(|l| !l.is_empty())
-                .collect();
-            let mut add = Vec::new();
-            for line in body.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                if !have.contains(line) {
-                    add.extend_from_slice(line);
-                    add.push(b'\n');
-                }
-            }
-            if !add.is_empty() {
-                use std::io::Seek;
-                f.seek(std::io::SeekFrom::Start(cut as u64)).map_err(|e| e.to_string())?;
-                f.write_all(&add).map_err(|e| e.to_string())?;
-                f.sync_all().map_err(|e| e.to_string())?;
-            }
-            f.flush().map_err(|e| e.to_string())?;
-        }
-        if !audit_body.is_empty() {
-            // 감사 기록은 고유 임시 파일에 다 쓰고 fsync 한 뒤 이름을 바꾼다
-            static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = env.out.join(format!("junyong_audit.jsonl.tmp-{}-{seq}", std::process::id()));
-            let staged = (|| -> R<()> {
-                let f = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-                let mut f = BufWriter::new(f);
-                f.write_all(&audit_body).map_err(|e| e.to_string())?;
-                f.flush().map_err(|e| e.to_string())?;
-                f.get_ref().sync_all().map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, &audit_path).map_err(|e| format!("{}: {e}", audit_path.display()))?;
-                if let Ok(df) = std::fs::File::open(&env.out) {
-                    let _ = df.sync_all();
-                }
-                Ok(())
-            })();
-            if let Err(e) = staged {
-                return Err(match std::fs::remove_file(&tmp) {
-                    Ok(()) => e,
-                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => e,
-                    Err(e2) => format!("{e}; 임시 파일 {} 삭제 실패: {e2}", tmp.display()),
-                });
-            }
-        } else if std::fs::symlink_metadata(&audit_path).is_ok() {
-            std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    };
-    if let Err(e) = write_all(&mut undo) {
-        // 롤백 실패를 삼키지 않는다: 부분 반영이 실제로 되돌려졌는지 오류에 함께 싣는다 (#760 리뷰)
-        let mut notes: Vec<String> = vec![];
-        for (p, prev) in undo.iter().rev() {
-            let restored = match prev {
-                Some(len) => OpenOptions::new().write(true).open(p).and_then(|f| f.set_len(*len)),
-                None => std::fs::remove_file(p),
-            };
-            if let Err(e2) = restored {
-                notes.push(format!("{} 롤백 실패: {e2}", p.display()));
-            }
-        }
-        if notes.is_empty() {
-            return Err(e);
-        }
-        return Err(format!("{e}; {}", notes.join("; ")));
-    }
+    let audit_body: Vec<u8> = audit
+        .iter()
+        .flat_map(|e| pyjson::line(&Value::Object(e.clone()), env.style))
+        .collect();
+    commit_junyong_outputs(env.out, &shard_buf, &audit_body)?;
     report.moved = n_moved;
     report.edge_hits = edge_hits;
     report.edge_misses = edge_misses;
-    Ok(report)
+    Ok(JunyongSnapshotOut {
+        stats: report,
+        shard_appends: shard_buf.into_iter().collect(),
+        audit_bytes: audit_body,
+    })
 }
 
 #[cfg(test)]

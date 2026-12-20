@@ -52,8 +52,14 @@ pub fn sha256_hex_digest(d: &[u8]) -> String {
 }
 
 /// 파일을 스트리밍으로 읽어 `(sha256_hex, total_lines, byte_len, ends_with_newline, first_line_is_meta)` 를 반환한다.
-fn hash_file_stream_detailed(path: &Path) -> Result<(String, u64, u64, bool, bool), String> {
+fn hash_file_stream_detailed(
+    path: &Path,
+    count_sem_open: bool,
+) -> Result<(String, u64, u64, bool, bool), String> {
     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if count_sem_open {
+        crate::sem::record_sem_file_open();
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -102,7 +108,7 @@ fn hash_file_stream_detailed(path: &Path) -> Result<(String, u64, u64, bool, boo
 
 /// `shards/*.jsonl` 등 일반 JSONL 파일을 스트리밍 해싱해 `(sha256_hex, total_lines, byte_len)` 을 반환한다.
 pub fn hash_file_stream(path: &Path) -> Result<(String, u64, u64), String> {
-    let (sha, lines, byte_len, ends_nl, _) = hash_file_stream_detailed(path)?;
+    let (sha, lines, byte_len, ends_nl, _) = hash_file_stream_detailed(path, false)?;
     if byte_len > 0 && !ends_nl {
         return Err(format!(
             "{}: JSONL 파일 끝 개행이 없습니다(절단 의심)",
@@ -114,7 +120,7 @@ pub fn hash_file_stream(path: &Path) -> Result<(String, u64, u64), String> {
 
 /// `sem/<id>.jsonl` 파일의 `(sha256_hex, data_rows, byte_len)` 을 반환한다 (`_meta` 1행 필수 검증).
 pub fn hash_sem_file(law_id: &str, path: &Path) -> Result<SemManifestEntry, String> {
-    let (sha, total_lines, byte_len, ends_nl, first_is_meta) = hash_file_stream_detailed(path)?;
+    let (sha, total_lines, byte_len, ends_nl, first_is_meta) = hash_file_stream_detailed(path, true)?;
     if byte_len == 0 || total_lines == 0 {
         return Err(format!(
             "{}: 빈 sem 캐시 파일은 매니페스트에 수록할 수 없습니다 (INV-03/05)",

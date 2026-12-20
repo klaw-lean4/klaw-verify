@@ -502,6 +502,296 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     }
 }
 
+fn infer_nonstandard_fam_from_chain(chain: Option<&Value>) -> Option<String> {
+    if let Some(Value::Array(arr)) = chain {
+        if arr.len() >= 2 {
+            for item in &arr[..arr.len() - 1] {
+                if let Some(s) = item.as_str() {
+                    let fk = family_key(s);
+                    if !fk.is_empty() && !fk.ends_with("헌법") {
+                        return Some(fk);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 단일 패스 `laws.jsonl` 스캔에서 줄 해시(`line_sha256`) 적중 시 거대한 `articles` JSON 재파싱 없이
+/// `recpkl::ctx_sig` 및 `expired` 를 원본 `law_ctx` 와 100% 동일하게 복원하기 위한 요약 문맥 입력 (#36).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrecomputedLawCtx {
+    NonStatute {
+        fam: String,
+        level: i64,
+        doc: String,
+        case_atom: Option<String>,
+        fams: Option<Vec<String>>,
+    },
+    Statute {
+        id: String,
+        base_fam: String,
+        explicit_fam: Option<String>,
+        needs_nonstandard_infer: bool,
+        arts_inferred_fam: Option<String>,
+        org_suffix: Option<String>,
+        level: i64,
+        skip_sorted: Vec<i64>,
+        expired: Vec<ExpRow>,
+        doc: String,
+    },
+}
+
+impl PrecomputedLawCtx {
+    pub fn from_law(l: &Value) -> R<Self> {
+        let doc_name = if truthy(l.get("doc")) {
+            as_s(req(l, "doc")?)?.to_string()
+        } else {
+            String::new()
+        };
+        if !doc_name.is_empty() && !is_active_statute_doc(&doc_name) {
+            let doc = doc_name;
+            let fam = if truthy(l.get("fam")) {
+                py_str(req(l, "fam")?)
+            } else {
+                py_str(req(l, "id")?)
+            };
+            let level = gi(l, "level")?;
+            let case_atom = match l.get("case_atom") {
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            };
+            let fams = if klaw_xml::kdocs::is_case_kind(&doc) {
+                None
+            } else {
+                match l.get("fams") {
+                    Some(Value::Array(a)) if !a.is_empty() => {
+                        let mut v = Vec::with_capacity(a.len());
+                        for x in a {
+                            v.push(as_s(x)?.to_string());
+                        }
+                        Some(v)
+                    }
+                    _ => None,
+                }
+            };
+            return Ok(Self::NonStatute {
+                fam,
+                level,
+                doc,
+                case_atom,
+                fams,
+            });
+        }
+        let mut skip_set = HashSet::new();
+        let arts = req(l, "articles")?.as_array().ok_or("articles is not a list")?;
+        for a in arts {
+            let title = gs_or(a, "title")?;
+            if rx().skip_title.is_match(title) {
+                skip_set.insert(gi(a, "code")?);
+            }
+        }
+        let mut skip_sorted: Vec<i64> = skip_set.into_iter().collect();
+        skip_sorted.sort();
+        let name = as_s(req(l, "name")?)?;
+        let kind = req(l, "kind")?;
+        let level = l
+            .get("level")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| level_of(kind.as_str(), Some(name)));
+        let id = py_str(req(l, "id")?);
+        let explicit_fam = if truthy(l.get("fam")) {
+            Some(py_str(req(l, "fam")?))
+        } else {
+            None
+        };
+        let base_fam = family_key(name);
+        let needs_nonstandard_infer =
+            explicit_fam.is_none() && (2..=4).contains(&level) && base_fam == norm(name);
+        let arts_inferred_fam = if needs_nonstandard_infer {
+            infer_nonstandard_fam(arts, None)
+        } else {
+            None
+        };
+        let org_suffix = if truthy(l.get("org")) {
+            Some(as_s(req(l, "org")?)?.to_string())
+        } else {
+            None
+        };
+        let expired = parse_expired(l.get("expired"))?;
+        Ok(Self::Statute {
+            id,
+            base_fam,
+            explicit_fam,
+            needs_nonstandard_infer,
+            arts_inferred_fam,
+            org_suffix,
+            level,
+            skip_sorted,
+            expired,
+            doc: doc_name,
+        })
+    }
+
+    pub fn expired_rows(&self) -> &[ExpRow] {
+        match self {
+            Self::NonStatute { .. } => &[],
+            Self::Statute { expired, .. } => expired,
+        }
+    }
+
+    pub fn eval_ctx_sig(
+        &self,
+        chains: Option<&serde_json::Map<String, Value>>,
+        ord_deleg: Option<&std::sync::Arc<OrdDeleg>>,
+    ) -> crate::recpkl::P {
+        use crate::recpkl::P;
+        match self {
+            Self::NonStatute {
+                fam,
+                level,
+                doc,
+                case_atom,
+                fams,
+            } => {
+                let mut items = vec![
+                    P::Str(fam.clone()),
+                    P::Int(*level),
+                    P::Tuple(vec![]),
+                    P::Tuple(vec![]),
+                    P::Tuple(vec![]),
+                ];
+                if !doc.is_empty() {
+                    items.push(P::Str(doc.clone()));
+                    items.push(match case_atom {
+                        Some(a) => P::Str(a.clone()),
+                        None => P::None,
+                    });
+                    items.push(P::Tuple(
+                        fams.clone()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(P::Str)
+                            .collect(),
+                    ));
+                }
+                P::Tuple(items)
+            }
+            Self::Statute {
+                id,
+                base_fam,
+                explicit_fam,
+                needs_nonstandard_infer,
+                arts_inferred_fam,
+                org_suffix,
+                level,
+                skip_sorted,
+                expired,
+                doc,
+            } => {
+                let chain_val = chains.and_then(|c| c.get(id)).filter(|v| !v.is_null());
+                let mut fam = if let Some(ef) = explicit_fam {
+                    ef.clone()
+                } else if *needs_nonstandard_infer {
+                    infer_nonstandard_fam_from_chain(chain_val)
+                        .or_else(|| arts_inferred_fam.clone())
+                        .unwrap_or_else(|| base_fam.clone())
+                } else {
+                    base_fam.clone()
+                };
+                if let Some(org) = org_suffix {
+                    if !fam.contains('@') {
+                        fam = format!("{fam}@{org}");
+                    }
+                }
+                let chain_p = match chain_val {
+                    Some(Value::Array(a)) => P::Tuple(a.iter().map(P::from_json).collect()),
+                    _ => P::Tuple(vec![]),
+                };
+                let expired_p = P::Tuple(
+                    expired
+                        .iter()
+                        .map(|&(a, p, it, d, b)| {
+                            P::Tuple(vec![
+                                P::Int(a),
+                                P::Int(p),
+                                P::Int(it),
+                                P::Tuple(vec![P::Int(d[0]), P::Int(d[1]), P::Int(d[2])]),
+                                P::Bool(b),
+                            ])
+                        })
+                        .collect(),
+                );
+                let mut items = vec![
+                    P::Str(fam),
+                    P::Int(*level),
+                    P::Tuple(skip_sorted.iter().copied().map(P::Int).collect()),
+                    chain_p,
+                    expired_p,
+                ];
+                if !doc.is_empty() {
+                    items.push(P::Str(doc.clone()));
+                    items.push(P::None);
+                    items.push(P::Tuple(vec![]));
+                }
+                if *level >= 5 {
+                    if let Some(od) = ord_deleg {
+                        items.push(P::Str(od.sig.clone()));
+                    }
+                }
+                P::Tuple(items)
+            }
+        }
+    }
+}
+
+/// 법령별 명사구 질의 집합 `NP_queries(L)` 과 결과 다이제스트 `knp_res_hash(L)` (#36).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LawKnpSig {
+    pub np_queries: Vec<String>,
+    pub knp_res_hash: [u8; 32],
+}
+
+impl Default for LawKnpSig {
+    fn default() -> Self {
+        Self {
+            np_queries: Vec::new(),
+            knp_res_hash: hash_knp_results(std::iter::empty()),
+        }
+    }
+}
+
+/// 정렬된 `(query, Knp)` 쌍 목록으로부터 도메인 분리 길이-접두 SHA-256 다이제스트를 계산한다 (#36).
+pub fn hash_knp_results<'a>(items: impl IntoIterator<Item = (&'a str, &'a Knp)>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-law-knp-res-v1\0");
+    let mut count: u64 = 0;
+    for (q, k) in items {
+        count += 1;
+        h.update((q.len() as u64).to_le_bytes());
+        h.update(q.as_bytes());
+        h.update([u8::from(k.ok), u8::from(flag_on(Some(&k.truncated)))]);
+        h.update((k.heads.len() as u64).to_le_bytes());
+        for hv in &k.heads {
+            h.update((hv.len() as u64).to_le_bytes());
+            for s in hv {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        }
+        h.update((k.keys.len() as u64).to_le_bytes());
+        for s in &k.keys {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+    }
+    h.update(b"\xffcount=");
+    h.update(count.to_le_bytes());
+    h.finalize().into()
+}
+
 /// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
 #[derive(Clone, Debug)]
 pub struct Knp {
@@ -551,6 +841,49 @@ impl KnpTable {
         }
         let r = klaw_knp::row_of(&a.res);
         Ok(Cow::Owned(Knp { ok: r.ok, truncated: Value::Bool(r.truncated), heads: r.heads, keys: r.keys }))
+    }
+
+    /// 템플릿 수집(`seen`) 부수효과 없이 현재 명사구 표/모델에서 `text` 분석 결과만 조회한다 (#36).
+    pub fn lookup_readonly(&self, text: &str) -> R<Cow<'_, Knp>> {
+        let Some(lv) = &self.live else {
+            return self
+                .table
+                .get(text)
+                .map(Cow::Borrowed)
+                .ok_or_else(|| format!("knp table has no entry for {text:?}"));
+        };
+        let a = lv.an.analyze(text)?;
+        let r = klaw_knp::row_of(&a.res);
+        Ok(Cow::Owned(Knp {
+            ok: r.ok,
+            truncated: Value::Bool(r.truncated),
+            heads: r.heads,
+            keys: r.keys,
+        }))
+    }
+
+    /// `(rm_ns, rg_ns)` 또는 `--knp` 표 변경 시 법령의 고유 명사구 목록 `np_queries` 를
+    /// 프로세스 내 메모이제이션과 함께 재평가해 `knp_res_hash(L)` 을 계산한다 (#36).
+    pub fn eval_knp_res_hash_cached(
+        &self,
+        np_queries: &[String],
+        memo: &mut HashMap<String, R<Knp>>,
+    ) -> R<[u8; 32]> {
+        let mut evaluated: Vec<(&str, Knp)> = Vec::with_capacity(np_queries.len());
+        for q in np_queries {
+            let entry = match memo.get(q) {
+                Some(res) => res.clone(),
+                None => {
+                    let res = self.lookup_readonly(q).map(Cow::into_owned);
+                    memo.insert(q.clone(), res.clone());
+                    res
+                }
+            };
+            evaluated.push((q.as_str(), entry?));
+        }
+        Ok(hash_knp_results(
+            evaluated.iter().map(|(q, k)| (*q, k)),
+        ))
     }
 
     /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"}).
@@ -1147,6 +1480,19 @@ fn lits_json(ls: &[(String, bool)]) -> Value {
 
 /// `law_records(law, res, ctx)`. knp 가 None 이면 `_knp.available()` 이 False 인 경우와 같다.
 pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable>) -> R<Records> {
+    let (recs, _) = law_records_with_knp_sig(law, res0, ctx, knp)?;
+    Ok(recs)
+}
+
+/// `law_records` 와 동일하되 법령별 고유 명사구 질의 목록과 결과 다이제스트(`LawKnpSig`)를 함께 수집한다 (#36).
+pub fn law_records_with_knp_sig(
+    law: &Value,
+    res0: &[Value],
+    ctx: &Ctx,
+    knp: Option<&KnpTable>,
+) -> R<(Records, LawKnpSig)> {
+    let mut observed_knp: std::collections::BTreeMap<String, Knp> =
+        std::collections::BTreeMap::new();
     let x = rx();
     let fam = ctx.fam.as_str();
     let lv = ctx.level;
@@ -1378,6 +1724,9 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 c.lock().unwrap().insert(ir_subj.to_string());
             } else if let Some(tab) = knp {
                 let na = tab.lookup(ir_subj, &py_str(&law_id))?;
+                observed_knp
+                    .entry(ir_subj.to_string())
+                    .or_insert_with(|| na.clone().into_owned());
                 if na.ok {
                     ntrunc = na.truncated.clone();
                     let hs: Vec<String> = na.heads.iter().map(|hs| hs.iter().map(|h| unref(h, &refs_r)).collect::<String>()).collect();
@@ -1609,7 +1958,22 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
     }
-    Ok(Records { norms, qtys, defs, typing, dls, qty_dropped: dropped, local_reserve })
+    let knp_sig = LawKnpSig {
+        np_queries: observed_knp.keys().cloned().collect(),
+        knp_res_hash: hash_knp_results(observed_knp.iter().map(|(q, k)| (q.as_str(), k))),
+    };
+    Ok((
+        Records {
+            norms,
+            qtys,
+            defs,
+            typing,
+            dls,
+            qty_dropped: dropped,
+            local_reserve,
+        },
+        knp_sig,
+    ))
 }
 
 #[cfg(test)]

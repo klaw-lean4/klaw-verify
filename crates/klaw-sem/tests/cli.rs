@@ -6,7 +6,7 @@
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -211,8 +211,18 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
         .unwrap();
     assert_eq!(warm.code(), Some(0));
     let sem_cached = out.join("sem").join("ORD_ONLY.jsonl");
+    let (warm_manifest, _) =
+        klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
+            .unwrap()
+            .expect("1단계 실행 후 _sem_rec_manifest.bin + _rec_blobs.pack 이 생성되어야 함");
+    assert!(
+        sem_cached.exists() && warm_manifest.laws.iter().any(|e| e.law_id == "ORD_ONLY"),
+        "사전 sem 및 세그먼트 Pack 캐시가 생성되어야 함"
+    );
+    // 구버전 레거시 `_rec/ORD_ONLY.pkl` 잔재가 디스크에 함께 남아 있던 업그레이드 시나리오도 함께 검증한다.
+    std::fs::create_dir_all(out.join("sem").join("_rec")).unwrap();
     let rec_cached = klaw_rec::recpkl::rec_path(&out.join("sem").join("_rec"), "ORD_ONLY");
-    assert!(sem_cached.exists() && rec_cached.exists(), "사전 캐시가 생성되어야 함");
+    std::fs::write(&rec_cached, b"legacy_ord_only_rec").unwrap();
 
     // 2단계: 삭제된 호의 `subs` 가 비목록으로 깨진 ORD_ONLY(추출만 실패, sem_law 는 삭제 호를 건너뛰어 통과),
     // `--context` 상위 법령 추출 실패(CTX_BAD), 문장층 전용 실패(SEM_BAD: sha256 누락), 정상 법령(GOOD_OK)을 순서대로 넣는다.
@@ -287,11 +297,19 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
         .unwrap();
     assert_eq!(status.code(), Some(1), "추출 실패 포함 시 종료 코드 1 이어야 함");
     assert!(!sem_cached.exists(), "추출만 실패한 법령의 옛 sem 캐시도 제거돼야 함");
-    assert!(!rec_cached.exists(), "추출만 실패한 법령의 옛 _rec 캐시도 제거돼야 함");
-    let rec_ver_p = klaw_rec::recpkl::ver_of(rec_ver_str).unwrap();
-    let idx = klaw_rec::recpkl::Index::load(&out.join("sem").join("_rec_index.pkl"), &rec_ver_p);
-    assert!(!idx.map.contains_key("ORD_ONLY"), "_rec_index 에 실패 법령이 남으면 안 됨");
-    assert!(idx.map.contains_key("GOOD_OK"), "정상 법령은 _rec_index 에 기록돼야 함");
+    assert!(!rec_cached.exists(), "추출만 실패한 법령의 옛 레거시 _rec 캐시도 제거돼야 함");
+    let (after_manifest, _) =
+        klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
+            .unwrap()
+            .expect("부분 실패 실행에서도 정상 법령 세그먼트 Pack 은 갱신되어야 함");
+    assert!(
+        !after_manifest.laws.iter().any(|e| e.law_id == "ORD_ONLY"),
+        "_sem_rec_manifest.bin 에 실패 법령이 남으면 안 됨"
+    );
+    assert!(
+        after_manifest.laws.iter().any(|e| e.law_id == "GOOD_OK"),
+        "정상 법령은 _sem_rec_manifest.bin 에 기록돼야 함"
+    );
     assert!(!pen.exists() && !pen_stats.exists(), "옛 penalty 산출물이 정리돼야 함");
 
     let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
@@ -420,6 +438,670 @@ fn inv10_issue54_cli_rec_hit_rejects_unbound_marker_and_cleans_up() {
 
     let rep4 = run_cli();
     assert_eq!(rep4["cached"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+fn snapshot_all_outputs(
+    out_dir: &Path,
+    cov: &Path,
+    typ: &Path,
+    pen: &Path,
+    pen_stats: &Path,
+) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut map = std::collections::BTreeMap::new();
+    let shards_dir = out_dir.join("shards");
+    if shards_dir.is_dir() {
+        for ent in std::fs::read_dir(&shards_dir).unwrap() {
+            let ent = ent.unwrap();
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name == ".complete" {
+                continue;
+            }
+            if ent.path().is_file() {
+                map.insert(format!("shards/{name}"), std::fs::read(ent.path()).unwrap());
+            }
+        }
+    }
+    let sem_manifest = out_dir.join("sem").join("_manifest.jsonl");
+    if sem_manifest.is_file() {
+        map.insert("sem/_manifest.jsonl".into(), std::fs::read(sem_manifest).unwrap());
+    }
+    let jy_audit = out_dir.join("junyong_audit.jsonl");
+    if jy_audit.is_file() {
+        map.insert("junyong_audit.jsonl".into(), std::fs::read(jy_audit).unwrap());
+    }
+    let ord_p = out_dir.join("ordinance_delegations.jsonl");
+    if ord_p.is_file() {
+        map.insert("ordinance_delegations.jsonl".into(), std::fs::read(ord_p).unwrap());
+    }
+    for (label, p) in [
+        ("coverage.json", cov),
+        ("typing.jsonl", typ),
+        ("penalty.jsonl", pen),
+        ("penalty-stats.json", pen_stats),
+    ] {
+        if p.is_file() {
+            map.insert(label.into(), std::fs::read(p).unwrap());
+        }
+    }
+    map
+}
+
+/// #36 INV-10 양성 시험: 특정 명사구(`특수영업자`)의 KNP 분석 결과가 바뀌었을 때
+/// 해당 NP 를 질의한 법령 A 만 `_rec` 재계산(`pack_misses == 1`)하고 무관한 법령 B 는 즉시 Pack 적중(`pack_hits == 1`)하며,
+/// 콜드 빌드 대비 모든 산출물이 바이트 `0-Diff` 여야 한다. 또한 미사용 제3 NP 추가 시 전 법령이 적중하고 `sem_file_opens == 0` 이어야 한다.
+#[test]
+fn inv10_positive_law_knp_sig_recomputes_only_affected_law_with_byte_zero_diff() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("inv10_law_knp_sig");
+    let laws_p = d.join("laws.jsonl");
+    let knp1_p = d.join("knp1.jsonl");
+    let knp2_p = d.join("knp2.jsonl");
+    let knp3_p = d.join("knp3.jsonl");
+
+    let law_a = json!({
+        "id": "LAW_A",
+        "name": "특수영업관리법",
+        "kind": "법률",
+        "sha256": "sha_law_a",
+        "articles": [
+            {
+                "code": 1000,
+                "title": "신고",
+                "text": "제1조(신고) 특수영업자는 30일 이내에 시장에게 신고하여야 한다.",
+                "paras": []
+            },
+            {
+                "code": 2000,
+                "title": "선언",
+                "text": "제2조(선언) 특수영업자는 등록 대상이다.",
+                "paras": []
+            },
+            {
+                "code": 3000,
+                "title": "벌칙",
+                "text": "제3조(벌칙) 제2조를 위반한 자는 과태료에 처한다.",
+                "paras": []
+            }
+        ]
+    });
+    let law_b = json!({
+        "id": "LAW_B",
+        "name": "서울특별시 주민생활 조례",
+        "kind": "조례",
+        "org": "서울특별시",
+        "sha256": "sha_law_b",
+        "articles": [
+            {
+                "code": 1000,
+                "title": "의무",
+                "text": "제1조(의무) 일반주민은 10일 이내에 구청장에게 신청하여야 한다.",
+                "paras": []
+            }
+        ]
+    });
+    std::fs::write(&laws_p, format!("{law_a}\n{law_b}\n")).unwrap();
+
+    // 먼저 --knp-collect 로 두 법령이 실제로 질의하는 모든 NP 문자열을 정확히 수집한다.
+    let collect_out = d.join("collect_out");
+    let collect_knp_list = d.join("collected_nps.jsonl");
+    let st_col = Command::new(bin)
+        .args([
+            "run",
+            "--laws",
+            &laws_p.to_string_lossy(),
+            "--out",
+            &collect_out.to_string_lossy(),
+            "--version",
+            "v36knp",
+            "--knp-collect",
+            &collect_knp_list.to_string_lossy(),
+            "--jobs",
+            "1",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st_col.code(), Some(0));
+    let collected: Vec<String> = std::fs::read_to_string(&collect_knp_list)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<String>(l).unwrap())
+        .collect();
+    assert!(
+        collected.iter().any(|s| s.contains("특수영업자")),
+        "LAW_A 주어 NP 가 수집되어야 함: {collected:?}"
+    );
+    assert!(
+        collected.iter().any(|s| s.contains("일반주민")),
+        "LAW_B 주어 NP 가 수집되어야 함: {collected:?}"
+    );
+
+    let write_knp_table = |path: &Path, mutate_law_a_np: bool, add_unused_np: bool| {
+        let mut lines = String::new();
+        for np in &collected {
+            let (heads, keys) = if mutate_law_a_np && np.contains("특수영업자") {
+                (json!([["특수영업자_변경핵"]]), json!(["특수영업자_변경키"]))
+            } else {
+                (json!([[np]]), json!([np]))
+            };
+            let row = json!({
+                "text": np,
+                "ok": true,
+                "truncated": false,
+                "heads": heads,
+                "keys": keys,
+            });
+            lines.push_str(&serde_json::to_string(&row).unwrap());
+            lines.push('\n');
+        }
+        if add_unused_np {
+            let extra = json!({
+                "text": "전혀쓰이지않는제3명사구",
+                "ok": true,
+                "truncated": false,
+                "heads": [["제3핵"]],
+                "keys": ["제3키"],
+            });
+            lines.push_str(&serde_json::to_string(&extra).unwrap());
+            lines.push('\n');
+        }
+        std::fs::write(path, lines).unwrap();
+    };
+    write_knp_table(&knp1_p, false, false);
+    write_knp_table(&knp2_p, true, false);
+    write_knp_table(&knp3_p, true, true);
+
+    let run_with_knp = |base_dir: &Path, knp_p: &Path| -> (Value, Vec<String>, std::collections::BTreeMap<String, Vec<u8>>) {
+        let out_dir = base_dir.join("out");
+        let cov = base_dir.join("coverage.json");
+        let typ = base_dir.join("typing.jsonl");
+        let pen = base_dir.join("penalty.jsonl");
+        let pen_st = base_dir.join("penalty-stats.json");
+        let rep = base_dir.join("report.json");
+        let todo_out = base_dir.join("todo.json");
+        let st = Command::new(bin)
+            .args([
+                "run",
+                "--laws",
+                &laws_p.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+                "--version",
+                "v36knp",
+                "--rec-ver",
+                "[\"v36knp\",\"r1\",true]",
+                "--rec-todo-out",
+                &todo_out.to_string_lossy(),
+                "--knp",
+                &knp_p.to_string_lossy(),
+                "--coverage",
+                &cov.to_string_lossy(),
+                "--typing",
+                &typ.to_string_lossy(),
+                "--penalty",
+                &pen.to_string_lossy(),
+                "--penalty-stats",
+                &pen_st.to_string_lossy(),
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "2",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(0));
+        let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let todos: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&todo_out).unwrap()).unwrap();
+        let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
+        (rep_v, todos, snap)
+    };
+
+    let inc_dir = d.join("inc");
+    std::fs::create_dir_all(&inc_dir).unwrap();
+    // 1. knp1 콜드 실행
+    let (rep1, todos1, _) = run_with_knp(&inc_dir, &knp1_p);
+    assert_eq!(rep1["io"]["pack_misses"], json!(2));
+    assert_eq!(rep1["io"]["laws_file_opens"], json!(1));
+    assert_eq!(todos1, vec!["LAW_A".to_string(), "LAW_B".to_string()]);
+
+    // 2. knp2 증분 실행 (`특수영업자` 결과만 변경 -> LAW_A 만 재계산, LAW_B 는 Pack 히트!)
+    let (rep2, todos2, inc_snap2) = run_with_knp(&inc_dir, &knp2_p);
+    assert_eq!(rep2["io"]["pack_hits"], json!(1), "무관한 LAW_B 는 Pack 히트해야 함: {rep2}");
+    assert_eq!(rep2["io"]["pack_misses"], json!(1), "해당 NP 를 포함한 LAW_A 만 재계산해야 함: {rep2}");
+    assert_eq!(rep2["io"]["laws_file_opens"], json!(1));
+    assert_eq!(todos2, vec!["LAW_A".to_string()]);
+
+    // 3. knp2 클린 콜드 기준 빌드와 전 산출물 바이트 0-Diff 대조
+    let cold2_dir = d.join("cold2");
+    std::fs::create_dir_all(&cold2_dir).unwrap();
+    let (_, _, cold_snap2) = run_with_knp(&cold2_dir, &knp2_p);
+    assert_eq!(
+        inc_snap2, cold_snap2,
+        "law_knp_sig 부분 재계산 산출물은 콜드 빌드와 바이트 0-Diff 여야 함"
+    );
+
+    // 4. knp3 실행 (어느 법령도 질의하지 않는 제3 NP 추가 -> knp_env_sig 는 바뀌지만 전 법령 히트 & sem_file_opens == 0!)
+    let (rep3, todos3, inc_snap3) = run_with_knp(&inc_dir, &knp3_p);
+    assert_eq!(rep3["io"]["pack_hits"], json!(2));
+    assert_eq!(rep3["io"]["pack_misses"], json!(0));
+    assert_eq!(
+        rep3["io"]["sem_file_opens"],
+        json!(0),
+        "미사용 NP 변경으로 전 법령 law_knp_sig 히트 시 sem/<id>.jsonl 재열람은 0회여야 함"
+    );
+    assert!(todos3.is_empty());
+    assert_eq!(inc_snap3, cold_snap2);
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #36 INV-10 음성 시험: 100% 캐시 히트 실행(`--junyong` + `--penalty` + `--typing` + `--refs` 포함)에서
+/// 개별 `sem/<id>.jsonl` 디스크 재열람 횟수가 정확히 0(`sem_file_opens == 0`)이고 `laws.jsonl` 오픈이 1회이며,
+/// 개별 `_rec/*.pkl` 파일 생성 없이 콜드 빌드 대비 전 산출물이 바이트 `0-Diff` 여야 한다.
+#[test]
+fn inv10_negative_100_percent_hit_zero_sem_reopen_with_junyong_penalty_typing() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("inv10_zero_reopen");
+    let laws_p = d.join("laws.jsonl");
+    let refs_p = d.join("refs.jsonl");
+    let jy_p = d.join("junyong.jsonl");
+
+    let ctx_law = json!({
+        "id": "CTX_ACT",
+        "context": true,
+        "name": "상위기본법",
+        "kind": "법률",
+        "articles": [{"code": 1000, "text": "제1조(위임) 필요한 사항은 대통령령으로 정한다.", "paras": []}]
+    });
+    let dst_law = json!({
+        "id": "DST_LAW",
+        "name": "피준용시행령",
+        "kind": "대통령령",
+        "sha256": "sha_dst",
+        "articles": [{
+            "code": 1000,
+            "title": "의무",
+            "text": "제1조(의무) 사업자는 15일 이내에 장관에게 보고하여야 한다.",
+            "paras": []
+        }]
+    });
+    let src_law = json!({
+        "id": "SRC_LAW",
+        "name": "준용시행령",
+        "kind": "대통령령",
+        "sha256": "sha_src",
+        "articles": [{
+            "code": 2000,
+            "title": "준용",
+            "text": "제2조(준용) 운영자에 관하여는 피준용시행령 제1조를 준용한다.",
+            "paras": []
+        }]
+    });
+    let pen_law = json!({
+        "id": "PEN_LAW",
+        "name": "서울특별시 점검 조례",
+        "kind": "조례",
+        "org": "서울특별시",
+        "sha256": "sha_pen",
+        "articles": [
+            {"code": 1000, "title": "대상", "text": "제1조(대상) 주민은 점검 대상이다.", "paras": []},
+            {"code": 2000, "title": "과태료", "text": "제2조(과태료) 이 조례 제1조를 위반한 자는 과태료에 처한다.", "paras": []}
+        ]
+    });
+    std::fs::write(
+        &laws_p,
+        format!("{ctx_law}\n{dst_law}\n{src_law}\n{pen_law}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &refs_p,
+        format!(
+            "{}\n",
+            json!({"src": "DST_LAW", "dst": "CTX_ACT", "status": "ok"})
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &jy_p,
+        format!(
+            "{}\n",
+            json!({
+                "src": "SRC_LAW",
+                "src_art": 2000,
+                "src_para": 0,
+                "dst": "DST_LAW",
+                "dst_art": 1000,
+                "dst_para": 0,
+                "subs": [["사업자", "운영자"]]
+            })
+        ),
+    )
+    .unwrap();
+
+    let out_dir = d.join("out");
+    let cov = d.join("coverage.json");
+    let typ = d.join("typing.jsonl");
+    let pen = d.join("penalty.jsonl");
+    let pen_st = d.join("penalty-stats.json");
+    let rep = d.join("report.json");
+
+    let run_once = || -> (Value, std::collections::BTreeMap<String, Vec<u8>>) {
+        let st = Command::new(bin)
+            .args([
+                "run",
+                "--laws",
+                &laws_p.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+                "--version",
+                "v36zero::rules1",
+                "--rec-ver",
+                "[\"v36zero\",\"r1\",false]",
+                "--refs",
+                &refs_p.to_string_lossy(),
+                "--junyong",
+                &jy_p.to_string_lossy(),
+                "--coverage",
+                &cov.to_string_lossy(),
+                "--typing",
+                &typ.to_string_lossy(),
+                "--penalty",
+                &pen.to_string_lossy(),
+                "--penalty-stats",
+                &pen_st.to_string_lossy(),
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "2",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(0));
+        let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
+        (rep_v, snap)
+    };
+
+    // 1차 콜드 실행
+    let (rep1, cold_snap) = run_once();
+    assert_eq!(rep1["laws"], json!(3));
+    assert_eq!(rep1["cached"], json!(0));
+    assert!(
+        rep1["junyong_moved"].as_u64().unwrap() >= 1,
+        "준용 이동 규범이 실제로 발생해야 함: {rep1}"
+    );
+    assert!(
+        rep1["penalty"]["rows"].as_u64().unwrap() >= 1,
+        "벌칙 의무없음 후보가 실제로 발생해야 함: {rep1}"
+    );
+    assert_eq!(rep1["io"]["laws_file_opens"], json!(1));
+    assert!(out_dir.join("sem").join("_sem_rec_manifest.bin").is_file());
+    assert!(out_dir.join("sem").join("_rec_blobs.pack").is_file());
+    assert!(
+        !out_dir.join("sem").join("_rec_index.pkl").exists()
+            && !out_dir.join("sem").join("_rec").exists(),
+        "구버전 개별 _rec/*.pkl 및 _rec_index.pkl 을 새로 생성하면 안 됨"
+    );
+
+    // 2차 100% 캐시 히트 실행: sem/<id>.jsonl 재열람 0회 & laws.jsonl 1회 & 전 산출물 바이트 0-Diff!
+    let (rep2, warm_snap) = run_once();
+    assert_eq!(rep2["cached"], json!(3));
+    assert_eq!(rep2["io"]["pack_hits"], json!(3));
+    assert_eq!(rep2["io"]["pack_misses"], json!(0));
+    assert_eq!(rep2["io"]["laws_file_opens"], json!(1));
+    assert_eq!(
+        rep2["io"]["sem_file_opens"],
+        json!(0),
+        "100% 캐시 적중 시 개별 sem/<id>.jsonl 디스크 재열람 횟수는 반드시 0 이어야 함: {rep2}"
+    );
+    assert_eq!(
+        warm_snap, cold_snap,
+        "100% Pack 적중 산출물은 콜드 빌드와 바이트 0-Diff 여야 함"
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #36 INV-10 스트리밍 CoW 병합 및 법령 순서/삭제 시험:
+/// 25개 법령(다중 Zstd 청크) 중 1개 법령만 수정(`1/25 = 4% < 10%`)했을 때
+/// 클린 청크를 재압축 없이 원시 프레임 CoW 복사(`cow_reused_chunks > 0`)하고 콜드 빌드 대비 전 산출물 바이트 `0-Diff` 를 달성해야 한다.
+#[test]
+fn inv10_streaming_cow_under_10_percent_delta_reuses_clean_chunks_zero_diff() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("inv10_cow_delta");
+
+    let make_law = |idx: usize, mutated: bool| -> Value {
+        let lid = format!("CW{idx:03}");
+        let days = if mutated { 60 } else { (idx % 20) + 5 };
+        let mut arts = vec![json!({
+            "code": 1000,
+            "title": "신고",
+            "text": format!("제1조(신고) 사업자{idx}는 {days}일 이내에 장관에게 신고하여야 한다."),
+            "paras": []
+        })];
+        if mutated {
+            arts.push(json!({
+                "code": 2000,
+                "title": "대상",
+                "text": "제2조(대상) 사업자는 점검 대상이다.",
+                "paras": []
+            }));
+            arts.push(json!({
+                "code": 3000,
+                "title": "벌칙",
+                "text": "제3조(벌칙) 제2조를 위반한 자는 과태료에 처한다.",
+                "paras": []
+            }));
+        }
+        json!({
+            "id": lid,
+            "name": format!("코우시험제{idx}법"),
+            "kind": "법률",
+            "sha256": format!("sha_{idx}_{mutated}"),
+            "articles": arts,
+        })
+    };
+
+    let write_laws = |path: &Path, laws: &[Value]| {
+        let mut s = String::new();
+        for l in laws {
+            s.push_str(&serde_json::to_string(l).unwrap());
+            s.push('\n');
+        }
+        std::fs::write(path, s).unwrap();
+    };
+
+    let laws1_p = d.join("laws1.jsonl");
+    let laws2_p = d.join("laws2.jsonl");
+    let laws3_p = d.join("laws3.jsonl");
+    let v1: Vec<Value> = (0..25).map(|i| make_law(i, false)).collect();
+    let v2: Vec<Value> = (0..25).map(|i| make_law(i, i == 12)).collect();
+    // v3: L05 삭제 및 역순 재배열 (0% 내용 수정이지만 순서·집합 변경)
+    let mut v3: Vec<Value> = v2
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 5)
+        .map(|(_, l)| l.clone())
+        .collect();
+    v3.reverse();
+
+    write_laws(&laws1_p, &v1);
+    write_laws(&laws2_p, &v2);
+    write_laws(&laws3_p, &v3);
+
+    let run_pack = |base: &Path, lp: &Path| -> (Value, std::collections::BTreeMap<String, Vec<u8>>) {
+        let out_dir = base.join("out");
+        let cov = base.join("coverage.json");
+        let typ = base.join("typing.jsonl");
+        let pen = base.join("penalty.jsonl");
+        let pen_st = base.join("penalty-stats.json");
+        let rep = base.join("report.json");
+        let st = Command::new(bin)
+            .env("KLAW_REC_PACK_CHUNK_BYTES", "128")
+            .args([
+                "run",
+                "--laws",
+                &lp.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+                "--version",
+                "v36cow",
+                "--rec-ver",
+                "[\"v36cow\",\"r1\",false]",
+                "--coverage",
+                &cov.to_string_lossy(),
+                "--typing",
+                &typ.to_string_lossy(),
+                "--penalty",
+                &pen.to_string_lossy(),
+                "--penalty-stats",
+                &pen_st.to_string_lossy(),
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "2",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(0));
+        let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
+        (rep_v, snap)
+    };
+
+    let inc_dir = d.join("inc");
+    std::fs::create_dir_all(&inc_dir).unwrap();
+    let (rep1, _) = run_pack(&inc_dir, &laws1_p);
+    assert_eq!(rep1["io"]["pack_misses"], json!(25));
+
+    // 4% (1/25 < 10%) 변경 증분 실행 -> CoW 청크 재사용 작동 및 콜드 빌드 대비 0-Diff!
+    let (rep2, inc_snap2) = run_pack(&inc_dir, &laws2_p);
+    assert_eq!(rep2["io"]["pack_hits"], json!(24));
+    assert_eq!(rep2["io"]["pack_misses"], json!(1));
+    assert!(
+        rep2["io"]["cow_reused_chunks"].as_u64().unwrap() > 0,
+        "<10% 변경 시 클린 Zstd 청크 CoW 재사용이 작동해야 함: {rep2}"
+    );
+
+    let cold2_dir = d.join("cold2");
+    std::fs::create_dir_all(&cold2_dir).unwrap();
+    let (_, cold_snap2) = run_pack(&cold2_dir, &laws2_p);
+    assert_eq!(inc_snap2, cold_snap2, "<10% CoW 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함");
+
+    // 법령 삭제(`CW005` 제거 및 디스크 스테일 sem 제거) + 순서 역전 실행 -> 워커 재실행 0건(`sem_file_opens == 0`)으로 슬라이스 재조립 & 콜드 대비 0-Diff!
+    std::fs::remove_file(inc_dir.join("out").join("sem").join("CW005.jsonl")).unwrap();
+    let (rep3, inc_snap3) = run_pack(&inc_dir, &laws3_p);
+    assert_eq!(rep3["io"]["pack_hits"], json!(24));
+    assert_eq!(rep3["io"]["pack_misses"], json!(0));
+    assert_eq!(rep3["io"]["sem_file_opens"], json!(0));
+
+    let cold3_dir = d.join("cold3");
+    std::fs::create_dir_all(&cold3_dir).unwrap();
+    let (_, cold_snap3) = run_pack(&cold3_dir, &laws3_p);
+    assert_eq!(inc_snap3, cold_snap3, "법령 삭제·재정렬 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #36 INV-03/07 부분 기록·손상·변조 자가 치유 시험:
+/// (1) `_rec_blobs.pack` 파일 끝 절단(torn write),
+/// (2) `_rec_blobs.pack` 길이는 유지된 채 내부 Zstd 프레임 바이트 1비트 변조(bitflip),
+/// (3) 개별 `sem/<id>.jsonl` 외부 변조 시 모두 오염 재사용 없이 자가 치유해 콜드 빌드 대비 바이트 `0-Diff` 를 보장해야 한다.
+#[test]
+fn inv10_corrupt_truncated_pack_and_tampered_sem_self_heal_zero_diff() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("inv10_pack_self_heal");
+    let laws_p = d.join("laws.jsonl");
+    let l1 = json!({
+        "id": "HEAL1",
+        "name": "복구시험제1법",
+        "kind": "법률",
+        "sha256": "sha_h1",
+        "articles": [{"code": 1000, "title": "의무", "text": "제1조(의무) 사업자는 7일 이내에 장관에게 신고하여야 한다.", "paras": []}]
+    });
+    let l2 = json!({
+        "id": "HEAL2",
+        "name": "복구시험제2법",
+        "kind": "법률",
+        "sha256": "sha_h2",
+        "articles": [{"code": 1000, "title": "의무", "text": "제1조(의무) 운영자는 14일 이내에 시장에게 보고하여야 한다.", "paras": []}]
+    });
+    std::fs::write(&laws_p, format!("{l1}\n{l2}\n")).unwrap();
+
+    let out_dir = d.join("out");
+    let cov = d.join("coverage.json");
+    let typ = d.join("typing.jsonl");
+    let pen = d.join("penalty.jsonl");
+    let pen_st = d.join("penalty-stats.json");
+    let rep = d.join("report.json");
+
+    let run_cmd = || -> (Value, std::collections::BTreeMap<String, Vec<u8>>) {
+        let st = Command::new(bin)
+            .args([
+                "run",
+                "--laws",
+                &laws_p.to_string_lossy(),
+                "--out",
+                &out_dir.to_string_lossy(),
+                "--version",
+                "v36heal",
+                "--rec-ver",
+                "[\"v36heal\",\"r1\",false]",
+                "--coverage",
+                &cov.to_string_lossy(),
+                "--typing",
+                &typ.to_string_lossy(),
+                "--penalty",
+                &pen.to_string_lossy(),
+                "--penalty-stats",
+                &pen_st.to_string_lossy(),
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "1",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(0));
+        let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
+        (rep_v, snap)
+    };
+
+    let (_, cold_snap) = run_cmd();
+    let pack_p = out_dir.join("sem").join("_rec_blobs.pack");
+
+    // 1. Torn write (파일 끝 5바이트 절단)
+    let orig_len = std::fs::metadata(&pack_p).unwrap().len();
+    assert!(orig_len > 64);
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&pack_p).unwrap();
+        f.set_len(orig_len - 5).unwrap();
+    }
+    let (rep_torn, snap_torn) = run_cmd();
+    assert_eq!(rep_torn["io"]["pack_misses"], json!(2));
+    assert_eq!(snap_torn, cold_snap, "절단된 Pack 복구 결과가 콜드 빌드와 0-Diff 여야 함");
+
+    // 2. 길이 유지 내부 샤드 청크 페이로드 1비트 변조 (Bitrot: 28B Pack 헤더 + 48B 첫 청크 헤더 직후 압축 바이트 변조)
+    {
+        let mut bytes = std::fs::read(&pack_p).unwrap();
+        assert!(bytes.len() > 80);
+        bytes[28 + 48] ^= 0x5a;
+        std::fs::write(&pack_p, &bytes).unwrap();
+    }
+    let (rep_bitrot, snap_bitrot) = run_cmd();
+    assert_eq!(rep_bitrot["io"]["pack_misses"], json!(2));
+    assert_eq!(snap_bitrot, cold_snap, "비트롯 Pack 자가 치유 결과가 콜드 빌드와 0-Diff 여야 함");
+
+    // 3. 외부에서 sem/HEAL1.jsonl 만 오염 바이트로 덮어쓰기 -> 4축 SemFileStamp 불일치로 HEAL1 만 재분석, HEAL2 는 Pack 히트!
+    std::fs::write(out_dir.join("sem").join("HEAL1.jsonl"), "{\"_meta\":true}\n").unwrap();
+    let (rep_tamper, snap_tamper) = run_cmd();
+    assert_eq!(rep_tamper["io"]["pack_hits"], json!(1));
+    assert_eq!(rep_tamper["io"]["pack_misses"], json!(1));
+    assert_eq!(snap_tamper, cold_snap, "개별 sem 파일 변조 복구 후 콜드 빌드와 0-Diff 여야 함");
 
     let _ = std::fs::remove_dir_all(&d);
 }
