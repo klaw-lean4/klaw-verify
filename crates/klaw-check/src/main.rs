@@ -17,12 +17,13 @@ use klaw_check::{
     parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
 };
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
@@ -652,32 +653,69 @@ const ANNEX_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCA01\0";
 const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
 const MAX_SRC_RUN_LINES: usize = 16_384;
 
-fn check_envelope_digest(magic: &[u8; 8], key: &str, payload: &[u8]) -> [u8; 32] {
+const CHECK_STREAM_BUF_LEN: usize = 64 * 1024;
+
+fn check_envelope_digest_prefix(magic: &[u8; 8], key: &str, payload_len: u64) -> Sha256 {
     let mut h = Sha256::new();
     h.update(magic);
     h.update((key.len() as u64).to_le_bytes());
     h.update(key.as_bytes());
-    h.update((payload.len() as u64).to_le_bytes());
-    h.update(payload);
-    h.finalize().into()
+    h.update(payload_len.to_le_bytes());
+    h
 }
 
-fn write_cache_envelope_atomic(dst: &Path, magic: &[u8; 8], key: &str, payload: &[u8]) {
+/// 64 KiB 고정 청크 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 캐시 봉투를 원자 기록한다 (`nb-1`).
+/// `serde_json::to_vec` 전체 버퍼 할당 없이 `BufWriter<File>` 로 직렬화한 뒤 길이를 확정해 헤더를 완성한다.
+fn write_cache_envelope_json_streaming<T: Serialize>(
+    dst: &Path,
+    magic: &[u8; 8],
+    key: &str,
+    val: &T,
+) {
     let Some(parent) = dst.parent() else { return };
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let digest = check_envelope_digest(magic, key, payload);
     let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(tmp_os);
     let ok = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let mut bw = BufWriter::with_capacity(CHECK_STREAM_BUF_LEN, f);
+        bw.write_all(&[0u8; CHECK_ENVELOPE_HEADER_LEN])?;
+        serde_json::to_writer(&mut bw, val).map_err(std::io::Error::other)?;
+        bw.flush()?;
+        let mut f = bw.into_inner().map_err(|e| e.into_error())?;
+        let end_pos = f.stream_position()?;
+        let payload_len = end_pos
+            .checked_sub(CHECK_ENVELOPE_HEADER_LEN as u64)
+            .ok_or_else(|| std::io::Error::other("envelope header underflow"))?;
+        f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64))?;
+        let mut h = check_envelope_digest_prefix(magic, key, payload_len);
+        let mut buf = [0u8; CHECK_STREAM_BUF_LEN];
+        let mut rem = payload_len;
+        while rem > 0 {
+            let cap = (rem.min(buf.len() as u64)) as usize;
+            let n = f.read(&mut buf[..cap])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read finalizing check envelope",
+                ));
+            }
+            h.update(&buf[..n]);
+            rem -= n as u64;
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        f.seek(SeekFrom::Start(0))?;
         f.write_all(magic)?;
-        f.write_all(&(payload.len() as u64).to_le_bytes())?;
+        f.write_all(&payload_len.to_le_bytes())?;
         f.write_all(&digest)?;
-        f.write_all(payload)?;
         f.flush()?;
         f.sync_all()?;
         Ok(())
@@ -687,24 +725,74 @@ fn write_cache_envelope_atomic(dst: &Path, magic: &[u8; 8], key: &str, payload: 
     }
 }
 
-fn read_cache_envelope(path: &Path, magic: &[u8; 8], key: &str) -> Option<Vec<u8>> {
-    let buf = fs::read(path).ok()?;
-    if buf.len() < CHECK_ENVELOPE_HEADER_LEN || &buf[..8] != magic {
+/// 2-패스 64 KiB 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 봉투 무결성을 선검증한 뒤 JSON 역직렬화한다 (`nb-1`).
+/// `fs::read` + `payload.to_vec()` 이중 적재를 제거하며, 봉투 또는 JSON 손상 시 팩을 즉시 격리 삭제한다.
+fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
+    path: &Path,
+    magic: &[u8; 8],
+    key: &str,
+) -> Option<T> {
+    let mut f = File::open(path).ok()?;
+    let file_len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return None,
+    };
+    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let mut hdr = [0u8; CHECK_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != magic {
+        drop(f);
         let _ = fs::remove_file(path);
         return None;
     }
     let stored_len = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
-    let stored_hash = &buf[16..48];
-    let payload = &buf[CHECK_ENVELOPE_HEADER_LEN..];
-    if stored_len != payload.len() as u64
-        || stored_hash != check_envelope_digest(magic, key, payload)
-    {
+    if stored_len != file_len - CHECK_ENVELOPE_HEADER_LEN as u64 {
+        drop(f);
         let _ = fs::remove_file(path);
         return None;
     }
-    Some(payload.to_vec())
+    let mut stored_hash = [0u8; 32];
+    stored_hash.copy_from_slice(&hdr[16..48]);
+
+    let mut h = check_envelope_digest_prefix(magic, key, stored_len);
+    let mut buf = [0u8; CHECK_STREAM_BUF_LEN];
+    let mut rem = stored_len;
+    while rem > 0 {
+        let cap = (rem.min(buf.len() as u64)) as usize;
+        match f.read(&mut buf[..cap]) {
+            Ok(0) | Err(_) => {
+                drop(f);
+                let _ = fs::remove_file(path);
+                return None;
+            }
+            Ok(n) => {
+                h.update(&buf[..n]);
+                rem -= n as u64;
+            }
+        }
+    }
+    let computed_hash: [u8; 32] = h.finalize().into();
+    if computed_hash != stored_hash
+        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64))
+            .is_err()
+    {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let reader = BufReader::with_capacity(CHECK_STREAM_BUF_LEN, f).take(stored_len);
+    match serde_json::from_reader::<_, T>(reader) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
 }
 
 fn sha256_hex_finish(h: Sha256) -> String {
@@ -736,9 +824,14 @@ struct CachedEdgeRun {
     juns: Vec<(usize, (klaw_check::Node, klaw_check::Node))>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct CachedAnnexRun {
     faults: Vec<Obj>,
+}
+
+#[derive(Serialize)]
+struct CachedAnnexRunRef<'a> {
+    faults: &'a [Obj],
 }
 
 struct LineRun {
@@ -1133,7 +1226,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let annex_cache = bucket_dir.as_ref().map(|b| b.join("annex"));
     if let Some(p) = &a.annex {
         run_batches(p, "law", 4096, |runs| {
-            let got: Vec<R<(Vec<Obj>, bool, Option<(PathBuf, String, Vec<u8>)>)>> = runs
+            let got: Vec<R<(Vec<Obj>, bool, Option<(PathBuf, String)>)>> = runs
                 .par_iter()
                 .map(|run| {
                     let akey_opt = match (&annex_cache, &run.src_key) {
@@ -1162,15 +1255,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             }
                             let key = sha256_hex_finish(h);
                             let apath = adir.join(&key[0..2]).join(format!("{key}.pack"));
-                            if let Some(payload) =
-                                read_cache_envelope(&apath, ANNEX_ENVELOPE_MAGIC, &key)
-                            {
-                                match serde_json::from_slice::<CachedAnnexRun>(&payload) {
-                                    Ok(cached) => return Ok((cached.faults, true, None)),
-                                    Err(_) => {
-                                        let _ = fs::remove_file(&apath);
-                                    }
-                                }
+                            if let Some(cached) = read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                                &apath,
+                                ANNEX_ENVELOPE_MAGIC,
+                                &key,
+                            ) {
+                                return Ok((cached.faults, true, None));
                             }
                             Some((apath, key))
                         }
@@ -1183,20 +1273,18 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             faults.push(f);
                         }
                     }
-                    let store_job = akey_opt.and_then(|(apath, key)| {
-                        serde_json::to_vec(&CachedAnnexRun {
-                            faults: faults.clone(),
-                        })
-                        .ok()
-                        .map(|bytes| (apath, key, bytes))
-                    });
-                    Ok((faults, false, store_job))
+                    Ok((faults, false, akey_opt))
                 })
                 .collect();
             for g in got {
                 let (faults, hit, store_job) = g?;
-                if let Some((dst, key, bytes)) = store_job {
-                    write_cache_envelope_atomic(&dst, ANNEX_ENVELOPE_MAGIC, &key, &bytes);
+                if let Some((dst, key)) = store_job {
+                    write_cache_envelope_json_streaming(
+                        &dst,
+                        ANNEX_ENVELOPE_MAGIC,
+                        &key,
+                        &CachedAnnexRunRef { faults: &faults },
+                    );
                 }
                 if hit {
                     cstats.annex_law_hits += 1;
@@ -1294,7 +1382,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let (mut nrefs, mut nok, mut next) = (0usize, 0usize, 0usize);
     let (mut nref_fault, mut nref_unver, mut nref_ambig) = (0usize, 0usize, 0usize);
     run_batches(&a.refs, "src", 8192, |runs| {
-        let got: Vec<R<(CachedEdgeRun, usize, usize, bool, Option<(PathBuf, String, Vec<u8>)>)>> =
+        let got: Vec<R<(CachedEdgeRun, usize, usize, bool, Option<(PathBuf, String)>)>> =
             runs.par_iter()
                 .map(|run| {
                     let run_len = run.lines.len();
@@ -1334,37 +1422,23 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             }
                             let key = sha256_hex_finish(h);
                             let epath = edir.join(&key[0..2]).join(format!("{key}.pack"));
-                            if let Some(payload) =
-                                read_cache_envelope(&epath, EDGE_ENVELOPE_MAGIC, &key)
-                            {
-                                match serde_json::from_slice::<CachedEdgeRun>(&payload) {
-                                    Ok(entry) => {
-                                        let dst_ok =
-                                            entry.dst_states.iter().all(|(dst_id, exp_sha)| {
-                                                ck.law_structural_sha_by_id(dst_id)
-                                                    == exp_sha.as_deref()
-                                            });
-                                        let alt_ok =
-                                            entry.alt_states.iter().all(|(norm_nm, exp)| {
-                                                let cur =
-                                                    ck.law_by_norm_name_sha(norm_nm).map(|(id, sha)| {
-                                                        (id.to_string(), sha.to_string())
-                                                    });
-                                                cur.as_ref() == exp.as_ref()
-                                            });
-                                        if dst_ok && alt_ok {
-                                            return Ok((
-                                                entry,
-                                                run.start_idx,
-                                                run_len,
-                                                true,
-                                                None,
-                                            ));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let _ = fs::remove_file(&epath);
-                                    }
+                            if let Some(entry) = read_cache_envelope_json_streaming::<CachedEdgeRun>(
+                                &epath,
+                                EDGE_ENVELOPE_MAGIC,
+                                &key,
+                            ) {
+                                let dst_ok = entry.dst_states.iter().all(|(dst_id, exp_sha)| {
+                                    ck.law_structural_sha_by_id(dst_id) == exp_sha.as_deref()
+                                });
+                                let alt_ok = entry.alt_states.iter().all(|(norm_nm, exp)| {
+                                    let cur =
+                                        ck.law_by_norm_name_sha(norm_nm).map(|(id, sha)| {
+                                            (id.to_string(), sha.to_string())
+                                        });
+                                    cur.as_ref() == exp.as_ref()
+                                });
+                                if dst_ok && alt_ok {
+                                    return Ok((entry, run.start_idx, run_len, true, None));
                                 }
                             }
                             Some((epath, key))
@@ -1558,19 +1632,14 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                         recvs,
                         juns,
                     };
-                    let store_job = ekey_opt.and_then(|(epath, key)| {
-                        serde_json::to_vec(&built)
-                            .ok()
-                            .map(|bytes| (epath, key, bytes))
-                    });
-                    Ok((built, run.start_idx, run_len, false, store_job))
+                    Ok((built, run.start_idx, run_len, false, ekey_opt))
                 })
                 .collect();
 
         for g in got {
             let (entry, start_idx, run_len, hit, store_job) = g?;
-            if let Some((dst, key, bytes)) = store_job {
-                write_cache_envelope_atomic(&dst, EDGE_ENVELOPE_MAGIC, &key, &bytes);
+            if let Some((dst, key)) = store_job {
+                write_cache_envelope_json_streaming(&dst, EDGE_ENVELOPE_MAGIC, &key, &entry);
             }
             if hit {
                 cstats.edge_law_hits += 1;
@@ -2083,6 +2152,287 @@ mod tests {
         let (_, a_pos_rehit) = mk_args("pos_rehit", Some(&cache_dir));
         let st_rehit = run_check(&a_pos_rehit).unwrap();
         assert_eq!((st_rehit.edge_law_hits, st_rehit.edge_law_misses), (3, 0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_alts_transition_junyong_relative_offset_lazy_sha_and_corrupt_pack_self_heal_zero_diff()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_inv10_nb23_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let annex_p = root.join("annex.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let l_self = r#"{"id":"000501","name":"자가인용법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt1_v1 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt2_v1 = r#"{"id":"000503","name":"이차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":false,"text":"제9조 대안 규정이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_up = r#"{"id":"000601","name":"상류일반법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 상류 규정이다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조 상류 추가다.","paras":[]}],"annexes":[{"kind":1,"code":1000,"title":"별표 1"}],"annex_known":true,"addendum":"","addendum_date":""}"#;
+        let l_jun = r#"{"id":"000701","name":"하류준용법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 준용 규정이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+
+        // nb-2 검증: 비캐시 경로에서 Checker::new 및 check_ref/annex_fault 실행 시 구조 SHA 계산 0회
+        {
+            let parsed_laws: Vec<Law> = [l_self, l_alt1_v1, l_alt2_v1, l_up, l_jun]
+                .iter()
+                .map(|line| {
+                    let li: klaw_check::LawIn = serde_json::from_str(line).unwrap();
+                    klaw_check::compact_law(li, "20261214", false).unwrap()
+                })
+                .collect();
+            let ck_nocache = Checker::new(parsed_laws, "20261214".into());
+            assert_eq!(
+                ck_nocache.computed_structural_sha_count(),
+                0,
+                "Checker::new must not eagerly compute structural SHAs when cache is inactive"
+            );
+            let mut r_obj: Obj = serde_json::from_str(
+                r#"{"src":"000501","src_name":"자가인용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"자가인용법","dst_art":9000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제9조","dst":"000501","alts":["일차대안법","이차대안법"]}"#,
+            )
+            .unwrap();
+            let out = ck_nocache.check_ref(&mut r_obj, false).unwrap();
+            assert!(out.ok);
+            assert_eq!(
+                ck_nocache.computed_structural_sha_count(),
+                0,
+                "non-cached check_ref must compute 0 structural SHAs"
+            );
+        }
+
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_v1}\n{l_alt2_v1}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+
+        let ref_up_1 = r#"{"src":"000601","src_name":"상류일반법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000601"}"#;
+        let ref_up_2 = r#"{"src":"000601","src_name":"상류일반법","src_art":2000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000601"}"#;
+        let ref_up_3 = r#"{"src":"000601","src_name":"상류일반법","src_art":2000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":2000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제2조","dst":"000601"}"#;
+        let ref_alt = r#"{"src":"000501","src_name":"자가인용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"자가인용법","dst_art":9000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제9조","dst":"000501","alts":["일차대안법","이차대안법"]}"#;
+        let ref_jun_0 = r#"{"src":"000701","src_name":"하류준용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"상류일반법 제1조","dst":"000601"}"#;
+        let ref_jun_self = r#"{"src":"000701","src_name":"하류준용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"하류준용법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000701"}"#;
+
+        // 초기 refs: 줄 0(000601), 줄 1(000501 alts), 줄 2(000701 일반), 줄 3(000701 자기준용 -> jidx=3, rel_i=1)
+        fs::write(
+            &refs_p,
+            format!("{ref_up_1}\n{ref_alt}\n{ref_jun_0}\n{ref_jun_self}\n"),
+        )
+        .unwrap();
+        fs::write(&jidx_p, "3\n").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        fs::write(
+            &annex_p,
+            "{\"law\":\"000601\",\"law_name\":\"상류일반법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":2000,\"quote\":\"별표 2\"}\n",
+        )
+        .unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: Some(annex_p.clone()),
+                date: "20261214".into(),
+                detc: Vec::new(),
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+        let assert_zero_diff = |d_cold: &Path, d_inc: &Path, label: &str| {
+            for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+                assert_eq!(
+                    fs::read(d_cold.join(f)).unwrap(),
+                    fs::read(d_inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        // A) 초기 예열 및 100% 히트 확인
+        let (_, a_warm) = mk_args("a_warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!((st_warm.edge_law_hits, st_warm.edge_law_misses), (0, 3));
+        assert_eq!((st_warm.annex_law_hits, st_warm.annex_law_misses), (0, 1));
+
+        let (_, a_hit) = mk_args("a_hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!((st_hit.edge_law_hits, st_hit.edge_law_misses), (3, 0));
+        assert_eq!((st_hit.annex_law_hits, st_hit.annex_law_misses), (1, 0));
+
+        // B) 상류 간선 2줄 추가로 전역 줄 번호가 +2 밀려도(jidx 3 -> 5, rel_i=1 유지)
+        // 하류 000501·000701 간선 캐시는 그대로 적중(2 hits)하고 junyongCycle 결함이 0-Diff 로 복원됨
+        fs::write(
+            &refs_p,
+            format!("{ref_up_1}\n{ref_up_2}\n{ref_up_3}\n{ref_alt}\n{ref_jun_0}\n{ref_jun_self}\n"),
+        )
+        .unwrap();
+        fs::write(&jidx_p, "5\n").unwrap();
+
+        let (d_shift_inc, a_shift_inc) = mk_args("b_shift_inc", Some(&cache_dir));
+        let st_shift = run_check(&a_shift_inc).unwrap();
+        assert_eq!(
+            (st_shift.edge_law_hits, st_shift.edge_law_misses),
+            (2, 1),
+            "downstream 000501 and 000701 must hit edge cache despite +2 global line shift"
+        );
+        let shift_faults = fs::read_to_string(d_shift_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            shift_faults.contains("\"junyongCycle\""),
+            "relative junyong offset must reconstruct junyongCycle after index shift: {shift_faults}"
+        );
+        let (d_shift_cold, a_shift_cold) = mk_args("b_shift_cold", None);
+        run_check(&a_shift_cold).unwrap();
+        assert_zero_diff(&d_shift_cold, &d_shift_inc, "junyong_index_shift");
+
+        // B-2) 양성 대조: want_jun 플래그 자체가 해제(jidx 빈 파일)되면 000701 키가 회전해 재계산되고 junyongCycle 소멸 + 0-Diff
+        fs::write(&jidx_p, "").unwrap();
+        let (d_nojun_inc, a_nojun_inc) = mk_args("b2_nojun_inc", Some(&cache_dir));
+        let st_nojun = run_check(&a_nojun_inc).unwrap();
+        assert_eq!(
+            (st_nojun.edge_law_hits, st_nojun.edge_law_misses),
+            (2, 1),
+            "flipping want_jun on 000701 must invalidate 000701 edge cache"
+        );
+        assert!(
+            !fs::read_to_string(d_nojun_inc.join("faults.jsonl"))
+                .unwrap()
+                .contains("\"junyongCycle\"")
+        );
+        let (d_nojun_cold, a_nojun_cold) = mk_args("b2_nojun_cold", None);
+        run_check(&a_nojun_cold).unwrap();
+        assert_zero_diff(&d_nojun_cold, &d_nojun_inc, "want_jun_flip");
+        fs::write(&jidx_p, "5\n").unwrap();
+        let (_, a_restore_jun) = mk_args("b2_restore", Some(&cache_dir));
+        run_check(&a_restore_jun).unwrap();
+
+        // C) alts 대안 전환 양성 대조 1: 선순위 대안("일차대안법" 000502)에 제9조 신설
+        // -> refs.jsonl 과 000501 원문이 무변경이어도 alt_states 증인 불일치로 000501 만 dirty 재검사되어 dst 가 000502 로 전환 + 0-Diff
+        let l_alt1_with_art9 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":false,"text":"제9조 신설 대안이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_with_art9}\n{l_alt2_v1}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+        let (d_alt_sw_inc, a_alt_sw_inc) = mk_args("c_alt_sw_inc", Some(&cache_dir));
+        let st_alt_sw = run_check(&a_alt_sw_inc).unwrap();
+        assert_eq!(
+            (st_alt_sw.edge_law_hits, st_alt_sw.edge_law_misses),
+            (2, 1),
+            "only 000501 with alts witness on 000502 must recompute"
+        );
+        let refs_out_sw = fs::read_to_string(d_alt_sw_inc.join("refs.jsonl")).unwrap();
+        assert!(
+            refs_out_sw
+                .lines()
+                .any(|l| l.contains("\"src\": \"000501\"") && l.contains("\"dst\": \"000502\"")),
+            "000501 must switch resolved dst from 000503 to earlier alt 000502: {refs_out_sw}"
+        );
+        let (d_alt_sw_cold, a_alt_sw_cold) = mk_args("c_alt_sw_cold", None);
+        run_check(&a_alt_sw_cold).unwrap();
+        assert_zero_diff(&d_alt_sw_cold, &d_alt_sw_inc, "alts_switch_to_earlier");
+
+        // D) alts 대안 전환 양성 대조 2: 모든 대안(000502·000503)에서 제9조 삭제
+        // -> 000501 만 dirty 재검사되어 danglingArticle 결함이 신규 검출 + 0-Diff
+        let l_alt1_del9 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":true,"text":"제9조 삭제","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt2_del9 = r#"{"id":"000503","name":"이차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":true,"text":"제9조 삭제","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_del9}\n{l_alt2_del9}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+        let (d_alt_del_inc, a_alt_del_inc) = mk_args("d_alt_del_inc", Some(&cache_dir));
+        let st_alt_del = run_check(&a_alt_del_inc).unwrap();
+        assert_eq!(
+            (st_alt_del.edge_law_hits, st_alt_del.edge_law_misses),
+            (2, 1),
+            "deleting target article in alts laws must mark 000501 dirty"
+        );
+        let alt_del_faults = fs::read_to_string(d_alt_del_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            alt_del_faults
+                .lines()
+                .any(|l| l.contains("\"000501\"") && l.contains("\"danglingArticle\"")),
+            "000501 must report danglingArticle after all alts delete art 9: {alt_del_faults}"
+        );
+        let (d_alt_del_cold, a_alt_del_cold) = mk_args("d_alt_del_cold", None);
+        run_check(&a_alt_del_cold).unwrap();
+        assert_zero_diff(&d_alt_del_cold, &d_alt_del_inc, "alts_all_deleted");
+
+        // E) edges/ 및 annex/ 캐시 팩 손상(비트 반전 + 헤더 절단) 자가 치유 및 0-Diff 검증
+        fn collect_packs(dir: &Path, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_packs(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut pack_files = Vec::new();
+        collect_packs(&cache_dir, &mut pack_files);
+        pack_files.sort();
+        assert!(
+            pack_files.iter().any(|p| p.to_string_lossy().contains("/edges/")),
+            "expected edges/*.pack files in cache"
+        );
+        assert!(
+            pack_files.iter().any(|p| p.to_string_lossy().contains("/annex/")),
+            "expected annex/*.pack files in cache"
+        );
+        for (idx, p) in pack_files.iter().enumerate() {
+            if idx % 2 == 0 {
+                let mut bytes = fs::read(p).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                fs::write(p, bytes).unwrap();
+            } else {
+                fs::write(p, b"TRUNC").unwrap();
+            }
+        }
+
+        let (d_heal_inc, a_heal_inc) = mk_args("e_heal_inc", Some(&cache_dir));
+        let st_heal = run_check(&a_heal_inc).unwrap();
+        assert_eq!(
+            (st_heal.edge_law_hits, st_heal.edge_law_misses),
+            (0, 3),
+            "all corrupted edge packs must miss and self-heal"
+        );
+        assert_eq!(
+            (st_heal.annex_law_hits, st_heal.annex_law_misses),
+            (0, 1),
+            "corrupted annex pack must miss and self-heal"
+        );
+        assert_zero_diff(&d_alt_del_cold, &d_heal_inc, "corrupt_pack_self_heal");
+
+        let (_, a_post_heal) = mk_args("e_post_heal", Some(&cache_dir));
+        let st_post_heal = run_check(&a_post_heal).unwrap();
+        assert_eq!((st_post_heal.edge_law_hits, st_post_heal.edge_law_misses), (3, 0));
+        assert_eq!((st_post_heal.annex_law_hits, st_post_heal.annex_law_misses), (1, 0));
 
         let _ = fs::remove_dir_all(&root);
     }

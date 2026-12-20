@@ -1674,8 +1674,8 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
 
 pub struct Checker {
     pub laws: Vec<Law>,
-    /// `laws[i]` 별 구조·시효·메타 결정적 SHA-256 지문 (`#39`)
-    law_structural_shas: Vec<String>,
+    /// `laws[i]` 별 구조·시효·메타 결정적 SHA-256 지문 (`#39`, `nb-2`: 캐시 활성 경로에서만 지연 1회 계산)
+    law_structural_shas: Vec<std::sync::OnceLock<String>>,
     /// `byid`: 법령 ID → 위치 (같은 ID 가 둘이면 나중 것, 파이썬 dict 와 같다)
     byid: HashMap<String, usize>,
     /// `byname`·`byname_chk`: norm(이름) → 위치 (나중 것)
@@ -1851,8 +1851,8 @@ impl Checker {
                 byname.insert(k, i);
             }
         }
-        let law_structural_shas: Vec<String> =
-            deduped.iter().map(Law::structural_sha256).collect();
+        let law_structural_shas: Vec<std::sync::OnceLock<String>> =
+            (0..deduped.len()).map(|_| std::sync::OnceLock::new()).collect();
         Checker {
             laws: deduped,
             law_structural_shas,
@@ -1863,11 +1863,21 @@ impl Checker {
         }
     }
 
-    /// `byid` 기준 법령 `id` 의 구조 SHA-256 지문 (`#39`).
+    /// 현재까지 지연 계산된 법령 구조 SHA-256 건수 (`nb-2` 비캐시 경로 0건 검증용).
+    pub fn computed_structural_sha_count(&self) -> usize {
+        self.law_structural_shas
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    }
+
+    /// `byid` 기준 법령 `id` 의 구조 SHA-256 지문 (`#39`, 최초 조회 시 1회 계산).
     pub fn law_structural_sha_by_id(&self, id: &str) -> Option<&str> {
-        self.byid
-            .get(id)
-            .map(|&i| self.law_structural_shas[i].as_str())
+        self.byid.get(id).map(|&i| {
+            self.law_structural_shas[i]
+                .get_or_init(|| self.laws[i].structural_sha256())
+                .as_str()
+        })
     }
 
     /// 정규화된 법령명(`norm_law_name`) 기준 `(대상 법령 ID, 구조 SHA-256 지문)` (`#39` `alts` 대안 해소 증인용).
@@ -1875,7 +1885,9 @@ impl Checker {
         self.byname.get(norm_name).map(|&i| {
             (
                 self.laws[i].id.as_str(),
-                self.law_structural_shas[i].as_str(),
+                self.law_structural_shas[i]
+                    .get_or_init(|| self.laws[i].structural_sha256())
+                    .as_str(),
             )
         })
     }

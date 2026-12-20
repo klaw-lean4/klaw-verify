@@ -1849,4 +1849,118 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn inv10_corrupt_head_and_law_cache_packs_self_heal_with_zero_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_resolve_inv10_heal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+
+        let run_stats = |law_file: &Path, out_dir: &Path, cdir: Option<&Path>| -> Stats {
+            resolve_all(Opts {
+                probe: false,
+                help: false,
+                jobs: Some(2),
+                annex: true,
+                out: Some(out_dir.to_path_buf()),
+                inputs: vec![law_file.to_path_buf()],
+                cache_dir: cdir.map(Path::to_path_buf),
+            })
+            .unwrap()
+        };
+
+        let l1 = r#"{"id":"000100","name":"기본절차법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 세부 사항은 대통령령으로 정하며 별표 1과 같다.","deleted":false,"paras":[]},{"code":2000,"text":"제2조 기준이다.","deleted":false,"paras":[]}]}"#;
+        let l2 = r#"{"id":"000200","name":"기본절차법 시행령","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「기본절차법」 제2조를 준용한다.","deleted":false,"paras":[]}]}"#;
+        let l3 = r#"{"id":"000300","name":"연계절차법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「기본절차법」 제1조부터 제2조까지에 따른다.","deleted":false,"paras":[]}]}"#;
+        let laws_p = root.join("laws.jsonl");
+        fs::write(&laws_p, format!("{l1}\n{l2}\n{l3}\n")).unwrap();
+
+        let out_cold = root.join("out_cold");
+        run_stats(&laws_p, &out_cold, None);
+
+        let st_warm = run_stats(&laws_p, &root.join("out_warm"), Some(&cache_dir));
+        assert_eq!((st_warm.head_cache_hits, st_warm.head_cache_misses), (0, 3));
+        assert_eq!((st_warm.cache_hits, st_warm.cache_misses), (Some(0), 3));
+
+        let st_hit = run_stats(&laws_p, &root.join("out_hit"), Some(&cache_dir));
+        assert_eq!((st_hit.head_cache_hits, st_hit.head_cache_misses), (3, 0));
+        assert_eq!((st_hit.cache_hits, st_hit.cache_misses), (Some(3), 0));
+
+        // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 법령별 *.json 캐시 손상 주입
+        fn collect_files(dir: &Path, packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_files(&p, packs, jsons);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        packs.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                        jsons.push(p);
+                    }
+                }
+            }
+        }
+        let (mut head_packs, mut law_jsons) = (Vec::new(), Vec::new());
+        collect_files(&cache_dir, &mut head_packs, &mut law_jsons);
+        head_packs.sort();
+        law_jsons.sort();
+        assert_eq!(head_packs.len(), 3, "expected 3 LawHead .pack entries");
+        assert_eq!(law_jsons.len(), 3, "expected 3 CachedResolveLaw .json entries");
+
+        for (i, p) in head_packs.iter().enumerate() {
+            if i % 2 == 0 {
+                let mut b = fs::read(p).unwrap();
+                let last = b.len() - 1;
+                b[last] ^= 0x80;
+                fs::write(p, b).unwrap();
+            } else {
+                fs::write(p, b"KLWRH").unwrap();
+            }
+        }
+        for (i, p) in law_jsons.iter().enumerate() {
+            if i % 2 == 0 {
+                fs::write(p, b"{\"witness\":\"corrupt_truncated").unwrap();
+            } else {
+                let mut val: serde_json::Value =
+                    serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+                val["cited_targets_head_hash"] = serde_json::Value::String(String::new());
+                fs::write(p, serde_json::to_vec(&val).unwrap()).unwrap();
+            }
+        }
+
+        let out_heal = root.join("out_heal");
+        let st_heal = run_stats(&laws_p, &out_heal, Some(&cache_dir));
+        assert_eq!(
+            (st_heal.head_cache_hits, st_heal.head_cache_misses),
+            (0, 3),
+            "corrupted LawHead packs must be evicted and recomputed"
+        );
+        assert_eq!(
+            (st_heal.cache_hits, st_heal.cache_misses),
+            (Some(0), 3),
+            "corrupted/unbound law cache entries must miss and self-heal"
+        );
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            assert_eq!(
+                fs::read(out_cold.join(f)).unwrap(),
+                fs::read(out_heal.join(f)).unwrap(),
+                "resolve corrupt-cache self-heal 0-Diff mismatch on {f}"
+            );
+        }
+
+        let st_rehit = run_stats(&laws_p, &root.join("out_rehit"), Some(&cache_dir));
+        assert_eq!((st_rehit.head_cache_hits, st_rehit.head_cache_misses), (3, 0));
+        assert_eq!((st_rehit.cache_hits, st_rehit.cache_misses), (Some(3), 0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

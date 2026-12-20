@@ -164,110 +164,192 @@ fn sha256_file_strict(path: &Path) -> String {
     s
 }
 
-fn encode_bucket_payload(
+fn cleanup_bucket_tmp(tmp: &Path, b: usize, full: bool) {
+    for &ext in bucket_channel_exts(full) {
+        let _ = fs::remove_file(bucket_tmp_file(tmp, b, ext));
+    }
+}
+
+use std::io::Read;
+
+fn copy_exact_stream(r: &mut dyn Read, w: &mut impl Write, mut rem: u64) -> Result<(), String> {
+    let mut buf = [0u8; 64 * 1024];
+    while rem > 0 {
+        let want = (rem as usize).min(buf.len());
+        match r.read(&mut buf[..want]) {
+            Ok(0) => return Err("unexpected EOF while streaming channel payload".into()),
+            Ok(n) => {
+                w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                rem -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn store_bucket_payload_streaming(
+    cdir: &Path,
+    b: usize,
+    sig: &str,
     meta: &BucketMeta,
     full: bool,
     tmp: &Path,
-    b: usize,
     nonempty_mask: u16,
-) -> Result<Vec<u8>, String> {
+) -> Result<(), String> {
     let meta_bytes = serde_json::to_vec(meta).map_err(|e| format!("meta encode: {e}"))?;
     if meta_bytes.len() > MAX_BUCKET_META_BYTES {
         return Err(format!("meta too large: {}", meta_bytes.len()));
     }
     let exts = bucket_channel_exts(full);
-    let mut out = Vec::with_capacity(8 + 1 + 4 + meta_bytes.len() + exts.len() * 8);
-    out.extend_from_slice(BUCKET_PAYLOAD_MAGIC);
-    out.push(u8::from(full));
-    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta_bytes);
+    let mut channels: Vec<Option<(PathBuf, u64)>> = Vec::with_capacity(exts.len());
+    let mut payload_len: u64 = 8 + 1 + 4 + (meta_bytes.len() as u64);
     for (ci, &ext) in exts.iter().enumerate() {
+        payload_len = payload_len
+            .checked_add(8)
+            .ok_or_else(|| "payload header overflow".to_string())?;
         if (nonempty_mask & (1u16 << ci)) != 0 {
             let p = bucket_tmp_file(tmp, b, ext);
-            let bytes = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            out.extend_from_slice(&bytes);
+            let len = fs::metadata(&p)
+                .map_err(|e| format!("stat {}: {e}", p.display()))?
+                .len();
+            payload_len = payload_len
+                .checked_add(len)
+                .ok_or_else(|| "payload size overflow".to_string())?;
+            channels.push(Some((p, len)));
         } else {
-            out.extend_from_slice(&0u64.to_le_bytes());
+            channels.push(None);
         }
     }
-    Ok(out)
+    bucket_cache::store_bucket_streaming(cdir, b, sig, payload_len, |w| {
+        w.write_all(BUCKET_PAYLOAD_MAGIC)
+            .map_err(|e| e.to_string())?;
+        w.write_all(&[u8::from(full)]).map_err(|e| e.to_string())?;
+        w.write_all(&(meta_bytes.len() as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&meta_bytes).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64 * 1024];
+        for ch in channels {
+            match ch {
+                Some((p, expected_len)) => {
+                    w.write_all(&expected_len.to_le_bytes())
+                        .map_err(|e| e.to_string())?;
+                    let mut f =
+                        File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let mut copied = 0u64;
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                                copied += n as u64;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(format!("read {}: {e}", p.display())),
+                        }
+                    }
+                    if copied != expected_len {
+                        return Err(format!(
+                            "channel {} size changed during streaming ({copied} != {expected_len})",
+                            p.display()
+                        ));
+                    }
+                }
+                None => {
+                    w.write_all(&0u64.to_le_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
-fn decode_bucket_payload(
-    payload: &[u8],
+fn decode_bucket_payload_streaming(
+    r: &mut dyn Read,
+    payload_len: u64,
     full: bool,
     tmp: &Path,
     b: usize,
 ) -> Result<(BucketMeta, u16), String> {
-    if payload.len() < 13 || &payload[..8] != BUCKET_PAYLOAD_MAGIC {
-        return Err("invalid bucket payload magic".into());
-    }
-    if payload[8] != u8::from(full) {
-        return Err(format!("full flag mismatch: {} != {}", payload[8], u8::from(full)));
-    }
-    let meta_len =
-        u32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]) as usize;
-    if meta_len > MAX_BUCKET_META_BYTES {
-        return Err(format!("oversized bucket meta: {meta_len}"));
-    }
-    let mut cur = 13usize;
-    let meta_end = cur
-        .checked_add(meta_len)
-        .ok_or_else(|| "meta length overflow".to_string())?;
-    if meta_end > payload.len() {
-        return Err("truncated bucket meta".into());
-    }
-    let meta: BucketMeta = serde_json::from_slice(&payload[cur..meta_end])
-        .map_err(|e| format!("invalid bucket meta json: {e}"))?;
-    cur = meta_end;
+    let res = (|| -> Result<(BucketMeta, u16), String> {
+        if payload_len < 13 {
+            return Err("truncated bucket payload header".into());
+        }
+        let mut hdr = [0u8; 13];
+        r.read_exact(&mut hdr)
+            .map_err(|e| format!("payload header read: {e}"))?;
+        if &hdr[..8] != BUCKET_PAYLOAD_MAGIC {
+            return Err("invalid bucket payload magic".into());
+        }
+        if hdr[8] != u8::from(full) {
+            return Err(format!(
+                "full flag mismatch: {} != {}",
+                hdr[8],
+                u8::from(full)
+            ));
+        }
+        let meta_len = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
+        if meta_len > MAX_BUCKET_META_BYTES {
+            return Err(format!("oversized bucket meta: {meta_len}"));
+        }
+        let mut consumed: u64 = 13u64
+            .checked_add(meta_len as u64)
+            .ok_or_else(|| "meta length overflow".to_string())?;
+        if consumed > payload_len {
+            return Err("truncated bucket meta".into());
+        }
+        let mut meta_buf = vec![0u8; meta_len];
+        r.read_exact(&mut meta_buf)
+            .map_err(|e| format!("truncated bucket meta: {e}"))?;
+        let meta: BucketMeta = serde_json::from_slice(&meta_buf)
+            .map_err(|e| format!("invalid bucket meta json: {e}"))?;
 
-    let exts = bucket_channel_exts(full);
-    let mut slices: Vec<(&'static str, &[u8])> = Vec::with_capacity(exts.len());
-    let mut nonempty_mask = 0u16;
-    for (ci, &ext) in exts.iter().enumerate() {
-        let len_end = cur
-            .checked_add(8)
-            .ok_or_else(|| "channel len overflow".to_string())?;
-        if len_end > payload.len() {
-            return Err(format!("truncated channel header ({ext})"));
+        let exts = bucket_channel_exts(full);
+        let mut nonempty_mask = 0u16;
+        for (ci, &ext) in exts.iter().enumerate() {
+            consumed = consumed
+                .checked_add(8)
+                .ok_or_else(|| "channel len overflow".to_string())?;
+            if consumed > payload_len {
+                return Err(format!("truncated channel header ({ext})"));
+            }
+            let mut len_bytes = [0u8; 8];
+            r.read_exact(&mut len_bytes)
+                .map_err(|e| format!("truncated channel header ({ext}): {e}"))?;
+            let raw_len = u64::from_le_bytes(len_bytes);
+            let next_consumed = consumed
+                .checked_add(raw_len)
+                .ok_or_else(|| "channel data overflow".to_string())?;
+            if next_consumed > payload_len {
+                return Err(format!("truncated channel data ({ext})"));
+            }
+            if raw_len > 0 {
+                nonempty_mask |= 1u16 << ci;
+                let dst = bucket_tmp_file(tmp, b, ext);
+                let mut w = bw(&dst);
+                copy_exact_stream(r, &mut w, raw_len)
+                    .map_err(|e| format!("stream {}: {e}", dst.display()))?;
+                flush(&mut w, ext);
+            }
+            consumed = next_consumed;
         }
-        let raw_len = u64::from_le_bytes([
-            payload[cur],
-            payload[cur + 1],
-            payload[cur + 2],
-            payload[cur + 3],
-            payload[cur + 4],
-            payload[cur + 5],
-            payload[cur + 6],
-            payload[cur + 7],
-        ]);
-        let slen = usize::try_from(raw_len).map_err(|_| "channel length exceeds usize")?;
-        cur = len_end;
-        let data_end = cur
-            .checked_add(slen)
-            .ok_or_else(|| "channel data overflow".to_string())?;
-        if data_end > payload.len() {
-            return Err(format!("truncated channel data ({ext})"));
+        if consumed != payload_len {
+            return Err(format!(
+                "trailing bytes in bucket payload: {consumed} != {payload_len}"
+            ));
         }
-        let slice = &payload[cur..data_end];
-        cur = data_end;
-        if !slice.is_empty() {
-            nonempty_mask |= 1u16 << ci;
-            slices.push((ext, slice));
+        let mut extra = [0u8; 1];
+        if r.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+            return Err("unexpected extra bytes past payload boundary".into());
         }
+        Ok((meta, nonempty_mask))
+    })();
+    if res.is_err() {
+        cleanup_bucket_tmp(tmp, b, full);
     }
-    if cur != payload.len() {
-        return Err(format!("trailing bytes in bucket payload: {} != {}", cur, payload.len()));
-    }
-    for (ext, slice) in slices {
-        let dst = bucket_tmp_file(tmp, b, ext);
-        let mut w = bw(&dst);
-        w.write_all(slice)
-            .map_err(|e| format!("write {}: {e}", dst.display()))?;
-        flush(&mut w, ext);
-    }
-    Ok((meta, nonempty_mask))
+    res
 }
 
 fn compute_bucket_into_tmp(b: usize, bf: &BucketFiles, tmp: &Path, full: bool) -> (BucketMeta, u16) {
@@ -373,29 +455,16 @@ fn run_bucket_cached(
         &sha_opt(&bf.def),
         &sha_opt(&bf.dl),
     );
-    if let Some(payload) = bucket_cache::load_bucket(cdir, b, &sig) {
-        match decode_bucket_payload(&payload, full, tmp, b) {
-            Ok((meta, mask)) => return (meta, mask, true),
-            Err(reason) => {
-                eprintln!(
-                    "[주의] klaw-norm: bucket_cache 페이로드 손상(bucket={b:02}): {reason} — 폐기 후 재계산합니다"
-                );
-                let _ = fs::remove_file(bucket_cache::bucket_path(cdir, b, &sig));
-            }
-        }
+    if let Some((meta, mask)) =
+        bucket_cache::load_bucket_streaming(cdir, b, &sig, |reader, payload_len| {
+            decode_bucket_payload_streaming(reader, payload_len, full, tmp, b)
+        })
+    {
+        return (meta, mask, true);
     }
     let (meta, mask) = compute_bucket_into_tmp(b, bf, tmp, full);
-    match encode_bucket_payload(&meta, full, tmp, b, mask) {
-        Ok(payload) => {
-            if let Err(e) = bucket_cache::store_bucket(cdir, b, &sig, &payload) {
-                eprintln!(
-                    "[주의] klaw-norm: bucket_cache 저장 실패(bucket={b:02}): {e}"
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!("[주의] klaw-norm: bucket_cache 인코딩 실패(bucket={b:02}): {e}");
-        }
+    if let Err(e) = store_bucket_payload_streaming(cdir, b, &sig, &meta, full, tmp, mask) {
+        eprintln!("[주의] klaw-norm: bucket_cache 저장 실패(bucket={b:02}): {e}");
     }
     (meta, mask, false)
 }
@@ -578,8 +647,11 @@ fn main() {
 
 /// 4종 샤드(`norm`, `qty`, `def`, `dl`)를 병렬 검사하고 전역 `Grouper` 를 선형 재실행해 결과를 기록한다.
 /// 입력·출력 겹침 거부, 유일한 임시 디렉터리, staging 일괄 교체는 #758 경화를 따른다.
-/// `cache_dir` 이 주어지면 내용주소(SHA-256) 버킷 캐시에서 미변경 샤드를 복원한다 (`#388` Part 3).
-/// 반환값: `(캐시 적중 샤드 수, 새로 계산한 샤드 수)`.
+/// `cache_dir` 이 주어지고 모든 샤드가 표준 64-버킷 이름(`<kind>-00.jsonl`..`<kind>-63.jsonl`)을 따르면
+/// 내용주소(SHA-256) 64-버킷 스트리밍 캐시(`<cache>/norm/bucket_<b>_<sig>.pack`)에서 미변경 버킷을 복원한다 (`#39`).
+/// 비표준 접미사 샤드가 하나라도 섞이면 경고를 남기고 비캐시 샤드 순서 실행으로 폴백한다.
+/// 반환값: 표준 64-버킷 경로에서는 `(캐시 적중 버킷 수, 새로 계산한 버킷 수)`(빈 버킷 포함 합계 64, 샤드 0건 빈 입력은 `(0, 0)`),
+/// 비표준 샤드 폴백 경로에서는 `(0, 실행한 샤드 태스크 수)`.
 pub fn run_checks_dir(
     sd: &Path,
     od: &Path,
@@ -709,7 +781,7 @@ pub fn run_checks_dir(
         .unwrap_or_else(|e| panic!("스레드 풀: {e}"));
 
     let mut buckets: Vec<BucketFiles> = vec![BucketFiles::default(); bucket_cache::EXPECTED_BUCKETS];
-    let mut all_standard_buckets = true;
+    let mut nonstandard_reason: Option<String> = None;
     for (t, p) in &tasks {
         let pre = match t {
             T::Norm => "norm",
@@ -718,7 +790,10 @@ pub fn run_checks_dir(
             T::Dl => "dl",
         };
         let Some(b) = parse_standard_bucket_index(p, pre) else {
-            all_standard_buckets = false;
+            nonstandard_reason = Some(format!(
+                "비표준 접미사 샤드 {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ));
             break;
         };
         let slot = match t {
@@ -728,11 +803,15 @@ pub fn run_checks_dir(
             T::Dl => &mut buckets[b].dl,
         };
         if slot.is_some() {
-            all_standard_buckets = false;
+            nonstandard_reason = Some(format!(
+                "동일 종류·버킷({pre}-{b:02}) 중복 샤드 {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ));
             break;
         }
         *slot = Some(p.clone());
     }
+    let all_standard_buckets = nonstandard_reason.is_none();
 
     let mut st = norm::Stats::default();
     let (mut nq, mut nd, mut nf, mut dl_truncated) = (0u64, 0u64, 0u64, 0u64);
@@ -838,7 +917,14 @@ pub fn run_checks_dir(
         def_piece_paths = v_def;
         dl_piece_paths = v_dl;
     } else {
-        // 비표준 접미사 샤드가 섞인 입력은 누락 없이 비캐시 샤드 순서 실행으로 폴백한다.
+        // 비표준 접미사 샤드가 섞인 입력은 경고를 남기고 누락 없이 비캐시 샤드 순서 실행으로 폴백한다 (`nb-4`).
+        if cache_dir.is_some() {
+            if let Some(reason) = &nonstandard_reason {
+                eprintln!(
+                    "[주의] klaw-norm: {reason} 감지 — 64-버킷 캐시를 비활성화하고 비캐시 샤드 순서 실행으로 폴백합니다"
+                );
+            }
+        }
         let results: Vec<TaskOut> = pool.install(|| {
             tasks
                 .par_iter()
@@ -1650,6 +1736,188 @@ mod tests {
                 "INV-10 positive 0-Diff mismatch on {fname}"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nonstandard_shard_suffix_emits_warning_disables_bucket_cache_and_preserves_zero_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_norm_nonstd_nb4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shards_dir = root.join("shards");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&shards_dir).unwrap();
+        let row_a = norm_row("000101", "비표준법", 1000, "장관", "승인", "OBL", 1);
+        let row_b = norm_row("000101", "비표준법", 2000, "장관", "승인", "PROH", 2);
+        fs::write(shards_dir.join("norm-custom.jsonl"), format!("{row_a}{row_b}")).unwrap();
+
+        let out_cached = root.join("out_cached");
+        let out_cold = root.join("out_cold");
+        let (hits, misses) =
+            run_checks_dir(&shards_dir, &out_cached, 2, true, Some(&cache_dir));
+        assert_eq!((hits, misses), (0, 1), "non-standard shard fallback returns (0, task_count)");
+        let pack_count = fs::read_dir(cache_dir.join("norm"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+            .count();
+        assert_eq!(pack_count, 0, "bucket packs must not be written on non-standard shard fallback");
+
+        run_checks_dir(&shards_dir, &out_cold, 2, true, None);
+        for fname in ["conflicts.jsonl", "conflict_groups.jsonl", "check_stats.json"] {
+            assert_eq!(
+                fs::read(out_cold.join(fname)).unwrap(),
+                fs::read(out_cached.join(fname)).unwrap(),
+                "non-standard shard fallback 0-Diff mismatch on {fname}"
+            );
+        }
+
+        // CLI 서브프로세스로 stderr 경고 출력 검증 (`INV-09` / `nb-4`)
+        if let Ok(exe) = std::env::current_exe() {
+            let bin_cand = exe
+                .parent()
+                .and_then(Path::parent)
+                .map(|d| d.join("klaw-norm"));
+            if let Some(bin_path) = bin_cand.filter(|p| p.is_file()) {
+                let out_cli = root.join("out_cli");
+                let r = std::process::Command::new(bin_path)
+                    .args([
+                        "check",
+                        "--shards",
+                        shards_dir.to_str().unwrap(),
+                        "--out",
+                        out_cli.to_str().unwrap(),
+                        "--cache-dir",
+                        cache_dir.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(r.status.success());
+                let err_txt = String::from_utf8_lossy(&r.stderr);
+                assert!(
+                    err_txt.contains("비표준 접미사 샤드") && err_txt.contains("64-버킷 캐시를 비활성화"),
+                    "expected fallback warning on stderr, got: {err_txt}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_corrupt_norm_bucket_packs_outer_and_inner_self_heal_with_zero_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_norm_heal_nb3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shards_dir = root.join("shards");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&shards_dir).unwrap();
+
+        for b in 0..4usize {
+            let fam = format!("치유법{b:02}");
+            let lid = format!("{:06}", 2000 + b);
+            let s = format!(
+                "{}{}",
+                norm_row(&lid, &fam, 1000, "기관장", "보고", "OBL", (b * 2) as i64),
+                norm_row(&lid, &fam, 2000, "기관장", "보고", "PROH", (b * 2 + 1) as i64),
+            );
+            fs::write(shards_dir.join(format!("norm-{b:02}.jsonl")), s).unwrap();
+        }
+
+        let out_cold = root.join("out_cold");
+        let out_warm = root.join("out_warm");
+        run_checks_dir(&shards_dir, &out_cold, 2, true, None);
+        assert_eq!(
+            run_checks_dir(&shards_dir, &out_warm, 2, true, Some(&cache_dir)),
+            (0, 64)
+        );
+
+        let norm_cache = bucket_cache::norm_cache_dir(&cache_dir);
+        let mut packs_by_bucket: Vec<(u8, PathBuf)> = fs::read_dir(&norm_cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let b_str = name.strip_prefix("bucket_")?.split('_').next()?;
+                let b = b_str.parse::<u8>().ok()?;
+                name.ends_with(".pack").then_some((b, e.path()))
+            })
+            .collect();
+        packs_by_bucket.sort_by_key(|(b, _)| *b);
+        assert_eq!(packs_by_bucket.len(), 64);
+
+        // 1) 버킷 00: 외측 봉투(`KLWNB01\0`) 페이로드 비트 반전
+        {
+            let p0 = &packs_by_bucket[0].1;
+            let mut raw = fs::read(p0).unwrap();
+            let last = raw.len() - 1;
+            raw[last] ^= 0x5a;
+            fs::write(p0, raw).unwrap();
+        }
+        // 2) 버킷 01: 팩 파일 절단
+        {
+            let p1 = &packs_by_bucket[1].1;
+            fs::write(p1, b"KLWNB01\0TRUNC").unwrap();
+        }
+        // 3) 버킷 02: 외측 SHA-256 봉투는 유효하나 내측 `KWNBP01\0` 매직이 손상된 페이로드 주입 (`run_bucket_cached` 디코드 실패 분기 검증)
+        {
+            let p2 = &packs_by_bucket[2].1;
+            let fname = p2.file_name().unwrap().to_string_lossy().to_string();
+            let sig = fname
+                .strip_prefix("bucket_02_")
+                .unwrap()
+                .strip_suffix(".pack")
+                .unwrap();
+            bucket_cache::store_bucket(&norm_cache, 2, sig, b"BADINNER_PAYLOAD_BYTES").unwrap();
+        }
+
+        let out_heal = root.join("out_heal");
+        let (h_heal, m_heal) =
+            run_checks_dir(&shards_dir, &out_heal, 2, true, Some(&cache_dir));
+        assert_eq!(
+            (h_heal, m_heal),
+            (61, 3),
+            "only the 3 corrupted buckets (outer bitflip, truncated, bad inner payload) must miss and self-heal"
+        );
+
+        let check_files = [
+            "conflicts.jsonl",
+            "conflicts.full.jsonl",
+            "conflict_groups.jsonl",
+            "resolved.jsonl",
+            "resolved.full.jsonl",
+            "certs.jsonl",
+            "abstained.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "farkas_conflicts.jsonl",
+            "check_stats.json",
+        ];
+        for fname in check_files {
+            assert_eq!(
+                fs::read(out_cold.join(fname)).unwrap(),
+                fs::read(out_heal.join(fname)).unwrap(),
+                "norm self-heal 0-Diff mismatch on {fname}"
+            );
+        }
+
+        let out_after = root.join("out_after");
+        assert_eq!(
+            run_checks_dir(&shards_dir, &out_after, 2, true, Some(&cache_dir)),
+            (64, 0),
+            "self-healed bucket packs must hit 64/64 on subsequent run"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
