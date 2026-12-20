@@ -78,7 +78,7 @@ target/release/klaw-resolve probe            # 표준 입력의 줄마다 정규
 
 | 환경변수 | 참조 위치 | 설명 |
 |---|---|---|
-| `KLAW_RESOLVE_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령별 인용 해석(`CachedResolveLaw`) 증분 캐시 디렉터리 |
+| `KLAW_RESOLVE_CACHE_DIR` | `src/main.rs`, `src/lib.rs` | `--cache-dir` 미지정 시 사용할 경량 `LawHead` 인덱스 및 `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)` 법령별 결과(`CachedResolveLaw`) 증분 캐시 디렉터리 |
 
 통합 시험에서는 Cargo 가 자동 주입하는 `CARGO_BIN_EXE_klaw-resolve` 로만 시험 바이너리를 탐색합니다.
 

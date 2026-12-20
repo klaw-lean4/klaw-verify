@@ -11,7 +11,7 @@ use regex::{Captures, Regex};
 use serde::de::{Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// 빌드 시점의 `klaw-resolve` 소스 해시(캐시 버전 디렉터리 이름에 포함).
@@ -48,10 +48,172 @@ pub fn resolve_cache_entry_path(
     version_dir.join(&ckey[0..2]).join(format!("{ckey}.json"))
 }
 
-/// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`).
+const HEAD_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRH01\0";
+const HEAD_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+
+/// 1차 패스 경량 `LawHead` 인덱스 캐시 키 (`sha256("klaw-resolve-head-v1\0" || [wrapped] || line)`).
+pub fn head_cache_key_hex(wrapped: bool, line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-head-v1\0");
+    h.update([wrapped as u8]);
+    h.update(line.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// 1차 패스 경량 `LawHead` 캐시 파일 경로 (`<version_dir>/heads/<hkey[0..2]>/<hkey>.pack`).
+pub fn resolve_head_cache_entry_path(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+) -> std::path::PathBuf {
+    let hkey = head_cache_key_hex(wrapped, line);
+    version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"))
+}
+
+fn head_envelope_digest(hkey: &str, payload: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-head-envelope-v1\0");
+    h.update((hkey.len() as u64).to_le_bytes());
+    h.update(hkey.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedArtHead {
+    pub v: i64,
+    pub big: Option<String>,
+    pub deleted: bool,
+    pub future: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedExpRow {
+    pub art: i64,
+    pub para: i64,
+    pub item: i64,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLawHead {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub org: String,
+    pub context: bool,
+    pub expired: Vec<CachedExpRow>,
+    pub articles: Vec<CachedArtHead>,
+}
+
+/// 무결성 봉투(`KLWRH01\0` + 길이 + SHA-256)를 검증해 경량 `LawHead` 를 복원한다 (`#39`).
+/// 손상된 파일은 즉시 폐기하고 `None` 을 반환해 풀 스키마 재파싱으로 자가 치유한다.
+pub fn load_resolve_head_cache(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+) -> Option<LawHead> {
+    let hkey = head_cache_key_hex(wrapped, line);
+    let path = version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"));
+    let buf = std::fs::read(&path).ok()?;
+    if buf.len() < HEAD_ENVELOPE_HEADER_LEN || &buf[..8] != HEAD_ENVELOPE_MAGIC {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let stored_hash = &buf[16..48];
+    let payload = &buf[HEAD_ENVELOPE_HEADER_LEN..];
+    if stored_len != payload.len() as u64 || stored_hash != head_envelope_digest(&hkey, payload) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    match serde_json::from_slice::<CachedLawHead>(payload) {
+        Ok(ch) => Some(ch.into_head()),
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// 풀 `Law` 스키마 검증을 통과한 법령 줄의 경량 `LawHead` 를 원자적으로 기록한다 (`INV-07`).
+pub fn store_resolve_head_cache_atomic(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+    head: &LawHead,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HEAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let hkey = head_cache_key_hex(wrapped, line);
+    let dst = version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"));
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("head cache path has no parent: {}", dst.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("head cache mkdir: {e}"))?;
+    let payload =
+        serde_json::to_vec(&head.to_cached()).map_err(|e| format!("head cache encode: {e}"))?;
+    let digest = head_envelope_digest(&hkey, &payload);
+    let seq = HEAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("head cache open tmp: {e}"))?;
+        f.write_all(HEAD_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
+        f.write_all(&payload).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("head cache atomic rename: {e}"));
+    }
+    Ok(())
+}
+
+/// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`, `#39`).
+/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedResolveLaw {
     pub witness: ResolveWitness,
+    /// 피인용 대상 `LawHead` 구조 지문 (`SHA-256` 64자 hex; 구 캐시 호환용 기본값 빈 문자열은 미스 처리).
+    #[serde(default)]
+    pub cited_targets_head_hash: String,
     pub r: String,
     pub d: String,
     pub j: String,
@@ -59,11 +221,20 @@ pub struct CachedResolveLaw {
     pub counts: [usize; 4],
 }
 
-/// 임시 파일 작성 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
+impl CachedResolveLaw {
+    pub fn is_valid_in(&self, ctx: &Ctx) -> bool {
+        self.witness.is_valid(ctx)
+            && !self.cited_targets_head_hash.is_empty()
+            && self.cited_targets_head_hash == self.witness.cited_targets_head_hash(ctx)
+    }
+}
+
+/// 임시 파일 작성 + `sync_all` 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
 pub fn write_resolve_cache_atomic(
     dst: &std::path::Path,
     entry: &CachedResolveLaw,
 ) -> Result<(), String> {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -76,7 +247,21 @@ pub fn write_resolve_cache_atomic(
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = std::path::PathBuf::from(tmp_os);
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("resolve cache write tmp: {e}"))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("resolve cache write tmp: {e}"))?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = std::fs::rename(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("resolve cache atomic rename: {e}"));
@@ -318,6 +503,70 @@ impl LawHead {
         }
         covered
     }
+
+    pub fn to_cached(&self) -> CachedLawHead {
+        CachedLawHead {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            name: self.name.clone(),
+            org: self.org.clone(),
+            context: self.context,
+            expired: self
+                .expired
+                .iter()
+                .map(|r| CachedExpRow {
+                    art: r.art,
+                    para: r.para,
+                    item: r.item,
+                    passed: r.passed,
+                })
+                .collect(),
+            articles: self
+                .articles
+                .iter()
+                .map(|a| CachedArtHead {
+                    v: a.code.v,
+                    big: a.code.big.as_deref().map(str::to_string),
+                    deleted: a.deleted,
+                    future: a.future,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl CachedLawHead {
+    pub fn into_head(self) -> LawHead {
+        LawHead {
+            id: self.id,
+            kind: self.kind,
+            name: self.name,
+            org: self.org,
+            context: self.context,
+            expired: self
+                .expired
+                .into_iter()
+                .map(|r| ExpRow {
+                    art: r.art,
+                    para: r.para,
+                    item: r.item,
+                    passed: r.passed,
+                })
+                .collect(),
+            articles: self
+                .articles
+                .into_iter()
+                .map(|a| ArtHead {
+                    code: PInt {
+                        v: a.v,
+                        big: a.big.map(String::into_boxed_str),
+                    },
+                    deleted: a.deleted,
+                    future: a.future,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// klaw-xml parse 의 한 줄 `{"file", "law", "err"}`.
@@ -357,6 +606,8 @@ pub struct Ctx {
     /// (id, kind) 별 살아 있는 조 코드 (오름차순). `shared_labels` 를 만들 때만 쓴다.
     kind_labels: HashMap<(String, String), Vec<i64>>,
     kind_full: HashSet<(String, String)>,
+    /// id → 대표 `LawHead` 메타 `(kind, norm_name, org, is_non_ctx)` (비문맥 본본 우선, `#39` 역인용 지문용).
+    head_meta: HashMap<String, (String, String, String, bool)>,
     finished: bool,
 }
 
@@ -391,9 +642,19 @@ impl Ctx {
             }
         }
         self.raw_entries
-            .push((n, id.to_string(), org.to_string(), context));
+            .push((n.clone(), id.to_string(), org.to_string(), context));
         // 같은 id 가 다른 kind 로 오면 살아 있는 조 범위가 둘로 갈린다: 모든 kind 에 공통인 조만 범위 전개에 쓴다 (#762).
         let k = kind.trim().to_string();
+        let replace_head_meta = match self.head_meta.get(id) {
+            None => true,
+            Some((_, _, _, prev_non_ctx)) => !*prev_non_ctx && !context,
+        };
+        if replace_head_meta {
+            self.head_meta.insert(
+                id.to_string(),
+                (k.clone(), n, org.to_string(), !context),
+            );
+        }
         match self.id_kind.get(id) {
             Some(prev) => {
                 if *prev != k {
@@ -604,6 +865,39 @@ impl Ctx {
             None => Vec::new(),
         }
     }
+
+    /// 피인용 대상 `dst_id` 의 `LawHead` 구조 상태(존재 여부, kind/name/org/non_ctx, 동종 충돌 여부, 살아 있는 조 목록)를 해시에 반영한다 (`#39`).
+    pub fn target_head_digest_into(&self, dst_id: &str, h: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        h.update((dst_id.len() as u64).to_le_bytes());
+        h.update(dst_id.as_bytes());
+        if let Some((kind, nm, org, non_ctx)) = self.head_meta.get(dst_id) {
+            h.update([1u8, u8::from(*non_ctx)]);
+            for s in [kind.as_str(), nm.as_str(), org.as_str()] {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        } else {
+            h.update([0u8]);
+        }
+        let is_ambig = self.ambiguous_ids.contains(dst_id);
+        h.update([u8::from(is_ambig)]);
+        let labels = if is_ambig {
+            self.shared_labels.get(dst_id)
+        } else {
+            self.live_labels.get(dst_id)
+        };
+        match labels {
+            Some(codes) => {
+                h.update([1u8]);
+                h.update((codes.len() as u64).to_le_bytes());
+                for &c in codes {
+                    h.update(c.to_le_bytes());
+                }
+            }
+            None => h.update([0u8]),
+        }
+    }
 }
 
 /// `resolve_one` 이 전역 `Ctx` 에 던지는 5종 비국소 질의 추상화 (`#388` Part 3 비국소 계약 3, #861 fold 질의 추가).
@@ -667,6 +961,85 @@ impl ResolveWitness {
                 .ranges
                 .iter()
                 .all(|(dst, lo, hi, exp)| &ctx.range_labels(dst, *lo, *hi) == exp)
+    }
+
+    /// 현재 `Ctx` 상에서 이 법령이 조회·인용한 모든 대상 `LawHead` 구조 지문을 계산한다 (`#39`: 역인용 dirty 클로저).
+    /// 피인용 법령의 조문이 삭제·신설·만료되면 `live_labels`/`shared_labels` 가 달라져 지문이 즉시 변동되고,
+    /// 이 법령과 무관한 비인용 법령이 수정되면 지문이 유지되어 재해석 0회를 보장한다.
+    pub fn cited_targets_head_hash(&self, ctx: &Ctx) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"klaw-resolve-cited-targets-head-v1\0");
+
+        h.update((self.bare_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.bare_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.has_bare_name(cand))]);
+        }
+
+        h.update((self.fold_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.fold_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.has_fold_name(cand))]);
+        }
+
+        h.update((self.dup_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.dup_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.is_dup_name(cand))]);
+        }
+
+        let mut target_ids: BTreeSet<&str> = BTreeSet::new();
+
+        h.update((self.lookups.len() as u64).to_le_bytes());
+        for (nm, org, exp) in &self.lookups {
+            h.update((nm.len() as u64).to_le_bytes());
+            h.update(nm.as_bytes());
+            h.update((org.len() as u64).to_le_bytes());
+            h.update(org.as_bytes());
+            if let Some(id) = exp.as_deref() {
+                target_ids.insert(id);
+            }
+            match ctx.lookup_law_for(nm, org) {
+                Some(cur_id) => {
+                    h.update([1u8]);
+                    h.update((cur_id.len() as u64).to_le_bytes());
+                    h.update(cur_id.as_bytes());
+                    target_ids.insert(cur_id.as_str());
+                }
+                None => h.update([0u8]),
+            }
+        }
+
+        h.update((self.ranges.len() as u64).to_le_bytes());
+        for (dst, lo, hi, _) in &self.ranges {
+            target_ids.insert(dst.as_str());
+            h.update((dst.len() as u64).to_le_bytes());
+            h.update(dst.as_bytes());
+            h.update(lo.to_le_bytes());
+            h.update(hi.to_le_bytes());
+            let mids = ctx.range_labels(dst, *lo, *hi);
+            h.update((mids.len() as u64).to_le_bytes());
+            for m in mids {
+                h.update(m.to_le_bytes());
+            }
+        }
+
+        h.update((target_ids.len() as u64).to_le_bytes());
+        for dst_id in target_ids {
+            ctx.target_head_digest_into(dst_id, &mut h);
+        }
+
+        let d = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
     }
 }
 

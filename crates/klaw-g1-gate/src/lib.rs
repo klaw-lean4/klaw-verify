@@ -232,7 +232,7 @@ fn run_pipeline_snapshot_opts(
             let cp = resolve_cache_entry_path(rcd, false, true, line);
             if let Ok(cb) = fs::read(&cp) {
                 if let Ok(ent) = serde_json::from_slice::<CachedResolveLaw>(&cb) {
-                    if !check_witness || ent.witness.is_valid(&rctx) {
+                    if !check_witness || ent.is_valid_in(&rctx) {
                         counters.resolve_hits += 1;
                         refs_buf.push_str(&ent.r);
                         deleg_buf.push_str(&ent.d);
@@ -259,8 +259,10 @@ fn run_pipeline_snapshot_opts(
             for x in &annexes {
                 write_annex(&mut a, &rlaw.id, &rlaw.name, x);
             }
+            let cited_targets_head_hash = wit.cited_targets_head_hash(&rctx);
             let ent = CachedResolveLaw {
                 witness: wit,
+                cited_targets_head_hash,
                 r: r.clone(),
                 d: d.clone(),
                 j: j.clone(),

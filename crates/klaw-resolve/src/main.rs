@@ -20,9 +20,9 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, resolve_cache_entry_path, resolve_cache_version_dir, resolve_one,
-    resolve_one_tracked, write_annex, write_deleg, write_ref, write_resolve_cache_atomic,
-    CachedResolveLaw, Ctx, Law, LawHead,
+    annex_scan, load_resolve_head_cache, resolve_cache_entry_path, resolve_cache_version_dir,
+    resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic, write_annex, write_deleg,
+    write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law, LawHead,
 };
 use rayon::prelude::*;
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
@@ -766,6 +766,8 @@ struct Stats {
     /// 캐시가 켜졌을 때만 `Some(적중 법령 수)`.
     cache_hits: Option<usize>,
     cache_misses: usize,
+    head_cache_hits: usize,
+    head_cache_misses: usize,
 }
 
 fn register_head(
@@ -901,27 +903,41 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     // (id, kind) -> (선행 줄 인덱스, 문맥 전용 여부). 문맥 사본이 먼저 와도 뒤의 비문맥 본본으로 승격한다 (#634).
     let mut seen_ids: HashMap<(String, String), (usize, bool)> = HashMap::new();
     let mut base = 0usize;
+    let mut n_head_hits = 0usize;
+    let mut n_head_misses = 0usize;
+    let bdir_pass1 = bucket_dir.as_deref();
     // 풀 스키마 검증까지 1차에서 끝내므로, 스키마 오류는 산출물을 만들기 전에 난다 (#762).
+    // 캐시가 켜져 있으면 이미 풀 스키마 검증을 통과한 줄은 경량 `LawHead` 인덱스 캐시에서 즉시 복원한다 (#39).
     let counts = for_windows(&inputs.paths, |w| {
-        let heads: Vec<Result<Option<LawHead>, String>> = pool.install(|| {
+        let heads: Vec<Result<(Option<LawHead>, bool), String>> = pool.install(|| {
             w.par_iter()
                 .map(|r| {
                     let wrapped = shapes[r.file].unwrap_or(false);
+                    if let Some(bdir) = bdir_pass1 {
+                        if let Some(cached_head) =
+                            load_resolve_head_cache(bdir, wrapped, &r.text)
+                        {
+                            return Ok((Some(cached_head), true));
+                        }
+                    }
                     let Some(raw) = law_text(&r.text, wrapped)? else {
-                        return Ok(None);
+                        return Ok((None, false));
                     };
                     let head: LawHead = decode(raw)?;
                     if !head.context {
                         // 2차 패스가 읽을 줄은 여기서 같은 스키마로 검사한다.
                         decode::<Law>(raw)?;
                     }
-                    Ok(Some(head))
+                    if let Some(bdir) = bdir_pass1 {
+                        let _ = store_resolve_head_cache_atomic(bdir, wrapped, &r.text, &head);
+                    }
+                    Ok((Some(head), false))
                 })
                 .collect()
         });
         for (k, h) in heads.into_iter().enumerate() {
             let r = &w[k];
-            let h = h.map_err(|e| {
+            let (h, head_hit) = h.map_err(|e| {
                 fail(format!(
                     "{}:{}: {}",
                     inputs.paths[r.file].display(),
@@ -929,6 +945,13 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                     e
                 ))
             })?;
+            if h.is_some() {
+                if head_hit {
+                    n_head_hits += 1;
+                } else {
+                    n_head_misses += 1;
+                }
+            }
             register_head(
                 h.as_ref(),
                 base + k,
@@ -984,18 +1007,21 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                             .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
                         if let Some(cpath) = &cpath {
                             if let Ok(cbytes) = fs::read(cpath) {
-                                if let Ok(entry) =
-                                    serde_json::from_slice::<CachedResolveLaw>(&cbytes)
-                                {
-                                    if entry.witness.is_valid(ctx) {
-                                        return Ok(Some((
-                                            entry.r,
-                                            entry.d,
-                                            entry.j,
-                                            entry.a,
-                                            entry.counts,
-                                            true,
-                                        )));
+                                match serde_json::from_slice::<CachedResolveLaw>(&cbytes) {
+                                    Ok(entry) => {
+                                        if entry.is_valid_in(ctx) {
+                                            return Ok(Some((
+                                                entry.r,
+                                                entry.d,
+                                                entry.j,
+                                                entry.a,
+                                                entry.counts,
+                                                true,
+                                            )));
+                                        }
+                                    }
+                                    Err(_) => {
+                                        let _ = fs::remove_file(cpath);
                                     }
                                 }
                             }
@@ -1032,10 +1058,12 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         }
                         let counts = [o.refs.len(), o.deleg.len(), o.junyong.len(), nan];
                         if let (Some(cpath), Some(witness)) = (&cpath, witness) {
+                            let cited_targets_head_hash = witness.cited_targets_head_hash(ctx);
                             let _ = write_resolve_cache_atomic(
                                 cpath,
                                 &CachedResolveLaw {
                                     witness,
+                                    cited_targets_head_hash,
                                     r: rr.clone(),
                                     d: dd.clone(),
                                     j: jj.clone(),
@@ -1110,6 +1138,8 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
         t_all: t_start.elapsed().as_secs_f64(),
         cache_hits: bucket_dir.is_some().then_some(n_hits),
         cache_misses: n_misses,
+        head_cache_hits: n_head_hits,
+        head_cache_misses: n_head_misses,
     })
 }
 
@@ -1221,7 +1251,13 @@ fn run(args: Vec<OsString>) -> Result<(), Failure> {
         stats.nlaw,
         stats.nact,
         match stats.cache_hits {
-            Some(h) => format!(", 캐시 적중 {}/{}", h, stats.nact),
+            Some(h) => format!(
+                ", 머리 캐시 {}/{}, 결과 캐시 {}/{}",
+                stats.head_cache_hits,
+                stats.head_cache_hits + stats.head_cache_misses,
+                h,
+                stats.nact
+            ),
             None => String::new(),
         },
         stats.nr,
@@ -1704,5 +1740,113 @@ mod tests {
         let e = check_targets(&dir, &["annex.jsonl"], &[]).unwrap_err();
         assert!(e.msg.contains("디렉터리"), "{}", e.msg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_positive_deleted_target_article_dirty_closure_and_negative_zero_unrelated_rechecks() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_resolve_inv10_39_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+
+        let run_stats = |law_file: &Path, out_dir: &Path, cdir: Option<&Path>| -> Stats {
+            resolve_all(Opts {
+                probe: false,
+                help: false,
+                jobs: Some(2),
+                annex: true,
+                out: Some(out_dir.to_path_buf()),
+                inputs: vec![law_file.to_path_buf()],
+                cache_dir: cdir.map(Path::to_path_buf),
+            })
+            .unwrap()
+        };
+
+        let l_target = r#"{"id":"000100","name":"핵심기준법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 목적이다.","deleted":false,"paras":[]},{"code":2000,"text":"제2조 핵심 기준이다.","deleted":false,"paras":[]},{"code":3000,"text":"제3조 보칙이다.","deleted":false,"paras":[]}]}"#;
+        let l_cite_direct = r#"{"id":"000200","name":"핵심기준법 시행령","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「핵심기준법」 제2조에 따른다.","deleted":false,"paras":[]}]}"#;
+        let l_cite_range = r#"{"id":"000201","name":"연계지원법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「핵심기준법」 제1조부터 제3조까지를 준용한다.","deleted":false,"paras":[]}]}"#;
+        let l_unrel_1 = r#"{"id":"000301","name":"독립절차법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 세부 절차는 대통령령으로 정한다.","deleted":false,"paras":[]}]}"#;
+        let l_unrel_2 = r#"{"id":"000302","name":"독립회계법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「독립절차법」 제1조를 따른다.","deleted":false,"paras":[]}]}"#;
+        let l_non_cited = r#"{"id":"000900","name":"비인용단독법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 보존 기간은 3년으로 한다.","deleted":false,"paras":[]}]}"#;
+
+        let laws_v1 = root.join("laws_v1.jsonl");
+        fs::write(
+            &laws_v1,
+            format!("{l_target}\n{l_cite_direct}\n{l_cite_range}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited}\n"),
+        )
+        .unwrap();
+
+        // 1) 초기 캐시 적재 + 100% 적중 확인 (경량 LawHead 캐시 6/6 적중 포함)
+        let st_warm = run_stats(&laws_v1, &root.join("out_warm"), Some(&cache_dir));
+        assert_eq!((st_warm.cache_hits, st_warm.cache_misses), (Some(0), 6));
+        assert_eq!((st_warm.head_cache_hits, st_warm.head_cache_misses), (0, 6));
+
+        let st_hit = run_stats(&laws_v1, &root.join("out_hit"), Some(&cache_dir));
+        assert_eq!((st_hit.cache_hits, st_hit.cache_misses), (Some(6), 0));
+        assert_eq!((st_hit.head_cache_hits, st_hit.head_cache_misses), (6, 0));
+
+        // 2) 음성 대조 (INV-10): 비인용 법령(000900) 1건만 수정 -> 무관 법령 5건 재해석 0회 + 바이트 0-Diff
+        let l_non_cited_v2 = r#"{"id":"000900","name":"비인용단독법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 보존 기간은 5년으로 한다.","deleted":false,"paras":[]}]}"#;
+        let laws_neg = root.join("laws_neg.jsonl");
+        fs::write(
+            &laws_neg,
+            format!("{l_target}\n{l_cite_direct}\n{l_cite_range}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"),
+        )
+        .unwrap();
+
+        let out_neg_inc = root.join("out_neg_inc");
+        let out_neg_cold = root.join("out_neg_cold");
+        let st_neg = run_stats(&laws_neg, &out_neg_inc, Some(&cache_dir));
+        assert_eq!((st_neg.head_cache_hits, st_neg.head_cache_misses), (5, 1));
+        assert_eq!(st_neg.cache_hits, Some(5));
+        assert_eq!(st_neg.cache_misses, 1, "only modified non-cited law may re-resolve");
+        let unrelated_rechecks = 5 - st_neg.cache_hits.unwrap();
+        assert_eq!(unrelated_rechecks, 0, "unrelated laws must have 0 resolve rechecks");
+
+        run_stats(&laws_neg, &out_neg_cold, None);
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            assert_eq!(
+                fs::read(out_neg_cold.join(f)).unwrap(),
+                fs::read(out_neg_inc.join(f)).unwrap(),
+                "INV-10 negative resolve 0-Diff mismatch on {f}"
+            );
+        }
+
+        // 3) 양성 대조 (INV-10): 피인용 법령(000100)의 제2조(2000) 삭제
+        // -> 000100 + 역인용 클로저(000200, 000201) 3건만 dirty 로 재해석, 무관 3건(000301, 000302, 000900)은 캐시 적중 + 0-Diff
+        let l_target_del = r#"{"id":"000100","name":"핵심기준법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 목적이다.","deleted":false,"paras":[]},{"code":2000,"text":"제2조 삭제","deleted":true,"paras":[]},{"code":3000,"text":"제3조 보칙이다.","deleted":false,"paras":[]}]}"#;
+        let laws_pos = root.join("laws_pos.jsonl");
+        fs::write(
+            &laws_pos,
+            format!("{l_target_del}\n{l_cite_direct}\n{l_cite_range}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"),
+        )
+        .unwrap();
+
+        let out_pos_inc = root.join("out_pos_inc");
+        let out_pos_cold = root.join("out_pos_cold");
+        let st_pos = run_stats(&laws_pos, &out_pos_inc, Some(&cache_dir));
+        assert_eq!((st_pos.head_cache_hits, st_pos.head_cache_misses), (5, 1));
+        assert_eq!(
+            (st_pos.cache_hits, st_pos.cache_misses),
+            (Some(3), 3),
+            "target law + 2 citing laws must be dirty (3 misses), 3 unrelated laws must hit"
+        );
+        run_stats(&laws_pos, &out_pos_cold, None);
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            assert_eq!(
+                fs::read(out_pos_cold.join(f)).unwrap(),
+                fs::read(out_pos_inc.join(f)).unwrap(),
+                "INV-10 positive resolve 0-Diff mismatch on {f}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

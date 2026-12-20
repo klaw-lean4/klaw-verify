@@ -69,7 +69,7 @@ target/release/klaw-norm probe-ratio < pairs.jsonl
 
 | 환경변수 | 참조 위치 | 설명 |
 |---|---|---|
-| `KLAW_NORM_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 샤드 검사 증분 캐시 디렉터리 |
+| `KLAW_NORM_CACHE_DIR` | `src/main.rs`, `src/bucket_cache.rs` | `--cache-dir` 미지정 시 사용할 64-버킷(`00..63`) 결정적 결과 캐시(`<cache>/norm/bucket_<b>_<sig>.pack`) 디렉터리 |
 | `KLAW_NORM_TIME` | `src/norm.rs` | `1`/`true`/`yes`/`on` 설정 시 norm 샤드별 검사 소요 시간을 stderr 에 기록(`0`/`false`/`off` 는 비활성) |
 | `KLAW_GPU_FORCE_CPU` | `src/cert.rs` | `1` 설정 시 GPU SAT 인증 보조 프로세스를 비활성화하고 CPU 경로 사용 |
 | `KLAW_GPU_BACKEND`, `KLAW_GPU` | `src/cert.rs` | GPU 백엔드 제어 (`off`/`0`/`false`/`cpu` 설정 시 비활성화; `KLAW_GPU_BACKEND` 우선) |

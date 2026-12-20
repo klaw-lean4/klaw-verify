@@ -3,8 +3,6 @@
 //! 무결성 봉투(`KLWNB01\0` + 버킷 번호 + 길이 + SHA-256 다이제스트)와
 //! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
-#![allow(dead_code)]
-
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -59,6 +57,16 @@ fn envelope_digest(bucket: usize, sig: &str, payload: &[u8]) -> [u8; 32] {
 
 pub fn bucket_path(cache_dir: &Path, bucket: usize, sig: &str) -> PathBuf {
     cache_dir.join(format!("bucket_{bucket:02}_{sig}.pack"))
+}
+
+/// `--cache-dir <cache>` 와 `--cache-dir <cache>/norm`(`klaw-build` 하위 디렉터리 전달) 모두
+/// `<cache>/norm/bucket_<b>_<sig>.pack` 정본 경로로 수렴시킨다 (`INV-01`).
+pub fn norm_cache_dir(cache_root: &Path) -> PathBuf {
+    if cache_root.file_name() == Some(std::ffi::OsStr::new("norm")) {
+        cache_root.to_path_buf()
+    } else {
+        cache_root.join("norm")
+    }
 }
 
 pub fn load_bucket(cache_dir: &Path, bucket: usize, sig: &str) -> Option<Vec<u8>> {
@@ -155,6 +163,7 @@ pub struct BucketStats {
 }
 
 /// 64개 버킷 배열을 순서대로 실행하거나 무결성 검증된 캐시에서 복원해 결정적으로 병합한다 (`INV-03`, `INV-06`).
+#[cfg(test)]
 pub fn run_buckets_cached<F>(
     cache_dir: &Path,
     keys: &[String],
