@@ -7,7 +7,7 @@
 //!   폴백/실패 유닛은 레코드 자신의 `(rec.rules_ver -> want_rules_ver)` 에 바인딩된 `DeltaRuleFilter` 미매칭(`!may_affect`)일 때만 재사용한다.
 //! - 무결성(`INV-03`/`INV-06`/`INV-07`): `KLWUC01\0` 매직 + 32 MiB 상한 + 정렬 인코딩 + 결정적 축출 + SHA-256 봉투,
 //!   레코드별 `(rec.code_ver -> want_code_ver)` 바인딩된 schema-v2 `CodeDeltaSpec` 및 `_code_layers_<code_ver>.json`,
-//!   디스크 메타데이터(`FileStamp`) 실시간 재검증, 세대 번호(`gen_id`) 배치 가드, 손상 샤드 경고·격리.
+//!   단일 읽기 원문 SHA-256(`[u8; 32]`) 기반 인프로세스 캐시 실시간 재검증, 세대 번호(`gen_id`) 배치 가드, 손상 샤드 경고·격리.
 
 use indexmap::IndexMap;
 use ksem_front::{DeltaRuleFilter, Provenance12, UnitProvenanceSummary};
@@ -19,7 +19,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::SystemTime;
 
 pub const NUM_SHARDS: usize = 256;
 pub const MAX_ENTRIES_PER_SHARD: usize = 4096;
@@ -35,31 +34,14 @@ const HEADER_LEN: usize = 8 + 4 + 8 + 32;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static BATCH_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 디스크 파일 크기·수정 시각 지문 (`#54` A-N3 / B-N2): 인프로세스 캐시 히트 시 외부 파일 교체·변조를 즉시 감지한다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    pub len: u64,
-    pub modified: Option<SystemTime>,
-}
+pub(crate) type RawFileDigest = [u8; 32];
 
-impl FileStamp {
-    pub fn of(path: &Path) -> Option<Self> {
-        let md = fs::metadata(path).ok()?;
-        if !md.is_file() {
-            return None;
-        }
-        Some(Self {
-            len: md.len(),
-            modified: md.modified().ok(),
-        })
-    }
-}
-
-/// 파일 크기를 `max_bytes` 이하로 강제하며 읽어 손상·비정상 거대 파일로 인한 메모리 폭증을 차단한다 (`INV-07`).
+/// 파일 크기를 `max_bytes` 이하로 강제하며 단일 읽기로 바이트와 원문 SHA-256 다이제스트를 함께 반환한다 (`INV-07`, `#54` B-N1 / A-N3).
+/// 동일 길이·동일 `mtime` 교체까지 원문 해시로 즉시 탐지하며 적재 전후 스탬프 경합(TOCTOU)이 없다.
 pub(crate) fn read_file_capped(
     path: &Path,
     max_bytes: u64,
-) -> Result<(Vec<u8>, FileStamp), String> {
+) -> Result<(Vec<u8>, RawFileDigest), String> {
     let f = File::open(path).map_err(|e| e.to_string())?;
     let md = f.metadata().map_err(|e| e.to_string())?;
     if !md.is_file() {
@@ -73,10 +55,6 @@ pub(crate) fn read_file_capped(
             path.display()
         ));
     }
-    let stamp = FileStamp {
-        len: md.len(),
-        modified: md.modified().ok(),
-    };
     let mut buf = Vec::with_capacity((md.len() as usize).min(64 * 1024));
     f.take(max_bytes + 1)
         .read_to_end(&mut buf)
@@ -89,7 +67,8 @@ pub(crate) fn read_file_capped(
             path.display()
         ));
     }
-    Ok((buf, stamp))
+    let digest: RawFileDigest = Sha256::digest(&buf).into();
+    Ok((buf, digest))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -121,6 +100,25 @@ pub struct CodeDeltaSpec {
     pub changed_cfg_terminals_mask: u32,
     /// 기존 `!ok` 실패 유닛을 구제할 수 있는 문법·술어 확장 여부.
     pub may_rescue_failures: bool,
+}
+
+/// 출발·도착 `rules_ver` 축이 명시적으로 결합된 `DeltaRuleFilter` 참조 (`#54` Round 2 B-B1 / A-N1).
+/// CAS 레코드(또는 법령 캐시 `_meta`)의 실제 `rules_ver` 가 `old_rules_ver` 와 일치하고
+/// 목표 축이 `new_rules_ver` 와 일치할 때만 적용된다.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundDeltaRuleFilter<'a> {
+    pub old_rules_ver: &'a str,
+    pub new_rules_ver: &'a str,
+    pub filter: &'a DeltaRuleFilter,
+}
+
+/// 출발·도착 `code_ver` 축이 명시적으로 결합된 `CodeDeltaSpec` (`#54` Round 2 B-B1 / A-N1).
+/// CAS 레코드의 실제 `code_ver` 가 `old_code_ver` 와 일치하고 목표 축이 `new_code_ver` 와 일치할 때만 적용된다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundCodeDeltaSpec<'a> {
+    pub old_code_ver: &'a str,
+    pub new_code_ver: &'a str,
+    pub spec: CodeDeltaSpec,
 }
 
 pub fn compute_code_delta_sha256(
@@ -358,8 +356,9 @@ pub fn code_delta_path(sem_dir: &Path, old_code_ver: &str, new_code_ver: &str) -
 }
 
 type SpecCacheKey = (PathBuf, String, String);
-static CODE_DELTA_SPEC_CACHE: LazyLock<Mutex<HashMap<SpecCacheKey, (FileStamp, CodeDeltaSpec)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CODE_DELTA_SPEC_CACHE: LazyLock<
+    Mutex<HashMap<SpecCacheKey, (RawFileDigest, CodeDeltaSpec)>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn evict_cached_code_delta(sem_dir: &Path, old_code_ver: &str, new_code_ver: &str) {
     let key = (
@@ -370,15 +369,13 @@ fn evict_cached_code_delta(sem_dir: &Path, old_code_ver: &str, new_code_ver: &st
     CODE_DELTA_SPEC_CACHE.lock().unwrap().remove(&key);
 }
 
-fn read_verified_code_delta_from_disk(
-    p: &Path,
+fn verify_code_delta_bytes(
+    bytes: &[u8],
     old_code_ver: &str,
     new_code_ver: &str,
-) -> Result<(CodeDeltaSpec, FileStamp), String> {
-    let (bytes, stamp) = read_file_capped(p, MAX_SMALL_SPEC_BYTES)?;
-    let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?;
-    let spec = CodeDeltaSpec::from_bound_json_value(&v, old_code_ver, new_code_ver)?;
-    Ok((spec, stamp))
+) -> Result<CodeDeltaSpec, String> {
+    let v = serde_json::from_slice::<Value>(bytes).map_err(|e| e.to_string())?;
+    CodeDeltaSpec::from_bound_json_value(&v, old_code_ver, new_code_ver)
 }
 
 pub fn persist_code_delta_spec(
@@ -390,43 +387,34 @@ pub fn persist_code_delta_spec(
     let dst = code_delta_path(sem_dir, old_code_ver, new_code_ver).ok_or_else(|| {
         format!("안전하지 않은 code_ver 토큰: {old_code_ver:?} -> {new_code_ver:?}")
     })?;
+    let key = (
+        sem_dir.to_path_buf(),
+        old_code_ver.to_string(),
+        new_code_ver.to_string(),
+    );
     if dst.is_file() {
-        if let Ok((existing, stamp)) =
-            read_verified_code_delta_from_disk(&dst, old_code_ver, new_code_ver)
-        {
-            if &existing == spec {
-                CODE_DELTA_SPEC_CACHE.lock().unwrap().insert(
-                    (
-                        sem_dir.to_path_buf(),
-                        old_code_ver.to_string(),
-                        new_code_ver.to_string(),
-                    ),
-                    (stamp, *spec),
-                );
-                return Ok(dst);
+        if let Ok((bytes, digest)) = read_file_capped(&dst, MAX_SMALL_SPEC_BYTES) {
+            if let Ok(existing) = verify_code_delta_bytes(&bytes, old_code_ver, new_code_ver) {
+                if &existing == spec {
+                    CODE_DELTA_SPEC_CACHE
+                        .lock()
+                        .unwrap()
+                        .insert(key, (digest, *spec));
+                    return Ok(dst);
+                }
             }
         }
     }
     fs::create_dir_all(sem_dir).map_err(|e| format!("mkdir {}: {e}", sem_dir.display()))?;
     let bytes = serde_json::to_vec(&spec.to_bound_json_value(old_code_ver, new_code_ver))
         .map_err(|e| e.to_string())?;
+    let digest: RawFileDigest = Sha256::digest(&bytes).into();
     atomic_write_bytes(&dst, &bytes)?;
-    if let Some(stamp) = FileStamp::of(&dst) {
-        let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        cache.insert(
-            (
-                sem_dir.to_path_buf(),
-                old_code_ver.to_string(),
-                new_code_ver.to_string(),
-            ),
-            (stamp, *spec),
-        );
-    } else {
-        evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
+    let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
+    if cache.len() >= 4096 {
+        cache.clear();
     }
+    cache.insert(key, (digest, *spec));
     Ok(dst)
 }
 
@@ -436,33 +424,39 @@ pub fn load_code_delta_spec(
     new_code_ver: &str,
 ) -> Option<CodeDeltaSpec> {
     let p = code_delta_path(sem_dir, old_code_ver, new_code_ver)?;
-    let cur_stamp = match FileStamp::of(&p) {
-        Some(st) => st,
-        None => {
-            evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
-            if p.exists() {
-                let _ = fs::remove_file(&p);
-            }
-            return None;
-        }
-    };
+    if !p.exists() {
+        evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
+        return None;
+    }
     let key = (
         sem_dir.to_path_buf(),
         old_code_ver.to_string(),
         new_code_ver.to_string(),
     );
-    if let Some((cached_stamp, spec)) = CODE_DELTA_SPEC_CACHE.lock().unwrap().get(&key).copied() {
-        if cached_stamp == cur_stamp {
+    let (bytes, digest) = match read_file_capped(&p, MAX_SMALL_SPEC_BYTES) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!(
+                "klaw-sem: 경고: code_delta 명세 읽기/상한 실패({}) — 폐기 후 전체 재파싱합니다: {e}",
+                p.display()
+            );
+            let _ = fs::remove_file(&p);
+            evict_cached_code_delta(sem_dir, old_code_ver, new_code_ver);
+            return None;
+        }
+    };
+    if let Some((cached_digest, spec)) = CODE_DELTA_SPEC_CACHE.lock().unwrap().get(&key).copied() {
+        if cached_digest == digest {
             return Some(spec);
         }
     }
-    match read_verified_code_delta_from_disk(&p, old_code_ver, new_code_ver) {
-        Ok((spec, stamp)) => {
+    match verify_code_delta_bytes(&bytes, old_code_ver, new_code_ver) {
+        Ok(spec) => {
             let mut cache = CODE_DELTA_SPEC_CACHE.lock().unwrap();
             if cache.len() >= 4096 {
                 cache.clear();
             }
-            cache.insert(key, (stamp, spec));
+            cache.insert(key, (digest, spec));
             Some(spec)
         }
         Err(e) => {
@@ -578,21 +572,23 @@ pub fn code_layers_path(sem_dir: &Path, code_ver: &str) -> Option<PathBuf> {
 }
 
 type LayersCacheKey = (PathBuf, String);
-static CODE_LAYERS_CACHE: LazyLock<Mutex<HashMap<LayersCacheKey, (FileStamp, CodeLayersRecord)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CODE_LAYERS_CACHE: LazyLock<
+    Mutex<HashMap<LayersCacheKey, (RawFileDigest, CodeLayersRecord)>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub fn persist_code_layers(sem_dir: &Path, rec: &CodeLayersRecord) -> Result<PathBuf, String> {
     let dst = code_layers_path(sem_dir, &rec.code_ver)
         .ok_or_else(|| format!("안전하지 않은 code_ver 토큰: {:?}", rec.code_ver))?;
+    let key = (sem_dir.to_path_buf(), rec.code_ver.clone());
     if dst.is_file() {
-        if let Ok((bytes, stamp)) = read_file_capped(&dst, MAX_SMALL_SPEC_BYTES) {
+        if let Ok((bytes, digest)) = read_file_capped(&dst, MAX_SMALL_SPEC_BYTES) {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
                 if let Ok(existing) = CodeLayersRecord::from_json_value(&v, &rec.code_ver) {
                     if &existing == rec {
-                        CODE_LAYERS_CACHE.lock().unwrap().insert(
-                            (sem_dir.to_path_buf(), rec.code_ver.clone()),
-                            (stamp, rec.clone()),
-                        );
+                        CODE_LAYERS_CACHE
+                            .lock()
+                            .unwrap()
+                            .insert(key, (digest, rec.clone()));
                         return Ok(dst);
                     }
                 }
@@ -601,50 +597,50 @@ pub fn persist_code_layers(sem_dir: &Path, rec: &CodeLayersRecord) -> Result<Pat
     }
     fs::create_dir_all(sem_dir).map_err(|e| format!("mkdir {}: {e}", sem_dir.display()))?;
     let bytes = serde_json::to_vec(&rec.to_json_value()).map_err(|e| e.to_string())?;
+    let digest: RawFileDigest = Sha256::digest(&bytes).into();
     atomic_write_bytes(&dst, &bytes)?;
-    if let Some(stamp) = FileStamp::of(&dst) {
-        let mut cache = CODE_LAYERS_CACHE.lock().unwrap();
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        cache.insert(
-            (sem_dir.to_path_buf(), rec.code_ver.clone()),
-            (stamp, rec.clone()),
-        );
+    let mut cache = CODE_LAYERS_CACHE.lock().unwrap();
+    if cache.len() >= 4096 {
+        cache.clear();
     }
+    cache.insert(key, (digest, rec.clone()));
     Ok(dst)
 }
 
 pub fn load_code_layers(sem_dir: &Path, code_ver: &str) -> Option<CodeLayersRecord> {
     let p = code_layers_path(sem_dir, code_ver)?;
     let key = (sem_dir.to_path_buf(), code_ver.to_string());
-    let cur_stamp = match FileStamp::of(&p) {
-        Some(st) => st,
-        None => {
+    if !p.exists() {
+        CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
+        return None;
+    }
+    let (bytes, digest) = match read_file_capped(&p, MAX_SMALL_SPEC_BYTES) {
+        Ok(pair) => pair,
+        Err(why) => {
+            eprintln!(
+                "klaw-sem: 경고: _code_layers 읽기/상한 실패({}) — 폐기합니다: {why}",
+                p.display()
+            );
+            let _ = fs::remove_file(&p);
             CODE_LAYERS_CACHE.lock().unwrap().remove(&key);
-            if p.exists() {
-                let _ = fs::remove_file(&p);
-            }
             return None;
         }
     };
-    if let Some((cached_stamp, rec)) = CODE_LAYERS_CACHE.lock().unwrap().get(&key).cloned() {
-        if cached_stamp == cur_stamp {
+    if let Some((cached_digest, rec)) = CODE_LAYERS_CACHE.lock().unwrap().get(&key).cloned() {
+        if cached_digest == digest {
             return Some(rec);
         }
     }
-    let parsed = read_file_capped(&p, MAX_SMALL_SPEC_BYTES).and_then(|(bytes, stamp)| {
-        let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())?;
-        let rec = CodeLayersRecord::from_json_value(&v, code_ver)?;
-        Ok((rec, stamp))
-    });
+    let parsed = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|v| CodeLayersRecord::from_json_value(&v, code_ver));
     match parsed {
-        Ok((rec, stamp)) => {
+        Ok(rec) => {
             let mut cache = CODE_LAYERS_CACHE.lock().unwrap();
             if cache.len() >= 4096 {
                 cache.clear();
             }
-            cache.insert(key, (stamp, rec.clone()));
+            cache.insert(key, (digest, rec.clone()));
             Some(rec)
         }
         Err(why) => {
@@ -1190,8 +1186,8 @@ impl UnitCas {
         cleaned: &str,
         want_code_ver: &str,
         want_rules_ver: &str,
-        explicit_delta_filter: Option<&DeltaRuleFilter>,
-        explicit_code_delta: Option<&CodeDeltaSpec>,
+        explicit_delta_filter: Option<BoundDeltaRuleFilter<'_>>,
+        explicit_code_delta: Option<BoundCodeDeltaSpec<'_>>,
         rules_may_affect: F,
         resolve_rules_filter: FR,
     ) -> Option<Vec<u8>>
@@ -1205,7 +1201,9 @@ impl UnitCas {
         self.ensure_loaded(idx, &mut st);
         let (need_code_axis, need_rules_axis) = {
             let rec = st.map.get(&key)?;
-            let cv = if explicit_code_delta.is_none()
+            let explicit_cd_matches = explicit_code_delta
+                .is_some_and(|b| b.old_code_ver == rec.code_ver && b.new_code_ver == want_code_ver);
+            let cv = if !explicit_cd_matches
                 && !rec.code_ver.is_empty()
                 && rec.code_ver != want_code_ver
             {
@@ -1213,7 +1211,10 @@ impl UnitCas {
             } else {
                 None
             };
-            let rv = if explicit_delta_filter.is_none()
+            let explicit_rf_matches = explicit_delta_filter.is_some_and(|b| {
+                b.old_rules_ver == rec.rules_ver && b.new_rules_ver == want_rules_ver
+            });
+            let rv = if !explicit_rf_matches
                 && !rec.meta.all_primary_invariant
                 && !rec.rules_ver.is_empty()
                 && !want_rules_ver.is_empty()
@@ -1244,14 +1245,22 @@ impl UnitCas {
             };
 
         let rec = st.map.get_mut(&key)?;
-        let bound_code_delta = explicit_code_delta.or_else(|| {
+        // 명시 오버라이드(`BoundCodeDeltaSpec`/`BoundDeltaRuleFilter`)도 반드시 레코드 자신의 축 및 `want_*` 축과
+        // 일치할 때만 적용하며, 불일치하는 혼합 연령 레코드는 자신의 축 기준 디스크 해소 결과만 사용한다 (#54 Round 2 B-B1 / A-N1).
+        let matched_explicit_cd = explicit_code_delta
+            .filter(|b| b.old_code_ver == rec.code_ver && b.new_code_ver == want_code_ver)
+            .map(|b| b.spec);
+        let bound_code_delta = matched_explicit_cd.as_ref().or_else(|| {
             if need_code_axis.as_deref() == Some(rec.code_ver.as_str()) {
                 per_rec_code_delta.as_ref()
             } else {
                 None
             }
         });
-        let bound_rules_filter = explicit_delta_filter.or_else(|| {
+        let matched_explicit_rf = explicit_delta_filter
+            .filter(|b| b.old_rules_ver == rec.rules_ver && b.new_rules_ver == want_rules_ver)
+            .map(|b| b.filter);
+        let bound_rules_filter = matched_explicit_rf.or_else(|| {
             if need_rules_axis.as_deref() == Some(rec.rules_ver.as_str()) {
                 per_rec_rules_filter.as_deref()
             } else {
@@ -1292,8 +1301,8 @@ impl UnitCas {
         cleaned: &str,
         want_code_ver: &str,
         want_rules_ver: &str,
-        delta_filter: Option<&DeltaRuleFilter>,
-        code_delta: Option<&CodeDeltaSpec>,
+        delta_filter: Option<BoundDeltaRuleFilter<'_>>,
+        code_delta: Option<BoundCodeDeltaSpec<'_>>,
         rules_may_affect: F,
         resolve_rules_filter: FR,
     ) -> Option<Vec<Value>>
@@ -1320,8 +1329,8 @@ impl UnitCas {
         cleaned: &str,
         want_code_ver: &str,
         want_rules_ver: &str,
-        delta_filter: Option<&DeltaRuleFilter>,
-        code_delta: Option<&CodeDeltaSpec>,
+        delta_filter: Option<BoundDeltaRuleFilter<'_>>,
+        code_delta: Option<BoundCodeDeltaSpec<'_>>,
         rules_may_affect: F,
         resolve_rules_filter: FR,
     ) -> Option<(bool, Value)>
