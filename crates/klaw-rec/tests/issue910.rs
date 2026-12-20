@@ -35,16 +35,21 @@ fn deep_nesting_chain_is_rejected_without_stack_overflow() {
 /// 정상 피클(메모 공유가 조금 있는 것)은 그대로 읽힌다.
 #[test]
 fn normal_memo_roundtrip_still_works() {
-    // 빈 목록을 메모 0 에 넣고 [memo0, memo0] 를 만든다: 공유 참조가 예산 안에서는 펼쳐진다.
-    let payload = vec![0x80, 4, b']', b'q', 0, b']', b'(', b'h', 0, b'h', 0, b'e', b'.'];
+    // 메모 0 에 문자열 "a" 를 넣고 같은 참조를 셋으로 묶어 루트 튜플 하나만 남긴다.
+    // (#22 부터 종료 표지 앞 스택에 여분 값이 남은 피클은 거부하므로 루트 하나만 남기는 꼴을 쓴다.)
+    let payload = vec![0x80, 4, b'(', 0x8c, 1, b'a', b'q', 0, b'h', 0, b'h', 0, b't', b'.'];
     let v = klaw_rec::recpkl::loads(&payload).unwrap();
     assert_eq!(
         v,
-        klaw_rec::recpkl::P::List(vec![
-            klaw_rec::recpkl::P::List(vec![]),
-            klaw_rec::recpkl::P::List(vec![])
+        klaw_rec::recpkl::P::Tuple(vec![
+            klaw_rec::recpkl::P::Str("a".into()),
+            klaw_rec::recpkl::P::Str("a".into()),
+            klaw_rec::recpkl::P::Str("a".into())
         ])
     );
+    // 스택에 여분 값이 남는 옛 꼴은 오류다
+    let leftover = vec![0x80, 4, b']', b'q', 0, b']', b'(', b'h', 0, b'h', 0, b'e', b'.'];
+    assert!(klaw_rec::recpkl::loads(&leftover).unwrap_err().contains("여분"));
 }
 
 /// defin_qty 는 줄바꿈으로 끝날 때도 선형으로 판정한다(예전에는 4000자에서 3초대).

@@ -19,6 +19,15 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
+/// 표지 칸(`deleted`·`future`·`expired` 등)의 참 판정. klaw-sem `flag_on` 과 같은 기준을 쓴다:
+/// 생산자는 불리언이나 날짜 배열을 쓰므로 `"false"` 문자열을 참으로 읽으면 만료·삭제가 뒤집힌다 (#760).
+pub fn flag_on(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        other => truthy(other),
+    }
+}
+
 /// `d[k]` (KeyError)
 pub fn req<'a>(d: &'a Value, k: &str) -> R<&'a Value> {
     d.get(k).ok_or_else(|| format!("KeyError: '{k}'"))
@@ -158,4 +167,88 @@ pub fn sorted_set(mut xs: Vec<String>) -> Vec<String> {
 
 pub fn str_arr(xs: &[String]) -> Value {
     Value::Array(xs.iter().map(|x| s(x)).collect())
+}
+
+fn sort_value(v: &Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(sort_value).collect()),
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = Map::with_capacity(m.len());
+            for k in keys {
+                out.insert(k.clone(), sort_value(&m[k]));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// `json.dumps(v, sort_keys=True, ensure_ascii=False)` 글 (구분자 `, `·`: `).
+/// klaw-sem `pyjson::sorted_std_bytes` 와 같은 바이트를 낸다.
+fn write_std(v: &Value, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(x) => out.push_str(&serde_json::to_string(x).expect("json")),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_std(x, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(k).expect("json"));
+                out.push_str(": ");
+                write_std(x, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub fn sorted_std_bytes(v: &Value) -> Vec<u8> {
+    let mut out = String::new();
+    write_std(&sort_value(v), &mut out);
+    out.into_bytes()
+}
+
+/// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300).
+/// klaw-sem `sem::law_input_sig` 과 같은 서명을 내야 sem 캐시의 `ast` 대조가 경로마다 같아진다.
+pub fn law_input_sig(law: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let b = match law.as_object() {
+        Some(o) => {
+            let mut m = Map::new();
+            for (k, v) in o {
+                if k != "file" && k != "expired" {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            sorted_std_bytes(&Value::Object(m))
+        }
+        None => {
+            let mut b = b"non-object:".to_vec();
+            b.extend(sorted_std_bytes(law));
+            b
+        }
+    };
+    let d = Sha256::digest(&b);
+    let mut hex = String::with_capacity(16);
+    for byte in &d[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }

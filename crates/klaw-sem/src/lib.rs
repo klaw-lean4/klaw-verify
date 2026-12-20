@@ -5,10 +5,12 @@
 //! 그리고 `klawc.penalty_targets`. 문장 분석은 `ksem-front`, 레코드 추출은 `klaw-rec` 를 그대로 쓴다.
 pub mod chains;
 pub mod junyong;
+pub mod manifest;
 pub mod penalty;
 pub mod pyjson;
 pub mod sem;
 pub mod total;
+pub mod unit_cas;
 
 use sha2::{Digest, Sha256};
 
@@ -26,10 +28,24 @@ pub fn check_law_id(id: &str) -> Result<(), String> {
     }
     for c in id.chars() {
         if c == '/' || c == '\\' || c == '\0' || c.is_control() {
-            return Err(format!("법령 id 에 경로 구분자나 제어 문자가 있습니다: {id:?}"));
+            return Err(format!(
+                "법령 id 에 경로 구분자나 제어 문자가 있습니다: {id:?}"
+            ));
         }
     }
     Ok(())
+}
+
+/// `(code_ver, rules_ver)` 2축 버전 문자열(`"code::rules"`)을 검증해 조립한다 (`#37`).
+/// 빈 축이나 구분자(`::`)가 포함된 축은 거부한다.
+pub fn two_axis_version(code_ver: &str, rules_ver: &str) -> Result<String, String> {
+    if code_ver.is_empty() || rules_ver.is_empty() {
+        return Err("2축 버전의 code_ver 와 rules_ver 는 비어 있을 수 없습니다".into());
+    }
+    if code_ver.contains("::") || rules_ver.contains("::") {
+        return Err("2축 버전의 각 축에는 '::' 구분자를 포함할 수 없습니다".into());
+    }
+    Ok(format!("{code_ver}::{rules_ver}"))
 }
 
 pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
@@ -42,11 +58,29 @@ pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
         Err(e) => return Err(e),
     }
     h.update(SEM_FORMAT);
-    // 지식베이스 용어 표가 비어 있으면 해시를 바꾸지 않아 Python↔Rust 캐시 동치를 유지한다(#368).
+    let code_hex = h
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()[..16]
+        .to_string();
+    // 지식베이스 용어 표가 비어 있으면 단일 16자리 해시를 유지해 Python↔Rust 캐시 동치를 보존하고(#368),
+    // 활성 규칙 바이트가 있을 때는 `code_ver::rules_ver` 2축 버전을 방출한다(#37).
     if let Some(kb) = ksem_front::kterm::active_rules_bytes() {
-        h.update(b":kb-term:");
-        h.update(kb);
+        let rules_hex = rules_ver_from_kb_bytes(&kb);
+        return Ok(format!("{code_hex}::{rules_hex}"));
     }
-    let d = h.finalize();
-    Ok(d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string())
+    Ok(code_hex)
+}
+
+/// 활성 지식베이스 용어 규칙 바이트(`kb_term_rules.json`)에서 결정적 16자 `rules_ver` 해시를 계산한다 (#37).
+pub fn rules_ver_from_kb_bytes(kb: &[u8]) -> String {
+    let mut rh = Sha256::new();
+    rh.update(b":kb-term:");
+    rh.update(kb);
+    rh.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()[..16]
+        .to_string()
 }

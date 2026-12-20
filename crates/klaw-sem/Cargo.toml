@@ -14,10 +14,10 @@ name = "klaw-sem"
 path = "src/main.rs"
 
 [dependencies]
-ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
-klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.0" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
+klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 klaw-rec = { path = "../klaw-rec" }
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.0" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde = "1"
 indexmap = "2"

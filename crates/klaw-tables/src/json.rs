@@ -10,6 +10,7 @@ pub enum J {
     Int(BigInt),
     I(i64),
     Str(String),
+    Raw(String),
     Arr(Vec<J>),
     Obj(Vec<(&'static str, J)>),
 }
@@ -25,6 +26,7 @@ impl J {
             J::Int(v) => out.push_str(&v.to_string()),
             J::I(v) => out.push_str(&v.to_string()),
             J::Str(s) => write_str(s, out),
+            J::Raw(s) => out.push_str(s),
             J::Arr(xs) => {
                 out.push('[');
                 for (i, x) in xs.iter().enumerate() {

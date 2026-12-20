@@ -263,6 +263,17 @@ fn try_extract_unambiguous_dag_from_bitchart(
     Some(dag)
 }
 
+/// CPU 단일 문장 파싱 (원격 결과 표본 감사용, `remote` 모듈).
+pub(crate) fn cpu_parse_one_pub(
+    g: &Grammar,
+    lattice: &[Vec<usize>],
+    start: usize,
+    prune: bool,
+    backend: EarleyBackend,
+) -> Result<EarleyOutcome, Error> {
+    cpu_parse_one(g, lattice, start, prune, backend)
+}
+
 fn cpu_parse_one(
     g: &Grammar,
     lattice: &[Vec<usize>],

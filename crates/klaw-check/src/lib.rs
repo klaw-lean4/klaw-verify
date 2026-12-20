@@ -280,6 +280,9 @@ struct ArtIn {
     code: Value,
     #[serde(default = "false_v")]
     deleted: Value,
+    /// 별표·관계 문서·영문법령 조의 자리 표지 (#841). 본문 자리는 제목·영문이라 문언 신호 대상이 아니다.
+    #[serde(default = "false_v")]
+    no_sem: Value,
     #[serde(default = "null")]
     effective: Value,
     #[serde(default = "empty_str")]
@@ -813,10 +816,19 @@ fn text_of(v: &Value) -> R<&str> {
 fn last_amend_date(a: &ArtIn) -> R<String> {
     let mut parts: Vec<&str> = vec![text_of(&a.text)?];
     for p in &a.paras {
+        if flag(&p.deleted, "항의 deleted")? {
+            continue;
+        }
         parts.push(text_of(&p.text)?);
         for it in &p.items {
+            if flag(&it.deleted, "호의 deleted")? {
+                continue;
+            }
             parts.push(text_of(&it.text)?);
             for sb in &it.subs {
+                if flag(&sb.deleted, "목의 deleted")? {
+                    continue;
+                }
                 parts.push(text_of(&sb.text)?);
             }
         }
@@ -846,12 +858,22 @@ fn phrase_key(t: &str) -> String {
 }
 
 fn art_body_key(a: &ArtIn) -> R<String> {
+    // 삭제된 항·호·목 본문은 본문 동일성 키에 섞지 않는다 (#839).
     let mut parts: Vec<&str> = vec![text_of(&a.text)?];
     for p in &a.paras {
+        if flag(&p.deleted, "항의 deleted")? {
+            continue;
+        }
         parts.push(text_of(&p.text)?);
         for it in &p.items {
+            if flag(&it.deleted, "호의 deleted")? {
+                continue;
+            }
             parts.push(text_of(&it.text)?);
             for sb in &it.subs {
+                if flag(&sb.deleted, "목의 deleted")? {
+                    continue;
+                }
                 parts.push(text_of(&sb.text)?);
             }
         }
@@ -1098,7 +1120,16 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         Some(ad)
     };
-    let signals = if context {
+    // 문언 신호는 현행 국가법령 본문에만 쓴다: 옛 판본과 보조 문서(별표·신구법·결정례 등)는
+    // 인용 판정에서 검증 불가로 돌리는 문서라 날짜·반복어·인용 순서 신호를 결함으로 내지 않는다 (#841).
+    let signal_out_of_scope = flag(&l.old_version, "old_version")?
+        || match &l.doc {
+            Value::String(d) if !d.is_empty() => {
+                d == "eflaw_history" || !matches!(klaw_xml::kdocs::category_of(d), Some(klaw_xml::kdocs::DocCategory::Statute))
+            }
+            _ => false,
+        };
+    let signals = if context || signal_out_of_scope {
         Vec::new()
     } else {
         let mut sarts = Vec::with_capacity(l.articles.len());
@@ -1107,10 +1138,20 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
             for p in &a.paras {
                 let mut items = Vec::with_capacity(p.items.len());
                 for it in &p.items {
+                    // 삭제된 호·목 본문은 문언 신호 대상이 아니다 (#839).
+                    if flag(&it.deleted, "호의 deleted")? {
+                        continue;
+                    }
                     let mut t = text_of(&it.text)?.to_string();
-                    t.push(' ');
-                    for (k, sb) in it.subs.iter().enumerate() {
-                        if k > 0 {
+                    let mut first = true;
+                    for sb in &it.subs {
+                        if flag(&sb.deleted, "목의 deleted")? {
+                            continue;
+                        }
+                        if first {
+                            t.push(' ');
+                            first = false;
+                        } else {
                             t.push(' ');
                         }
                         t.push_str(text_of(&sb.text)?);
@@ -1124,7 +1165,13 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                     items,
                 });
             }
-            sarts.push(signals::SArt { code: Code::from_value(&a.code)?, deleted: flag(&a.deleted, "조의 deleted")?, text: text_of(&a.text)?, paras });
+            sarts.push(signals::SArt {
+                code: Code::from_value(&a.code)?,
+                deleted: flag(&a.deleted, "조의 deleted")?,
+                no_sem: flag(&a.no_sem, "조의 no_sem")?,
+                text: text_of(&a.text)?,
+                paras,
+            });
         }
         signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
     };
@@ -1998,6 +2045,20 @@ impl Checker {
             Some(Value::String(x)) => Some(x.clone()),
             Some(v) => return Err(format!("amb 가 문자열이 아니다: {v}")),
         };
+        let alts_opt: Option<Vec<String>> = match r.get("alts") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(a)) => {
+                let mut out_alts = Vec::with_capacity(a.len());
+                for v in a {
+                    let Some(s) = v.as_str() else {
+                        return Err(format!("alts 원소가 문자열이 아니다: {v}"));
+                    };
+                    out_alts.push(s.to_string());
+                }
+                Some(out_alts)
+            }
+            Some(v) => return Err(format!("alts 가 목록이 아니다: {v}")),
+        };
         let dst0 = match get(r, "dst")? {
             Value::Null => {
                 r.insert("status".into(), s("external"));
@@ -2008,23 +2069,19 @@ impl Checker {
         };
         let mut dst = dst0;
         let mut alt_switched = false;
-        if r.get("alts").is_some_and(truthy) && !self.ref_resolves(&dst, &w, &dst_art) {
-            let alts = match r.get("alts") {
-                Some(Value::Array(a)) => a.clone(),
-                Some(v) => return Err(format!("alts 가 목록이 아니다: {v}")),
-                None => vec![],
-            };
-            for nm in alts {
-                let Some(nm) = nm.as_str() else { continue };
-                if let Some(&ai) = self.byname.get(nm) {
-                    let aid = self.laws[ai].id.clone();
-                    if self.ref_resolves(&aid, &w, &dst_art) {
-                        r.insert("dst".into(), s(&aid));
-                        r.insert("dst_name".into(), s(nm));
-                        r.insert("status_note".into(), s("ok_ambig"));
-                        dst = aid;
-                        alt_switched = true;
-                        break;
+        if let Some(alts) = alts_opt {
+            if !alts.is_empty() && !self.ref_resolves(&dst, &w, &dst_art) {
+                for nm in &alts {
+                    if let Some(&ai) = self.byname.get(&norm(nm)) {
+                        let aid = self.laws[ai].id.clone();
+                        if self.ref_resolves(&aid, &w, &dst_art) {
+                            r.insert("dst".into(), s(&aid));
+                            r.insert("dst_name".into(), s(&self.laws[ai].name));
+                            r.insert("status_note".into(), s("ok_ambig"));
+                            dst = aid;
+                            alt_switched = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -4978,5 +5035,157 @@ mod tests {
         assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [{"art": 1}]}), d).is_err());
         assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [1]}), d).is_err());
         assert_eq!(expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": []}), d).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn issue_16_alts_normalizes_law_name_and_rejects_non_string_elements() {
+        let mk_law_art = |id: &str, name: &str, code: i64| {
+            let mut arts = IndexMap::new();
+            arts.insert(
+                Code::S(code),
+                vec![Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                }],
+            );
+            Law {
+                id: id.into(),
+                name: name.into(),
+                context: false,
+                leff: "20250101".into(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts,
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: None,
+                doc_date: String::new(),
+                reg_date: String::new(),
+                old_version: false,
+                eff_digits: "20250101".into(),
+            }
+        };
+        let checker = Checker::new(
+            vec![
+                mk_law_art("L1", "기본시험법", 1000),
+                mk_law_art("L2", "대안시험법", 5000),
+            ],
+            "20260101".into(),
+        );
+
+        // 양성 대조: 공백(전각 공백 포함) 차이가 있는 대안 법령명("대안  시험\u{3000}법")도 norm 정규화 키로 byname 에서 해소된다.
+        let mut r_ok = serde_json::json!({
+            "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+            "dst": "L1", "dst_art": 5000, "dst_para": 0, "dst_item": 0,
+            "quote": "제5조", "alts": ["대안  시험\u{3000}법"]
+        });
+        let res = checker.check_ref(r_ok.as_object_mut().unwrap(), false).unwrap();
+        assert!(res.ok && res.fault.is_none());
+        assert_eq!(r_ok["dst"], "L2");
+        assert_eq!(r_ok["dst_name"], "대안시험법");
+        assert_eq!(r_ok["status_note"], "ok_ambig");
+
+        // 음성 대조: 비문자열 원소(정수·객체)나 비배열 alts 는 해소 성공 경로에서도 침묵 무시되지 않고 명시 오류를 낸다.
+        for bad_alts in [
+            serde_json::json!([123]),
+            serde_json::json!(["대안 시험법", 123]),
+            serde_json::json!(false),
+        ] {
+            let mut r_bad = serde_json::json!({
+                "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+                "dst": "L1", "dst_art": 1000, "dst_para": 0, "dst_item": 0,
+                "quote": "제1조", "alts": bad_alts
+            });
+            assert!(checker.check_ref(r_bad.as_object_mut().unwrap(), false).is_err());
+        }
+    }
+
+    /// #839·#841: 문언 신호는 삭제된 호·목과 no_sem 조, 옛 판본·보조 문서를 세지 않는다.
+    #[test]
+    fn issue_839_841_signal_skips_deleted_nosem_old_aux() {
+        let mk = |extra: &str, article_extra: &str, para_items: &str| {
+            let j = format!(
+                r#"{{"id":"L20","name":"시험법"{extra},"articles":[{{"code":1000{article_extra},"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{{"no":1,"text":"① 시험은 2023년 2월 29일 또는 또는 한다.","items":[{para_items}]}}]}}]}}"#,
+            );
+            serde_json::from_str::<LawIn>(&j).unwrap()
+        };
+        // 양성: 현행 법령의 살아 있는 문장은 날짜·반복어 신호를 낸다
+        let base = compact_law(mk("", "", ""), "20260101", false).unwrap();
+        let kinds = |l: &Law| -> Vec<String> {
+            l.signals.iter().filter_map(|s| s.get("kind").and_then(|v| v.as_str()).map(String::from)).collect()
+        };
+        let ks = kinds(&base);
+        assert!(ks.iter().any(|k| k == "invalidDate"), "{ks:?}");
+        assert!(ks.iter().any(|k| k == "repeatedWord"), "{ks:?}");
+
+        // 음성: 옛 판본(old_version)·보조 문서(doc=oldAndNew)는 신호를 내지 않는다
+        let old = compact_law(mk(r#","old_version":true"#, "", ""), "20260101", false).unwrap();
+        assert!(old.signals.is_empty(), "{:?}", old.signals);
+        let aux = compact_law(mk(r#","doc":"oldAndNew""#, "", ""), "20260101", false).unwrap();
+        assert!(aux.signals.is_empty(), "{:?}", aux.signals);
+        // 양성 대조: 현행 국가법령 doc 은 신호를 낸다
+        let cur = compact_law(mk(r#","doc":"eflaw_current""#, "", ""), "20260101", false).unwrap();
+        assert!(!cur.signals.is_empty());
+
+        // 음성: no_sem 조(별표 제목 자리)는 신호를 내지 않는다
+        let ns = compact_law(mk("", r#","no_sem":true"#, ""), "20260101", false).unwrap();
+        assert!(ns.signals.is_empty(), "{:?}", ns.signals);
+        // 양성 대조: no_sem 이 아니면 신호를 낸다
+        let live = compact_law(mk("", r#","no_sem":false"#, ""), "20260101", false).unwrap();
+        assert!(!live.signals.is_empty());
+
+        // 음성: 삭제된 호·목의 잘못된 날짜·반복어는 신호에서 빠진다
+        let del_para = r#"{"no":1,"text":"① 시험은 2024년 2월 29일 시행한다.","items":[{"no":1000,"text":"1. 2023년 2월 29일 또는 또는","deleted":true,"subs":[{"no":1,"text":"가. 2023년 2월 29일 및 및","deleted":true}]}]}"#;
+        let j = format!(
+            r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{del_para}]}}]}}"#
+        );
+        let dl = compact_law(serde_json::from_str::<LawIn>(&j).unwrap(), "20260101", false).unwrap();
+        assert!(dl.signals.is_empty(), "삭제된 호·목 본문의 신호가 남았다: {:?}", dl.signals);
+        // 양성 대조: 같은 호·목이 살아 있으면 신호를 낸다
+        let j2 = j.replace(r#""deleted":true"#, r#""deleted":false"#);
+        let lv = compact_law(serde_json::from_str::<LawIn>(&j2).unwrap(), "20260101", false).unwrap();
+        assert!(!lv.signals.is_empty());
+    }
+
+    /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.
+    #[test]
+    fn issue_839_amend_date_and_body_key_skip_deleted() {
+        let art: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 2020.1.1.>",
+            "paras": [
+                {"no": 1, "text": "현행 <개정 2021.1.1.>", "items": [
+                    {"no": 1000, "text": "가 <개정 2025.5.5.>", "deleted": true, "subs": []},
+                    {"no": 2000, "text": "나", "deleted": false, "subs": [
+                        {"no": 1, "text": "세목 <개정 2026.6.6.>", "deleted": true}
+                    ]}
+                ]}
+            ]
+        })).unwrap();
+        assert_eq!(last_amend_date(&art).unwrap(), "20210101", "삭제된 호·목의 개정일이 섞이면 안 된다");
+        let key = art_body_key(&art).unwrap();
+        assert!(!key.contains("가"), "{key}");
+        assert!(!key.contains("세목"), "{key}");
+        assert!(key.contains("현행"), "{key}");
+        // 양성 대조: 삭제 표지를 끄면 개정일과 본문 키에 들어온다
+        let art2: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 2020.1.1.>",
+            "paras": [
+                {"no": 1, "text": "현행 <개정 2021.1.1.>", "items": [
+                    {"no": 1000, "text": "가 <개정 2025.5.5.>", "deleted": false, "subs": []}
+                ]}
+            ]
+        })).unwrap();
+        assert_eq!(last_amend_date(&art2).unwrap(), "20250505");
+        assert!(art_body_key(&art2).unwrap().contains("가"));
     }
 }

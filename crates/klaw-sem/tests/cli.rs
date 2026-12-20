@@ -330,3 +330,96 @@ fn non_utf8_argument_is_usage_error_904() {
     assert!(err.contains("UTF-8"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
+
+/// #54 Round 4 B-B1: 기본 실행으로 `_rec` 가 쌓인 뒤 비바인딩 커스텀 표가 `sem/<id>.jsonl` 을 덮고
+/// `_unbound_tbl_<id>.marker` 를 남겨도(혹은 `_rec` 파일이 그대로 남아 있어도), 후속 CLI 기본 실행은
+/// `rec_hit` 를 미스로 강제해 법령을 재분석하고 기본 표 바이트 복원 및 마커 제거까지 완결해야 한다.
+#[test]
+fn inv10_issue54_cli_rec_hit_rejects_unbound_marker_and_cleans_up() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("issue54_rec_unbound_marker");
+    let laws = d.join("laws.jsonl");
+    let out = d.join("out");
+    let rep = d.join("report.json");
+    let law_line = serde_json::to_string(&json!({
+        "id": "L54CLI",
+        "sha256": "sha54cli",
+        "name": "상법",
+        "kind": "법률",
+        "articles": [{
+            "code": 1000,
+            "no": 1,
+            "title": "목적",
+            "text": "제1조(목적) 다음 각 호의 사항을 정한다.",
+            "paras": [{
+                "no": 1,
+                "text": "① 회사는 다음 각 호를 따른다.",
+                "items": [{"code": 1000,
+            "no": 1, "text": "1. 회사의 쪼개거나 또는 변경", "subs": []}]
+            }]
+        }]
+    }))
+    .unwrap();
+    std::fs::write(&laws, format!("{law_line}\n")).unwrap();
+
+    let run_cli = || {
+        let status = Command::new(bin)
+            .args([
+                "run",
+                "--laws",
+                &laws.to_string_lossy(),
+                "--out",
+                &out.to_string_lossy(),
+                "--version",
+                "v54cli::prv1",
+                "--rec-ver",
+                "[\"rv54cli\", 1]",
+                "--report",
+                &rep.to_string_lossy(),
+                "--jobs",
+                "1",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&rep).unwrap()).unwrap()
+    };
+
+    // 1. 첫 기본 표 CLI 실행: sem/L54CLI.jsonl 및 _rec/L54CLI.pkl 생성
+    let rep1 = run_cli();
+    assert_eq!(rep1["cached"], json!(0));
+    let sem_file = out.join("sem").join("L54CLI.jsonl");
+    let clean_default_bytes = std::fs::read_to_string(&sem_file).unwrap();
+
+    // 2. 정상 2차 CLI 실행: rec_hit 로 cached == 1 확인
+    let rep2 = run_cli();
+    assert_eq!(rep2["cached"], json!(1));
+
+    // 3. _rec 와 _rec_index 는 그대로 둔 채 sem/L54CLI.jsonl 을 커스텀 오염 바이트로 덮고 _unbound_tbl_L54CLI.marker 주입
+    let marker_file = out.join("sem").join("_unbound_tbl_L54CLI.marker");
+    std::fs::write(&sem_file, "{\"_meta\":true,\"polluted\":true}\n").unwrap();
+    std::fs::write(&marker_file, b"1").unwrap();
+
+    // 4. 후속 3차 CLI 기본 실행: rec_hit 가 마커를 감지해 미스(cached == 0)로 재분석하고,
+    //    기본 표 바이트 복원 + 마커 제거가 이루어져야 하며, 그 다음 4차 실행은 다시 cached == 1 이어야 함
+    let rep3 = run_cli();
+    assert_eq!(
+        rep3["cached"],
+        json!(0),
+        "비바인딩 마커 존재 시 CLI rec_hit 가 히트하면 안 됨 (B-B1)"
+    );
+    assert!(
+        !marker_file.exists(),
+        "기본 표 재분석 완료 후 _unbound_tbl 마커는 제거되어야 함 (B-B1)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sem_file).unwrap(),
+        clean_default_bytes,
+        "기본 표 재분석 후 sem/<id>.jsonl 이 기본 표 결과로 복원되어야 함 (B-B1)"
+    );
+
+    let rep4 = run_cli();
+    assert_eq!(rep4["cached"], json!(1));
+
+    let _ = std::fs::remove_dir_all(&d);
+}

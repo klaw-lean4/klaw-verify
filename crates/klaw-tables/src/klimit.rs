@@ -3,7 +3,7 @@
 //! klaw-tables limit --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
 
 use crate::json::J;
-use crate::law::{truthy, Law};
+use crate::law::Law;
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::is_space;
 use crate::re::{rx, Lb};
@@ -338,17 +338,18 @@ fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
             continue;
         }
         for a in &l.articles {
-            if truthy(&a.deleted) {
+            // 현행 조·항·호의 표만 고른다 (#33).
+            if !l.art_live(a) {
                 continue;
             }
             for p in &a.paras {
-                if truthy(&p.deleted) || !rxs().table_lead.is_match(&p.text) || p.items.is_empty() {
+                if !l.para_live(a, p) || !rxs().table_lead.is_match(&p.text) || p.items.is_empty() {
                     continue;
                 }
                 let mut rows = Vec::new();
                 let mut failed = Vec::new();
                 for it in &p.items {
-                    if truthy(&it.deleted) {
+                    if !l.item_live(a, p, it) {
                         continue;
                     }
                     let clean = rxs().tag.replace_all(&it.text, "");
@@ -364,6 +365,10 @@ fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
                     }
                     let y: i64 = m.unwrap().name("y").unwrap().as_str().parse().unwrap();
                     rows.push(Row { item: it.no, groups: gs, years: y });
+                }
+                // 현행 행이 0개면 정상 표가 아니며, 뒤 법령·문맥 표를 찾게 한다 (#33).
+                if rows.is_empty() && failed.is_empty() {
+                    continue;
                 }
                 out.push(Table {
                     law: l.id.clone(),
@@ -494,27 +499,32 @@ fn penal_frame(laws: &[Law]) -> PenalFrame {
     let mut src_order = None;
     for l in laws {
         for a in &l.articles {
-            if truthy(&a.deleted) {
+            // 현행 조·항·호의 형종과 상한만 고른다 (#33).
+            if !l.art_live(a) {
                 continue;
             }
             let mut texts = vec![a.text.as_str()];
             for p in &a.paras {
-                texts.push(p.text.as_str());
+                if l.para_live(a, p) {
+                    texts.push(p.text.as_str());
+                }
             }
             let whole = texts.join(" ");
             if order.is_none() && rxs().kind_order_lead.is_match(&whole) {
                 let items: Vec<String> = a
                     .paras
                     .iter()
-                    .filter(|p| !truthy(&p.deleted))
-                    .flat_map(|p| p.items.iter().filter(|it| !truthy(&it.deleted)))
+                    .filter(|p| l.para_live(a, p))
+                    .flat_map(|p| p.items.iter().filter(|it| l.item_live(a, p, it)))
                     .map(|it| {
                         let sp = strip_paren(&it.text);
                         strip_space(&rxs().item_lead.replace(&sp, "")).to_string()
                     })
                     .collect();
-                order = Some(items);
-                src_order = Some((l.name.clone(), a.code));
+                if !items.is_empty() {
+                    order = Some(items);
+                    src_order = Some((l.name.clone(), a.code));
+                }
             }
             if imp_max.is_none() && whole.contains("징역") {
                 if let Some(m) = rxs().life_rx.captures(&whole) {
@@ -761,24 +771,24 @@ fn phrase_candidates(t: &str) -> Vec<&str> {
 fn penalty_units(l: &Law) -> Vec<(i64, i64, i64, String)> {
     let mut out = Vec::new();
     for a in &l.articles {
-        if truthy(&a.deleted) {
+        if !l.art_live(a) {
             continue;
         }
         if a.paras.is_empty() {
             out.push((a.code, 0, 0, rxs().art_head.replace(&a.text, "").into_owned()));
         }
         for p in &a.paras {
-            if truthy(&p.deleted) {
+            if !l.para_live(a, p) {
                 continue;
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
-                if truthy(&it.deleted) {
+                if !l.item_live(a, p, it) {
                     continue;
                 }
                 out.push((a.code, p.no, it.no, it.text.clone()));
                 for sb in &it.subs {
-                    if truthy(&sb.deleted) {
+                    if !l.sub_live(a, p, it, sb) {
                         continue;
                     }
                     out.push((a.code, p.no, it.no, sb.text.clone()));
@@ -1897,6 +1907,94 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_33_expired_only_table_does_not_hide_live_table() {
+        let mk = |id: &str, code: i64, expired: bool| {
+            let rows = if expired { serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            crate::law::law_of(&serde_json::json!({"id":id, "name":id, "expired":rows,
+                "articles":[{"code":code, "text":"", "paras":[{"no":1,
+                    "text":"공소시효는 다음 각 호의 기간으로 한다.",
+                    "items":[{"no":1000,"text":"1. 징역에 해당하는 범죄에는 10년", "subs":[]}] }]}]
+            }).to_string(), false)
+        };
+        let gone = mk("GONE", 1000, true);
+        let live = mk("LIVE", 2000, false);
+        assert!(find_tables(std::slice::from_ref(&gone)).is_empty());
+        let tables = find_tables(&[gone.clone(), live.clone()]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].art, 2000);
+        assert_eq!(tables[0].rows.as_ref().unwrap().len(), 1);
+        let dir = std::env::temp_dir().join(format!("klaw_issue33_table_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(run(&[gone.clone()], &dir, true).dumps().contains(r#""table_missing": true"#));
+        assert!(run(&[gone, live], &dir, true).dumps().contains(r#""table_missing": false"#));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn issue_33_empty_kind_order_uses_later_live_list() {
+        let mk = |id: &str, code: i64, expired: bool, kind: &str| {
+            let rows = if expired { serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            crate::law::law_of(&serde_json::json!({"id":id, "name":id, "expired":rows,
+                "articles":[{"code":code, "text":"형의 종류는 다음과 같다.", "paras":[{"no":1, "text":"",
+                    "items":[{"no":1000, "text":format!("1. {kind}"), "subs":[]}]}]}]
+            }).to_string(), false)
+        };
+        let first_expired = mk("FIRST", 1000, true, "금고");
+        let first_live = mk("FIRST", 1000, false, "금고");
+        let second = mk("SECOND", 2000, false, "징역");
+        let frame = penal_frame(&[first_expired, second.clone()]);
+        assert_eq!(frame.order, Some(vec!["징역".into()]));
+        assert_eq!(frame.src_order, Some(("SECOND".into(), 2000)));
+        let frame = penal_frame(&[first_live, second]);
+        assert_eq!(frame.order, Some(vec!["금고".into()]));
+        assert_eq!(frame.src_order, Some(("FIRST".into(), 1000)));
+    }
+
+    /// 시행 전·만료 조의 표는 빠지고 현행 조의 표는 남는다 (#33).
+    #[test]
+    fn issue_33_find_tables_uses_live_units() {
+        let mk = |id: &str, code: i64, future: bool, expired: bool| {
+            let rows = if expired { serde_json::json!([[code, 0, 0, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            crate::law::law_of(&serde_json::json!({
+                "id": id, "name": id, "context": false, "expired": rows,
+                "articles": [{"code": code, "text": "", "future": future, "paras": [{
+                    "no": 1, "text": "공소시효는 다음 각 호의 기간으로 한다.",
+                    "items": [{"no": 1000, "text": "1. 징역에 해당하는 범죄에는 10년", "subs": []}]
+                }]}]
+            }).to_string(), false)
+        };
+        let future = mk("F", 1000, true, false);
+        let expired = mk("E", 2000, false, true);
+        let live = mk("L", 3000, false, false);
+        assert!(find_tables(&[future.clone(), expired.clone()]).is_empty());
+        let tables = find_tables(&[future, expired, live]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].art, 3000);
+        assert_eq!(tables[0].rows.as_ref().unwrap().len(), 1);
+    }
+
+    /// 연혁·보조 문서의 형종과 상한은 빠지고 현행 법령의 값은 남는다 (#33).
+    #[test]
+    fn issue_33_penal_frame_uses_live_units() {
+        let mk = |id: &str, code: i64, old: bool, doc: &str, years: i64| crate::law::law_of(&serde_json::json!({
+            "id": id, "name": id, "old_version": old, "doc": doc,
+            "articles": [{"code": code,
+                "text": format!("형의 종류는 다음과 같다. 유기는 1개월 이상 {years}년 이하의 징역으로 한다."),
+                "paras": [{"no": 1, "text": "", "items": [{"no": 1000, "text": "1. 징역", "subs": []}]}]
+            }]
+        }).to_string(), false);
+        let old = mk("OLD", 1000, true, "", 30);
+        let auxiliary = mk("AUX", 2000, false, "eflaw_history", 20);
+        let live = mk("LIVE", 3000, false, "", 10);
+        let absent = penal_frame(&[old.clone(), auxiliary.clone()]);
+        assert!(absent.order.is_none() && absent.imp_max.is_none());
+        let frame = penal_frame(&[old, auxiliary, live]);
+        assert_eq!(frame.src_order, Some(("LIVE".into(), 3000)));
+        assert_eq!(frame.order, Some(vec!["징역".into()]));
+        assert_eq!(frame.imp_max, Some(120));
+    }
 
     #[test]
     fn find_targets_expands_only_adjacent_range_and_scan_penalties_keeps_all_items() {
