@@ -326,6 +326,10 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
     }))
 }
 
+fn is_xml_candidate_path(p: &Path) -> bool {
+    p.extension().and_then(|x| x.to_str()) == Some("xml")
+}
+
 fn collect_xml_files_checked_inner(
     dir: &Path,
     ancestors: &mut HashSet<PathBuf>,
@@ -349,12 +353,41 @@ fn collect_xml_files_checked_inner(
             let entry = entry
                 .map_err(|e| format!("조약 디렉터리 항목 읽기 실패 ({}): {e}", dir.display()))?;
             let p = entry.path();
-            let md = fs::metadata(&p)
-                .map_err(|e| format!("조약 항목 메타데이터 확인 실패 ({}): {e}", p.display()))?;
-            if md.is_dir() {
+            let sym_md = fs::symlink_metadata(&p).map_err(|e| {
+                format!("조약 항목 링크 메타데이터 확인 실패 ({}): {e}", p.display())
+            })?;
+            let is_xml = is_xml_candidate_path(&p);
+            if sym_md.file_type().is_symlink() {
+                match fs::metadata(&p) {
+                    Ok(md) if md.is_dir() => {
+                        collect_xml_files_checked_inner(&p, ancestors, out)?;
+                    }
+                    Ok(md) if is_xml => {
+                        if md.is_file() {
+                            out.push(p);
+                        } else {
+                            return Err(format!(
+                                "조약 XML 심볼릭 링크 대상이 일반 파일이 아님: {}",
+                                p.display()
+                            ));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if is_xml => {
+                        return Err(format!("깨진 조약 XML 심볼릭 링크 ({}): {e}", p.display()));
+                    }
+                    Err(_) => {
+                        // 비-XML 깨진 심볼릭 링크는 무시해 기존 조약 로드를 깨뜨리지 않는다 (INV-05).
+                    }
+                }
+            } else if sym_md.is_dir() {
                 collect_xml_files_checked_inner(&p, ancestors, out)?;
-            } else if md.is_file() && p.extension().and_then(|x| x.to_str()) == Some("xml") {
-                out.push(p);
+            } else if is_xml {
+                if sym_md.is_file() {
+                    out.push(p);
+                } else {
+                    return Err(format!("조약 XML 항목이 일반 파일이 아님: {}", p.display()));
+                }
             }
         }
         Ok(())
@@ -668,7 +701,11 @@ fn walk_trty_dir_following_symlinks(
             if md.is_dir() {
                 walk_trty_dir_following_symlinks(root, &p, ancestors, entries)?;
             } else if md.is_file() {
-                let rel = p.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+                let rel = p
+                    .strip_prefix(root)
+                    .ok()?
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 entries.push((rel, p));
             } else {
                 return None;
@@ -721,15 +758,45 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
     Some(format!("{:x}", h.finalize()))
 }
 
+const STALE_STAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn is_dead_stage_owner(pid: u32, stage_path: &Path) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    if pid == 0 {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc/self").exists() {
+            return !Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    fs::metadata(stage_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| mt.elapsed().ok())
+        .is_some_and(|age| age >= STALE_STAGE_MAX_AGE)
+}
+
+fn parse_ktrty_stage_pid(name: &str) -> Option<u32> {
+    let inner = name.strip_prefix("._ktrty_stage.")?.strip_suffix(".tmp")?;
+    let (pid_str, _seq_str) = inner.split_once('.')?;
+    pid_str.parse::<u32>().ok()
+}
+
 fn cleanup_dead_ktrty_stages(out_dir: &Path) {
-    let my_prefix = format!("._ktrty_stage.{}.", std::process::id());
     let Ok(rd) = fs::read_dir(out_dir) else {
         return;
     };
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        if name.starts_with("._ktrty_stage.") && name.ends_with(".tmp") && !name.starts_with(&my_prefix) {
-            let _ = fs::remove_dir_all(ent.path());
+        if let Some(pid) = parse_ktrty_stage_pid(&name) {
+            let p = ent.path();
+            if is_dead_stage_owner(pid, &p) {
+                let _ = fs::remove_dir_all(&p);
+            }
         }
     }
 }
@@ -746,9 +813,14 @@ fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Res
     let stage_dir = out_dir.join(format!("._ktrty_stage.{}.{seq}.tmp", std::process::id()));
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir).map_err(|e| format!("mkdir {}: {e}", stage_dir.display()))?;
-    let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
+
+    let mut swapped: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(files.len());
     let res = (|| -> Result<(), String> {
         crate::subpass_cache::materialize_stage_files(&stage_dir, files)?;
+        // 교체 시작 전에 모든 기존 대상의 상태(부재 vs 일반 파일 바이트)를 확정한다.
+        // 읽기 실패나 심볼릭 링크·디렉터리 충돌이 있으면 단 하나의 파일도 교체하기 전에 중단한다 (INV-07).
+        let mut pre_targets: Vec<(PathBuf, PathBuf, Option<Vec<u8>>)> =
+            Vec::with_capacity(files.len());
         for (rel, _) in files {
             let staged_file = stage_dir.join(rel);
             let target = out_dir.join(rel);
@@ -756,27 +828,66 @@ fn restore_ktrty_pack_staged(out_dir: &Path, files: &[(String, Vec<u8>)]) -> Res
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
-            let prev = fs::read(&target).ok();
+            let prev = match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "기존 출력 메타데이터 확인 실패 ({}): {e}",
+                        target.display()
+                    ));
+                }
+                Ok(sm) if sm.file_type().is_file() => {
+                    let b = fs::read(&target).map_err(|e| {
+                        format!("기존 출력 백업 읽기 실패 ({}): {e}", target.display())
+                    })?;
+                    Some(b)
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "출력 대상 경로가 일반 파일이 아님 ({})",
+                        target.display()
+                    ));
+                }
+            };
+            pre_targets.push((staged_file, target, prev));
+        }
+        for (staged_file, target, prev) in pre_targets {
             fs::rename(&staged_file, &target)
                 .map_err(|e| format!("rename {}: {e}", target.display()))?;
-            backups.push((target, prev));
+            swapped.push((target, prev));
         }
         Ok(())
     })();
-    if res.is_err() {
-        for (target, prev) in backups.into_iter().rev() {
-            match prev {
-                Some(bytes) => {
-                    let _ = fs::write(&target, bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&target);
+
+    let final_res = match res {
+        Ok(()) => Ok(()),
+        Err(mut err_msg) => {
+            let mut rb_errs: Vec<String> = Vec::new();
+            for (target, prev) in swapped.into_iter().rev() {
+                match prev {
+                    Some(bytes) => {
+                        if let Err(e) = fs::write(&target, bytes) {
+                            rb_errs.push(format!("복원 실패 ({}): {e}", target.display()));
+                        }
+                    }
+                    None => match fs::remove_file(&target) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            rb_errs
+                                .push(format!("신규 파일 제거 실패 ({}): {e}", target.display()));
+                        }
+                    },
                 }
             }
+            if !rb_errs.is_empty() {
+                err_msg.push_str(&format!(" (롤백 오류: {})", rb_errs.join("; ")));
+            }
+            Err(err_msg)
         }
-    }
+    };
     let _ = fs::remove_dir_all(&stage_dir);
-    res
+    final_res
 }
 
 pub(crate) fn run_trty_cached(
@@ -1112,7 +1223,10 @@ mod tests {
             run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
         assert!(hit1);
         assert_eq!(sum_warm.dumps(), sum_cold.dumps());
-        assert_eq!(fs::read(out_warm.join("treaty_cites.jsonl")).unwrap(), cites_v1);
+        assert_eq!(
+            fs::read(out_warm.join("treaty_cites.jsonl")).unwrap(),
+            cites_v1
+        );
 
         // 3) 심볼릭 링크 대상(또는 파일) 원문 수정 (INV-10 양성 대조) -> trty_input_sha 변경·캐시 미스·0-Diff
         let updated_xml = mk_xml("제2조 협력\n정상 현행 조문 본문");
@@ -1124,24 +1238,26 @@ mod tests {
         let out_ref_edit = dir.join("out_ref_edit");
         let (sum_edit, hit2) =
             run_trty_cached(&dirs, laws_s, refs_s, &out_after_edit, Some(&cache_dir)).unwrap();
-        assert!(!hit2, "심볼릭 링크된 조약 XML 변경 시 ktrty 캐시가 반드시 무효화되어야 함");
+        assert!(
+            !hit2,
+            "심볼릭 링크된 조약 XML 변경 시 ktrty 캐시가 반드시 무효화되어야 함"
+        );
         let sum_ref = run_trty(&dirs, laws_s, refs_s, &out_ref_edit).unwrap();
         assert_eq!(sum_edit.dumps(), sum_ref.dumps());
         assert_eq!(
             fs::read(out_after_edit.join("treaty_cites.jsonl")).unwrap(),
             fs::read(out_ref_edit.join("treaty_cites.jsonl")).unwrap()
         );
-        assert!(!fs::read_to_string(out_after_edit.join("treaty_cites.jsonl"))
-            .unwrap()
-            .contains("\"deleted\""));
+        assert!(
+            !fs::read_to_string(out_after_edit.join("treaty_cites.jsonl"))
+                .unwrap()
+                .contains("\"deleted\"")
+        );
 
         // 4) 필수 산출물(treaty_cites.jsonl)이 빠진 빈 파일 팩 또는 깨진 팩 주입 시 공허 통과 없이 재계산 폴백 (INV-03/INV-07)
         let in_sha = trty_input_sha(&dirs, laws_s, refs_s).unwrap();
-        let sig = crate::subpass_cache::subpass_key(
-            "ktrty",
-            env!("KLAW_TABLES_SUB_KTRTY_HASH"),
-            &in_sha,
-        );
+        let sig =
+            crate::subpass_cache::subpass_key("ktrty", env!("KLAW_TABLES_SUB_KTRTY_HASH"), &in_sha);
         let bad_pack = crate::subpass_cache::SubpassPack {
             summary_json: "{\"treaties\":0}".into(),
             extra_jsons: Vec::new(),
@@ -1169,8 +1285,11 @@ mod tests {
         // 5) Unix 깨진 심볼릭 링크 및 디렉터리 순환 시 trty_input_sha == None (과잉 무효화)
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(dir.join("nonexistent_target.xml"), trty_dir.join("broken.xml"))
-                .unwrap();
+            std::os::unix::fs::symlink(
+                dir.join("nonexistent_target.xml"),
+                trty_dir.join("broken.xml"),
+            )
+            .unwrap();
             assert_eq!(
                 trty_input_sha(&dirs, laws_s, refs_s),
                 None,
@@ -1193,12 +1312,70 @@ mod tests {
             );
             fs::remove_file(trty_dir.join("cycle_self")).unwrap();
         }
-        // 이전 크래시가 남긴 죽은 스테이지 디렉터리(._ktrty_stage.0.0.tmp) 자동 정리 검증
-        fs::create_dir_all(out_warm.join("._ktrty_stage.0.0.tmp")).unwrap();
+        // Unix 비-XML 깨진 심볼릭 링크 무시 vs 깨진 XML 심볼릭 링크 실패 검증 (INV-05)
+        #[cfg(unix)]
+        {
+            let broken_note = trty_dir.join("readme_dangling.bak");
+            std::os::unix::fs::symlink(dir.join("missing_note.txt"), &broken_note).unwrap();
+            let out_nonxml_sym = dir.join("out_nonxml_sym");
+            run_trty_cached(&dirs, laws_s, refs_s, &out_nonxml_sym, None)
+                .expect("깨진 비-XML 심볼릭 링크는 조약 로드를 실패시키지 않아야 함");
+            fs::remove_file(&broken_note).unwrap();
+        }
+
+        // 죽은 스테이지(pid=0) 정리 및 살아 있는 타 프로세스 스테이지 보존 대조 검증 (INV-07/INV-10)
+        #[cfg(unix)]
+        let mut live_child = std::process::Command::new("sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut live_child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 11 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let live_pid = live_child.id();
+        assert_ne!(live_pid, std::process::id());
+        let live_stage = out_warm.join(format!("._ktrty_stage.{live_pid}.7.tmp"));
+        let dead_stage = out_warm.join("._ktrty_stage.0.0.tmp");
+        fs::create_dir_all(&live_stage).unwrap();
+        fs::create_dir_all(&dead_stage).unwrap();
+
         let (_, hit_clean) =
             run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
         assert!(hit_clean);
-        assert!(!out_warm.join("._ktrty_stage.0.0.tmp").exists());
+        assert!(
+            !dead_stage.exists(),
+            "죽은 프로세스 스테이지(pid=0)는 정리되어야 함"
+        );
+        assert!(
+            live_stage.exists(),
+            "살아 있는 타 프로세스(pid={live_pid})의 스테이지 디렉터리는 보존되어야 함"
+        );
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+        #[cfg(target_os = "linux")]
+        {
+            // Linux /proc 기반 생존 판정에서는 자식 프로세스 종료 직후 해당 스테이지도 즉시 정리되어야 함
+            let (_, hit_after_exit) =
+                run_trty_cached(&dirs, laws_s, refs_s, &out_warm, Some(&cache_dir)).unwrap();
+            assert!(hit_after_exit);
+            assert!(
+                !live_stage.exists(),
+                "종료된 자식 프로세스(pid={live_pid})의 스테이지는 다음 복원 시 정리되어야 함"
+            );
+        }
+        let _ = fs::remove_dir_all(&live_stage);
+
+        // 복원 대상 경로에 비일반 파일(예: 디렉터리)이 있을 때 교체 시작 전 안전 중단 및 기존 파일 보존 검증
+        let out_conflict = dir.join("out_conflict");
+        fs::create_dir_all(out_conflict.join("treaty_cites.jsonl")).unwrap();
+        let conflict_err = restore_ktrty_pack_staged(
+            &out_conflict,
+            &[("treaty_cites.jsonl".to_string(), b"{}\n".to_vec())],
+        )
+        .unwrap_err();
+        assert!(conflict_err.contains("일반 파일이 아님"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -35,6 +35,8 @@ mod pytables;
 mod re;
 mod specs;
 mod subpass_cache;
+#[cfg(test)]
+mod subpass_deps;
 
 use json::J;
 use law::{InputStats, Law, Line};
@@ -1375,9 +1377,8 @@ pub(crate) fn run_all_with_hashes(
         let hit_names: HashSet<&str> = keys
             .iter()
             .filter(|(name, sig)| {
-                load_subpass(&cdir, name, sig).is_some_and(|raw| {
-                    *name == "ktrty" || SubpassPack::decode(&raw).is_ok()
-                })
+                load_subpass(&cdir, name, sig)
+                    .is_some_and(|raw| *name == "ktrty" || SubpassPack::decode(&raw).is_ok())
             })
             .map(|(name, _)| *name)
             .collect();
@@ -1529,7 +1530,10 @@ pub(crate) fn run_all_with_hashes(
             if must_reload {
                 let prev_ktax = corpus_opt.as_ref().is_some_and(|ex| ex.loaded_ktax);
                 let prev_kmirror = corpus_opt.as_ref().is_some_and(|ex| ex.loaded_kmirror);
-                corpus_opt = Some(load_corpus(req_ktax || prev_ktax, req_kmirror || prev_kmirror));
+                corpus_opt = Some(load_corpus(
+                    req_ktax || prev_ktax,
+                    req_kmirror || prev_kmirror,
+                ));
             }
             let c = corpus_opt.as_mut().expect("loaded corpus");
             let pack = match subpass {
@@ -2863,53 +2867,8 @@ mod tests {
             ("khours", include_str!("khours.rs")),
         ];
         let known: Vec<&str> = sub_sources.iter().map(|(m, _)| *m).collect();
-        let detect_deps = |norm_tokens: &str, self_mod: &str| -> std::collections::BTreeSet<String> {
-            let toks: Vec<&str> = norm_tokens.split_whitespace().collect();
-            let mut deps = std::collections::BTreeSet::new();
-            let mut i = 0usize;
-            while i + 2 < toks.len() {
-                if (toks[i] == "crate" || toks[i] == "super") && toks[i + 1] == "::" {
-                    let third = toks[i + 2];
-                    if third == "{" {
-                        let mut depth = 1usize;
-                        let mut at_head = true;
-                        let mut j = i + 3;
-                        while j < toks.len() && depth > 0 {
-                            match toks[j] {
-                                "{" => {
-                                    depth += 1;
-                                    at_head = false;
-                                }
-                                "}" => {
-                                    depth -= 1;
-                                    at_head = false;
-                                }
-                                "," if depth == 1 => {
-                                    at_head = true;
-                                }
-                                cand if depth == 1 && at_head => {
-                                    if cand != self_mod && known.contains(&cand) {
-                                        deps.insert(cand.to_string());
-                                    }
-                                    at_head = false;
-                                }
-                                _ => {
-                                    if depth == 1 {
-                                        at_head = false;
-                                    }
-                                }
-                            }
-                            j += 1;
-                        }
-                        i = j;
-                        continue;
-                    } else if third != self_mod && known.contains(&third) {
-                        deps.insert(third.to_string());
-                    }
-                }
-                i += 1;
-            }
-            deps
+        let detect_deps = |norm_tokens: &str, self_mod: &str| {
+            super::subpass_deps::detect_direct_subpass_deps(norm_tokens, self_mod, &known)
         };
 
         for (self_mod, src) in sub_sources {
@@ -2942,12 +2901,45 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             "grouped crate::{{...}}, super::, string-literal exclusion, and #[cfg(test)] exclusion must all work"
         );
+        // 속성(`#[cfg(any(unix, windows))]`)이 붙은 그룹 항목, self 중첩 그룹, super::super::, 글로브(`use crate::*;`) 양성 대조 검증
+        let attr_group_src = r#"
+            use crate::{
+                #[cfg(any(unix, windows))]
+                ktax::{krw, NUMK},
+                #[allow(unused_imports)]
+                self::{kmirror, #[cfg(unix)] kquorum as q},
+                law::Law,
+            };
+            use super::super::khours::run;
+        "#;
+        let attr_norm = super::buildsig_for_test::normalize_rust_tokens(attr_group_src);
+        let attr_found = detect_deps(&attr_norm, "ksurch");
+        assert_eq!(
+            attr_found,
+            ["khours", "kmirror", "kquorum", "ktax"]
+                .into_iter()
+                .map(String::from)
+                .collect::<std::collections::BTreeSet<_>>(),
+            "attributes with commas inside grouped imports and nested self::{{...}} groups must preserve item-head discovery"
+        );
+        let glob_norm = super::buildsig_for_test::normalize_rust_tokens("use crate::*;");
+        let glob_found = detect_deps(&glob_norm, "ksurch");
+        assert_eq!(
+            glob_found.len(),
+            9,
+            "glob import `use crate::*;` must conservatively depend on all 9 sibling subpasses"
+        );
+        assert!(!glob_found.contains("ksurch"));
 
         // B. B2 검증 1: >4 MiB laws.jsonl + 빈 --files-list 에서도 부칙 XML 변경 시 khours 무효화 필수
         let xml_big = root.join("labor_big.xml");
         let xml_v1 = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>002001</법령ID><법령명_한글>대형근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2025년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#;
         let xml_v2 = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령ID>002001</법령ID><법령명_한글>대형근로법</법령명_한글></기본정보><조문/><부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제1조의 개정규정은 2029년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#;
-        assert_eq!(xml_v1.len(), xml_v2.len(), "동일 바이트 길이 교체 대조 보장");
+        assert_eq!(
+            xml_v1.len(),
+            xml_v2.len(),
+            "동일 바이트 길이 교체 대조 보장"
+        );
         std::fs::write(&xml_big, xml_v1).unwrap();
 
         let big_laws_path = root.join("big_laws.jsonl");
@@ -3174,17 +3166,11 @@ mod tests {
             }
         });
         std::fs::write(&wrapper_laws_path, format!("{wrapper_row}\n")).unwrap();
-        let sig_wrap_1 = super::khours_files_sig(
-            wrapper_laws_path.to_str().unwrap(),
-            &many_files,
-        )
-        .unwrap();
+        let sig_wrap_1 =
+            super::khours_files_sig(wrapper_laws_path.to_str().unwrap(), &many_files).unwrap();
         std::fs::write(&inner_only_xml, xml_v2).unwrap();
-        let sig_wrap_2 = super::khours_files_sig(
-            wrapper_laws_path.to_str().unwrap(),
-            &many_files,
-        )
-        .unwrap();
+        let sig_wrap_2 =
+            super::khours_files_sig(wrapper_laws_path.to_str().unwrap(), &many_files).unwrap();
         assert_ne!(
             sig_wrap_1, sig_wrap_2,
             "wrapper inner law.file XML edit must change khours_files_sig even when outer file matches --files-list"
@@ -3195,8 +3181,7 @@ mod tests {
             Box::new(|cdir, keys| {
                 for (name, sig) in keys {
                     if *name == "ktax" || *name == "kmirror" {
-                        std::fs::remove_file(subpass_cache::subpass_path(cdir, name, sig))
-                            .unwrap();
+                        std::fs::remove_file(subpass_cache::subpass_path(cdir, name, sig)).unwrap();
                     }
                 }
             }),
