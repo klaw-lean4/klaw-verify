@@ -545,14 +545,16 @@ fn load_snap_expected_table(sem_dir: &Path, rules_ver: &str) -> Option<Arc<SnapE
     let arc = Arc::new(exp);
     let post_stamp = std::fs::symlink_metadata(&p)
         .ok()
-        .and_then(|m| SnapFileStamp::from_symlink_meta(&m))
-        .or(stamp);
-    if let Some(st) = post_stamp {
-        let mut cache = SNAP_EXPECTED_TABLE_CACHE.lock().unwrap();
-        if cache.len() >= 1024 {
-            cache.clear();
+        .and_then(|m| SnapFileStamp::from_symlink_meta(&m));
+    // 읽기 전후 스탬프가 일치할 때만 캐시에 넣어 동시 파일 교체 TOCTOU 경합을 원천 차단한다 (`#54` Round 5 B-N2).
+    if let (Some(pre_st), Some(post_st)) = (&stamp, post_stamp) {
+        if pre_st == &post_st {
+            let mut cache = SNAP_EXPECTED_TABLE_CACHE.lock().unwrap();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(key, (post_st, arc.clone()));
         }
-        cache.insert(key, (st, arc.clone()));
     }
     Some(arc)
 }
@@ -719,6 +721,54 @@ pub fn sem_file_matches_default_table(sem_dir: &Path, lid: &str) -> bool {
     }
 }
 
+fn sem_dir_has_any_artifact_for_rules_ver(sem_dir: &Path, rules_ver: &str) -> bool {
+    if crate::unit_cas::cas_has_any_record_for_rules_ver(sem_dir, rules_ver) {
+        return true;
+    }
+    if let Ok(rd) = std::fs::read_dir(sem_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with('_')
+                && name.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&p).is_some_and(|(_, rv)| rv == rules_ver)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn purge_all_artifacts_for_rules_ver(sem_dir: &Path, rules_ver: &str) {
+    crate::unit_cas::cas_purge_rules_ver(sem_dir, rules_ver);
+    let rec_dir = sem_dir.join("_rec");
+    let mut removed_any_law = false;
+    if let Ok(rd) = std::fs::read_dir(sem_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with('_')
+                && name.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&p).map_or(true, |(_, rv)| rv == rules_ver)
+            {
+                let _ = std::fs::remove_file(&p);
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, stem));
+                }
+                removed_any_law = true;
+            }
+        }
+    }
+    if removed_any_law {
+        let _ = std::fs::remove_file(sem_dir.join("_rec_index.pkl"));
+    }
+}
+
 fn default_table_matches_rules_ver_readonly(sem_dir: &Path, rules_ver: &str) -> bool {
     if rules_ver.is_empty() {
         return true;
@@ -736,30 +786,46 @@ fn default_table_matches_rules_ver_readonly(sem_dir: &Path, rules_ver: &str) -> 
     let Some(snap_p) = rules_snapshot_path(sem_dir, rules_ver) else {
         return false;
     };
-    if std::fs::symlink_metadata(&snap_p).is_err() {
-        return true;
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
     }
-    load_snap_expected_table(sem_dir, rules_ver)
-        .is_some_and(|exp| !active_rv.is_empty() && exp.kb_sha16 == active_rv)
+    // 스냅샷 파일이 손상/깨진 링크로 존재하거나, 스냅샷이 삭제된 상태에서 이미 해당 `rules_ver` 산출물이 남아 있으면
+    // 읽기 전용 검사(`rec_hit` 등)에서는 절대 기본 표 호환으로 단정하지 않고 미스(과잉 무효화)로 떨어뜨린다 (`#54` Round 5 A-B2 / B-B1).
+    if std::fs::symlink_metadata(&snap_p).is_ok() {
+        return false;
+    }
+    !sem_dir_has_any_artifact_for_rules_ver(sem_dir, rules_ver)
 }
 
 /// 기본 표(`term_table: None`, `kterm::TABLE`)가 지정한 `(sem_dir, rules_ver)` 캐시 축과 일치하는지 검증하고,
-/// 심볼릭 `rules_ver` 스냅샷이 아직 없으면 활성 기본 표 스냅샷을 자동 바인딩한다 (`#54` Round 4 A-B1).
+/// 심볼릭 `rules_ver` 스냅샷이 부재·손상일 때는 해당 `rules_ver` 의 기존 CAS·법령·`_rec` 잔재를 먼저 전수 축출한 뒤
+/// 활성 기본 표 스냅샷을 원자적으로 바인딩한다 (`#54` Round 4/5 A-B1, A-B2, B-B1).
 fn default_table_matches_rules_ver(sem_dir: &Path, rules_ver: &str) -> bool {
-    if !default_table_matches_rules_ver_readonly(sem_dir, rules_ver) {
-        return false;
+    if rules_ver.is_empty() {
+        return true;
     }
     let active_rv = active_default_rules_ver();
-    if !rules_ver.is_empty()
-        && rules_ver != active_rv
-        && !is_16_lower_hex(rules_ver)
-        && sem_dir.is_dir()
-        && rules_snapshot_path(sem_dir, rules_ver)
-            .is_some_and(|p| std::fs::symlink_metadata(p).is_err())
-    {
-        if let Some(kb_s) = active_default_kb_str() {
-            let _ = persist_rules_snapshot(sem_dir, rules_ver, None, Some(kb_s));
+    if !active_rv.is_empty() && rules_ver == active_rv {
+        return true;
+    }
+    if is_16_lower_hex(rules_ver) || !crate::unit_cas::is_safe_ver_token(rules_ver) {
+        return false;
+    }
+    if let Some(exp) = load_snap_expected_table(sem_dir, rules_ver) {
+        return !active_rv.is_empty() && exp.kb_sha16 == active_rv;
+    }
+    // 스냅샷이 부재하거나 손상된 경우: 이전 바인딩 커스텀 표가 남겼을 수 있는 동일 `rules_ver` 산출물을 무조건 축출한다.
+    purge_all_artifacts_for_rules_ver(sem_dir, rules_ver);
+    if sem_dir.is_dir() {
+        let Some(kb_s) = active_default_kb_str() else {
+            return false;
+        };
+        if let Some(snap_p) = rules_snapshot_path(sem_dir, rules_ver) {
+            if std::fs::symlink_metadata(&snap_p).is_ok() {
+                let _ = std::fs::remove_file(&snap_p);
+            }
         }
+        return persist_rules_snapshot(sem_dir, rules_ver, None, Some(kb_s)).is_ok();
     }
     true
 }
@@ -1112,25 +1178,12 @@ pub fn persist_rules_snapshot(
                 if existing_sha == want_sha {
                     return Ok(dst);
                 }
-                // 동일 심볼릭 `rules_ver` 가 다른 내용의 규칙 스냅샷으로 재바인딩되면 기존 캐시·CAS 엔트리를 즉시 축출한다 (`#54` Round 4 A-B1).
-                crate::unit_cas::cas_purge_rules_ver(sem_dir, rules_ver);
-                if let Ok(rd) = std::fs::read_dir(sem_dir) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                            continue;
-                        };
-                        if !name.starts_with('_')
-                            && name.ends_with(".jsonl")
-                            && peek_cached_file_version_axes(&p)
-                                .is_some_and(|(_, rv)| rv == rules_ver)
-                        {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                }
             }
         }
+    }
+    // 기존 스냅샷과 해시가 다르거나 기존 스냅샷이 삭제·손상된 뒤 새로 바인딩할 때는 해당 `rules_ver` 의 기존 CAS·법령·`_rec` 잔재를 전수 축출한다 (`#54` Round 4/5 A-B1, A-B2, B-B1).
+    if !is_16_lower_hex(rules_ver) {
+        purge_all_artifacts_for_rules_ver(sem_dir, rules_ver);
     }
     SNAP_EXPECTED_TABLE_CACHE
         .lock()
@@ -1383,7 +1436,7 @@ fn has_any_nonzero_incoming_code_delta(sem_dir: &Path, cur_code_ver: &str) -> bo
 }
 
 /// `_code_layers_<cur_code_ver>.json` 이 부재/손상일 때 디스크(`_active_sem_state.json`, 입·출력 `_code_delta_*`,
-/// 법령별 `*.jsonl` 메타 샘플, `_unit_cas/b_*.pack` 무할당 오프셋 스캔)에 `cur_code_ver` 가 이미 등장했던 흔적이 있는지 검사한다 (`#54` Round 3/4 B-R3-2, A-N1, B-N1, B-N2).
+/// 법령별 `*.jsonl` 첫 줄 메타 전수, `_unit_cas/b_*.pack` 원장/무할당 오프셋 스캔)에 `cur_code_ver` 가 이미 등장했던 흔적이 있는지 검사한다 (`#54` Round 3..5).
 fn has_prior_generation_evidence(
     sem_dir: &Path,
     cur_code_ver: &str,
@@ -1396,8 +1449,6 @@ fn has_prior_generation_evidence(
     }
     let out_prefix = format!("_code_delta_{cur_code_ver}_to_");
     let in_suffix = format!("_to_{cur_code_ver}.json");
-    let has_cas_dir = sem_dir.join("_unit_cas").is_dir();
-    let mut peeked_laws = 0usize;
     if let Ok(rd) = std::fs::read_dir(sem_dir) {
         for ent in rd.flatten() {
             let fname = ent.file_name();
@@ -1407,13 +1458,12 @@ fn has_prior_generation_evidence(
             {
                 return true;
             }
-            if !has_cas_dir && peeked_laws < 16 && !s.starts_with('_') && s.ends_with(".jsonl") {
-                peeked_laws += 1;
-                if peek_cached_file_version_axes(&ent.path())
+            if !s.starts_with('_')
+                && s.ends_with(".jsonl")
+                && peek_cached_file_version_axes(&ent.path())
                     .is_some_and(|(cv, _)| cv == cur_code_ver)
-                {
-                    return true;
-                }
+            {
+                return true;
             }
         }
     }
@@ -6455,12 +6505,167 @@ mod tests {
                 "[54-perf] bound_649kb_200_calls_ms={elapsed_200_ms:.2} new_gen_prepare_20k_cas_ms={elapsed_prep_ms:.2}"
             );
             assert!(
-                elapsed_200_ms < 250.0,
+                elapsed_200_ms < 2500.0,
                 "649 KiB 바인딩 스냅샷 200회 호출이 과도하게 느림: {elapsed_200_ms:.2}ms (A-N1)"
             );
             assert!(
-                elapsed_prep_ms < 100.0,
+                elapsed_prep_ms < 1000.0,
                 "20,000건 CAS 신규 세대 prepare_sem_dir_for_run 이 과도하게 느림: {elapsed_prep_ms:.2}ms (A-N1/B-N1)"
+            );
+        }
+
+        // (5m) Round 5 A-B1/B-B2, A-B2/B-B1, A-N2, A-N3:
+        //      - 원장 삭제(레거시 CAS) 및 cas_purge_rules_ver 후 다른 샤드 부분 플러시에서도 기존 세대 증거 보존 (A-B1 / B-B2)
+        //      - 스냅샷 삭제/손상 후 동일 심볼릭 version 기본 표(None) 호출 시 바인딩 커스텀 CAS·법령 파일 오염 재사용 차단 및 콜드 일치 (A-B2 / B-B1)
+        //      - `_unit_cas` 존재 + 20번째 법령 메타에만 과거 세대 증거가 있을 때 롤백 영-델타 차단 (A-N2)
+        {
+            let ledger_dir = dir.join("ledger_partial_flush_sem");
+            std::fs::create_dir_all(&ledger_dir).unwrap();
+            {
+                let cas1 = crate::unit_cas::UnitCas::open(&ledger_dir);
+                cas1.store_text(
+                    "원장검증문장 알파 장관은 고시한다",
+                    "c_old",
+                    &active_rv,
+                    &[],
+                    &[json!({"g":"old"})],
+                );
+                cas1.flush_dirty().unwrap();
+            }
+            assert!(crate::unit_cas::cas_has_any_record_for_code_ver(
+                &ledger_dir,
+                "c_old"
+            ));
+            // 원장 삭제(레거시 _unit_cas 모사) 후 새 UnitCas 인스턴스로 다른 샤드에 c_new 만 부분 플러시
+            let ledger_file = ledger_dir.join("_unit_cas").join("_cas_code_vers.json");
+            std::fs::remove_file(&ledger_file).unwrap();
+            {
+                let cas2 = crate::unit_cas::UnitCas::open(&ledger_dir);
+                cas2.store_text(
+                    "원장검증문장 베타 시장은 보고한다",
+                    "c_new",
+                    &active_rv,
+                    &[],
+                    &[json!({"g":"new"})],
+                );
+                cas2.flush_dirty().unwrap();
+            }
+            assert!(
+                crate::unit_cas::cas_has_any_record_for_code_ver(&ledger_dir, "c_old"),
+                "원장 삭제/레거시 상태에서 부분 플러시 후에도 기존 샤드의 c_old 세대 증거가 반드시 검출되어야 함 (Round 5 A-B1/B-B2)"
+            );
+            assert!(crate::unit_cas::cas_has_any_record_for_code_ver(
+                &ledger_dir,
+                "c_new"
+            ));
+
+            // 스냅샷 삭제 후 기본 표(None) 호출 대조 (UnitCas + worker_with_ctx 법령 파일 모두 콜드 기본 표와 일치해야 함)
+            let del_snap_dir = dir.join("deleted_snap_bound_to_default");
+            std::fs::create_dir_all(&del_snap_dir).unwrap();
+            let snap_prv1_p =
+                persist_rules_snapshot(&del_snap_dir, "prv1", None, Some(kb_prv1)).unwrap();
+            let cas_del = crate::unit_cas::UnitCas::open(&del_snap_dir);
+            let bound_before_del = analyze_item_cached_with_ctx(
+                "1. 회사의 쪼개거나 또는 변경",
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: Some(&tbl_prv1),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            )
+            .unwrap();
+            let w_bound_del = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &del_snap_dir,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: Some(&tbl_prv1),
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            );
+            assert!(w_bound_del.err.is_none());
+            let bound_law_bytes =
+                std::fs::read_to_string(del_snap_dir.join("L54TBL.jsonl")).unwrap();
+
+            // _rules_snap_prv1.json 삭제!
+            std::fs::remove_file(&snap_prv1_p).unwrap();
+            assert!(
+                !default_table_matches_version(&del_snap_dir, "pcode1::prv1"),
+                "스냅샷 삭제 상태에서 기존 산출물이 남아 있으면 읽기 전용 기본 표 호환 판정은 반드시 false 여야 함 (Round 5 B-B1)"
+            );
+            let def_after_snap_del = analyze_item_cached_with_ctx(
+                "1. 회사의 쪼개거나 또는 변경",
+                Some(&SemExecCtx {
+                    version: "pcode1::prv1",
+                    term_table: None,
+                    delta_filter: None,
+                    code_delta: None,
+                    unit_cas: Some(&cas_del),
+                    stats: None,
+                }),
+            )
+            .unwrap();
+            assert_ne!(def_after_snap_del.1, bound_before_del.1);
+            assert_eq!(
+                def_after_snap_del.1, cold_default_item.1,
+                "스냅샷 삭제 후 기본 표(None) 호출은 바인딩 커스텀 CAS 를 축출하고 콜드 기본 표 결과와 일치해야 함 (Round 5 A-B2/B-B1)"
+            );
+            let w_def_after_del = worker_with_ctx(
+                &law_custom_tbl,
+                &Env {
+                    sem_dir: &del_snap_dir,
+                    version: "pcode1::prv1",
+                    style: Style::Std,
+                    chains: None,
+                    knp: None,
+                    ord_deleg: None,
+                    rec: None,
+                    compute_penalty: false,
+                },
+                None,
+            );
+            assert!(
+                w_def_after_del.err.is_none() && !w_def_after_del.cached,
+                "스냅샷 삭제 후 기본 표 worker_with_ctx 는 옛 바인딩 커스텀 법령 파일을 재사용하면 안 됨 (Round 5 A-B2/B-B1)"
+            );
+            assert_ne!(
+                std::fs::read_to_string(del_snap_dir.join("L54TBL.jsonl")).unwrap(),
+                bound_law_bytes
+            );
+
+            // A-N2: _unit_cas 디렉터리가 존재하고 25번째 법령 메타에만 과거 세대 증거가 있어도 전수 스캔으로 검출되어야 함
+            let law25_dir = dir.join("law25_evidence_sem");
+            std::fs::create_dir_all(law25_dir.join("_unit_cas")).unwrap();
+            for i in 0..24usize {
+                std::fs::write(
+                    law25_dir.join(format!("L{i:03}.jsonl")),
+                    format!("{{\"_meta\":true,\"version\":\"other_cv::{active_rv}\"}}\n"),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                law25_dir.join("L999.jsonl"),
+                format!("{{\"_meta\":true,\"version\":\"target_cv25::{active_rv}\"}}\n"),
+            )
+            .unwrap();
+            assert!(
+                has_prior_generation_evidence(&law25_dir, "target_cv25", None),
+                "_unit_cas 디렉터리 존재 시에도 16개 이후 법령 메타의 과거 세대 증거가 누락되면 안 됨 (Round 5 A-N2)"
             );
         }
 

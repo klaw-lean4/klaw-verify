@@ -673,13 +673,38 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
         std::fs::remove_file(&marker_p).unwrap();
     }
     assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
-    // #54 Round 4 A-B1 / B-B1: sem/<lid>.jsonl 의 rules_ver 스냅샷이 활성 기본 표(kterm::TABLE)와 다른 커스텀 표에 바인딩돼 있으면 rec_hit 는 반드시 미스여야 함
+    // #54 Round 4/5 A-B1 / A-B2 / B-B1:
+    // 심볼릭 rules_ver 가 기록된 sem/<lid>.jsonl 은 스냅샷이 부재(삭제)이거나 다른 커스텀 표에 바인딩돼 있으면 rec_hit 가 반드시 false 여야 하며,
+    // 활성 기본 표(kterm::TABLE) 원문과 일치하는 스냅샷이 존재할 때만 rec_hit 가 true 여야 함.
     std::fs::write(
         sem_dir.join("L1.jsonl"),
         "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
     )
     .unwrap();
-    assert!(rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig));
+    assert!(
+        !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+        "심볼릭 rules_ver 스냅샷이 부재/삭제된 상태에서 기존 sem 파일이 있으면 rec_hit 는 false 여야 함 (Round 5 B-B1)"
+    );
+    if let Some(active_kb_bytes) = ksem_front::kterm::active_rules_bytes() {
+        if let Ok(active_kb_str) = std::str::from_utf8(&active_kb_bytes) {
+            let snap_p = sem::persist_rules_snapshot(&sem_dir, "prv_custom", None, Some(active_kb_str)).unwrap();
+            std::fs::write(
+                sem_dir.join("L1.jsonl"),
+                "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+            )
+            .unwrap();
+            std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
+            assert!(
+                rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+                "활성 기본 표 스냅샷에 바인딩된 경우에는 rec_hit 가 true 여야 함"
+            );
+            std::fs::remove_file(&snap_p).unwrap();
+            assert!(
+                !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
+                "스냅샷 삭제 직후 rec_hit 는 반드시 false(과잉 무효화)로 떨어져야 함 (Round 5 B-B1)"
+            );
+        }
+    }
     sem::persist_rules_snapshot(
         &sem_dir,
         "prv_custom",
@@ -687,6 +712,12 @@ fn issue_911_rec_hit_verifies_record_file_contents() {
         Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"쪼개거나","to":"명칭"}]}"#),
     )
     .unwrap();
+    std::fs::write(
+        sem_dir.join("L1.jsonl"),
+        "{\"_meta\":true,\"version\":\"test::prv_custom\"}\n",
+    )
+    .unwrap();
+    std::fs::write(klaw_rec::recpkl::rec_path(&rec_dir, "L1"), klaw_rec::recpkl::dumps(&good)).unwrap();
     assert!(
         !rec_hit(false, &idx, &rec_dir, &sem_dir, "L1", &ver, &sha, &cs, &sig),
         "커스텀 표 스냅샷에 바인딩된 sem 파일에 대해 기본 표 CLI rec_hit 가 true 이면 안 됨 (A-B1/B-B1)"

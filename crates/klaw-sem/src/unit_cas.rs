@@ -1258,33 +1258,257 @@ fn shard_file_contains_code_ver_fast(path: &Path, target_bytes: &[u8]) -> bool {
     false
 }
 
+/// `IndexMap` 할당 없이 단일 샤드 파일에서 모든 유효 `code_ver` 집합을 추출한다 (`#54` Round 5 A-B1 / B-B2).
+fn collect_shard_file_code_vers_fast(path: &Path, out: &mut BTreeSet<String>) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.take(MAX_SHARD_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    if buf.len() as u64 > MAX_SHARD_FILE_BYTES || buf.len() < HEADER_LEN || &buf[..8] != PACK_MAGIC
+    {
+        return false;
+    }
+    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let body_len = u64::from_le_bytes([
+        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+    ]);
+    let body = &buf[HEADER_LEN..];
+    if body_len != body.len() as u64 {
+        return false;
+    }
+    let mut cur = 0usize;
+    for _ in 0..count {
+        if cur >= body.len() {
+            return false;
+        }
+        cur += 1;
+        let Ok(cl_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_cl) = cur.checked_add(cl_len as usize) else {
+            return false;
+        };
+        if next_cl > body.len() {
+            return false;
+        }
+        cur = next_cl;
+        let Ok(cv_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_cv) = cur.checked_add(cv_len as usize) else {
+            return false;
+        };
+        if next_cv > body.len() {
+            return false;
+        }
+        let Ok(cv_str) = std::str::from_utf8(&body[cur..next_cv]) else {
+            return false;
+        };
+        if is_safe_ver_token(cv_str) && !out.contains(cv_str) {
+            out.insert(cv_str.to_string());
+        }
+        cur = next_cv;
+        let Ok(rv_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_rv) = cur.checked_add(rv_len as usize) else {
+            return false;
+        };
+        if next_rv > body.len() {
+            return false;
+        }
+        cur = next_rv;
+        let Some(next_meta) = cur.checked_add(29) else {
+            return false;
+        };
+        if next_meta > body.len() {
+            return false;
+        }
+        cur = next_meta;
+        let Ok(pl_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_pl) = cur.checked_add(pl_len as usize) else {
+            return false;
+        };
+        if next_pl > body.len() {
+            return false;
+        }
+        cur = next_pl;
+    }
+    cur == body.len()
+}
+
+fn shard_file_contains_rules_ver_fast(path: &Path, target_bytes: &[u8]) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if f.take(MAX_SHARD_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    if buf.len() as u64 > MAX_SHARD_FILE_BYTES || buf.len() < HEADER_LEN || &buf[..8] != PACK_MAGIC
+    {
+        return false;
+    }
+    let count = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let body_len = u64::from_le_bytes([
+        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+    ]);
+    let body = &buf[HEADER_LEN..];
+    if body_len != body.len() as u64 {
+        return false;
+    }
+    let mut cur = 0usize;
+    for _ in 0..count {
+        if cur >= body.len() {
+            return false;
+        }
+        cur += 1;
+        let Ok(cl_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_cl) = cur.checked_add(cl_len as usize) else {
+            return false;
+        };
+        if next_cl > body.len() {
+            return false;
+        }
+        cur = next_cl;
+        let Ok(cv_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_cv) = cur.checked_add(cv_len as usize) else {
+            return false;
+        };
+        if next_cv > body.len() {
+            return false;
+        }
+        cur = next_cv;
+        let Ok(rv_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_rv) = cur.checked_add(rv_len as usize) else {
+            return false;
+        };
+        if next_rv > body.len() {
+            return false;
+        }
+        if &body[cur..next_rv] == target_bytes {
+            return true;
+        }
+        cur = next_rv;
+        let Some(next_meta) = cur.checked_add(29) else {
+            return false;
+        };
+        if next_meta > body.len() {
+            return false;
+        }
+        cur = next_meta;
+        let Ok(pl_len) = take_u32(body, &mut cur) else {
+            return false;
+        };
+        let Some(next_pl) = cur.checked_add(pl_len as usize) else {
+            return false;
+        };
+        if next_pl > body.len() {
+            return false;
+        }
+        cur = next_pl;
+    }
+    false
+}
+
+pub fn cas_has_any_record_for_rules_ver(sem_dir: &Path, target_rules_ver: &str) -> bool {
+    if target_rules_ver.is_empty() {
+        return false;
+    }
+    for shards in live_cas_shards_for_dir(sem_dir) {
+        for sh in shards.iter() {
+            let g = sh.lock().unwrap();
+            if g.map.values().any(|rec| rec.rules_ver == target_rules_ver) {
+                return true;
+            }
+        }
+    }
+    let cas_dir = sem_dir.join("_unit_cas");
+    if !cas_dir.is_dir() {
+        return false;
+    }
+    let target_bytes = target_rules_ver.as_bytes();
+    for shard_idx in 0..NUM_SHARDS {
+        let p = shard_path(&cas_dir, shard_idx);
+        if shard_file_contains_rules_ver_fast(&p, target_bytes) {
+            return true;
+        }
+    }
+    false
+}
+
+type PackStampEntry = (u8, u64, u64, u32, u64);
+
 fn cas_code_vers_ledger_path(cas_dir: &Path) -> PathBuf {
     cas_dir.join("_cas_code_vers.json")
 }
 
-fn stat_cas_packs(cas_dir: &Path) -> Option<(u32, u64)> {
+fn stat_cas_packs(cas_dir: &Path) -> Option<Vec<PackStampEntry>> {
     let rd = fs::read_dir(cas_dir).ok()?;
-    let mut pack_count = 0u32;
-    let mut total_bytes = 0u64;
-    for ent in rd.flatten() {
+    let mut packs = Vec::new();
+    for ent in rd {
+        let ent = ent.ok()?;
         let fname = ent.file_name();
         let Some(s) = fname.to_str() else { continue };
         if s.starts_with("b_") && s.ends_with(".pack") && s.len() == 9 {
-            let md = ent.metadata().ok()?;
-            if md.is_file() {
-                pack_count += 1;
-                total_bytes = total_bytes.saturating_add(md.len());
+            let idx = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let sym_md = fs::symlink_metadata(ent.path()).ok()?;
+            if sym_md.file_type().is_symlink() || !sym_md.is_file() {
+                return None;
             }
+            let (mtime_sec, mtime_nsec) = sym_md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                sym_md.ino()
+            };
+            #[cfg(not(unix))]
+            let ino = sym_md
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            packs.push((idx, sym_md.len(), mtime_sec, mtime_nsec, ino));
         }
     }
-    Some((pack_count, total_bytes))
+    packs.sort_by_key(|e| e.0);
+    Some(packs)
 }
 
-fn compute_cas_ledger_sha256(pack_count: u32, total_bytes: u64, vers: &BTreeSet<String>) -> String {
+fn compute_cas_ledger_sha256(packs: &[PackStampEntry], vers: &BTreeSet<String>) -> String {
     let mut h = Sha256::new();
-    h.update(b"klaw-cas-code-vers-v1\0");
-    h.update(pack_count.to_le_bytes());
-    h.update(total_bytes.to_le_bytes());
+    h.update(b"klaw-cas-code-vers-v2\0");
+    h.update((packs.len() as u32).to_le_bytes());
+    for &(idx, len, msec, mnsec, ino) in packs {
+        h.update([idx]);
+        h.update(len.to_le_bytes());
+        h.update(msec.to_le_bytes());
+        h.update(mnsec.to_le_bytes());
+        h.update(ino.to_le_bytes());
+    }
     h.update((vers.len() as u32).to_le_bytes());
     for v in vers {
         h.update((v.len() as u32).to_le_bytes());
@@ -1295,21 +1519,30 @@ fn compute_cas_ledger_sha256(pack_count: u32, total_bytes: u64, vers: &BTreeSet<
 
 fn read_verified_cas_ledger(
     cas_dir: &Path,
-    pack_count: u32,
-    total_bytes: u64,
+    expected_packs: &[PackStampEntry],
 ) -> Option<BTreeSet<String>> {
     let p = cas_code_vers_ledger_path(cas_dir);
     let (raw, _) = read_file_capped(&p, MAX_SMALL_SPEC_BYTES).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let obj = v.as_object()?;
-    if obj.get("schema").and_then(|x| x.as_u64()) != Some(1) {
+    if obj.get("schema").and_then(|x| x.as_u64()) != Some(2) {
         return None;
     }
-    if obj.get("pack_count").and_then(|x| x.as_u64()) != Some(pack_count as u64) {
+    let packs_arr = obj.get("packs")?.as_array()?;
+    if packs_arr.len() != expected_packs.len() {
         return None;
     }
-    if obj.get("total_bytes").and_then(|x| x.as_u64()) != Some(total_bytes) {
-        return None;
+    for (item, &(idx, len, msec, mnsec, ino)) in packs_arr.iter().zip(expected_packs.iter()) {
+        let row = item.as_array()?;
+        if row.len() != 5
+            || row[0].as_u64() != Some(idx as u64)
+            || row[1].as_u64() != Some(len)
+            || row[2].as_u64() != Some(msec)
+            || row[3].as_u64() != Some(mnsec as u64)
+            || row[4].as_u64() != Some(ino)
+        {
+            return None;
+        }
     }
     let arr = obj.get("code_vers")?.as_array()?;
     let mut vers = BTreeSet::new();
@@ -1318,49 +1551,61 @@ fn read_verified_cas_ledger(
         vers.insert(s.to_string());
     }
     let got_sha = obj.get("sha256")?.as_str()?;
-    if compute_cas_ledger_sha256(pack_count, total_bytes, &vers) != got_sha {
+    if compute_cas_ledger_sha256(expected_packs, &vers) != got_sha {
         return None;
     }
     Some(vers)
 }
 
-fn write_cas_ledger(cas_dir: &Path, extra_vers: &BTreeSet<String>) {
-    let Some((pack_count, total_bytes)) = stat_cas_packs(cas_dir) else {
+/// 원장 발급은 항상 디스크의 **전체** `b_*.pack` 샤드에서 실제로 수집한 완전한 `code_ver` 집합이고
+/// 스캔 전후 샤드별 `(idx, len, mtime, ino)` 스탬프가 불변일 때만 기록한다 (`#54` Round 5 A-B1 / B-B2).
+fn rebuild_cas_ledger_from_all_shards(cas_dir: &Path) {
+    let ledger_p = cas_code_vers_ledger_path(cas_dir);
+    let Some(pre_packs) = stat_cas_packs(cas_dir) else {
+        let _ = fs::remove_file(&ledger_p);
         return;
     };
-    let mut vers = extra_vers.clone();
-    if let Ok((raw, _)) =
-        read_file_capped(&cas_code_vers_ledger_path(cas_dir), MAX_SMALL_SPEC_BYTES)
-    {
-        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-            if let Some(arr) = v.get("code_vers").and_then(|x| x.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str().filter(|s| is_safe_ver_token(s)) {
-                        vers.insert(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if vers.len() > 2048 {
+    if pre_packs.is_empty() {
+        let _ = fs::remove_file(&ledger_p);
         return;
     }
-    let sha = compute_cas_ledger_sha256(pack_count, total_bytes, &vers);
+    let mut all_vers = BTreeSet::new();
+    for &(idx, ..) in &pre_packs {
+        let p = shard_path(cas_dir, idx as usize);
+        if !collect_shard_file_code_vers_fast(&p, &mut all_vers) {
+            let _ = fs::remove_file(&ledger_p);
+            return;
+        }
+    }
+    if all_vers.len() > 2048 {
+        let _ = fs::remove_file(&ledger_p);
+        return;
+    }
+    let Some(post_packs) = stat_cas_packs(cas_dir) else {
+        let _ = fs::remove_file(&ledger_p);
+        return;
+    };
+    if pre_packs != post_packs {
+        let _ = fs::remove_file(&ledger_p);
+        return;
+    }
+    let packs_json: Vec<Value> = post_packs
+        .iter()
+        .map(|&(idx, len, msec, mnsec, ino)| serde_json::json!([idx, len, msec, mnsec, ino]))
+        .collect();
+    let sha = compute_cas_ledger_sha256(&post_packs, &all_vers);
     let doc = serde_json::json!({
-        "schema": 1,
-        "pack_count": pack_count,
-        "total_bytes": total_bytes,
-        "code_vers": vers,
+        "schema": 2,
+        "packs": packs_json,
+        "code_vers": all_vers,
         "sha256": sha,
     });
     if let Ok(bytes) = serde_json::to_vec(&doc) {
-        let _ = atomic_write_bytes(&cas_code_vers_ledger_path(cas_dir), &bytes);
+        let _ = atomic_write_bytes(&ledger_p, &bytes);
     }
 }
 
-/// `sem_dir/_unit_cas/b_*.pack` (및 활성 배치 메모리 샤드)에 지정한 `target_code_ver` 레코드가 하나라도 존재하는지 검사한다 (`#54` Round 3/4 B-R3-2, A-N1, B-N1).
-/// 정상 플러시된 `_unit_cas` 는 `(pack_count, total_bytes, sha256)` 검증된 `_cas_code_vers.json` 원장으로 샤드 파일 오픈 없이 O(1) 판정하고,
-/// 원장이 없거나 샤드 메타데이터와 어긋날 때만 무할당 바이너리 커서 스캔(`shard_file_contains_code_ver_fast`)으로 폴백한다.
+/// `sem_dir/_unit_cas/b_*.pack` (및 활성 인메모리 샤드)에 지정한 `target_code_ver` 레코드가 하나라도 존재하는지 검사한다 (`#54` Round 3..5).
 pub fn cas_has_any_record_for_code_ver(sem_dir: &Path, target_code_ver: &str) -> bool {
     if target_code_ver.is_empty() {
         return false;
@@ -1377,11 +1622,11 @@ pub fn cas_has_any_record_for_code_ver(sem_dir: &Path, target_code_ver: &str) ->
     if !cas_dir.is_dir() {
         return false;
     }
-    if let Some((pack_count, total_bytes)) = stat_cas_packs(&cas_dir) {
-        if pack_count == 0 {
+    if let Some(packs) = stat_cas_packs(&cas_dir) {
+        if packs.is_empty() {
             return false;
         }
-        if let Some(vers) = read_verified_cas_ledger(&cas_dir, pack_count, total_bytes) {
+        if let Some(vers) = read_verified_cas_ledger(&cas_dir, &packs) {
             return vers.contains(target_code_ver);
         }
     }
@@ -1395,7 +1640,7 @@ pub fn cas_has_any_record_for_code_ver(sem_dir: &Path, target_code_ver: &str) ->
     false
 }
 
-/// 동일 심볼릭 `rules_ver` 에 다른 내용의 규칙 스냅샷이 재바인딩될 때 기존 `target_rules_ver` CAS 엔트리를 즉시 제거한다 (`#54` Round 4 A-B1).
+/// 동일 심볼릭 `rules_ver` 의 스냅샷 재바인딩·삭제·손상 복구 시 기존 `target_rules_ver` CAS 엔트리를 즉시 제거한다 (`#54` Round 4/5 A-B1, A-B2, A-N3).
 pub fn cas_purge_rules_ver(sem_dir: &Path, target_rules_ver: &str) {
     if target_rules_ver.is_empty() {
         return;
@@ -1422,27 +1667,36 @@ pub fn cas_purge_rules_ver(sem_dir: &Path, target_rules_ver: &str) {
     let target_bytes = target_rules_ver.as_bytes();
     for shard_idx in 0..NUM_SHARDS {
         let p = shard_path(&cas_dir, shard_idx);
-        let Ok(mut f) = File::open(&p) else {
+        let Ok(f) = File::open(&p) else {
             continue;
         };
         let mut raw = Vec::new();
-        if f.read_to_end(&mut raw).is_err() {
+        if f.take(MAX_SHARD_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            continue;
+        }
+        if raw.len() as u64 > MAX_SHARD_FILE_BYTES {
+            drop(raw);
+            let _ = fs::remove_file(&p);
             continue;
         }
         if !raw.windows(target_bytes.len()).any(|w| w == target_bytes) {
             continue;
         }
-        drop(f);
         let mut m = decode_shard_file(&p, shard_idx);
         let before = m.len();
         m.retain(|_, rec| rec.rules_ver != target_rules_ver);
         if m.len() != before {
-            if let Ok(encoded) = encode_shard(shard_idx, &m) {
+            if m.is_empty() {
+                let _ = fs::remove_file(&p);
+            } else if let Ok(encoded) = encode_shard(shard_idx, &m) {
                 let _ = atomic_write_bytes(&p, &encoded);
             }
         }
     }
-    let _ = fs::remove_file(cas_code_vers_ledger_path(&cas_dir));
+    rebuild_cas_ledger_from_all_shards(&cas_dir);
 }
 
 type CasShardArray = [Mutex<ShardState>; NUM_SHARDS];
@@ -1766,7 +2020,6 @@ impl UnitCas {
 
     pub fn flush_dirty(&self) -> Result<usize, String> {
         let mut flushed = 0usize;
-        let mut touched_vers = BTreeSet::new();
         for idx in 0..NUM_SHARDS {
             let mut st = self.shards[idx].lock().unwrap();
             if st.dirty_keys.is_empty() {
@@ -1787,11 +2040,6 @@ impl UnitCas {
                 let mut dirty_keep = st.dirty_keys.clone();
                 evict_deterministic(&mut merged, &mut dirty_keep);
             }
-            for rec in merged.values() {
-                if is_safe_ver_token(&rec.code_ver) {
-                    touched_vers.insert(rec.code_ver.clone());
-                }
-            }
             let bytes = encode_shard(idx, &merged)?;
             atomic_write_bytes(&p, &bytes)?;
             st.map = merged;
@@ -1799,7 +2047,7 @@ impl UnitCas {
             flushed += 1;
         }
         if flushed > 0 {
-            write_cas_ledger(&self.cas_dir, &touched_vers);
+            rebuild_cas_ledger_from_all_shards(&self.cas_dir);
         }
         Ok(flushed)
     }
