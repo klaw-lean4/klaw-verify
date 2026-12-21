@@ -934,6 +934,7 @@ pub struct CheckCacheStats {
     pub annex_law_misses: usize,
     pub detc_hits: usize,
     pub detc_misses: usize,
+    pub computed_structural_shas: usize,
 }
 
 
@@ -1578,18 +1579,20 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     for (rel_i, item) in line_results.into_iter().enumerate() {
                         let (rl, fl, out, ext, st, dst_before, dst_after, alt_norms) = item
                             .map_err(|e| format!("refs[{}]: {e}", run.start_idx + rel_i))?;
-                        for d_opt in [dst_before, dst_after] {
-                            if let Some(d_id) = d_opt {
-                                dst_map.entry(d_id).or_insert_with_key(|k| {
-                                    ck.law_structural_sha_by_id(k).map(str::to_string)
+                        if ekey_opt.is_some() {
+                            for d_opt in [dst_before, dst_after] {
+                                if let Some(d_id) = d_opt {
+                                    dst_map.entry(d_id).or_insert_with_key(|k| {
+                                        ck.law_structural_sha_by_id(k).map(str::to_string)
+                                    });
+                                }
+                            }
+                            for norm_nm in alt_norms {
+                                alt_map.entry(norm_nm).or_insert_with_key(|k| {
+                                    ck.law_by_norm_name_sha(k)
+                                        .map(|(id, sha)| (id.to_string(), sha.to_string()))
                                 });
                             }
-                        }
-                        for norm_nm in alt_norms {
-                            alt_map.entry(norm_nm).or_insert_with_key(|k| {
-                                ck.law_by_norm_name_sha(k)
-                                    .map(|(id, sha)| (id.to_string(), sha.to_string()))
-                            });
                         }
                         refs_out.push_str(&rl);
                         if out.ok {
@@ -1882,6 +1885,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         sinks.push(s);
     }
     commit_all(sinks)?;
+    cstats.computed_structural_shas = ck.computed_structural_sha_count();
     Ok(cstats)
 }
 
@@ -2270,9 +2274,22 @@ mod tests {
             }
         };
 
-        // A) 초기 예열 및 100% 히트 확인
-        let (_, a_warm) = mk_args("a_warm", Some(&cache_dir));
+        // A0) nb-2 전체 비캐시 실행 경로(`--cache-dir` 미지정, dst + alts + junyong + annex 포함) 구조 SHA 0회 계산 검증
+        let (d_nocache_init, a_nocache_init) = mk_args("a0_nocache_full", None);
+        let st_nocache_init = run_check(&a_nocache_init).unwrap();
+        assert_eq!(
+            st_nocache_init.computed_structural_shas, 0,
+            "full run_check without --cache-dir must compute 0 structural SHAs across edges, alts, junyong, and annex"
+        );
+
+        // A) 초기 예열 및 100% 히트 확인 (대조: 캐시 활성 시에는 src/dst/alts/annex 구조 SHA가 온디맨드 계산됨)
+        let (d_warm, a_warm) = mk_args("a_warm", Some(&cache_dir));
         let st_warm = run_check(&a_warm).unwrap();
+        assert!(
+            st_warm.computed_structural_shas > 0,
+            "cached run_check must compute on-demand structural SHAs for cache keys and witnesses"
+        );
+        assert_zero_diff(&d_nocache_init, &d_warm, "nocache_vs_warm_init");
         assert_eq!((st_warm.edge_law_hits, st_warm.edge_law_misses), (0, 3));
         assert_eq!((st_warm.annex_law_hits, st_warm.annex_law_misses), (0, 1));
 
@@ -2404,14 +2421,51 @@ mod tests {
             pack_files.iter().any(|p| p.to_string_lossy().contains("/annex/")),
             "expected annex/*.pack files in cache"
         );
-        for (idx, p) in pack_files.iter().enumerate() {
-            if idx % 2 == 0 {
+        let mut edge_idx = 0usize;
+        for p in &pack_files {
+            let is_annex = p.to_string_lossy().contains("/annex/");
+            if is_annex {
+                // annex 팩: 헤더·길이·JSON 문법은 완전히 유효한 채 내부 아스키 숫자 1바이트만 치환해 봉투 SHA-256 검증을 직접 겨냥한다.
                 let mut bytes = fs::read(p).unwrap();
-                let last = bytes.len() - 1;
-                bytes[last] ^= 0xff;
+                let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
+                let pos = payload
+                    .windows(4)
+                    .position(|w| w == b"0006")
+                    .expect("annex payload JSON must contain law id prefix 0006");
+                payload[pos + 3] = b'9';
+                assert!(
+                    serde_json::from_slice::<CachedAnnexRun>(payload).is_ok(),
+                    "tampered annex payload must remain valid JSON so only envelope SHA-256 catches it"
+                );
                 fs::write(p, bytes).unwrap();
             } else {
-                fs::write(p, b"TRUNC").unwrap();
+                match edge_idx % 3 {
+                    0 => {
+                        // edges 팩 0: 유효 JSON·동일 길이를 유지한 내부 아스키 문자 1바이트 치환(봉투 SHA-256 전용 변이 검출)
+                        let mut bytes = fs::read(p).unwrap();
+                        let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
+                        let pos = payload
+                            .windows(3)
+                            .position(|w| w == b"000")
+                            .expect("edge payload JSON must contain law id prefix 000");
+                        payload[pos] = if payload[pos] == b'0' { b'9' } else { b'0' };
+                        assert!(
+                            serde_json::from_slice::<CachedEdgeRun>(payload).is_ok(),
+                            "tampered edge payload must remain valid JSON so only envelope SHA-256 catches it"
+                        );
+                        fs::write(p, bytes).unwrap();
+                    }
+                    1 => {
+                        let mut bytes = fs::read(p).unwrap();
+                        let last = bytes.len() - 1;
+                        bytes[last] ^= 0xff;
+                        fs::write(p, bytes).unwrap();
+                    }
+                    _ => {
+                        fs::write(p, b"TRUNC").unwrap();
+                    }
+                }
+                edge_idx += 1;
             }
         }
 

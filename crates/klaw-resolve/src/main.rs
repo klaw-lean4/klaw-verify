@@ -1917,13 +1917,32 @@ mod tests {
         assert_eq!(law_jsons.len(), 3, "expected 3 CachedResolveLaw .json entries");
 
         for (i, p) in head_packs.iter().enumerate() {
-            if i % 2 == 0 {
-                let mut b = fs::read(p).unwrap();
-                let last = b.len() - 1;
-                b[last] ^= 0x80;
-                fs::write(p, b).unwrap();
-            } else {
-                fs::write(p, b"KLWRH").unwrap();
+            match i % 3 {
+                0 => {
+                    // 헤더·길이와 CachedLawHead JSON 문법은 완전히 유효한 채 내부 법령 ID 아스키 숫자 1바이트만 치환
+                    let mut b = fs::read(p).unwrap();
+                    let payload = &mut b[48..];
+                    let pos = payload
+                        .windows(6)
+                        .position(|w| w == br#""id":""#)
+                        .expect("CachedLawHead JSON must contain id field")
+                        + 6;
+                    payload[pos] = if payload[pos] == b'9' { b'8' } else { b'9' };
+                    assert!(
+                        serde_json::from_slice::<klaw_resolve::CachedLawHead>(payload).is_ok(),
+                        "tampered LawHead payload must remain valid JSON so only KLWRH01 SHA-256 catches it"
+                    );
+                    fs::write(p, b).unwrap();
+                }
+                1 => {
+                    let mut b = fs::read(p).unwrap();
+                    let last = b.len() - 1;
+                    b[last] ^= 0x80;
+                    fs::write(p, b).unwrap();
+                }
+                _ => {
+                    fs::write(p, b"KLWRH").unwrap();
+                }
             }
         }
         for (i, p) in law_jsons.iter().enumerate() {

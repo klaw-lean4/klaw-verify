@@ -1881,14 +1881,28 @@ mod tests {
                 .unwrap();
             bucket_cache::store_bucket(&norm_cache, 2, sig, b"BADINNER_PAYLOAD_BYTES").unwrap();
         }
+        // 4) 버킷 03: 외측·내측 헤더와 채널 길이는 모두 유효한 채 채널 JSONL 데이터 내부 아스키 1바이트만 치환
+        //    (봉투 SHA-256 비교를 제거한 변이는 내측 디코딩을 그대로 통과해 히트/0-Diff 단언이 반드시 실패함)
+        {
+            let p3 = &packs_by_bucket[3].1;
+            let mut raw = fs::read(p3).unwrap();
+            let needle = b"002003";
+            let pos = raw[52..]
+                .windows(needle.len())
+                .rposition(|w| w == needle)
+                .expect("bucket 03 channel data must contain law id 002003")
+                + 52;
+            raw[pos + 5] = b'9';
+            fs::write(p3, raw).unwrap();
+        }
 
         let out_heal = root.join("out_heal");
         let (h_heal, m_heal) =
             run_checks_dir(&shards_dir, &out_heal, 2, true, Some(&cache_dir));
         assert_eq!(
             (h_heal, m_heal),
-            (61, 3),
-            "only the 3 corrupted buckets (outer bitflip, truncated, bad inner payload) must miss and self-heal"
+            (60, 4),
+            "only the 4 corrupted buckets (tail bitflip, truncated, bad inner magic, interior channel byte tamper) must miss and self-heal"
         );
 
         let check_files = [

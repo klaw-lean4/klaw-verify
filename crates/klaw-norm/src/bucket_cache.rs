@@ -95,6 +95,42 @@ impl<W: Write> Write for HashingWriter<'_, W> {
     }
 }
 
+fn acquire_repair_lock(cache_dir: &Path) -> Option<File> {
+    let lock_path = cache_dir.join(".bucket_repair.lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.len() == b.len() && a.modified().ok() == b.modified().ok()
+}
+
+/// 열었던 손상 팩(`opened_md`)과 현재 경로 `path` 의 파일 신원(`dev`/`ino`)을 `.bucket_repair.lock`
+/// 배타 잠금 아래에서 재확인해, 동시 실행 프로세스가 이미 유효 팩으로 원자 교체(`rename`)한 경우에는
+/// 새 유효 팩을 삭제하지 않는다 (`#60` 동시 손상 복구 레이스 해소).
+fn evict_corrupt_if_same_file(cache_dir: &Path, path: &Path, opened_md: &fs::Metadata) {
+    let _guard = acquire_repair_lock(cache_dir);
+    if let Ok(cur_md) = fs::symlink_metadata(path) {
+        if same_file_identity(opened_md, &cur_md) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// 64 KiB 고정 버퍼 스트리밍으로 봉투 SHA-256 을 선검증한 뒤 페이로드 리더를 콜백에 전달한다 (`nb-1`: 전체 페이로드 메모리 적재 제거).
 pub fn load_bucket_streaming<F, T>(
     cache_dir: &Path,
@@ -110,8 +146,8 @@ where
     }
     let p = bucket_path(cache_dir, bucket, sig);
     let mut f = File::open(&p).ok()?;
-    let file_len = match f.metadata() {
-        Ok(md) => md.len(),
+    let opened_md = match f.metadata() {
+        Ok(md) => md,
         Err(e) => {
             eprintln!(
                 "klaw-norm: bucket_cache 메타 읽기 실패({}): {e} — 미스로 처리합니다",
@@ -120,12 +156,14 @@ where
             return None;
         }
     };
+    let file_len = opened_md.len();
     if file_len < ENVELOPE_HEADER_LEN as u64 {
         eprintln!(
             "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={file_len}) — 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
     let mut hdr = [0u8; ENVELOPE_HEADER_LEN];
@@ -141,7 +179,8 @@ where
             "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={file_len}) — 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
     let stored_bucket = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
@@ -156,7 +195,8 @@ where
             "klaw-norm: bucket_cache 무결성 불일치({}): 버킷/길이 불일치 — 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
 
@@ -172,7 +212,8 @@ where
                     "klaw-norm: bucket_cache 조기 EOF({}) — 손상 캐시를 폐기하고 재계산합니다",
                     p.display()
                 );
-                let _ = fs::remove_file(&p);
+                drop(f);
+                evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
                 return None;
             }
             Ok(n) => {
@@ -195,7 +236,8 @@ where
             "klaw-norm: bucket_cache 체크섬 불일치({}) — 손상 캐시를 폐기하고 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
 
@@ -208,13 +250,15 @@ where
         return None;
     }
     let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, f.take(stored_len));
-    match decode_payload(&mut reader, stored_len) {
+    let decoded = decode_payload(&mut reader, stored_len);
+    drop(reader);
+    match decoded {
         Ok(val) => Some(val),
         Err(reason) => {
             eprintln!(
                 "[주의] klaw-norm: bucket_cache 페이로드 손상(bucket={bucket:02}): {reason} — 폐기 후 재계산합니다"
             );
-            let _ = fs::remove_file(&p);
+            evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
             None
         }
     }
@@ -288,9 +332,12 @@ where
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", dst.display()));
+    {
+        let _guard = acquire_repair_lock(cache_dir);
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", dst.display()));
+        }
     }
     Ok(())
 }
@@ -506,6 +553,63 @@ mod tests {
         });
         assert!(err_res.is_err());
         assert!(!bucket_path(&dir, 0, &err_keys[0]).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_corrupt_repair_does_not_delete_newly_published_valid_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_bcache_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sig = bucket_key("src_race", true, "n0", "q0", "d0", "l0");
+        let p = bucket_path(&dir, 0, &sig);
+
+        // 1) A가 열었을 때는 손상된 내측 페이로드를 담은 구 inode였고, 디코딩 실패 직전 B가 동일 경로로 유효 팩을 원자 발행한 경우:
+        //    A는 None(미스)을 반환하되 B가 발행한 새 유효 팩 inode를 지우면 안 된다.
+        store_bucket(&dir, 0, &sig, b"BAD_INNER_PAYLOAD").unwrap();
+        let res_a: Option<Vec<u8>> = load_bucket_streaming(&dir, 0, &sig, |r, _len| {
+            let mut tmp_buf = Vec::new();
+            r.read_to_end(&mut tmp_buf).unwrap();
+            // 동시 실행 프로세스 B가 새 유효 팩을 원자 rename으로 발행
+            store_bucket(&dir, 0, &sig, b"VALID_REPLACEMENT_FROM_B").unwrap();
+            Err("simulated inner decode failure on stale inode".into())
+        });
+        assert!(res_a.is_none(), "reader A on corrupt stale inode must return None");
+        assert!(p.exists(), "reader A must NOT delete writer B's newly renamed valid pack");
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_REPLACEMENT_FROM_B"[..]),
+            "subsequent reader must hit B's valid replacement pack without recomputing"
+        );
+
+        // 2) 대조(양성): 교체 없이 여전히 동일한 손상 inode가 남아 있을 때는 정상 삭제되어야 한다.
+        fs::write(&p, b"KLWNB01 SHORT").unwrap();
+        assert!(load_bucket(&dir, 0, &sig).is_none());
+        assert!(!p.exists(), "unreplaced corrupt pack must still be evicted");
+
+        // 3) 외측 체크섬 불일치 경로 멀티스레드 경합: 잠금 보유 중 B가 원자 교체하면 A의 지연 퇴거가 B의 유효 팩을 보존해야 한다.
+        let mut corrupt_outer = vec![0u8; ENVELOPE_HEADER_LEN + 64];
+        corrupt_outer[..8].copy_from_slice(ENVELOPE_MAGIC);
+        corrupt_outer[8..12].copy_from_slice(&0u32.to_le_bytes());
+        corrupt_outer[12..20].copy_from_slice(&64u64.to_le_bytes());
+        corrupt_outer[20..52].copy_from_slice(&[0xabu8; 32]);
+        fs::write(&p, &corrupt_outer).unwrap();
+        let opened_corrupt_md = fs::symlink_metadata(&p).unwrap();
+        store_bucket(&dir, 0, &sig, b"VALID_OUTER_REPLACEMENT_FROM_B").unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &opened_corrupt_md);
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_OUTER_REPLACEMENT_FROM_B"[..]),
+            "evict_corrupt_if_same_file must preserve atomically replaced valid pack"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
