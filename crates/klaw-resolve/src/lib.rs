@@ -91,6 +91,77 @@ fn head_envelope_digest(hkey: &str, payload: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// 캐시 파일 퇴거·발행을 직렬화하는 샤드 디렉터리 배타 잠금 (`#62` nb-3, klaw-norm과 동일 규율).
+fn acquire_cache_repair_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".resolve_repair.lock"))
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_cache_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_cache_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정·생성시각을 모두
+    // 대조하고 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유된다. 잔여 한계와 최악 결과
+    // (유효 팩 삭제 시 재계산뿐)는 klaw-norm bucket_cache의 동일 함수 주석 참조.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 캐시 파일(`opened_md`)과 현재 경로의 신원이 같을 때만 잠금 아래에서 삭제한다.
+/// 동시 실행이 이미 유효 항목으로 원자 교체했으면 보존하고, 잠금 획득에 실패하면 삭제 자체를
+/// 건너뛴다(fail-closed, 미스 처리만). 심링크면 대상 신원을 대조해 링크 자체만 제거한다.
+pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Metadata) {
+    let Some(parent) = path.parent() else { return };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return;
+    };
+    let Ok(link_md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match std::fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
+        }
+    } else {
+        link_md
+    };
+    if same_cache_file_identity(opened_md, &cur_md) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// 임시 캐시 파일을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않고
+/// 오류를 돌려준다(fail-closed). 호출자는 재계산 결과로 진행하거나 오류를 전파한다.
+fn publish_cache_file(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("cache path has no parent: {}", dst.display()))?;
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return Err(format!(
+            "repair lock unavailable; skip publishing {}",
+            dst.display()
+        ));
+    };
+    std::fs::rename(tmp, dst).map_err(|e| format!("cache atomic rename: {e}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedArtHead {
     pub v: i64,
@@ -119,20 +190,26 @@ pub struct CachedLawHead {
 }
 
 /// 무결성 봉투(`KLWRH01\0` + 길이 + SHA-256)를 검증해 경량 `LawHead` 를 복원한다 (`#39`).
-/// 손상된 파일은 즉시 폐기하고 `None` 을 반환해 풀 스키마 재파싱으로 자가 치유한다.
+/// 손상된 파일은 잠금+신원 대조로 폐기하고 `None` 을 반환해 풀 스키마 재파싱으로 자가 치유한다.
 pub fn load_resolve_head_cache(
     version_dir: &std::path::Path,
     wrapped: bool,
     line: &str,
 ) -> Option<LawHead> {
+    use std::io::Read as _;
     let hkey = head_cache_key_hex(wrapped, line);
-    let path = version_dir
-        .join("heads")
-        .join(&hkey[0..2])
-        .join(format!("{hkey}.pack"));
-    let buf = std::fs::read(&path).ok()?;
+    let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
+    let mut f = std::fs::File::open(&path).ok()?;
+    let opened_md = f.metadata().ok()?;
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return None;
+    }
+    drop(f);
+    // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로 동시 발행된 유효 팩을
+    // 보존한다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
     if buf.len() < HEAD_ENVELOPE_HEADER_LEN || &buf[..8] != HEAD_ENVELOPE_MAGIC {
-        let _ = std::fs::remove_file(&path);
+        evict_corrupt_cache_file(&path, &opened_md);
         return None;
     }
     let stored_len = u64::from_le_bytes([
@@ -141,13 +218,13 @@ pub fn load_resolve_head_cache(
     let stored_hash = &buf[16..48];
     let payload = &buf[HEAD_ENVELOPE_HEADER_LEN..];
     if stored_len != payload.len() as u64 || stored_hash != head_envelope_digest(&hkey, payload) {
-        let _ = std::fs::remove_file(&path);
+        evict_corrupt_cache_file(&path, &opened_md);
         return None;
     }
     match serde_json::from_slice::<CachedLawHead>(payload) {
         Ok(ch) => Some(ch.into_head()),
         Err(_) => {
-            let _ = std::fs::remove_file(&path);
+            evict_corrupt_cache_file(&path, &opened_md);
             None
         }
     }
@@ -199,9 +276,9 @@ pub fn store_resolve_head_cache_atomic(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, &dst) {
+    if let Err(e) = publish_cache_file(&tmp, &dst) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("head cache atomic rename: {e}"));
+        return Err(format!("head cache publish: {e}"));
     }
     Ok(())
 }
@@ -262,9 +339,9 @@ pub fn write_resolve_cache_atomic(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, dst) {
+    if let Err(e) = publish_cache_file(&tmp, dst) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("resolve cache atomic rename: {e}"));
+        return Err(format!("resolve cache publish: {e}"));
     }
     Ok(())
 }
@@ -6137,6 +6214,58 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_cache_eviction_preserves_replaced_valid_entry_and_fails_closed_without_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_evict_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let entry = shard.join("deadbeef.pack");
+        std::fs::write(&entry, b"CORRUPT").unwrap();
+        let corrupt_md = std::fs::metadata(&entry).unwrap();
+        evict_corrupt_cache_file(&entry, &corrupt_md);
+        assert!(!entry.exists(), "unreplaced corrupt entry must be evicted");
+        std::fs::write(&entry, b"CORRUPT_AGAIN").unwrap();
+        let stale_md = std::fs::metadata(&entry).unwrap();
+        let tmp = shard.join("valid.tmp");
+        std::fs::write(&tmp, b"VALID_FROM_B").unwrap();
+        publish_cache_file(&tmp, &entry).unwrap();
+        evict_corrupt_cache_file(&entry, &stale_md);
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            b"VALID_FROM_B",
+            "delayed eviction must not delete a concurrently published valid entry"
+        );
+        let lock_path = shard.join(".resolve_repair.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path).unwrap();
+        let valid_md = std::fs::metadata(&entry).unwrap();
+        evict_corrupt_cache_file(&entry, &valid_md);
+        assert!(entry.exists(), "eviction without repair lock must be skipped");
+        std::fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
+        assert!(publish_cache_file(&tmp, &entry).is_err(), "publishing without repair lock must fail closed");
+        assert_eq!(std::fs::read(&entry).unwrap(), b"VALID_FROM_B");
+        std::fs::remove_dir(&lock_path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("corrupt_target.bin");
+            std::fs::write(&target, b"CORRUPT_TARGET").unwrap();
+            let _ = std::fs::remove_file(&entry);
+            std::os::unix::fs::symlink(&target, &entry).unwrap();
+            let target_md = std::fs::metadata(&entry).unwrap();
+            evict_corrupt_cache_file(&entry, &target_md);
+            assert!(std::fs::symlink_metadata(&entry).is_err(), "corrupt symlink must be evicted");
+            assert!(target.exists(), "eviction must remove only the link");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 작은 결정적 의사난수(xorshift)
     struct Rng(u64);

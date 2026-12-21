@@ -20,7 +20,8 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, load_resolve_head_cache, resolve_cache_entry_path, resolve_cache_version_dir,
+    annex_scan, evict_corrupt_cache_file, load_resolve_head_cache, resolve_cache_entry_path,
+    resolve_cache_version_dir,
     resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic, write_annex, write_deleg,
     write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law, LawHead,
 };
@@ -1006,7 +1007,16 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         let cpath = bdir_ref
                             .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
                         if let Some(cpath) = &cpath {
-                            if let Ok(cbytes) = fs::read(cpath) {
+                            // 손상 항목은 무조건 삭제하지 않는다: 연 파일 신원을 들고 있다가
+                            // 잠금+신원 대조로 퇴거해 동시 발행된 유효 항목을 보존한다 (`#62` nb-3).
+                            let opened = fs::File::open(cpath).and_then(|mut f| {
+                                use std::io::Read as _;
+                                let md = f.metadata()?;
+                                let mut bytes = Vec::new();
+                                f.read_to_end(&mut bytes)?;
+                                Ok((md, bytes))
+                            });
+                            if let Ok((opened_md, cbytes)) = opened {
                                 match serde_json::from_slice::<CachedResolveLaw>(&cbytes) {
                                     Ok(entry) => {
                                         if entry.is_valid_in(ctx) {
@@ -1021,7 +1031,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                                         }
                                     }
                                     Err(_) => {
-                                        let _ = fs::remove_file(cpath);
+                                        evict_corrupt_cache_file(cpath, &opened_md);
                                     }
                                 }
                             }

@@ -116,18 +116,42 @@ fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 
 #[cfg(not(unix))]
 fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정시각에 생성시각까지
+    // 대조하고, 어느 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유되므로 낡은 결과 재사용은 없다.
+    // 잔여 한계: 길이·수정·생성시각이 모두 같은 비협조적 외부 교체는 구분할 수 없으나,
+    // 협조적 발행자는 아래 잠금 아래에서만 rename하므로 그 경합은 잠금이 막고, 최악의
+    // 결과도 유효 팩 삭제에 따른 재계산뿐이다.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
 }
 
 /// 열었던 손상 팩(`opened_md`)과 현재 경로 `path` 의 파일 신원(`dev`/`ino`)을 `.bucket_repair.lock`
 /// 배타 잠금 아래에서 재확인해, 동시 실행 프로세스가 이미 유효 팩으로 원자 교체(`rename`)한 경우에는
 /// 새 유효 팩을 삭제하지 않는다 (`#60` 동시 손상 복구 레이스 해소).
+/// 잠금 획득에 실패하면 잠금 없이 삭제하지 않고 퇴거 자체를 건너뛴다(fail-closed, 미스 처리만).
+/// 팩 경로가 심링크면 링크 대상 신원을 대조해, 열었던 손상 대상을 가리킬 때만 링크 자체를
+/// 제거한다(대상이 유효 팩으로 바뀌었으면 보존). 손상 팩이 영원히 남는 일은 없다.
 fn evict_corrupt_if_same_file(cache_dir: &Path, path: &Path, opened_md: &fs::Metadata) {
-    let _guard = acquire_repair_lock(cache_dir);
-    if let Ok(cur_md) = fs::symlink_metadata(path) {
-        if same_file_identity(opened_md, &cur_md) {
-            let _ = fs::remove_file(path);
+    let Some(_guard) = acquire_repair_lock(cache_dir) else {
+        return;
+    };
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
         }
+    } else {
+        link_md
+    };
+    if same_file_identity(opened_md, &cur_md) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -333,7 +357,16 @@ where
         return Err(e);
     }
     {
-        let _guard = acquire_repair_lock(cache_dir);
+        // 잠금 없이 rename하면 퇴거 측 신원 대조와 경합해 유효 팩이 지워질 수 있다.
+        // 잠금 획득 실패 시 발행 자체를 포기한다(fail-closed). 호출자는 경고만 남기고
+        // 재계산 결과를 그대로 쓰므로 정확성에는 영향이 없고 다음 실행에서 재시도된다.
+        let Some(_guard) = acquire_repair_lock(cache_dir) else {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "repair lock unavailable; skip publishing {}",
+                dst.display()
+            ));
+        };
         if let Err(e) = fs::rename(&tmp, &dst) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("rename {}: {e}", dst.display()));
@@ -610,6 +643,59 @@ mod tests {
             Some(&b"VALID_OUTER_REPLACEMENT_FROM_B"[..]),
             "evict_corrupt_if_same_file must preserve atomically replaced valid pack"
         );
+
+        // 4) 잠금 획득 실패 시 fail-closed: 잠금 경로를 디렉터리로 막으면 퇴거도 발행도
+        //    잠금 없이 진행되지 않아야 한다(기존 팩 보존 + store 오류 + 임시 파일 잔재 없음).
+        let lock_path = dir.join(".bucket_repair.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        let opened_valid_md = fs::metadata(&p).unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &opened_valid_md);
+        assert!(p.exists(), "eviction without repair lock must be skipped");
+        assert!(
+            store_bucket(&dir, 0, &sig, b"MUST_NOT_PUBLISH_WITHOUT_LOCK").is_err(),
+            "publishing without repair lock must fail closed"
+        );
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_OUTER_REPLACEMENT_FROM_B"[..]),
+            "failed-closed publish must not replace the existing pack"
+        );
+        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "failed-closed publish must clean its tmp file");
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 5) 심링크 팩(unix): 손상 대상을 가리키는 링크는 퇴거돼 매 실행 미스가 반복되지 않고,
+        //    링크 대상 파일 자체는 지우지 않는다. 유효 대상으로 바뀐 링크는 보존한다.
+        #[cfg(unix)]
+        {
+            let corrupt_target = dir.join("corrupt_target.bin");
+            fs::write(&corrupt_target, b"KLWNB01\0SHORT").unwrap();
+            let _ = fs::remove_file(&p);
+            std::os::unix::fs::symlink(&corrupt_target, &p).unwrap();
+            assert!(load_bucket(&dir, 0, &sig).is_none());
+            assert!(
+                fs::symlink_metadata(&p).is_err(),
+                "symlink to corrupt pack must be evicted"
+            );
+            assert!(corrupt_target.exists(), "eviction must remove only the link");
+
+            let valid_target = dir.join("valid_target.bin");
+            store_bucket(&dir, 0, &sig, b"VALID_VIA_SYMLINK").unwrap();
+            fs::rename(&p, &valid_target).unwrap();
+            std::os::unix::fs::symlink(&valid_target, &p).unwrap();
+            let stale_opened_md = fs::metadata(&corrupt_target).unwrap();
+            evict_corrupt_if_same_file(&dir, &p, &stale_opened_md);
+            assert_eq!(
+                load_bucket(&dir, 0, &sig).as_deref(),
+                Some(&b"VALID_VIA_SYMLINK"[..]),
+                "symlink repointed to a valid pack must be preserved"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

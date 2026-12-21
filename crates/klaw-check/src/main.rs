@@ -627,6 +627,72 @@ fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     }
 }
 
+/// 캐시 팩 퇴거·발행을 직렬화하는 샤드 디렉터리 배타 잠금 (`#62` nb-3, klaw-norm과 동일 규율).
+fn acquire_cache_repair_lock(dir: &Path) -> Option<File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".check_repair.lock"))
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_cache_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_cache_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정·생성시각을 모두
+    // 대조하고 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유된다. 잔여 한계와 최악 결과
+    // (유효 팩 삭제 시 재계산뿐)는 klaw-norm bucket_cache의 동일 함수 주석 참조.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 팩(`opened_md`)과 현재 경로의 신원이 같을 때만 잠금 아래에서 삭제한다.
+/// 동시 실행이 이미 유효 팩으로 원자 교체했으면 보존하고, 잠금 획득에 실패하면 삭제 자체를
+/// 건너뛴다(fail-closed, 미스 처리만). 심링크면 대상 신원을 대조해 링크 자체만 제거한다.
+fn evict_corrupt_cache_file(path: &Path, opened_md: &fs::Metadata) {
+    let Some(parent) = path.parent() else { return };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return;
+    };
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
+        }
+    } else {
+        link_md
+    };
+    if same_cache_file_identity(opened_md, &cur_md) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 임시 팩을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않는다(fail-closed).
+/// 캐시 기록 실패는 재계산으로 흡수되므로 정확성에는 영향이 없다.
+fn publish_cache_file(tmp: &Path, dst: &Path) -> bool {
+    let Some(parent) = dst.parent() else { return false };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return false;
+    };
+    fs::rename(tmp, dst).is_ok()
+}
+
 fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
     let Some(parent) = dst.parent() else { return };
     if fs::create_dir_all(parent).is_err() {
@@ -720,45 +786,48 @@ fn write_cache_envelope_json_streaming<T: Serialize>(
         f.sync_all()?;
         Ok(())
     })();
-    if ok.is_err() || fs::rename(&tmp, dst).is_err() {
+    if ok.is_err() || !publish_cache_file(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
     }
 }
 
 /// 2-패스 64 KiB 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 봉투 무결성을 선검증한 뒤 JSON 역직렬화한다 (`nb-1`).
-/// `fs::read` + `payload.to_vec()` 이중 적재를 제거하며, 봉투 또는 JSON 손상 시 팩을 즉시 격리 삭제한다.
+/// `fs::read` + `payload.to_vec()` 이중 적재를 제거하며, 봉투 또는 JSON 손상 시 팩을 잠금+신원 대조로 격리 삭제한다.
 fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
     path: &Path,
     magic: &[u8; 8],
     key: &str,
 ) -> Option<T> {
     let mut f = File::open(path).ok()?;
-    let file_len = match f.metadata() {
-        Ok(m) => m.len(),
+    let opened_md = match f.metadata() {
+        Ok(m) => m,
         Err(_) => return None,
     };
-    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 {
+    let file_len = opened_md.len();
+    // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로, 동시 실행이 이미 발행한
+    // 유효 팩을 지우지 않는다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
+    let evict = |f: File| {
         drop(f);
-        let _ = fs::remove_file(path);
+        evict_corrupt_cache_file(path, &opened_md);
+    };
+    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
         return None;
     }
     let mut hdr = [0u8; CHECK_ENVELOPE_HEADER_LEN];
     if f.read_exact(&mut hdr).is_err() || &hdr[..8] != magic {
-        drop(f);
-        let _ = fs::remove_file(path);
+        evict(f);
         return None;
     }
     let stored_len = u64::from_le_bytes([
         hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
     if stored_len != file_len - CHECK_ENVELOPE_HEADER_LEN as u64 {
-        drop(f);
-        let _ = fs::remove_file(path);
+        evict(f);
         return None;
     }
     let mut stored_hash = [0u8; 32];
     stored_hash.copy_from_slice(&hdr[16..48]);
-
     let mut h = check_envelope_digest_prefix(magic, key, stored_len);
     let mut buf = [0u8; CHECK_STREAM_BUF_LEN];
     let mut rem = stored_len;
@@ -766,8 +835,7 @@ fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
         let cap = (rem.min(buf.len() as u64)) as usize;
         match f.read(&mut buf[..cap]) {
             Ok(0) | Err(_) => {
-                drop(f);
-                let _ = fs::remove_file(path);
+                evict(f);
                 return None;
             }
             Ok(n) => {
@@ -778,18 +846,16 @@ fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
     }
     let computed_hash: [u8; 32] = h.finalize().into();
     if computed_hash != stored_hash
-        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64))
-            .is_err()
+        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64)).is_err()
     {
-        drop(f);
-        let _ = fs::remove_file(path);
+        evict(f);
         return None;
     }
     let reader = BufReader::with_capacity(CHECK_STREAM_BUF_LEN, f).take(stored_len);
     match serde_json::from_reader::<_, T>(reader) {
         Ok(val) => Some(val),
         Err(_) => {
-            let _ = fs::remove_file(path);
+            evict_corrupt_cache_file(path, &opened_md);
             None
         }
     }
@@ -1894,6 +1960,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corrupt_pack_eviction_preserves_replaced_valid_pack_and_fails_closed_without_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_check_evict_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let pack = shard.join("deadbeef.pack");
+        fs::write(&pack, b"CORRUPT").unwrap();
+        let corrupt_md = fs::metadata(&pack).unwrap();
+        evict_corrupt_cache_file(&pack, &corrupt_md);
+        assert!(!pack.exists(), "unreplaced corrupt pack must be evicted");
+        fs::write(&pack, b"CORRUPT_AGAIN").unwrap();
+        let stale_md = fs::metadata(&pack).unwrap();
+        let tmp = shard.join("valid.tmp");
+        fs::write(&tmp, b"VALID_FROM_B").unwrap();
+        assert!(publish_cache_file(&tmp, &pack));
+        evict_corrupt_cache_file(&pack, &stale_md);
+        assert_eq!(
+            fs::read(&pack).unwrap(),
+            b"VALID_FROM_B",
+            "delayed eviction must not delete a concurrently published valid pack"
+        );
+        let lock_path = shard.join(".check_repair.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        let valid_md = fs::metadata(&pack).unwrap();
+        evict_corrupt_cache_file(&pack, &valid_md);
+        assert!(pack.exists(), "eviction without repair lock must be skipped");
+        fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
+        assert!(!publish_cache_file(&tmp, &pack), "publishing without repair lock must fail closed");
+        assert_eq!(fs::read(&pack).unwrap(), b"VALID_FROM_B");
+        fs::remove_dir(&lock_path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("corrupt_target.bin");
+            fs::write(&target, b"CORRUPT_TARGET").unwrap();
+            let _ = fs::remove_file(&pack);
+            std::os::unix::fs::symlink(&target, &pack).unwrap();
+            let target_md = fs::metadata(&pack).unwrap();
+            evict_corrupt_cache_file(&pack, &target_md);
+            assert!(fs::symlink_metadata(&pack).is_err(), "corrupt symlink must be evicted");
+            assert!(target.exists(), "eviction must remove only the link");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn incremental_check_cache_preserves_11_section_order_deleg_1hop_and_detc_witness_zero_diff() {
         let root = std::env::temp_dir().join(format!("klaw_check_incr_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2421,7 +2539,6 @@ mod tests {
             pack_files.iter().any(|p| p.to_string_lossy().contains("/annex/")),
             "expected annex/*.pack files in cache"
         );
-        let mut edge_idx = 0usize;
         for p in &pack_files {
             let is_annex = p.to_string_lossy().contains("/annex/");
             if is_annex {
@@ -2439,33 +2556,38 @@ mod tests {
                 );
                 fs::write(p, bytes).unwrap();
             } else {
-                match edge_idx % 3 {
-                    0 => {
-                        // edges 팩 0: 유효 JSON·동일 길이를 유지한 내부 아스키 문자 1바이트 치환(봉투 SHA-256 전용 변이 검출)
-                        let mut bytes = fs::read(p).unwrap();
-                        let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
-                        let pos = payload
-                            .windows(3)
-                            .position(|w| w == b"000")
-                            .expect("edge payload JSON must contain law id prefix 000");
-                        payload[pos] = if payload[pos] == b'0' { b'9' } else { b'0' };
-                        assert!(
-                            serde_json::from_slice::<CachedEdgeRun>(payload).is_ok(),
-                            "tampered edge payload must remain valid JSON so only envelope SHA-256 catches it"
-                        );
-                        fs::write(p, bytes).unwrap();
-                    }
-                    1 => {
-                        let mut bytes = fs::read(p).unwrap();
-                        let last = bytes.len() - 1;
-                        bytes[last] ^= 0xff;
-                        fs::write(p, bytes).unwrap();
-                    }
-                    _ => {
-                        fs::write(p, b"TRUNC").unwrap();
-                    }
-                }
-                edge_idx += 1;
+                // 모든 edges 팩 (`#62` nb-1 격리): dst/alt 증인(dst_states·alt_states)은
+                // 건드리지 않고 refs_out 내부 숫자 1바이트만 치환한다. 현재 키 팩이 어느
+                // 파일인지와 무관하게, 증인 대조를 통과하므로 봉투 SHA-256 검증을 제거한
+                // 변이는 변조 팩을 히트시켜 변조된 refs_out을 내보내고, 아래 미스 단언과
+                // 0-Diff가 그 변이를 죽인다.
+                let mut bytes = fs::read(p).unwrap();
+                let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
+                let before: CachedEdgeRun =
+                    serde_json::from_slice(payload).expect("edge payload must parse");
+                assert!(
+                    !before.refs_out.is_empty(),
+                    "edge pack must carry refs_out for interior tampering"
+                );
+                let marker = payload
+                    .windows(12)
+                    .position(|w| w == b"\"refs_out\":\"")
+                    .expect("edge payload JSON must contain refs_out field");
+                let pos = payload[marker + 12..]
+                    .iter()
+                    .position(|b| b.is_ascii_digit())
+                    .map(|off| marker + 12 + off)
+                    .expect("refs_out interior must contain an ASCII digit");
+                payload[pos] = if payload[pos] == b'9' { b'0' } else { b'9' };
+                let after: CachedEdgeRun = serde_json::from_slice(payload)
+                    .expect("tampered edge payload must remain valid JSON");
+                assert_eq!(after.dst_states, before.dst_states, "tampering must not touch dst witnesses");
+                assert_eq!(after.alt_states, before.alt_states, "tampering must not touch alt witnesses");
+                assert_ne!(
+                    after.refs_out, before.refs_out,
+                    "tampering must change refs_out interior so only envelope SHA-256 catches it"
+                );
+                fs::write(p, bytes).unwrap();
             }
         }
 
@@ -2487,6 +2609,38 @@ mod tests {
         let st_post_heal = run_check(&a_post_heal).unwrap();
         assert_eq!((st_post_heal.edge_law_hits, st_post_heal.edge_law_misses), (3, 0));
         assert_eq!((st_post_heal.annex_law_hits, st_post_heal.annex_law_misses), (1, 0));
+
+        // E-2) 절단·말단 비트 반전 손상도 같은 자가 치유 경로로 미스+0-Diff여야 한다.
+        let mut pack_files2 = Vec::new();
+        collect_packs(&cache_dir, &mut pack_files2);
+        pack_files2.sort();
+        for (idx, p) in pack_files2.iter().enumerate() {
+            if idx % 2 == 0 {
+                let mut bytes = fs::read(p).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                fs::write(p, bytes).unwrap();
+            } else {
+                fs::write(p, b"TRUNC").unwrap();
+            }
+        }
+        let (d_heal2_inc, a_heal2_inc) = mk_args("e2_heal_inc", Some(&cache_dir));
+        let st_heal2 = run_check(&a_heal2_inc).unwrap();
+        assert_eq!(
+            (st_heal2.edge_law_hits, st_heal2.edge_law_misses),
+            (0, 3),
+            "truncated/bit-flipped edge packs must miss and self-heal"
+        );
+        assert_eq!(
+            (st_heal2.annex_law_hits, st_heal2.annex_law_misses),
+            (0, 1),
+            "truncated/bit-flipped annex pack must miss and self-heal"
+        );
+        assert_zero_diff(&d_alt_del_cold, &d_heal2_inc, "corrupt_pack_self_heal_e2");
+        let (_, a_post_heal2) = mk_args("e2_post_heal", Some(&cache_dir));
+        let st_post_heal2 = run_check(&a_post_heal2).unwrap();
+        assert_eq!((st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses), (3, 0));
+        assert_eq!((st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses), (1, 0));
 
         let _ = fs::remove_dir_all(&root);
     }
