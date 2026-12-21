@@ -3,17 +3,16 @@
 //! 무결성 봉투(`KLWNB01\0` + 버킷 번호 + 길이 + SHA-256 다이제스트)와
 //! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
-#![allow(dead_code)]
-
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const EXPECTED_BUCKETS: usize = 64;
 const ENVELOPE_MAGIC: &[u8; 8] = b"KLWNB01\0";
 const ENVELOPE_HEADER_LEN: usize = 8 + 4 + 8 + 32;
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -46,13 +45,19 @@ pub fn bucket_key(
     out
 }
 
-fn envelope_digest(bucket: usize, sig: &str, payload: &[u8]) -> [u8; 32] {
+fn envelope_hasher_init(bucket: usize, sig: &str, payload_len: u64) -> Sha256 {
     let mut h = Sha256::new();
     h.update(b"klaw-norm-bucket-envelope-v1\0");
     h.update((bucket as u32).to_le_bytes());
     h.update((sig.len() as u64).to_le_bytes());
     h.update(sig.as_bytes());
-    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload_len.to_le_bytes());
+    h
+}
+
+#[cfg(test)]
+fn envelope_digest(bucket: usize, sig: &str, payload: &[u8]) -> [u8; 32] {
+    let mut h = envelope_hasher_init(bucket, sig, payload.len() as u64);
     h.update(payload);
     h.finalize().into()
 }
@@ -61,55 +66,243 @@ pub fn bucket_path(cache_dir: &Path, bucket: usize, sig: &str) -> PathBuf {
     cache_dir.join(format!("bucket_{bucket:02}_{sig}.pack"))
 }
 
-pub fn load_bucket(cache_dir: &Path, bucket: usize, sig: &str) -> Option<Vec<u8>> {
+/// `--cache-dir <cache>` 와 `--cache-dir <cache>/norm`(`klaw-build` 하위 디렉터리 전달) 모두
+/// `<cache>/norm/bucket_<b>_<sig>.pack` 정본 경로로 수렴시킨다 (`INV-01`).
+pub fn norm_cache_dir(cache_root: &Path) -> PathBuf {
+    if cache_root.file_name() == Some(std::ffi::OsStr::new("norm")) {
+        cache_root.to_path_buf()
+    } else {
+        cache_root.join("norm")
+    }
+}
+
+struct HashingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn acquire_repair_lock(cache_dir: &Path) -> Option<File> {
+    let lock_path = cache_dir.join(".bucket_repair.lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정시각에 생성시각까지
+    // 대조하고, 어느 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유되므로 낡은 결과 재사용은 없다.
+    // 잔여 한계: 길이·수정·생성시각이 모두 같은 비협조적 외부 교체는 구분할 수 없으나,
+    // 협조적 발행자는 아래 잠금 아래에서만 rename하므로 그 경합은 잠금이 막고, 최악의
+    // 결과도 유효 팩 삭제에 따른 재계산뿐이다.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 팩(`opened_md`)과 현재 경로 `path` 의 파일 신원(`dev`/`ino`)을 `.bucket_repair.lock`
+/// 배타 잠금 아래에서 재확인해, 동시 실행 프로세스가 이미 유효 팩으로 원자 교체(`rename`)한 경우에는
+/// 새 유효 팩을 삭제하지 않는다 (`#60` 동시 손상 복구 레이스 해소).
+/// 잠금 획득에 실패하면 잠금 없이 삭제하지 않고 퇴거 자체를 건너뛴다(fail-closed, 미스 처리만).
+/// 팩 경로가 심링크면 링크 대상 신원을 대조해, 열었던 손상 대상을 가리킬 때만 링크 자체를
+/// 제거한다(대상이 유효 팩으로 바뀌었으면 보존). 손상 팩이 영원히 남는 일은 없다.
+fn evict_corrupt_if_same_file(cache_dir: &Path, path: &Path, opened_md: &fs::Metadata) {
+    let Some(_guard) = acquire_repair_lock(cache_dir) else {
+        return;
+    };
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
+        }
+    } else {
+        link_md
+    };
+    if same_file_identity(opened_md, &cur_md) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 64 KiB 고정 버퍼 스트리밍으로 봉투 SHA-256 을 선검증한 뒤 페이로드 리더를 콜백에 전달한다 (`nb-1`: 전체 페이로드 메모리 적재 제거).
+pub fn load_bucket_streaming<F, T>(
+    cache_dir: &Path,
+    bucket: usize,
+    sig: &str,
+    decode_payload: F,
+) -> Option<T>
+where
+    F: FnOnce(&mut dyn Read, u64) -> Result<T, String>,
+{
     if bucket >= EXPECTED_BUCKETS || !is_valid_sig(sig) {
         return None;
     }
     let p = bucket_path(cache_dir, bucket, sig);
     let mut f = File::open(&p).ok()?;
-    let mut buf = Vec::new();
-    if let Err(e) = f.read_to_end(&mut buf) {
-        eprintln!("klaw-norm: bucket_cache 읽기 실패({}): {e} — 미스로 처리합니다", p.display());
-        return None;
-    }
-    if buf.len() < ENVELOPE_HEADER_LEN || &buf[..8] != ENVELOPE_MAGIC {
+    let opened_md = match f.metadata() {
+        Ok(md) => md,
+        Err(e) => {
+            eprintln!(
+                "klaw-norm: bucket_cache 메타 읽기 실패({}): {e} — 미스로 처리합니다",
+                p.display()
+            );
+            return None;
+        }
+    };
+    let file_len = opened_md.len();
+    if file_len < ENVELOPE_HEADER_LEN as u64 {
         eprintln!(
-            "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={}) — 재계산합니다",
-            p.display(),
-            buf.len()
+            "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={file_len}) — 재계산합니다",
+            p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
-    let stored_bucket = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    let mut hdr = [0u8; ENVELOPE_HEADER_LEN];
+    if let Err(e) = f.read_exact(&mut hdr) {
+        eprintln!(
+            "klaw-norm: bucket_cache 헤더 읽기 실패({}): {e} — 미스로 처리합니다",
+            p.display()
+        );
+        return None;
+    }
+    if &hdr[..8] != ENVELOPE_MAGIC {
+        eprintln!(
+            "klaw-norm: bucket_cache 무결성 불일치({}): 매직/헤더 손상(len={file_len}) — 재계산합니다",
+            p.display()
+        );
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
+        return None;
+    }
+    let stored_bucket = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     let stored_len = u64::from_le_bytes([
-        buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
     ]);
-    let stored_hash = &buf[20..52];
-    let payload = &buf[ENVELOPE_HEADER_LEN..];
-    if stored_bucket != bucket || stored_len != payload.len() as u64 {
+    let mut stored_hash = [0u8; 32];
+    stored_hash.copy_from_slice(&hdr[20..52]);
+    let expected_file_len = (ENVELOPE_HEADER_LEN as u64).checked_add(stored_len);
+    if stored_bucket != bucket || expected_file_len != Some(file_len) {
         eprintln!(
             "klaw-norm: bucket_cache 무결성 불일치({}): 버킷/길이 불일치 — 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
-    let expected_hash = envelope_digest(bucket, sig, payload);
-    if stored_hash != expected_hash {
+
+    // 1패스: 임시 산출물 기록 전 64 KiB 스트리밍으로 봉투 전체 SHA-256 검증
+    let mut hasher = envelope_hasher_init(bucket, sig, stored_len);
+    let mut buf = [0u8; STREAM_BUF_BYTES];
+    let mut rem = stored_len;
+    while rem > 0 {
+        let want = (rem as usize).min(STREAM_BUF_BYTES);
+        match f.read(&mut buf[..want]) {
+            Ok(0) => {
+                eprintln!(
+                    "klaw-norm: bucket_cache 조기 EOF({}) — 손상 캐시를 폐기하고 재계산합니다",
+                    p.display()
+                );
+                drop(f);
+                evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
+                return None;
+            }
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                rem -= n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!(
+                    "klaw-norm: bucket_cache 읽기 실패({}): {e} — 미스로 처리합니다",
+                    p.display()
+                );
+                return None;
+            }
+        }
+    }
+    let computed_hash: [u8; 32] = hasher.finalize().into();
+    if stored_hash != computed_hash {
         eprintln!(
             "klaw-norm: bucket_cache 체크섬 불일치({}) — 손상 캐시를 폐기하고 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        drop(f);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
-    Some(payload.to_vec())
+
+    // 2패스: 검증된 페이로드 오프셋으로 되감아 64 KiB 버퍼 스트리밍 디코딩
+    if let Err(e) = f.seek(SeekFrom::Start(ENVELOPE_HEADER_LEN as u64)) {
+        eprintln!(
+            "klaw-norm: bucket_cache 되감기 실패({}): {e} — 미스로 처리합니다",
+            p.display()
+        );
+        return None;
+    }
+    let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, f.take(stored_len));
+    let decoded = decode_payload(&mut reader, stored_len);
+    drop(reader);
+    match decoded {
+        Ok(val) => Some(val),
+        Err(reason) => {
+            eprintln!(
+                "[주의] klaw-norm: bucket_cache 페이로드 손상(bucket={bucket:02}): {reason} — 폐기 후 재계산합니다"
+            );
+            evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
+            None
+        }
+    }
 }
 
-pub fn store_bucket(cache_dir: &Path, bucket: usize, sig: &str, payload: &[u8]) -> Result<(), String> {
+/// 64 KiB 고정 버퍼 스트리밍으로 페이로드를 임시 파일에 직접 기록하고 봉투 헤더·SHA-256 을 확정한다 (`nb-1`).
+pub fn store_bucket_streaming<F>(
+    cache_dir: &Path,
+    bucket: usize,
+    sig: &str,
+    payload_len: u64,
+    write_payload: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut dyn Write) -> Result<(), String>,
+{
     if bucket >= EXPECTED_BUCKETS {
-        return Err(format!("bucket index out of range: {bucket} >= {EXPECTED_BUCKETS}"));
+        return Err(format!(
+            "bucket index out of range: {bucket} >= {EXPECTED_BUCKETS}"
+        ));
     }
     if !is_valid_sig(sig) {
         return Err(format!("invalid bucket cache signature: {sig:?}"));
@@ -121,30 +314,90 @@ pub fn store_bucket(cache_dir: &Path, bucket: usize, sig: &str, payload: &[u8]) 
         ".bucket_{bucket:02}_{sig}.{}.{seq}.tmp",
         std::process::id()
     ));
-    let digest = envelope_digest(bucket, sig, payload);
     let res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
+        let f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        let mut bw = BufWriter::with_capacity(STREAM_BUF_BYTES, f);
+        bw.write_all(&[0u8; ENVELOPE_HEADER_LEN])
+            .map_err(|e| e.to_string())?;
+        let (digest, written) = {
+            let mut hw = HashingWriter {
+                inner: &mut bw,
+                hasher: envelope_hasher_init(bucket, sig, payload_len),
+                written: 0,
+            };
+            write_payload(&mut hw)?;
+            let d: [u8; 32] = hw.hasher.finalize().into();
+            (d, hw.written)
+        };
+        if written != payload_len {
+            return Err(format!(
+                "bucket payload length mismatch while streaming: expected {payload_len}, wrote {written}"
+            ));
+        }
+        bw.flush().map_err(|e| e.to_string())?;
+        let mut f = bw.into_inner().map_err(|e| e.error().to_string())?;
+        f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         f.write_all(ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
-        f.write_all(&(bucket as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-        f.write_all(&(payload.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        f.write_all(&(bucket as u32).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&payload_len.to_le_bytes())
+            .map_err(|e| e.to_string())?;
         f.write_all(&digest).map_err(|e| e.to_string())?;
-        f.write_all(payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", dst.display()));
+    {
+        // 잠금 없이 rename하면 퇴거 측 신원 대조와 경합해 유효 팩이 지워질 수 있다.
+        // 잠금 획득 실패 시 발행 자체를 포기한다(fail-closed). 호출자는 경고만 남기고
+        // 재계산 결과를 그대로 쓰므로 정확성에는 영향이 없고 다음 실행에서 재시도된다.
+        let Some(_guard) = acquire_repair_lock(cache_dir) else {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "repair lock unavailable; skip publishing {}",
+                dst.display()
+            ));
+        };
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", dst.display()));
+        }
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn load_bucket(cache_dir: &Path, bucket: usize, sig: &str) -> Option<Vec<u8>> {
+    load_bucket_streaming(cache_dir, bucket, sig, |r, len| {
+        let cap = usize::try_from(len).map_err(|_| "payload exceeds usize".to_string())?;
+        let mut out = Vec::with_capacity(cap);
+        r.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    })
+}
+
+#[cfg(test)]
+pub fn store_bucket(
+    cache_dir: &Path,
+    bucket: usize,
+    sig: &str,
+    payload: &[u8],
+) -> Result<(), String> {
+    let expected = envelope_digest(bucket, sig, payload);
+    store_bucket_streaming(cache_dir, bucket, sig, payload.len() as u64, |w| {
+        w.write_all(payload).map_err(|e| e.to_string())
+    })?;
+    let on_disk = fs::read(bucket_path(cache_dir, bucket, sig)).map_err(|e| e.to_string())?;
+    debug_assert_eq!(&on_disk[20..52], &expected);
     Ok(())
 }
 
@@ -155,6 +408,7 @@ pub struct BucketStats {
 }
 
 /// 64개 버킷 배열을 순서대로 실행하거나 무결성 검증된 캐시에서 복원해 결정적으로 병합한다 (`INV-03`, `INV-06`).
+#[cfg(test)]
 pub fn run_buckets_cached<F>(
     cache_dir: &Path,
     keys: &[String],
@@ -332,6 +586,116 @@ mod tests {
         });
         assert!(err_res.is_err());
         assert!(!bucket_path(&dir, 0, &err_keys[0]).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_corrupt_repair_does_not_delete_newly_published_valid_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_bcache_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sig = bucket_key("src_race", true, "n0", "q0", "d0", "l0");
+        let p = bucket_path(&dir, 0, &sig);
+
+        // 1) A가 열었을 때는 손상된 내측 페이로드를 담은 구 inode였고, 디코딩 실패 직전 B가 동일 경로로 유효 팩을 원자 발행한 경우:
+        //    A는 None(미스)을 반환하되 B가 발행한 새 유효 팩 inode를 지우면 안 된다.
+        store_bucket(&dir, 0, &sig, b"BAD_INNER_PAYLOAD").unwrap();
+        let res_a: Option<Vec<u8>> = load_bucket_streaming(&dir, 0, &sig, |r, _len| {
+            let mut tmp_buf = Vec::new();
+            r.read_to_end(&mut tmp_buf).unwrap();
+            // 동시 실행 프로세스 B가 새 유효 팩을 원자 rename으로 발행
+            store_bucket(&dir, 0, &sig, b"VALID_REPLACEMENT_FROM_B").unwrap();
+            Err("simulated inner decode failure on stale inode".into())
+        });
+        assert!(res_a.is_none(), "reader A on corrupt stale inode must return None");
+        assert!(p.exists(), "reader A must NOT delete writer B's newly renamed valid pack");
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_REPLACEMENT_FROM_B"[..]),
+            "subsequent reader must hit B's valid replacement pack without recomputing"
+        );
+
+        // 2) 대조(양성): 교체 없이 여전히 동일한 손상 inode가 남아 있을 때는 정상 삭제되어야 한다.
+        fs::write(&p, b"KLWNB01 SHORT").unwrap();
+        assert!(load_bucket(&dir, 0, &sig).is_none());
+        assert!(!p.exists(), "unreplaced corrupt pack must still be evicted");
+
+        // 3) 외측 체크섬 불일치 경로 멀티스레드 경합: 잠금 보유 중 B가 원자 교체하면 A의 지연 퇴거가 B의 유효 팩을 보존해야 한다.
+        let mut corrupt_outer = vec![0u8; ENVELOPE_HEADER_LEN + 64];
+        corrupt_outer[..8].copy_from_slice(ENVELOPE_MAGIC);
+        corrupt_outer[8..12].copy_from_slice(&0u32.to_le_bytes());
+        corrupt_outer[12..20].copy_from_slice(&64u64.to_le_bytes());
+        corrupt_outer[20..52].copy_from_slice(&[0xabu8; 32]);
+        fs::write(&p, &corrupt_outer).unwrap();
+        let opened_corrupt_md = fs::symlink_metadata(&p).unwrap();
+        store_bucket(&dir, 0, &sig, b"VALID_OUTER_REPLACEMENT_FROM_B").unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &opened_corrupt_md);
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_OUTER_REPLACEMENT_FROM_B"[..]),
+            "evict_corrupt_if_same_file must preserve atomically replaced valid pack"
+        );
+
+        // 4) 잠금 획득 실패 시 fail-closed: 잠금 경로를 디렉터리로 막으면 퇴거도 발행도
+        //    잠금 없이 진행되지 않아야 한다(기존 팩 보존 + store 오류 + 임시 파일 잔재 없음).
+        let lock_path = dir.join(".bucket_repair.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        let opened_valid_md = fs::metadata(&p).unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &opened_valid_md);
+        assert!(p.exists(), "eviction without repair lock must be skipped");
+        assert!(
+            store_bucket(&dir, 0, &sig, b"MUST_NOT_PUBLISH_WITHOUT_LOCK").is_err(),
+            "publishing without repair lock must fail closed"
+        );
+        assert_eq!(
+            load_bucket(&dir, 0, &sig).as_deref(),
+            Some(&b"VALID_OUTER_REPLACEMENT_FROM_B"[..]),
+            "failed-closed publish must not replace the existing pack"
+        );
+        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "failed-closed publish must clean its tmp file");
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 5) 심링크 팩(unix): 손상 대상을 가리키는 링크는 퇴거돼 매 실행 미스가 반복되지 않고,
+        //    링크 대상 파일 자체는 지우지 않는다. 유효 대상으로 바뀐 링크는 보존한다.
+        #[cfg(unix)]
+        {
+            let corrupt_target = dir.join("corrupt_target.bin");
+            fs::write(&corrupt_target, b"KLWNB01\0SHORT").unwrap();
+            let _ = fs::remove_file(&p);
+            std::os::unix::fs::symlink(&corrupt_target, &p).unwrap();
+            assert!(load_bucket(&dir, 0, &sig).is_none());
+            assert!(
+                fs::symlink_metadata(&p).is_err(),
+                "symlink to corrupt pack must be evicted"
+            );
+            assert!(corrupt_target.exists(), "eviction must remove only the link");
+
+            let valid_target = dir.join("valid_target.bin");
+            store_bucket(&dir, 0, &sig, b"VALID_VIA_SYMLINK").unwrap();
+            fs::rename(&p, &valid_target).unwrap();
+            std::os::unix::fs::symlink(&valid_target, &p).unwrap();
+            let stale_opened_md = fs::metadata(&corrupt_target).unwrap();
+            evict_corrupt_if_same_file(&dir, &p, &stale_opened_md);
+            assert_eq!(
+                load_bucket(&dir, 0, &sig).as_deref(),
+                Some(&b"VALID_VIA_SYMLINK"[..]),
+                "symlink repointed to a valid pack must be preserved"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

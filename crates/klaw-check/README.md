@@ -93,7 +93,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 
 | 환경변수 | 참조 위치 | 설명 |
 |---|---|---|
-| `KLAW_CHECK_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령 구조 골격(`CachedLaw`) 증분 캐시 디렉터리 |
+| `KLAW_CHECK_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령 구조 골격(`CachedLaw`), `(CHECK_SRC_HASH, src_law_sha, dst_law_structural_sha)` 간선·별표 진단(`edges`/`annex`), 헌재결정례 파싱 신호(`detc`) 영속 증분 캐시 디렉터리 |
 
 ## 현행 검증
 

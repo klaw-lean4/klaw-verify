@@ -777,6 +777,79 @@ impl Law {
             eff_digits: c.eff_digits,
         }
     }
+
+    /// `annex_fault`·`check_ref`(`ref_resolves`·`art_after`·`date_adjust`·`doc_unverifiable` 포함)가 참조하는
+    /// 모든 구조·시효·문서 메타 필드의 결정적 SHA-256 지문 (`#39`: `dst_law_structural_sha` / `src_law_sha`).
+    pub fn structural_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        #[derive(Serialize)]
+        struct ArtStructuralView<'a> {
+            deleted: bool,
+            aeff: &'a str,
+            paras: &'a [Para],
+        }
+        #[derive(Serialize)]
+        struct LawStructuralView<'a> {
+            id: &'a str,
+            name: &'a str,
+            context: bool,
+            leff: &'a str,
+            have: Vec<(Code, Code)>,
+            arts: Vec<(&'a Code, Vec<ArtStructuralView<'a>>)>,
+            base_date: &'a str,
+            doc: &'a Option<String>,
+            doc_date: &'a str,
+            annex_unsure: bool,
+            annex_known: bool,
+            reg_date: &'a str,
+            old_version: bool,
+            eff_digits: &'a str,
+        }
+        let mut have: Vec<(Code, Code)> = self.have.iter().cloned().collect();
+        have.sort();
+        let arts: Vec<(&Code, Vec<ArtStructuralView<'_>>)> = self
+            .arts
+            .iter()
+            .map(|(code, arr)| {
+                let views = arr
+                    .iter()
+                    .map(|a| ArtStructuralView {
+                        deleted: a.deleted,
+                        aeff: &a.aeff,
+                        paras: &a.paras,
+                    })
+                    .collect();
+                (code, views)
+            })
+            .collect();
+        let view = LawStructuralView {
+            id: &self.id,
+            name: &self.name,
+            context: self.context,
+            leff: &self.leff,
+            have,
+            arts,
+            base_date: &self.base_date,
+            doc: &self.doc,
+            doc_date: &self.doc_date,
+            annex_unsure: self.annex_unsure,
+            annex_known: self.annex_known,
+            reg_date: &self.reg_date,
+            old_version: self.old_version,
+            eff_digits: &self.eff_digits,
+        };
+        let bytes = serde_json::to_vec(&view).expect("LawStructuralView JSON 직렬화");
+        let mut h = Sha256::new();
+        h.update(b"klaw-check-law-structural-v1\0");
+        h.update(&bytes);
+        let d = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
 }
 
 /// 참거짓 칸. 참거짓만 받고, 문자열 `"false"`·숫자 0/1 은 명시 오류로 거부한다 (#766).
@@ -1601,6 +1674,8 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
 
 pub struct Checker {
     pub laws: Vec<Law>,
+    /// `laws[i]` 별 구조·시효·메타 결정적 SHA-256 지문 (`#39`, `nb-2`: 캐시 활성 경로에서만 지연 1회 계산)
+    law_structural_shas: Vec<std::sync::OnceLock<String>>,
     /// `byid`: 법령 ID → 위치 (같은 ID 가 둘이면 나중 것, 파이썬 dict 와 같다)
     byid: HashMap<String, usize>,
     /// `byname`·`byname_chk`: norm(이름) → 위치 (나중 것)
@@ -1776,7 +1851,49 @@ impl Checker {
                 byname.insert(k, i);
             }
         }
-        Checker { laws: deduped, byid, byname, date, dup_ids }
+        let law_structural_shas: Vec<std::sync::OnceLock<String>> =
+            (0..deduped.len()).map(|_| std::sync::OnceLock::new()).collect();
+        Checker {
+            laws: deduped,
+            law_structural_shas,
+            byid,
+            byname,
+            date,
+            dup_ids,
+        }
+    }
+
+    /// 현재까지 지연 계산된 법령 구조 SHA-256 건수 (`nb-2` 비캐시 경로 0건 검증용).
+    pub fn computed_structural_sha_count(&self) -> usize {
+        self.law_structural_shas
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    }
+
+    /// `byid` 기준 법령 `id` 의 구조 SHA-256 지문 (`#39`, 최초 조회 시 1회 계산).
+    pub fn law_structural_sha_by_id(&self, id: &str) -> Option<&str> {
+        self.byid.get(id).map(|&i| {
+            self.law_structural_shas[i]
+                .get_or_init(|| self.laws[i].structural_sha256())
+                .as_str()
+        })
+    }
+
+    /// 정규화된 법령명(`norm_law_name`) 기준 `(대상 법령 ID, 구조 SHA-256 지문)` (`#39` `alts` 대안 해소 증인용).
+    pub fn law_by_norm_name_sha(&self, norm_name: &str) -> Option<(&str, &str)> {
+        self.byname.get(norm_name).map(|&i| {
+            (
+                self.laws[i].id.as_str(),
+                self.law_structural_shas[i]
+                    .get_or_init(|| self.laws[i].structural_sha256())
+                    .as_str(),
+            )
+        })
+    }
+
+    pub fn norm_law_name(name: &str) -> String {
+        norm(name)
     }
 
     /// `idx[id]` (= byid 가 가리키는 법령의 조 표)
@@ -3690,8 +3807,8 @@ mod tests {
             old_version,
             eff_digits: eff.into(),
         };
-        let ck = Checker {
-            laws: vec![
+        let ck = Checker::new(
+            vec![
                 mk_law("DST", None, "", false, "20260101"),
                 mk_law("CGM1", Some("mojCgmExpc"), "20200101", false, ""),
                 mk_law("ACR1", Some("acr"), "20250101", true, ""),
@@ -3700,16 +3817,8 @@ mod tests {
                 mk_law("DEL1", Some("delHst"), "", false, ""),
                 mk_law("BYL1", Some("admbyl"), "", false, ""),
             ],
-            byid: [
-                ("DST", 0), ("CGM1", 1), ("ACR1", 2), ("HIST1", 3), ("ELAW1", 4), ("DEL1", 5), ("BYL1", 6),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
-            byname: HashMap::new(),
-            date: String::new(),
-            dup_ids: vec![],
-        };
+            String::new(),
+        );
         let mut r = Obj::new();
         let w = Want {
             para: Code::S(0),
@@ -3765,15 +3874,10 @@ mod tests {
         };
         let mut unknown = mk_law("ORD_UNKNOWN", false);
         unknown.annex_known = false;
-        let ck = Checker {
-            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true), unknown],
-            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1), ("ORD_UNKNOWN".into(), 2)]
-                .into_iter()
-                .collect(),
-            byname: HashMap::new(),
-            date: String::new(),
-            dup_ids: vec![],
-        };
+        let ck = Checker::new(
+            vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true), unknown],
+            String::new(),
+        );
         let mk_ref = |lid: &str| {
             obj(vec![
                 ("law", s(lid)),
@@ -3845,28 +3949,16 @@ mod tests {
             old_version: false,
             eff_digits: eff.into(),
         };
-        let ck = Checker {
-            laws: vec![
+        let ck = Checker::new(
+            vec![
                 mk_law("DST", None, "", "", "20260101", dst_arts),
                 mk_law("TRTY_GAP", Some("trty"), "20200101", "", "20200101", trty_gap_arts),
                 mk_law("TRTY_OK", Some("trty"), "20200101", "", "20200101", trty_ok_arts),
                 mk_law("CGM_AFTER", Some("mojCgmExpc"), "", "20260301", "", IndexMap::new()),
                 mk_law("CGM_BEFORE", Some("mojCgmExpc"), "", "20250101", "", IndexMap::new()),
             ],
-            byid: [
-                ("DST", 0),
-                ("TRTY_GAP", 1),
-                ("TRTY_OK", 2),
-                ("CGM_AFTER", 3),
-                ("CGM_BEFORE", 4),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
-            byname: HashMap::new(),
-            date: String::new(),
-            dup_ids: vec![],
-        };
+            String::new(),
+        );
 
         let w = Want {
             para: Code::S(0),

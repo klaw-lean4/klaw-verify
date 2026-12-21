@@ -17,12 +17,13 @@ use klaw_check::{
     parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
 };
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Mutex;
@@ -626,10 +627,73 @@ fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     }
 }
 
-fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
-    if dst.exists() {
+/// 캐시 팩 퇴거·발행을 직렬화하는 샤드 디렉터리 배타 잠금 (`#62` nb-3, klaw-norm과 동일 규율).
+fn acquire_cache_repair_lock(dir: &Path) -> Option<File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".check_repair.lock"))
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_cache_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_cache_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정·생성시각을 모두
+    // 대조하고 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유된다. 잔여 한계와 최악 결과
+    // (유효 팩 삭제 시 재계산뿐)는 klaw-norm bucket_cache의 동일 함수 주석 참조.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 팩(`opened_md`)과 현재 경로의 신원이 같을 때만 잠금 아래에서 삭제한다.
+/// 동시 실행이 이미 유효 팩으로 원자 교체했으면 보존하고, 잠금 획득에 실패하면 삭제 자체를
+/// 건너뛴다(fail-closed, 미스 처리만). 심링크면 대상 신원을 대조해 링크 자체만 제거한다.
+fn evict_corrupt_cache_file(path: &Path, opened_md: &fs::Metadata) {
+    let Some(parent) = path.parent() else { return };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
         return;
+    };
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
+        }
+    } else {
+        link_md
+    };
+    if same_cache_file_identity(opened_md, &cur_md) {
+        let _ = fs::remove_file(path);
     }
+}
+
+/// 임시 팩을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않는다(fail-closed).
+/// 캐시 기록 실패는 재계산으로 흡수되므로 정확성에는 영향이 없다.
+fn publish_cache_file(tmp: &Path, dst: &Path) -> bool {
+    let Some(parent) = dst.parent() else { return false };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return false;
+    };
+    fs::rename(tmp, dst).is_ok()
+}
+
+fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
     let Some(parent) = dst.parent() else { return };
     if fs::create_dir_all(parent).is_err() {
         return;
@@ -638,17 +702,305 @@ fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(tmp_os);
-    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, dst).is_err() {
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if ok.is_err() || fs::rename(&tmp, dst).is_err() {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+const EDGE_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCE01\0";
+const ANNEX_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCA01\0";
+const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+const MAX_SRC_RUN_LINES: usize = 16_384;
+
+const CHECK_STREAM_BUF_LEN: usize = 64 * 1024;
+
+fn check_envelope_digest_prefix(magic: &[u8; 8], key: &str, payload_len: u64) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(magic);
+    h.update((key.len() as u64).to_le_bytes());
+    h.update(key.as_bytes());
+    h.update(payload_len.to_le_bytes());
+    h
+}
+
+/// 64 KiB 고정 청크 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 캐시 봉투를 원자 기록한다 (`nb-1`).
+/// `serde_json::to_vec` 전체 버퍼 할당 없이 `BufWriter<File>` 로 직렬화한 뒤 길이를 확정해 헤더를 완성한다.
+fn write_cache_envelope_json_streaming<T: Serialize>(
+    dst: &Path,
+    magic: &[u8; 8],
+    key: &str,
+    val: &T,
+) {
+    let Some(parent) = dst.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    let ok = (|| -> std::io::Result<()> {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let mut bw = BufWriter::with_capacity(CHECK_STREAM_BUF_LEN, f);
+        bw.write_all(&[0u8; CHECK_ENVELOPE_HEADER_LEN])?;
+        serde_json::to_writer(&mut bw, val).map_err(std::io::Error::other)?;
+        bw.flush()?;
+        let mut f = bw.into_inner().map_err(|e| e.into_error())?;
+        let end_pos = f.stream_position()?;
+        let payload_len = end_pos
+            .checked_sub(CHECK_ENVELOPE_HEADER_LEN as u64)
+            .ok_or_else(|| std::io::Error::other("envelope header underflow"))?;
+        f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64))?;
+        let mut h = check_envelope_digest_prefix(magic, key, payload_len);
+        let mut buf = [0u8; CHECK_STREAM_BUF_LEN];
+        let mut rem = payload_len;
+        while rem > 0 {
+            let cap = (rem.min(buf.len() as u64)) as usize;
+            let n = f.read(&mut buf[..cap])?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "short read finalizing check envelope",
+                ));
+            }
+            h.update(&buf[..n]);
+            rem -= n as u64;
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(magic)?;
+        f.write_all(&payload_len.to_le_bytes())?;
+        f.write_all(&digest)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if ok.is_err() || !publish_cache_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// 2-패스 64 KiB 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 봉투 무결성을 선검증한 뒤 JSON 역직렬화한다 (`nb-1`).
+/// `fs::read` + `payload.to_vec()` 이중 적재를 제거하며, 봉투 또는 JSON 손상 시 팩을 잠금+신원 대조로 격리 삭제한다.
+fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
+    path: &Path,
+    magic: &[u8; 8],
+    key: &str,
+) -> Option<T> {
+    let mut f = File::open(path).ok()?;
+    let opened_md = match f.metadata() {
+        Ok(m) => m,
+        Err(_) => return None,
+    };
+    let file_len = opened_md.len();
+    // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로, 동시 실행이 이미 발행한
+    // 유효 팩을 지우지 않는다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
+    let evict = |f: File| {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+    };
+    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; CHECK_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != magic {
+        evict(f);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if stored_len != file_len - CHECK_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let mut stored_hash = [0u8; 32];
+    stored_hash.copy_from_slice(&hdr[16..48]);
+    let mut h = check_envelope_digest_prefix(magic, key, stored_len);
+    let mut buf = [0u8; CHECK_STREAM_BUF_LEN];
+    let mut rem = stored_len;
+    while rem > 0 {
+        let cap = (rem.min(buf.len() as u64)) as usize;
+        match f.read(&mut buf[..cap]) {
+            Ok(0) | Err(_) => {
+                evict(f);
+                return None;
+            }
+            Ok(n) => {
+                h.update(&buf[..n]);
+                rem -= n as u64;
+            }
+        }
+    }
+    let computed_hash: [u8; 32] = h.finalize().into();
+    if computed_hash != stored_hash
+        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64)).is_err()
+    {
+        evict(f);
+        return None;
+    }
+    let reader = BufReader::with_capacity(CHECK_STREAM_BUF_LEN, f).take(stored_len);
+    match serde_json::from_reader::<_, T>(reader) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            evict_corrupt_cache_file(path, &opened_md);
+            None
+        }
+    }
+}
+
+fn sha256_hex_finish(h: Sha256) -> String {
+    let d = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedEdgeRun {
+    /// 이 `src` 인용 묶음이 참조한 모든 `dst` 법령 ID 별 `dst_law_structural_sha` 증인 (`#39`).
+    dst_states: Vec<(String, Option<String>)>,
+    /// `alts` 대안 법령명(`norm(nm)`)별 `(법령 ID, dst_law_structural_sha)` 증인 (`#39`).
+    alt_states: Vec<(String, Option<(String, String)>)>,
+    refs_out: String,
+    ok_out: String,
+    faults_out: String,
+    n_ok: usize,
+    n_ambig: usize,
+    n_fault: usize,
+    n_unver: usize,
+    n_ext: usize,
+    n_fault_rows: usize,
+    recvs: Vec<(String, String, Code)>,
+    juns: Vec<(usize, (klaw_check::Node, klaw_check::Node))>,
+}
+
+#[derive(Deserialize)]
+struct CachedAnnexRun {
+    faults: Vec<Obj>,
+}
+
+#[derive(Serialize)]
+struct CachedAnnexRunRef<'a> {
+    faults: &'a [Obj],
+}
+
+struct LineRun {
+    start_idx: usize,
+    /// `Some(Some(id))`: 문자열 법령 ID, `Some(None)`: `null` 출처, `None`: 비정형 줄(캐시 우회 후 본 검증 실행).
+    src_key: Option<Option<String>>,
+    lines: Vec<String>,
+}
+
+/// JSONL 한 줄에서 지정한 문자열/null 필드(`"src"` 또는 `"law"`)를 빠르게 추출한다.
+/// 비정형 줄은 `None` 을 돌려주어 캐시 미스 경로에서 `#766` `check_dup_keys`·`parse_obj` 오류를 그대로 발생시킨다.
+fn peek_str_or_null_field(line: &str, field: &str) -> Option<Option<String>> {
+    let trimmed = line.trim_start();
+    for pat in [
+        format!("{{\"{field}\": \""),
+        format!("{{\"{field}\":\""),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(&pat) {
+            if let Some(end_q) = rest.find('"') {
+                let candidate = &rest[..end_q];
+                if !candidate.contains('\\') {
+                    return Some(Some(candidate.to_string()));
+                }
+            }
+        }
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let Value::Object(o) = v else { return None };
+    match o.get(field) {
+        Some(Value::String(s)) => Some(Some(s.clone())),
+        Some(Value::Null) => Some(None),
+        _ => None,
+    }
+}
+
+/// `p` 를 스트리밍으로 읽으며 같은 `field`(`"src"` 또는 `"law"`)를 공유하는 연속 구간을 배치 단위로 넘긴다.
+fn run_batches(
+    p: &Path,
+    field: &str,
+    batch_line_target: usize,
+    mut f: impl FnMut(Vec<LineRun>) -> R<()>,
+) -> R<()> {
+    let mut batch: Vec<LineRun> = Vec::new();
+    let mut batch_lines = 0usize;
+    let mut global_idx = 0usize;
+    let mut cur: Option<LineRun> = None;
+
+    for line in open(p)?.lines() {
+        let mut line = line.map_err(|e| format!("{}: {e}", p.display()))?;
+        if line.starts_with('\u{feff}') {
+            line = line.trim_start_matches('\u{feff}').to_string();
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let key = peek_str_or_null_field(&line, field);
+        let can_append = match (&cur, &key) {
+            (Some(run), Some(k)) => {
+                run.src_key.as_ref() == Some(k) && run.lines.len() < MAX_SRC_RUN_LINES
+            }
+            _ => false,
+        };
+        if can_append {
+            cur.as_mut().unwrap().lines.push(line);
+        } else {
+            if let Some(finished) = cur.take() {
+                batch_lines += finished.lines.len();
+                batch.push(finished);
+                if batch_lines >= batch_line_target {
+                    f(std::mem::take(&mut batch))?;
+                    batch_lines = 0;
+                }
+            }
+            cur = Some(LineRun {
+                start_idx: global_idx,
+                src_key: key,
+                lines: vec![line],
+            });
+        }
+        global_idx += 1;
+    }
+    if let Some(finished) = cur.take() {
+        batch.push(finished);
+    }
+    if !batch.is_empty() {
+        f(batch)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CheckCacheStats {
     pub compact_hits: usize,
     pub compact_misses: usize,
+    pub edge_law_hits: usize,
+    pub edge_law_misses: usize,
+    pub edge_ref_hits: usize,
+    pub edge_ref_misses: usize,
+    pub annex_law_hits: usize,
+    pub annex_law_misses: usize,
     pub detc_hits: usize,
     pub detc_misses: usize,
+    pub computed_structural_shas: usize,
 }
 
 
@@ -813,6 +1165,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         let vname = format!("check_v_{CHECK_SRC_HASH}");
         let bdir = root.join(&vname);
         fs::create_dir_all(bdir.join("compact")).ok()?;
+        fs::create_dir_all(bdir.join("edges")).ok()?;
+        fs::create_dir_all(bdir.join("annex")).ok()?;
         fs::create_dir_all(bdir.join("detc")).ok()?;
         gc_check_cache_versions(root, &vname, 2);
         Some(bdir)
@@ -936,21 +1290,83 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
 
     // 2. 없는 별표·별지 — 같은 위치·같은 별표를 가리키는 중복 행은 한 결함으로 접는다 (#846).
     let mut annex_seen: HashSet<String> = HashSet::new();
+    let annex_cache = bucket_dir.as_ref().map(|b| b.join("annex"));
     if let Some(p) = &a.annex {
-        windows(p, 4096, |buf| {
-            let got: Vec<R<Option<Obj>>> = buf
+        run_batches(p, "law", 4096, |runs| {
+            let got: Vec<R<(Vec<Obj>, bool, Option<(PathBuf, String)>)>> = runs
                 .par_iter()
-                .map(|l| {
-                    check_dup_keys(l, "annex")?;
-                    ck.annex_fault(&parse_obj(l, "annex")?)
+                .map(|run| {
+                    let akey_opt = match (&annex_cache, &run.src_key) {
+                        (Some(adir), Some(Some(law_id))) => {
+                            let law_sha = ck.law_structural_sha_by_id(law_id);
+                            let mut h = Sha256::new();
+                            h.update(b"klaw-check-annex-run-v1\0");
+                            h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+                            h.update(CHECK_SRC_HASH.as_bytes());
+                            h.update((ck.date.len() as u64).to_le_bytes());
+                            h.update(ck.date.as_bytes());
+                            h.update((law_id.len() as u64).to_le_bytes());
+                            h.update(law_id.as_bytes());
+                            match law_sha {
+                                Some(sha) => {
+                                    h.update([1u8]);
+                                    h.update((sha.len() as u64).to_le_bytes());
+                                    h.update(sha.as_bytes());
+                                }
+                                None => h.update([0u8]),
+                            }
+                            h.update((run.lines.len() as u64).to_le_bytes());
+                            for ln in &run.lines {
+                                h.update((ln.len() as u64).to_le_bytes());
+                                h.update(ln.as_bytes());
+                            }
+                            let key = sha256_hex_finish(h);
+                            let apath = adir.join(&key[0..2]).join(format!("{key}.pack"));
+                            if let Some(cached) = read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                                &apath,
+                                ANNEX_ENVELOPE_MAGIC,
+                                &key,
+                            ) {
+                                return Ok((cached.faults, true, None));
+                            }
+                            Some((apath, key))
+                        }
+                        _ => None,
+                    };
+                    let mut faults = Vec::new();
+                    for ln in &run.lines {
+                        check_dup_keys(ln, "annex")?;
+                        if let Some(f) = ck.annex_fault(&parse_obj(ln, "annex")?)? {
+                            faults.push(f);
+                        }
+                    }
+                    Ok((faults, false, akey_opt))
                 })
                 .collect();
             for g in got {
-                if let Some(f) = g? {
+                let (faults, hit, store_job) = g?;
+                if let Some((dst, key)) = store_job {
+                    write_cache_envelope_json_streaming(
+                        &dst,
+                        ANNEX_ENVELOPE_MAGIC,
+                        &key,
+                        &CachedAnnexRunRef { faults: &faults },
+                    );
+                }
+                if hit {
+                    cstats.annex_law_hits += 1;
+                } else {
+                    cstats.annex_law_misses += 1;
+                }
+                for f in faults {
                     let key = format!(
                         "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-                        f.get("law"), f.get("art"), f.get("para"), f.get("item"),
-                        f.get("annex_kind"), f.get("annex_code")
+                        f.get("law"),
+                        f.get("art"),
+                        f.get("para"),
+                        f.get("item"),
+                        f.get("annex_kind"),
+                        f.get("annex_code")
                     );
                     if annex_seen.insert(key) {
                         fo.obj(&f, "--faults-out")?;
@@ -1029,58 +1445,304 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         Some(p) => Some(Sink::create(p, "--ok-out")?),
         None => None,
     };
+    let edges_cache = bucket_dir.as_ref().map(|b| b.join("edges"));
     let (mut nrefs, mut nok, mut next) = (0usize, 0usize, 0usize);
     let (mut nref_fault, mut nref_unver, mut nref_ambig) = (0usize, 0usize, 0usize);
-    windows(&a.refs, 8192, |buf| {
-        let base = nrefs;
-        let got: Vec<R<(String, Option<String>, klaw_check::RefOut, bool, String)>> = buf
-            .par_iter()
-            .enumerate()
-            .map(|(i, line)| {
-                check_dup_keys(line, "refs")?;
-                let mut r = parse_obj(line, "refs")?;
-                let ext = matches!(r.get("dst"), Some(Value::Null));
-                let out = ck.check_ref(&mut r, need.contains(&(base + i)))?;
-                let fl = out.fault.as_ref().map(line_of);
-                let st = r.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let ambig = r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
-                let st = if ambig && st == "ok" { format!("{st}:ambig") } else { st };
-                Ok((line_of(&r), fl, out, ext, st))
-            })
-            .collect();
-        for (i, g) in got.into_iter().enumerate() {
-            let (rl, fl, out, ext, st) = g.map_err(|e| format!("refs[{}]: {e}", base + i))?;
+    run_batches(&a.refs, "src", 8192, |runs| {
+        let got: Vec<R<(CachedEdgeRun, usize, usize, bool, Option<(PathBuf, String)>)>> =
+            runs.par_iter()
+                .map(|run| {
+                    let run_len = run.lines.len();
+                    let ekey_opt = match (&edges_cache, &run.src_key) {
+                        (Some(edir), Some(src_opt)) => {
+                            let src_sha = src_opt
+                                .as_deref()
+                                .and_then(|id| ck.law_structural_sha_by_id(id));
+                            let mut h = Sha256::new();
+                            h.update(b"klaw-check-edge-run-v1\0");
+                            h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+                            h.update(CHECK_SRC_HASH.as_bytes());
+                            h.update((ck.date.len() as u64).to_le_bytes());
+                            h.update(ck.date.as_bytes());
+                            match src_opt {
+                                Some(id) => {
+                                    h.update([1u8]);
+                                    h.update((id.len() as u64).to_le_bytes());
+                                    h.update(id.as_bytes());
+                                    match src_sha {
+                                        Some(sha) => {
+                                            h.update([1u8]);
+                                            h.update((sha.len() as u64).to_le_bytes());
+                                            h.update(sha.as_bytes());
+                                        }
+                                        None => h.update([0u8]),
+                                    }
+                                }
+                                None => h.update([0u8]),
+                            }
+                            h.update((run_len as u64).to_le_bytes());
+                            for (rel_i, ln) in run.lines.iter().enumerate() {
+                                let want_jun = need.contains(&(run.start_idx + rel_i));
+                                h.update([u8::from(want_jun)]);
+                                h.update((ln.len() as u64).to_le_bytes());
+                                h.update(ln.as_bytes());
+                            }
+                            let key = sha256_hex_finish(h);
+                            let epath = edir.join(&key[0..2]).join(format!("{key}.pack"));
+                            if let Some(entry) = read_cache_envelope_json_streaming::<CachedEdgeRun>(
+                                &epath,
+                                EDGE_ENVELOPE_MAGIC,
+                                &key,
+                            ) {
+                                let dst_ok = entry.dst_states.iter().all(|(dst_id, exp_sha)| {
+                                    ck.law_structural_sha_by_id(dst_id) == exp_sha.as_deref()
+                                });
+                                let alt_ok = entry.alt_states.iter().all(|(norm_nm, exp)| {
+                                    let cur =
+                                        ck.law_by_norm_name_sha(norm_nm).map(|(id, sha)| {
+                                            (id.to_string(), sha.to_string())
+                                        });
+                                    cur.as_ref() == exp.as_ref()
+                                });
+                                if dst_ok && alt_ok {
+                                    return Ok((entry, run.start_idx, run_len, true, None));
+                                }
+                            }
+                            Some((epath, key))
+                        }
+                        _ => None,
+                    };
+
+                    let line_results: Vec<
+                        R<(
+                            String,
+                            Option<String>,
+                            klaw_check::RefOut,
+                            bool,
+                            String,
+                            Option<String>,
+                            Option<String>,
+                            Vec<String>,
+                        )>,
+                    > = if run_len >= 64 {
+                        run.lines
+                            .par_iter()
+                            .enumerate()
+                            .map(|(rel_i, line)| {
+                                check_dup_keys(line, "refs")?;
+                                let mut r = parse_obj(line, "refs")?;
+                                let ext = matches!(r.get("dst"), Some(Value::Null));
+                                let dst_before = r
+                                    .get("dst")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let mut alt_norms = Vec::new();
+                                if let Some(Value::Array(arr)) = r.get("alts") {
+                                    for v in arr {
+                                        if let Some(nm) = v.as_str() {
+                                            alt_norms.push(Checker::norm_law_name(nm));
+                                        }
+                                    }
+                                }
+                                let out = ck.check_ref(
+                                    &mut r,
+                                    need.contains(&(run.start_idx + rel_i)),
+                                )?;
+                                let dst_after = r
+                                    .get("dst")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let fl = out.fault.as_ref().map(line_of);
+                                let st = r
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let ambig =
+                                    r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                                let st = if ambig && st == "ok" {
+                                    format!("{st}:ambig")
+                                } else {
+                                    st
+                                };
+                                Ok((
+                                    line_of(&r),
+                                    fl,
+                                    out,
+                                    ext,
+                                    st,
+                                    dst_before,
+                                    dst_after,
+                                    alt_norms,
+                                ))
+                            })
+                            .collect()
+                    } else {
+                        run.lines
+                            .iter()
+                            .enumerate()
+                            .map(|(rel_i, line)| {
+                                check_dup_keys(line, "refs")?;
+                                let mut r = parse_obj(line, "refs")?;
+                                let ext = matches!(r.get("dst"), Some(Value::Null));
+                                let dst_before = r
+                                    .get("dst")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let mut alt_norms = Vec::new();
+                                if let Some(Value::Array(arr)) = r.get("alts") {
+                                    for v in arr {
+                                        if let Some(nm) = v.as_str() {
+                                            alt_norms.push(Checker::norm_law_name(nm));
+                                        }
+                                    }
+                                }
+                                let out = ck.check_ref(
+                                    &mut r,
+                                    need.contains(&(run.start_idx + rel_i)),
+                                )?;
+                                let dst_after = r
+                                    .get("dst")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let fl = out.fault.as_ref().map(line_of);
+                                let st = r
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let ambig =
+                                    r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                                let st = if ambig && st == "ok" {
+                                    format!("{st}:ambig")
+                                } else {
+                                    st
+                                };
+                                Ok((
+                                    line_of(&r),
+                                    fl,
+                                    out,
+                                    ext,
+                                    st,
+                                    dst_before,
+                                    dst_after,
+                                    alt_norms,
+                                ))
+                            })
+                            .collect()
+                    };
+
+                    let mut dst_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+                    let mut alt_map: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+                    let mut refs_out = String::new();
+                    let mut ok_out = String::new();
+                    let mut faults_out = String::new();
+                    let (mut n_ok, mut n_ambig, mut n_fault, mut n_unver, mut n_ext, mut n_fault_rows) =
+                        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                    let mut recvs = Vec::new();
+                    let mut juns = Vec::new();
+
+                    for (rel_i, item) in line_results.into_iter().enumerate() {
+                        let (rl, fl, out, ext, st, dst_before, dst_after, alt_norms) = item
+                            .map_err(|e| format!("refs[{}]: {e}", run.start_idx + rel_i))?;
+                        if ekey_opt.is_some() {
+                            for d_opt in [dst_before, dst_after] {
+                                if let Some(d_id) = d_opt {
+                                    dst_map.entry(d_id).or_insert_with_key(|k| {
+                                        ck.law_structural_sha_by_id(k).map(str::to_string)
+                                    });
+                                }
+                            }
+                            for norm_nm in alt_norms {
+                                alt_map.entry(norm_nm).or_insert_with_key(|k| {
+                                    ck.law_by_norm_name_sha(k)
+                                        .map(|(id, sha)| (id.to_string(), sha.to_string()))
+                                });
+                            }
+                        }
+                        refs_out.push_str(&rl);
+                        if out.ok {
+                            n_ok += 1;
+                            if st == "ok:ambig" {
+                                n_ambig += 1;
+                            }
+                            ok_out.push_str(&rl);
+                        }
+                        if st == "fault" {
+                            n_fault += 1;
+                        } else if st == "unverifiable" {
+                            n_unver += 1;
+                        }
+                        n_ext += ext as usize;
+                        if let Some(fl) = fl {
+                            faults_out.push_str(&fl);
+                            n_fault_rows += 1;
+                        }
+                        if let Some(recv) = out.recv {
+                            recvs.push(recv);
+                        }
+                        if let Some(j) = out.jun {
+                            juns.push((rel_i, j));
+                        }
+                    }
+
+                    let built = CachedEdgeRun {
+                        dst_states: dst_map.into_iter().collect(),
+                        alt_states: alt_map.into_iter().collect(),
+                        refs_out,
+                        ok_out,
+                        faults_out,
+                        n_ok,
+                        n_ambig,
+                        n_fault,
+                        n_unver,
+                        n_ext,
+                        n_fault_rows,
+                        recvs,
+                        juns,
+                    };
+                    Ok((built, run.start_idx, run_len, false, ekey_opt))
+                })
+                .collect();
+
+        for g in got {
+            let (entry, start_idx, run_len, hit, store_job) = g?;
+            if let Some((dst, key)) = store_job {
+                write_cache_envelope_json_streaming(&dst, EDGE_ENVELOPE_MAGIC, &key, &entry);
+            }
+            if hit {
+                cstats.edge_law_hits += 1;
+                cstats.edge_ref_hits += run_len;
+            } else {
+                cstats.edge_law_misses += 1;
+                cstats.edge_ref_misses += run_len;
+            }
             if let Some(w) = ro.as_mut() {
-                w.bytes(rl.as_bytes(), "--refs-out")?;
+                w.bytes(entry.refs_out.as_bytes(), "--refs-out")?;
             }
-            if out.ok {
-                nok += 1;
-                if st == "ok:ambig" {
-                    nref_ambig += 1;
-                }
-                if let Some(w) = oo.as_mut() {
-                    w.bytes(rl.as_bytes(), "--ok-out")?;
+            if let Some(w) = oo.as_mut() {
+                if !entry.ok_out.is_empty() {
+                    w.bytes(entry.ok_out.as_bytes(), "--ok-out")?;
                 }
             }
-            if st == "fault" {
-                nref_fault += 1;
-            } else if st == "unverifiable" {
-                nref_unver += 1;
+            if !entry.faults_out.is_empty() {
+                fo.bytes(entry.faults_out.as_bytes(), "--faults-out")?;
             }
-            next += ext as usize;
-            if let Some(fl) = fl {
-                fo.bytes(fl.as_bytes(), "--faults-out")?;
-                nfaults += 1;
-            }
-            if let Some((src, dst, art)) = out.recv {
+            nok += entry.n_ok;
+            nref_ambig += entry.n_ambig;
+            nref_fault += entry.n_fault;
+            nref_unver += entry.n_unver;
+            next += entry.n_ext;
+            nfaults += entry.n_fault_rows;
+            for (src, dst, art) in entry.recvs {
                 let k = (ids.id(src)?, ids.id(dst)?, art);
                 received.insert(k);
             }
-            if let Some(j) = out.jun {
-                jun_at.insert(base + i, j);
+            for (rel_i, j) in entry.juns {
+                jun_at.insert(start_idx + rel_i, j);
             }
+            nrefs += run_len;
         }
-        nrefs += buf.len();
         Ok(())
     })?;
     // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
@@ -1289,12 +1951,65 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         sinks.push(s);
     }
     commit_all(sinks)?;
+    cstats.computed_structural_shas = ck.computed_structural_sha_count();
     Ok(cstats)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_pack_eviction_preserves_replaced_valid_pack_and_fails_closed_without_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_check_evict_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let pack = shard.join("deadbeef.pack");
+        fs::write(&pack, b"CORRUPT").unwrap();
+        let corrupt_md = fs::metadata(&pack).unwrap();
+        evict_corrupt_cache_file(&pack, &corrupt_md);
+        assert!(!pack.exists(), "unreplaced corrupt pack must be evicted");
+        fs::write(&pack, b"CORRUPT_AGAIN").unwrap();
+        let stale_md = fs::metadata(&pack).unwrap();
+        let tmp = shard.join("valid.tmp");
+        fs::write(&tmp, b"VALID_FROM_B").unwrap();
+        assert!(publish_cache_file(&tmp, &pack));
+        evict_corrupt_cache_file(&pack, &stale_md);
+        assert_eq!(
+            fs::read(&pack).unwrap(),
+            b"VALID_FROM_B",
+            "delayed eviction must not delete a concurrently published valid pack"
+        );
+        let lock_path = shard.join(".check_repair.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        let valid_md = fs::metadata(&pack).unwrap();
+        evict_corrupt_cache_file(&pack, &valid_md);
+        assert!(pack.exists(), "eviction without repair lock must be skipped");
+        fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
+        assert!(!publish_cache_file(&tmp, &pack), "publishing without repair lock must fail closed");
+        assert_eq!(fs::read(&pack).unwrap(), b"VALID_FROM_B");
+        fs::remove_dir(&lock_path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("corrupt_target.bin");
+            fs::write(&target, b"CORRUPT_TARGET").unwrap();
+            let _ = fs::remove_file(&pack);
+            std::os::unix::fs::symlink(&target, &pack).unwrap();
+            let target_md = fs::metadata(&pack).unwrap();
+            evict_corrupt_cache_file(&pack, &target_md);
+            assert!(fs::symlink_metadata(&pack).is_err(), "corrupt symlink must be evicted");
+            assert!(target.exists(), "eviction must remove only the link");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn incremental_check_cache_preserves_11_section_order_deleg_1hop_and_detc_witness_zero_diff() {
@@ -1391,6 +2106,541 @@ mod tests {
         for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
             assert_eq!(fs::read(d_c2.join(f)).unwrap(), fs::read(d_i2.join(f)).unwrap(), "0-Diff violated on {f}");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_positive_deleted_target_article_dirty_closure_and_negative_zero_unrelated_rechecks() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_inv10_39_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let detc_dir = root.join("detc");
+        fs::create_dir_all(&detc_dir).unwrap();
+
+        fs::write(
+            detc_dir.join("d1.xml"),
+            r#"<결정례><사건번호>2024헌가10</사건번호><종국일자>20250115</종국일자><주문>독립절차법 제1조는 헌법에 위반된다.</주문></결정례>"#,
+        )
+        .unwrap();
+
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let annex_p = root.join("annex.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let l_target = r#"{"id":"000100","name":"핵심기준법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조 핵심 기준이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_cite_a = r#"{"id":"000200","name":"핵심기준법 시행령","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 핵심기준법 제2조에 따른다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_cite_b = r#"{"id":"000201","name":"연계지원법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 핵심기준법 제2조를 준용한다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_unrel_1 = r#"{"id":"000301","name":"독립절차법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 절차 본문이다.","paras":[]}],"annexes":[{"kind":1,"code":1000,"title":"별표 1"}],"annex_known":true,"addendum":"","addendum_date":""}"#;
+        let l_unrel_2 = r#"{"id":"000302","name":"독립회계법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 독립절차법 제1조에 따른다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_non_cited = r#"{"id":"000900","name":"비인용단독법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 보존 기간은 3년이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+
+        fs::write(
+            &laws_p,
+            format!("{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited}\n"),
+        )
+        .unwrap();
+        let refs_body = concat!(
+            "{\"src\":\"000200\",\"src_name\":\"핵심기준법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"핵심기준법\",\"dst_art\":2000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"핵심기준법 제2조\",\"dst\":\"000100\"}\n",
+            "{\"src\":\"000201\",\"src_name\":\"연계지원법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"핵심기준법\",\"dst_art\":2000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"핵심기준법 제2조\",\"dst\":\"000100\"}\n",
+            "{\"src\":\"000302\",\"src_name\":\"독립회계법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"독립절차법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"독립절차법 제1조\",\"dst\":\"000301\"}\n",
+        );
+        fs::write(&refs_p, refs_body).unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        fs::write(
+            &annex_p,
+            "{\"law\":\"000301\",\"law_name\":\"독립절차법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":2000,\"quote\":\"별표 2\"}\n",
+        )
+        .unwrap();
+        fs::write(&jidx_p, "1\n").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: Some(annex_p.clone()),
+                date: "20261214".into(),
+                detc: vec![detc_dir.clone()],
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+
+        // 1) 초기 캐시 예열 + 무변경 100% 히트 확인
+        let (_, a_warm) = mk_args("warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!((st_warm.compact_hits, st_warm.compact_misses), (0, 6));
+        assert_eq!((st_warm.edge_law_hits, st_warm.edge_law_misses), (0, 3));
+        assert_eq!((st_warm.annex_law_hits, st_warm.annex_law_misses), (0, 1));
+        assert_eq!((st_warm.detc_hits, st_warm.detc_misses), (0, 1));
+
+        let (_, a_hit) = mk_args("hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!((st_hit.compact_hits, st_hit.compact_misses), (6, 0));
+        assert_eq!((st_hit.edge_law_hits, st_hit.edge_law_misses), (3, 0));
+        assert_eq!((st_hit.annex_law_hits, st_hit.annex_law_misses), (1, 0));
+        assert_eq!((st_hit.detc_hits, st_hit.detc_misses), (1, 0));
+
+        // 2) 음성 대조 (INV-10): 비인용 법령(000900) 1건만 수정 -> 무관 법령 compact/edge/annex/detc 재검사 0회 + 0-Diff
+        let l_non_cited_v2 = r#"{"id":"000900","name":"비인용단독법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 보존 기간은 5년이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"),
+        )
+        .unwrap();
+
+        let (d_neg_inc, a_neg_inc) = mk_args("neg_inc", Some(&cache_dir));
+        let st_neg = run_check(&a_neg_inc).unwrap();
+        assert_eq!((st_neg.compact_hits, st_neg.compact_misses), (5, 1));
+        assert_eq!(
+            (st_neg.edge_law_hits, st_neg.edge_law_misses),
+            (3, 0),
+            "0 unrelated edge law runs may be rechecked when non-cited law changes"
+        );
+        assert_eq!(st_neg.edge_ref_misses, 0);
+        assert_eq!((st_neg.annex_law_hits, st_neg.annex_law_misses), (1, 0));
+        assert_eq!((st_neg.detc_hits, st_neg.detc_misses), (1, 0));
+
+        let (d_neg_cold, a_neg_cold) = mk_args("neg_cold", None);
+        run_check(&a_neg_cold).unwrap();
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(
+                fs::read(d_neg_cold.join(f)).unwrap(),
+                fs::read(d_neg_inc.join(f)).unwrap(),
+                "INV-10 negative check 0-Diff mismatch on {f}"
+            );
+        }
+
+        // 3) 양성 대조 (INV-10): 피인용 법령(000100)의 제2조(2000) 삭제
+        // -> refs.jsonl 원문이 그대로여도 dst_law_structural_sha 변경으로 000200·000201 간선 묶음이 dirty 재검사되어 deletedArticle 결함 2건 탐지,
+        // -> 무관한 000302 간선 묶음은 캐시 적중(재검사 0회) + 전 산출물 바이트 0-Diff!
+        let l_target_del = r#"{"id":"000100","name":"핵심기준법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":2000,"deleted":true,"text":"제2조 삭제","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_target_del}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"),
+        )
+        .unwrap();
+
+        let (d_pos_inc, a_pos_inc) = mk_args("pos_inc", Some(&cache_dir));
+        let st_pos = run_check(&a_pos_inc).unwrap();
+        assert_eq!((st_pos.compact_hits, st_pos.compact_misses), (5, 1));
+        assert_eq!(
+            (st_pos.edge_law_hits, st_pos.edge_law_misses),
+            (1, 2),
+            "2 laws citing 000100 must be dirty and rechecked; 1 unrelated law must hit cache"
+        );
+        let faults_txt = fs::read_to_string(d_pos_inc.join("faults.jsonl")).unwrap();
+        let deleted_art_count = faults_txt
+            .lines()
+            .filter(|l| l.contains("\"deletedArticle\""))
+            .count();
+        assert_eq!(
+            deleted_art_count, 2,
+            "both citing laws must detect deletedArticle fault: {faults_txt}"
+        );
+
+        let (d_pos_cold, a_pos_cold) = mk_args("pos_cold", None);
+        run_check(&a_pos_cold).unwrap();
+        for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+            assert_eq!(
+                fs::read(d_pos_cold.join(f)).unwrap(),
+                fs::read(d_pos_inc.join(f)).unwrap(),
+                "INV-10 positive check 0-Diff mismatch on {f}"
+            );
+        }
+
+        // 4) 갱신된 증인 팩이 원자적 덮어쓰기로 저장되어 직후 재실행 시 3/3 간선 묶음 100% 히트
+        let (_, a_pos_rehit) = mk_args("pos_rehit", Some(&cache_dir));
+        let st_rehit = run_check(&a_pos_rehit).unwrap();
+        assert_eq!((st_rehit.edge_law_hits, st_rehit.edge_law_misses), (3, 0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_alts_transition_junyong_relative_offset_lazy_sha_and_corrupt_pack_self_heal_zero_diff()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_inv10_nb23_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let annex_p = root.join("annex.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let l_self = r#"{"id":"000501","name":"자가인용법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt1_v1 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt2_v1 = r#"{"id":"000503","name":"이차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":false,"text":"제9조 대안 규정이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_up = r#"{"id":"000601","name":"상류일반법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 상류 규정이다.","paras":[]},{"code":2000,"deleted":false,"text":"제2조 상류 추가다.","paras":[]}],"annexes":[{"kind":1,"code":1000,"title":"별표 1"}],"annex_known":true,"addendum":"","addendum_date":""}"#;
+        let l_jun = r#"{"id":"000701","name":"하류준용법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 준용 규정이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+
+        // nb-2 검증: 비캐시 경로에서 Checker::new 및 check_ref/annex_fault 실행 시 구조 SHA 계산 0회
+        {
+            let parsed_laws: Vec<Law> = [l_self, l_alt1_v1, l_alt2_v1, l_up, l_jun]
+                .iter()
+                .map(|line| {
+                    let li: klaw_check::LawIn = serde_json::from_str(line).unwrap();
+                    klaw_check::compact_law(li, "20261214", false).unwrap()
+                })
+                .collect();
+            let ck_nocache = Checker::new(parsed_laws, "20261214".into());
+            assert_eq!(
+                ck_nocache.computed_structural_sha_count(),
+                0,
+                "Checker::new must not eagerly compute structural SHAs when cache is inactive"
+            );
+            let mut r_obj: Obj = serde_json::from_str(
+                r#"{"src":"000501","src_name":"자가인용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"자가인용법","dst_art":9000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제9조","dst":"000501","alts":["일차대안법","이차대안법"]}"#,
+            )
+            .unwrap();
+            let out = ck_nocache.check_ref(&mut r_obj, false).unwrap();
+            assert!(out.ok);
+            assert_eq!(
+                ck_nocache.computed_structural_sha_count(),
+                0,
+                "non-cached check_ref must compute 0 structural SHAs"
+            );
+        }
+
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_v1}\n{l_alt2_v1}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+
+        let ref_up_1 = r#"{"src":"000601","src_name":"상류일반법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000601"}"#;
+        let ref_up_2 = r#"{"src":"000601","src_name":"상류일반법","src_art":2000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000601"}"#;
+        let ref_up_3 = r#"{"src":"000601","src_name":"상류일반법","src_art":2000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":2000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제2조","dst":"000601"}"#;
+        let ref_alt = r#"{"src":"000501","src_name":"자가인용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"자가인용법","dst_art":9000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제9조","dst":"000501","alts":["일차대안법","이차대안법"]}"#;
+        let ref_jun_0 = r#"{"src":"000701","src_name":"하류준용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"상류일반법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"상류일반법 제1조","dst":"000601"}"#;
+        let ref_jun_self = r#"{"src":"000701","src_name":"하류준용법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"하류준용법","dst_art":1000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"제1조","dst":"000701"}"#;
+
+        // 초기 refs: 줄 0(000601), 줄 1(000501 alts), 줄 2(000701 일반), 줄 3(000701 자기준용 -> jidx=3, rel_i=1)
+        fs::write(
+            &refs_p,
+            format!("{ref_up_1}\n{ref_alt}\n{ref_jun_0}\n{ref_jun_self}\n"),
+        )
+        .unwrap();
+        fs::write(&jidx_p, "3\n").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        fs::write(
+            &annex_p,
+            "{\"law\":\"000601\",\"law_name\":\"상류일반법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":2000,\"quote\":\"별표 2\"}\n",
+        )
+        .unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: Some(annex_p.clone()),
+                date: "20261214".into(),
+                detc: Vec::new(),
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+        let assert_zero_diff = |d_cold: &Path, d_inc: &Path, label: &str| {
+            for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+                assert_eq!(
+                    fs::read(d_cold.join(f)).unwrap(),
+                    fs::read(d_inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        // A0) nb-2 전체 비캐시 실행 경로(`--cache-dir` 미지정, dst + alts + junyong + annex 포함) 구조 SHA 0회 계산 검증
+        let (d_nocache_init, a_nocache_init) = mk_args("a0_nocache_full", None);
+        let st_nocache_init = run_check(&a_nocache_init).unwrap();
+        assert_eq!(
+            st_nocache_init.computed_structural_shas, 0,
+            "full run_check without --cache-dir must compute 0 structural SHAs across edges, alts, junyong, and annex"
+        );
+
+        // A) 초기 예열 및 100% 히트 확인 (대조: 캐시 활성 시에는 src/dst/alts/annex 구조 SHA가 온디맨드 계산됨)
+        let (d_warm, a_warm) = mk_args("a_warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert!(
+            st_warm.computed_structural_shas > 0,
+            "cached run_check must compute on-demand structural SHAs for cache keys and witnesses"
+        );
+        assert_zero_diff(&d_nocache_init, &d_warm, "nocache_vs_warm_init");
+        assert_eq!((st_warm.edge_law_hits, st_warm.edge_law_misses), (0, 3));
+        assert_eq!((st_warm.annex_law_hits, st_warm.annex_law_misses), (0, 1));
+
+        let (_, a_hit) = mk_args("a_hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!((st_hit.edge_law_hits, st_hit.edge_law_misses), (3, 0));
+        assert_eq!((st_hit.annex_law_hits, st_hit.annex_law_misses), (1, 0));
+
+        // B) 상류 간선 2줄 추가로 전역 줄 번호가 +2 밀려도(jidx 3 -> 5, rel_i=1 유지)
+        // 하류 000501·000701 간선 캐시는 그대로 적중(2 hits)하고 junyongCycle 결함이 0-Diff 로 복원됨
+        fs::write(
+            &refs_p,
+            format!("{ref_up_1}\n{ref_up_2}\n{ref_up_3}\n{ref_alt}\n{ref_jun_0}\n{ref_jun_self}\n"),
+        )
+        .unwrap();
+        fs::write(&jidx_p, "5\n").unwrap();
+
+        let (d_shift_inc, a_shift_inc) = mk_args("b_shift_inc", Some(&cache_dir));
+        let st_shift = run_check(&a_shift_inc).unwrap();
+        assert_eq!(
+            (st_shift.edge_law_hits, st_shift.edge_law_misses),
+            (2, 1),
+            "downstream 000501 and 000701 must hit edge cache despite +2 global line shift"
+        );
+        let shift_faults = fs::read_to_string(d_shift_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            shift_faults.contains("\"junyongCycle\""),
+            "relative junyong offset must reconstruct junyongCycle after index shift: {shift_faults}"
+        );
+        let (d_shift_cold, a_shift_cold) = mk_args("b_shift_cold", None);
+        run_check(&a_shift_cold).unwrap();
+        assert_zero_diff(&d_shift_cold, &d_shift_inc, "junyong_index_shift");
+
+        // B-2) 양성 대조: want_jun 플래그 자체가 해제(jidx 빈 파일)되면 000701 키가 회전해 재계산되고 junyongCycle 소멸 + 0-Diff
+        fs::write(&jidx_p, "").unwrap();
+        let (d_nojun_inc, a_nojun_inc) = mk_args("b2_nojun_inc", Some(&cache_dir));
+        let st_nojun = run_check(&a_nojun_inc).unwrap();
+        assert_eq!(
+            (st_nojun.edge_law_hits, st_nojun.edge_law_misses),
+            (2, 1),
+            "flipping want_jun on 000701 must invalidate 000701 edge cache"
+        );
+        assert!(
+            !fs::read_to_string(d_nojun_inc.join("faults.jsonl"))
+                .unwrap()
+                .contains("\"junyongCycle\"")
+        );
+        let (d_nojun_cold, a_nojun_cold) = mk_args("b2_nojun_cold", None);
+        run_check(&a_nojun_cold).unwrap();
+        assert_zero_diff(&d_nojun_cold, &d_nojun_inc, "want_jun_flip");
+        fs::write(&jidx_p, "5\n").unwrap();
+        let (_, a_restore_jun) = mk_args("b2_restore", Some(&cache_dir));
+        run_check(&a_restore_jun).unwrap();
+
+        // C) alts 대안 전환 양성 대조 1: 선순위 대안("일차대안법" 000502)에 제9조 신설
+        // -> refs.jsonl 과 000501 원문이 무변경이어도 alt_states 증인 불일치로 000501 만 dirty 재검사되어 dst 가 000502 로 전환 + 0-Diff
+        let l_alt1_with_art9 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":false,"text":"제9조 신설 대안이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_with_art9}\n{l_alt2_v1}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+        let (d_alt_sw_inc, a_alt_sw_inc) = mk_args("c_alt_sw_inc", Some(&cache_dir));
+        let st_alt_sw = run_check(&a_alt_sw_inc).unwrap();
+        assert_eq!(
+            (st_alt_sw.edge_law_hits, st_alt_sw.edge_law_misses),
+            (2, 1),
+            "only 000501 with alts witness on 000502 must recompute"
+        );
+        let refs_out_sw = fs::read_to_string(d_alt_sw_inc.join("refs.jsonl")).unwrap();
+        assert!(
+            refs_out_sw
+                .lines()
+                .any(|l| l.contains("\"src\": \"000501\"") && l.contains("\"dst\": \"000502\"")),
+            "000501 must switch resolved dst from 000503 to earlier alt 000502: {refs_out_sw}"
+        );
+        let (d_alt_sw_cold, a_alt_sw_cold) = mk_args("c_alt_sw_cold", None);
+        run_check(&a_alt_sw_cold).unwrap();
+        assert_zero_diff(&d_alt_sw_cold, &d_alt_sw_inc, "alts_switch_to_earlier");
+
+        // D) alts 대안 전환 양성 대조 2: 모든 대안(000502·000503)에서 제9조 삭제
+        // -> 000501 만 dirty 재검사되어 danglingArticle 결함이 신규 검출 + 0-Diff
+        let l_alt1_del9 = r#"{"id":"000502","name":"일차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":true,"text":"제9조 삭제","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_alt2_del9 = r#"{"id":"000503","name":"이차대안법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]},{"code":9000,"deleted":true,"text":"제9조 삭제","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(
+            &laws_p,
+            format!("{l_self}\n{l_alt1_del9}\n{l_alt2_del9}\n{l_up}\n{l_jun}\n"),
+        )
+        .unwrap();
+        let (d_alt_del_inc, a_alt_del_inc) = mk_args("d_alt_del_inc", Some(&cache_dir));
+        let st_alt_del = run_check(&a_alt_del_inc).unwrap();
+        assert_eq!(
+            (st_alt_del.edge_law_hits, st_alt_del.edge_law_misses),
+            (2, 1),
+            "deleting target article in alts laws must mark 000501 dirty"
+        );
+        let alt_del_faults = fs::read_to_string(d_alt_del_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            alt_del_faults
+                .lines()
+                .any(|l| l.contains("\"000501\"") && l.contains("\"danglingArticle\"")),
+            "000501 must report danglingArticle after all alts delete art 9: {alt_del_faults}"
+        );
+        let (d_alt_del_cold, a_alt_del_cold) = mk_args("d_alt_del_cold", None);
+        run_check(&a_alt_del_cold).unwrap();
+        assert_zero_diff(&d_alt_del_cold, &d_alt_del_inc, "alts_all_deleted");
+
+        // E) edges/ 및 annex/ 캐시 팩 손상(비트 반전 + 헤더 절단) 자가 치유 및 0-Diff 검증
+        fn collect_packs(dir: &Path, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_packs(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut pack_files = Vec::new();
+        collect_packs(&cache_dir, &mut pack_files);
+        pack_files.sort();
+        assert!(
+            pack_files.iter().any(|p| p.to_string_lossy().contains("/edges/")),
+            "expected edges/*.pack files in cache"
+        );
+        assert!(
+            pack_files.iter().any(|p| p.to_string_lossy().contains("/annex/")),
+            "expected annex/*.pack files in cache"
+        );
+        for p in &pack_files {
+            let is_annex = p.to_string_lossy().contains("/annex/");
+            if is_annex {
+                // annex 팩: 헤더·길이·JSON 문법은 완전히 유효한 채 내부 아스키 숫자 1바이트만 치환해 봉투 SHA-256 검증을 직접 겨냥한다.
+                let mut bytes = fs::read(p).unwrap();
+                let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
+                let pos = payload
+                    .windows(4)
+                    .position(|w| w == b"0006")
+                    .expect("annex payload JSON must contain law id prefix 0006");
+                payload[pos + 3] = b'9';
+                assert!(
+                    serde_json::from_slice::<CachedAnnexRun>(payload).is_ok(),
+                    "tampered annex payload must remain valid JSON so only envelope SHA-256 catches it"
+                );
+                fs::write(p, bytes).unwrap();
+            } else {
+                // 모든 edges 팩 (`#62` nb-1 격리): dst/alt 증인(dst_states·alt_states)은
+                // 건드리지 않고 refs_out 내부 숫자 1바이트만 치환한다. 현재 키 팩이 어느
+                // 파일인지와 무관하게, 증인 대조를 통과하므로 봉투 SHA-256 검증을 제거한
+                // 변이는 변조 팩을 히트시켜 변조된 refs_out을 내보내고, 아래 미스 단언과
+                // 0-Diff가 그 변이를 죽인다.
+                let mut bytes = fs::read(p).unwrap();
+                let payload = &mut bytes[CHECK_ENVELOPE_HEADER_LEN..];
+                let before: CachedEdgeRun =
+                    serde_json::from_slice(payload).expect("edge payload must parse");
+                assert!(
+                    !before.refs_out.is_empty(),
+                    "edge pack must carry refs_out for interior tampering"
+                );
+                let marker = payload
+                    .windows(12)
+                    .position(|w| w == b"\"refs_out\":\"")
+                    .expect("edge payload JSON must contain refs_out field");
+                let pos = payload[marker + 12..]
+                    .iter()
+                    .position(|b| b.is_ascii_digit())
+                    .map(|off| marker + 12 + off)
+                    .expect("refs_out interior must contain an ASCII digit");
+                payload[pos] = if payload[pos] == b'9' { b'0' } else { b'9' };
+                let after: CachedEdgeRun = serde_json::from_slice(payload)
+                    .expect("tampered edge payload must remain valid JSON");
+                assert_eq!(after.dst_states, before.dst_states, "tampering must not touch dst witnesses");
+                assert_eq!(after.alt_states, before.alt_states, "tampering must not touch alt witnesses");
+                assert_ne!(
+                    after.refs_out, before.refs_out,
+                    "tampering must change refs_out interior so only envelope SHA-256 catches it"
+                );
+                fs::write(p, bytes).unwrap();
+            }
+        }
+
+        let (d_heal_inc, a_heal_inc) = mk_args("e_heal_inc", Some(&cache_dir));
+        let st_heal = run_check(&a_heal_inc).unwrap();
+        assert_eq!(
+            (st_heal.edge_law_hits, st_heal.edge_law_misses),
+            (0, 3),
+            "all corrupted edge packs must miss and self-heal"
+        );
+        assert_eq!(
+            (st_heal.annex_law_hits, st_heal.annex_law_misses),
+            (0, 1),
+            "corrupted annex pack must miss and self-heal"
+        );
+        assert_zero_diff(&d_alt_del_cold, &d_heal_inc, "corrupt_pack_self_heal");
+
+        let (_, a_post_heal) = mk_args("e_post_heal", Some(&cache_dir));
+        let st_post_heal = run_check(&a_post_heal).unwrap();
+        assert_eq!((st_post_heal.edge_law_hits, st_post_heal.edge_law_misses), (3, 0));
+        assert_eq!((st_post_heal.annex_law_hits, st_post_heal.annex_law_misses), (1, 0));
+
+        // E-2) 절단·말단 비트 반전 손상도 같은 자가 치유 경로로 미스+0-Diff여야 한다.
+        let mut pack_files2 = Vec::new();
+        collect_packs(&cache_dir, &mut pack_files2);
+        pack_files2.sort();
+        for (idx, p) in pack_files2.iter().enumerate() {
+            if idx % 2 == 0 {
+                let mut bytes = fs::read(p).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                fs::write(p, bytes).unwrap();
+            } else {
+                fs::write(p, b"TRUNC").unwrap();
+            }
+        }
+        let (d_heal2_inc, a_heal2_inc) = mk_args("e2_heal_inc", Some(&cache_dir));
+        let st_heal2 = run_check(&a_heal2_inc).unwrap();
+        assert_eq!(
+            (st_heal2.edge_law_hits, st_heal2.edge_law_misses),
+            (0, 3),
+            "truncated/bit-flipped edge packs must miss and self-heal"
+        );
+        assert_eq!(
+            (st_heal2.annex_law_hits, st_heal2.annex_law_misses),
+            (0, 1),
+            "truncated/bit-flipped annex pack must miss and self-heal"
+        );
+        assert_zero_diff(&d_alt_del_cold, &d_heal2_inc, "corrupt_pack_self_heal_e2");
+        let (_, a_post_heal2) = mk_args("e2_post_heal", Some(&cache_dir));
+        let st_post_heal2 = run_check(&a_post_heal2).unwrap();
+        assert_eq!((st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses), (3, 0));
+        assert_eq!((st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses), (1, 0));
 
         let _ = fs::remove_dir_all(&root);
     }
