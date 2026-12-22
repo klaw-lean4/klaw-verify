@@ -2768,6 +2768,73 @@ fn strip_shell_fn_header(words: &[String]) -> (Option<&str>, &[String]) {
     (None, words)
 }
 
+/// `set` 내장 명령의 인자가 errexit(`-e`/`-o errexit`)를 끄는지 판정한다.
+/// `set +e`, `set +eo pipefail`, `set +euo pipefail`, `set +ex`, `set +e +u`,
+/// `set +o errexit`, `set -o +errexit`, `set -o errexit +o errexit` 같은 결합·분리 형식을
+/// 모두 처리한다. `--`/`-`/`+` 이후는 옵션 종료(위치 인자)이므로 무시한다.
+fn set_disables_errexit(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "--" | "-" | "+") {
+            break;
+        }
+        let (disable_sign, flags) = if let Some(rest) = a.strip_prefix('+') {
+            (true, rest)
+        } else if let Some(rest) = a.strip_prefix('-') {
+            (false, rest)
+        } else {
+            // 옵션 문자가 아닌 인자(위치 인자 등)는 errexit 상태를 바꾸지 않는다.
+            i += 1;
+            continue;
+        };
+        let bytes = flags.as_bytes();
+        let mut j = 0usize;
+        while j < bytes.len() {
+            let c = bytes[j] as char;
+            if c == 'e' && disable_sign {
+                return true;
+            }
+            if c == 'o' {
+                // `-o`/`+o` 뒤의 옵션 이름은 같은 토큰 나머지이거나 다음 인자다.
+                if j + 1 < bytes.len() {
+                    let rem = &flags[j + 1..];
+                    let (opt_disable, opt_name) = if let Some(r) = rem.strip_prefix('+') {
+                        (true, r)
+                    } else if let Some(r) = rem.strip_prefix('-') {
+                        (false, r)
+                    } else {
+                        (disable_sign, rem)
+                    };
+                    if opt_name == "errexit" && opt_disable {
+                        return true;
+                    }
+                    // 옵션 이름이 아니면 나머지 문자를 플래그로 계속 해석한다(`+oe` 등).
+                    j += 1;
+                    continue;
+                }
+                if let Some(next) = args.get(i + 1) {
+                    i += 1;
+                    let (opt_disable, opt_name) = if let Some(r) = next.strip_prefix('+') {
+                        (true, r)
+                    } else if let Some(r) = next.strip_prefix('-') {
+                        (false, r)
+                    } else {
+                        (disable_sign, next.as_str())
+                    };
+                    if opt_name == "errexit" && opt_disable {
+                        return true;
+                    }
+                }
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `strict_persistent`: `ci.yml` 본문과 로컬 composite action처럼, 파일시스템 변조·
 /// `GITHUB_PATH`/`GITHUB_ENV` 쓰기가 스텝 간 지속돼 게이트를 오염시킬 수 있는 맥락.
 /// 이 맥락에서는 지속 변조를 후속 도달성 거부(hijacked)가 아니라 즉시 오류로 거부한다.
@@ -3224,6 +3291,30 @@ fn audit_ci_run_script_line(
         // --- Round 5/6: 지속 변조·간접 변이의 일반 규칙 ---
         {
             if let Some((bcmd, bcmd_base, tail)) = unwrap_exec_command_words(words) {
+                // Round 9 (validNB-1): 다중행 스크립트에서 `set +e`/`set +o errexit`로 errexit를
+                // 끄면 이후 `klaw-gov` 게이트 실패가 후행 `true`/`exit 0`/`echo done`의 성공
+                // 종료코드로 마스킹된다. strict 맥락에서는 errexit 비활성화 자체를 거부하고,
+                // 비활성화 이후 명령은 hijacked로 표시해 게이트 도달성 판정에서도 제외한다.
+                if bcmd_base == "set" {
+                    if set_disables_errexit(tail) {
+                        if strict_persistent {
+                            errs.push(format!(
+                                "{name}:{line_no}: disabling errexit via `set +e`/`set +o errexit` is forbidden (would let trailing commands mask a failing `klaw-gov` gate)"
+                            ));
+                        }
+                        ctl.hijacked_reason
+                            .get_or_insert_with(|| "prior `set +e` errexit disable".into());
+                    } else if strict_persistent
+                        && tail.iter().any(|w| w.contains('$') || w.contains('`'))
+                    {
+                        errs.push(format!(
+                            "{name}:{line_no}: dynamic `set` arguments `{}` are forbidden (prevents runtime `set +e`/`set +o errexit`)",
+                            tail.join(" ")
+                        ));
+                        ctl.hijacked_reason
+                            .get_or_insert_with(|| "prior dynamic `set` invocation".into());
+                    }
+                }
                 let is_cargo_install =
                     bcmd_base == "cargo" && tail.first().map(String::as_str) == Some("install");
                 // 간접 명령어(`$c /tmp`, `cd${x}/tmp`류)는 정적 감사를 우회한다.
@@ -6493,6 +6584,173 @@ fn round8_muse_7962830757_case_variant_with_keys_controls() {
         assert!(
             e_pos.is_empty(),
             "Round 8 canonical lowercase `with:` checkout forms must pass: {e_pos:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn round9_muse_7967986279_errexit_disable_masking_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_r9_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let supply_line = "klaw-gov supply-chain-check --root .";
+    let supply_block = format!("          {supply_line}\n");
+    assert!(ci_original.contains(&supply_block));
+
+    // NEG (Round 9 validNB-1): 다중행 `set +e`/`set +o errexit` 변형으로 errexit를 끄고
+    // 후행 `true`/`exit 0`/`echo done`으로 게이트 실패를 마스킹하는 형태를 전건 거부한다.
+    let disable_variants: [(&str, &str); 20] = [
+        ("set +e", "true"),
+        ("set +o errexit", "true"),
+        ("set +eo pipefail", "true"),
+        ("set +euo pipefail", "exit 0"),
+        ("set +ex", "echo done"),
+        ("set +e +u", ":"),
+        ("set +e -o posix", "true"),
+        ("set +oe errexit", "true"),
+        ("set +oerrexit", "true"),
+        ("set -o errexit +o errexit", "true"),
+        ("set -o +errexit", "true"),
+        ("builtin set +e", "true"),
+        ("command set +e", "true"),
+        ("set \"+e\"", "true"),
+        ("set +'e'", "true"),
+        ("set +$'e'", "true"),
+        ("set +$'\\x65'", "true"),
+        ("set $'+\\x65'", "true"),
+        ("o=+e\n          set $o", "true"),
+        ("set +e", "echo ok"),
+    ];
+    for (i, (disable, trailing)) in disable_variants.iter().enumerate() {
+        let p = tmp_base.join(format!("r9_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {disable}\n          {supply_line}\n          {trailing}\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original, "Round 9 mutation #{i} did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 9 errexit-disable masking `{disable}` must be rejected naming errexit: {errs:#?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "Round 9 errexit-disable `{disable}` must also invalidate gate reachability: {errs:#?}"
+        );
+    }
+
+    // NEG: `set +e`를 거버넌스 run 블록 맨 앞에 두는 리뷰 원문 형태와 동일행 결합 형태.
+    {
+        let p = tmp_base.join("r9_neg_top_of_block");
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original
+            .replacen(
+                "        run: |\n          if [",
+                "        run: |\n          set +e\n          if [",
+                1,
+            )
+            .replacen(
+                &supply_block,
+                &format!("          {supply_line}\n          true\n"),
+                1,
+            );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 9 top-of-block `set +e` must be rejected naming errexit: {errs:#?}"
+        );
+    }
+    {
+        let p = tmp_base.join("r9_neg_same_line");
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            "          set +e; klaw-gov supply-chain-check --root .; true\n",
+            1,
+        );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit"))
+                && errs.iter().any(|e| e.contains("klaw-gov")),
+            "Round 9 same-line `set +e` masking must be rejected: {errs:#?}"
+        );
+    }
+
+    // POS: errexit를 켜거나 다른 옵션만 다루는 `set`, 주석·따옴표 안 리터럴 `\"set +e\"`,
+    // `set -- +e` 위치 인자, 복수 `klaw-gov` 호출은 통과해야 한다.
+    let benign_prefixes = [
+        "set -e",
+        "set -euo pipefail",
+        "set -o errexit",
+        "set -u",
+        "set +u",
+        "set -o pipefail",
+        "set +x",
+        "set -x",
+        "set +B",
+        "set +o xtrace",
+        "set -- +e",
+        "# set +e",
+        "# set +o errexit",
+        "echo \"set +e\"",
+        "echo 'set +o errexit'",
+        "printf '%s\\n' \"set +e\"",
+    ];
+    for (i, prefix) in benign_prefixes.iter().enumerate() {
+        let p = tmp_base.join(format!("r9_pos_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {prefix}\n          {supply_line}\n"),
+            1,
+        );
+        assert_ne!(
+            mutated, ci_original,
+            "Round 9 POS mutation #{i} did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.is_empty(),
+            "Round 9 benign `{prefix}` must pass: {errs:#?}"
+        );
+    }
+    {
+        let p = tmp_base.join("r9_pos_multiple_gate_calls");
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {supply_line}\n          {supply_line}\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.is_empty(),
+            "Round 9 repeated standalone `klaw-gov supply-chain-check` calls must pass: {errs:#?}"
         );
     }
 
