@@ -2553,6 +2553,245 @@ mod tests {
     }
 
     #[test]
+    fn inv10_buildsig_toml_multiline_lock_closure_and_non_item_cfg_test_controls() {
+        use super::buildsig_for_test::{
+            extract_crate_lock_closure, hash_files, normalize_rust_tokens,
+            push_common_crate_build_meta, strip_toml_comments,
+        };
+
+        // 1. TOML 인라인 주석·공백 불변성 (음성) 대 다중 줄 문자열 선두 공백 보존 (양성, 과소 무효화 금지)
+        let toml_a = "[package]\nname = \"demo\" # inline comment A\nversion=\"0.1.0\"\nhash_lit = \"a # not comment\"\n";
+        let toml_b = "# header\r\n[package]\r\nname=\"demo\"   # inline comment B\r\nversion = \"0.1.0\"\r\nhash_lit = \"a # not comment\"\r\n";
+        assert_eq!(
+            strip_toml_comments(toml_a),
+            strip_toml_comments(toml_b),
+            "TOML inline comments, CRLF, and key/value spacing outside strings must be invariant"
+        );
+        let ml_indented = "desc = \"\"\"\n  hello\n\"\"\"\n";
+        let ml_unindented = "desc = \"\"\"\nhello\n\"\"\"\n";
+        assert_ne!(
+            strip_toml_comments(ml_indented),
+            strip_toml_comments(ml_unindented),
+            "TOML multiline string leading whitespace must never collide"
+        );
+        let ml_lit_a = "desc = '''\n  literal #1\n'''\n";
+        let ml_lit_b = "desc = '''\nliteral #1\n'''\n";
+        assert_ne!(
+            strip_toml_comments(ml_lit_a),
+            strip_toml_comments(ml_lit_b),
+            "TOML multiline literal string leading whitespace must never collide"
+        );
+
+        // 2. 비아이템 #[cfg(test)] (구조체 필드·열거형 변형·함수 매개변수·매치 암·let·else) 및 #[cfg_attr(test, ...)] 대조
+        let non_item_a = r#"
+            #![cfg_attr(test, allow(dead_code))]
+            #[derive(Clone)]
+            #[cfg_attr(test, derive(Debug))]
+            pub struct S {
+                pub a: u32,
+                #[cfg(test)]
+                pub debug_hook: Option<Vec<Result<u32, String>>>,
+                pub b: u8,
+                #[cfg(test)]
+                pub tail_only: u64
+            }
+            pub enum E {
+                Live(u32),
+                #[cfg(test)]
+                Mock { x: u32 }
+            }
+            #[derive(Debug)]
+            #[cfg(test)]
+            struct HelperOnly { v: usize }
+            pub fn run(
+                x: u32,
+                #[cfg(test)] _probe: u32
+            ) -> u32 {
+                #[cfg(test)]
+                let _guard = if x < 10 { 1 } else { 2 } + 3;
+                match x {
+                    #[cfg(test)]
+                    999 if x < 1000 => 42,
+                    v => v + 1,
+                }
+            }
+        "#;
+        let non_item_b = non_item_a
+            .replace("allow(dead_code)", "allow(unused_imports)")
+            .replace("derive(Debug)", "derive(PartialEq)")
+            .replace("Option<Vec<Result<u32, String>>>", "String")
+            .replace("tail_only: u64", "tail_only: u128")
+            .replace("Mock { x: u32 }", "Mock { x: u64, y: bool }")
+            .replace("v: usize", "v: u128")
+            .replace("_probe: u32", "_probe: &str")
+            .replace("{ 1 } else { 2 } + 3", "{ 100 } else { 200 } + 999")
+            .replace("999 if x < 1000 => 42", "888 if x < 900 => 77");
+        let norm_a = normalize_rust_tokens(non_item_a);
+        let norm_b = normalize_rust_tokens(&non_item_b);
+        assert!(
+            !norm_a.starts_with("RAW\0"),
+            "valid non-item #[cfg(test)] constructs must not trigger whole-file RAW fallback"
+        );
+        assert_eq!(
+            norm_a, norm_b,
+            "edits inside non-item #[cfg(test)] fields/variants/params/arms/let-else and #[cfg_attr(test, ...)] must be invariant"
+        );
+        let non_item_prod_edit = non_item_a.replace("v + 1", "v + 2");
+        assert_ne!(
+            norm_a,
+            normalize_rust_tokens(&non_item_prod_edit),
+            "production logic after non-item #[cfg(test)] arms/fields must rotate hash"
+        );
+        // 과소 무효화 금지: #[cfg(any(test, unix))] 는 프로덕션 빌드에 살아 있으므로 절대 제거되면 안 된다.
+        let cfg_any_a = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 1 }\n";
+        let cfg_any_b = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 2 }\n";
+        assert_ne!(
+            normalize_rust_tokens(cfg_any_a),
+            normalize_rust_tokens(cfg_any_b),
+            "#[cfg(any(test, ...))] may be active in production and must NEVER be stripped"
+        );
+
+        // 3. Cargo.lock#<pkg> 전이 의존 클로저 격리 및 공통 빌드 메타(루트 Cargo.toml·rust-toolchain.toml·buildsig.rs·build.rs) 감도
+        let lock_base = r#"version = 4
+
+[[package]]
+name = "alpha-bin"
+version = "0.1.0"
+dependencies = [
+ "shared-dep",
+]
+
+[[package]]
+name = "sibling-gpu"
+version = "0.1.0"
+dependencies = [
+ "gpu-only",
+]
+
+[[package]]
+name = "shared-dep"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111"
+
+[[package]]
+name = "gpu-only"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+"#;
+        let lock_sibling_changed = lock_base.replace("checksum = \"aaaa\"", "checksum = \"bbbb\"");
+        let lock_transitive_changed =
+            lock_base.replace("checksum = \"1111\"", "checksum = \"2222\"");
+        assert_eq!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_sibling_changed, "alpha-bin"),
+            "unrelated sibling crate dependency bump must not invalidate alpha-bin lock closure"
+        );
+        assert_ne!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_transitive_changed, "alpha-bin"),
+            "transitive dependency checksum/tag change must invalidate alpha-bin lock closure"
+        );
+
+        let ws = std::env::temp_dir().join(format!(
+            "klaw_verify_meta_closure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = ws.join("crates").join("alpha-bin");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), lock_base).unwrap();
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"alpha-bin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 1; }\n").unwrap();
+        std::fs::write(
+            crate_dir.join("src").join("main.rs"),
+            "fn main() { println!(\"ok\"); }\n",
+        )
+        .unwrap();
+
+        let eval_ws = || -> String {
+            let mut rels = vec!["src/main.rs".to_string()];
+            push_common_crate_build_meta(&mut rels, "alpha-bin");
+            let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+            hash_files(&crate_dir, &refs, "KLW_ALPHA")
+        };
+
+        let h0 = eval_ws();
+        // 형제 전용 lock 변경 -> 불변
+        std::fs::write(ws.join("Cargo.lock"), &lock_sibling_changed).unwrap();
+        assert_eq!(eval_ws(), h0);
+
+        // 전이 의존 lock 변경 -> 회전
+        std::fs::write(ws.join("Cargo.lock"), &lock_transitive_changed).unwrap();
+        let h1 = eval_ws();
+        assert_ne!(h1, h0);
+
+        // 워크스페이스 루트 Cargo.toml 프로파일 변경 -> 회전
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let h2 = eval_ws();
+        assert_ne!(h2, h1);
+
+        // rust-toolchain.toml 변경 -> 회전
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.101.0\"\n",
+        )
+        .unwrap();
+        let h3 = eval_ws();
+        assert_ne!(h3, h2);
+
+        // crates/buildsig.rs 변경 -> 회전
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 2;\n",
+        )
+        .unwrap();
+        let h4 = eval_ws();
+        assert_ne!(h4, h3);
+
+        // build.rs 변경 -> 회전
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 2; }\n").unwrap();
+        let h5 = eval_ws();
+        assert_ne!(h5, h4);
+
+        // Cargo.lock 삭제 시 침묵 폴백 없이 패닉 (과소 무효화 절대 금지)
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        assert!(
+            std::panic::catch_unwind(eval_ws).is_err(),
+            "missing Cargo.lock must fail loudly instead of silently omitting lock closure"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
