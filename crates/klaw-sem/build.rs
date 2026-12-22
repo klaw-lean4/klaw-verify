@@ -42,38 +42,48 @@ fn main() {
     let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
     let sem = buildsig::hash_files(rust_root, &rel_refs, "KLW_SEM_ALL");
 
-    let mut worker_files: Vec<&str> = vec![
-        "klaw-sem/src/lib.rs",
-        "klaw-sem/src/main.rs",
-        "klaw-sem/src/sem.rs",
-        "klaw-sem/src/unit_cas.rs",
-        "klaw-sem/src/manifest.rs",
-        "klaw-sem/src/pyjson.rs",
-        "klaw-sem/src/total.rs",
+    // worker 해시도 `sem.rs` 경유로 `klaw-rec` 의미에 직접 의존하므로 rec_rels 전수(klaw-rec/src/**)를 포함한다 (#38 validNB-1).
+    let mut worker_files: Vec<String> = vec![
+        "klaw-sem/src/lib.rs".into(),
+        "klaw-sem/src/main.rs".into(),
+        "klaw-sem/src/sem.rs".into(),
+        "klaw-sem/src/unit_cas.rs".into(),
+        "klaw-sem/src/manifest.rs".into(),
+        "klaw-sem/src/pyjson.rs".into(),
+        "klaw-sem/src/total.rs".into(),
     ];
-    worker_files.extend_from_slice(common_sem_meta);
-    worker_files.sort_unstable();
+    worker_files.extend(rec_rels.iter().cloned());
+    for m in common_sem_meta {
+        worker_files.push((*m).to_string());
+    }
+    worker_files.sort();
     worker_files.dedup();
-    let worker_hash = buildsig::hash_files(rust_root, &worker_files, "KLW_SEM_WORKER");
+    let worker_refs: Vec<&str> = worker_files.iter().map(String::as_str).collect();
+    let worker_hash = buildsig::hash_files(rust_root, &worker_refs, "KLW_SEM_WORKER");
 
     // 유닛 단위 문장 분석(Earley·품사 격자·IR 직렬화)에 영향을 주는 코어 해시 (#54 B3):
     // `junyong`/`chains`/`penalty`/`klaw-rec`/`main.rs` 글루만 바뀐 경우에는 이 해시가 불변이므로
     // `prepare_sem_dir_for_run` 이 영(0) 델타 `CodeDeltaSpec` 을 안전하게 자동 파생할 수 있다.
     // (단 `ksem-front`/`klaw-knp` 태그, 루트 프로파일, 툴체인, buildsig 변경 시에는 즉시 회전해야 과소 무효화가 없다.)
-    let mut unit_core_files: Vec<&str> = vec![
-        "klaw-sem/src/lib.rs",
-        "klaw-sem/src/sem.rs",
-        "klaw-sem/src/pyjson.rs",
-        "klaw-sem/Cargo.toml",
-        "../Cargo.toml",
-        "../rust-toolchain.toml",
-        "buildsig.rs",
-        "klaw-sem/build.rs",
-        "../Cargo.lock#klaw-sem",
+    // `unit_core_files` 는 `sem.rs` 가 직접 호출하는 `unit_cas`·`manifest`·`total`·`pyjson` 과 `klaw-rec/src/**`
+    // 전이 폐쇄를 모두 포함한다 (#38 validNB-1). `junyong`/`chains`/`penalty`/`main.rs` 글루/`tests.rs` 는
+    // 여전히 제외되어 이들만 바뀐 경우 영(0) 델타 자동 파생이 승계된다.
+    let mut unit_core_files: Vec<String> = vec![
+        "klaw-sem/src/lib.rs".into(),
+        "klaw-sem/src/sem.rs".into(),
+        "klaw-sem/src/unit_cas.rs".into(),
+        "klaw-sem/src/manifest.rs".into(),
+        "klaw-sem/src/pyjson.rs".into(),
+        "klaw-sem/src/total.rs".into(),
     ];
-    unit_core_files.sort_unstable();
+    unit_core_files.extend(rec_rels.iter().cloned());
+    for m in common_sem_meta {
+        unit_core_files.push((*m).to_string());
+    }
+    unit_core_files.sort();
     unit_core_files.dedup();
-    let unit_core_hash = buildsig::hash_files(rust_root, &unit_core_files, "KLW_SEM_UNIT_CORE");
+    let unit_core_refs: Vec<&str> = unit_core_files.iter().map(String::as_str).collect();
+    let unit_core_hash = buildsig::hash_files(rust_root, &unit_core_refs, "KLW_SEM_UNIT_CORE");
 
     // `rec`·`junyong`·`chains`·`penalty` 서브해시도 실제로 호출·링크하는 `klaw-rec` 및 공유 모듈/잠금 클로저를
     // 전이 폐쇄로 포함해 과소 무효화를 차단한다 (`#38` 과소 무효화 금지 원칙).

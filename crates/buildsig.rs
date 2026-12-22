@@ -875,7 +875,8 @@ fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
                 .iter()
                 .any(|&(s, e)| is_test_only_cfg(&tokens[s + 2..e - 1]));
             if any_test_cfg {
-                i = skip_annotated_item(tokens, j)?;
+                let in_generic_params = attr_inside_generic_params(tokens, i);
+                i = skip_annotated_item(tokens, j, in_generic_params)?;
                 continue;
             }
             for &(s, e) in &attrs {
@@ -1035,7 +1036,73 @@ fn is_top_item_keyword(tok: Tok<'_>) -> bool {
     )
 }
 
-fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
+/// `#[cfg(test)]` 속성 묶음이 제네릭 매개변수 목록(`<...>`) 안에 붙어 있는지 판정한다.
+///
+/// 예: `struct S<#[cfg(test)] T>`, `fn f<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>()`.
+/// 속성 위치에서 뒤로 훑어 같은 중첩 수준의 짝 없는 `<` 를 만나면 참이다. 이미 닫힌 제네릭
+/// 인수(예: 앞 경계의 `Into<Vec<u8>>`)는 역방향 깊이로 건너뛰고, 중첩 0에서 여는 `(`·`[`·`{`
+/// 또는 `;` 를 만나면 속성이 제네릭 목록 밖(함수 매개변수·구조체 필드·블록문 등)이므로 거짓이다.
+fn attr_inside_generic_params(tokens: &[Tok<'_>], attr_start: usize) -> bool {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut closed_angle = 0i32;
+    let mut k = attr_start;
+    while k > 0 {
+        k -= 1;
+        match tokens[k] {
+            Tok::Punct(")") => paren += 1,
+            Tok::Punct("]") => bracket += 1,
+            Tok::Punct("}") => brace += 1,
+            Tok::Punct("(") => {
+                if paren > 0 {
+                    paren -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct("[") => {
+                if bracket > 0 {
+                    bracket -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct("{") => {
+                if brace > 0 {
+                    brace -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 => closed_angle += 1,
+            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 => closed_angle += 2,
+            Tok::Punct("<") if paren == 0 && bracket == 0 && brace == 0 => {
+                if closed_angle > 0 {
+                    closed_angle -= 1;
+                } else {
+                    return true;
+                }
+            }
+            Tok::Punct("<<") if paren == 0 && bracket == 0 && brace == 0 => {
+                if closed_angle >= 2 {
+                    closed_angle -= 2;
+                } else {
+                    return true;
+                }
+            }
+            Tok::Punct(";") if paren == 0 && bracket == 0 && brace == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn skip_annotated_item(
+    tokens: &[Tok<'_>],
+    start: usize,
+    in_generic_params: bool,
+) -> Result<usize, ()> {
     let mut j = start;
     // 가시성 수식어 `pub` 또는 `pub(...)` 건너뛰기
     if j < tokens.len() && tokens[j] == Tok::Ident("pub") {
@@ -1081,25 +1148,29 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
 
     let is_const_block =
         tokens[j] == Tok::Ident("const") && tokens.get(j + 1) == Some(&Tok::Punct("{"));
-    let is_item_kw = is_top_item_keyword(tokens[j]) && !is_const_block;
+    // 제네릭 매개변수 목록 안에서는 `const N: usize` 조차 항목 키워드가 아니라 테스트 전용 매개변수다.
+    let is_item_kw = !in_generic_params && is_top_item_keyword(tokens[j]) && !is_const_block;
 
     // `let` 구문과 `const` 상수 선언(`const fn`/`const { ... }` 제외) 등은 반드시 최상위 `;` 에서 끝난다.
-    let must_end_with_semi = match tokens[j] {
-        Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") | Tok::Ident("let") => true,
-        Tok::Ident("extern") if tokens.get(j + 1) == Some(&Tok::Ident("crate")) => true,
-        Tok::Ident("const") => {
-            let next = tokens.get(j + 1).copied();
-            !matches!(
-                next,
-                Some(Tok::Ident("fn"))
-                    | Some(Tok::Ident("unsafe"))
-                    | Some(Tok::Ident("async"))
-                    | Some(Tok::Ident("extern"))
-                    | Some(Tok::Punct("{"))
-            )
-        }
-        _ => false,
-    };
+    let must_end_with_semi = !in_generic_params
+        && match tokens[j] {
+            Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") | Tok::Ident("let") => {
+                true
+            }
+            Tok::Ident("extern") if tokens.get(j + 1) == Some(&Tok::Ident("crate")) => true,
+            Tok::Ident("const") => {
+                let next = tokens.get(j + 1).copied();
+                !matches!(
+                    next,
+                    Some(Tok::Ident("fn"))
+                        | Some(Tok::Ident("unsafe"))
+                        | Some(Tok::Ident("async"))
+                        | Some(Tok::Ident("extern"))
+                        | Some(Tok::Punct("{"))
+                )
+            }
+            _ => false,
+        };
     let is_macro_rules = tokens[j] == Tok::Ident("macro_rules");
 
     let mut paren = 0i32;
@@ -1221,7 +1292,12 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
                 in_expr = true;
             }
             Tok::Punct("=")
-                if !is_type_alias && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+                if !is_type_alias
+                    && !in_generic_params
+                    && paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && angle == 0 =>
             {
                 in_expr = true;
             }
@@ -1245,11 +1321,25 @@ fn skip_annotated_item(tokens: &[Tok<'_>], start: usize) -> Result<usize, ()> {
             {
                 angle += 2;
             }
-            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
-                angle -= 1;
+            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle > 0 {
+                    angle -= 1;
+                } else if in_generic_params {
+                    // 제네릭 매개변수 목록을 닫는 짝 없는 `>`: 테스트 전용 매개변수는 여기서 끝나고
+                    // 뒤따르는 프로덕션 본문(`{ ... }` 등)은 소비하지 않고 반환한다.
+                    return Ok(k + 1);
+                }
             }
-            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 && angle > 0 => {
-                angle = (angle - 2).max(0);
+            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle >= 2 {
+                    angle -= 2;
+                } else if in_generic_params {
+                    // `T = Vec<u8>>` 처럼 내부 제네릭 인수와 매개변수 목록의 `>` 가 한 `>>` 토큰으로
+                    // 뭉친 경우: 두 닫힘을 모두 넘겨 매개변수 목록 끝으로 반환한다.
+                    return Ok(k + 1);
+                } else {
+                    angle = (angle - 2).max(0);
+                }
             }
             Tok::Punct(",")
                 if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>

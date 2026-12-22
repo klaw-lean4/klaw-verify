@@ -2792,6 +2792,144 @@ checksum = "aaaa"
     }
 
     #[test]
+    fn inv10_buildsig_generic_param_cfg_test_preserves_production_body() {
+        use super::buildsig_for_test::normalize_rust_tokens;
+
+        // 양성: 제네릭 매개변수 목록의 `#[cfg(test)]` 뒤에 오는 프로덕션 본문·필드·변형·타입이
+        // 토큰 스킵에 소비되지 않아야 한다 (구 `skip_annotated_item` 은 지역 `angle=0` 으로 `>` 를
+        // 처리하지 못해 뒤따르는 `{ ... }` 를 통째로 버려 과소 무효화가 났다, #38 validNB-2).
+        let rotate_cases: [(&str, &str, &str); 11] = [
+            (
+                "struct tail cfg(test) generic param: field type edit",
+                "pub struct S<#[cfg(test)] T> { pub x: u32 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+                "pub struct S<#[cfg(test)] T> { pub x: u64 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+            ),
+            (
+                "struct prior param + tail cfg(test) generic param: field edit",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A }\n",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A, pub z: bool }\n",
+            ),
+            (
+                "fn tail cfg(test) generic param: body edit",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 1 }\n",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 2 }\n",
+            ),
+            (
+                "enum tail cfg(test) generic param: variant edit",
+                "pub enum E<#[cfg(test)] T> { A(u32), B }\n",
+                "pub enum E<#[cfg(test)] T> { A(u64), B }\n",
+            ),
+            (
+                "impl tail cfg(test) generic param: method body edit",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 1 } }\n",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "trait tail cfg(test) generic param: default body edit",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 1 } }\n",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "type alias tail cfg(test) generic param: rhs edit",
+                "type Al<#[cfg(test)] T> = Vec<u32>;\n",
+                "type Al<#[cfg(test)] T> = Vec<u64>;\n",
+            ),
+            (
+                "const generic param tail cfg(test): array length edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N + 1] }\n",
+            ),
+            (
+                "prior bound `Into<Vec<u8>>` + tail cfg(test) param: body edit",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { let _ = a; a }\n",
+            ),
+            (
+                "impl block method tail cfg(test) generic param: body edit",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 1 } }\n",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "lifetime generic param tail cfg(test): field type edit",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u32 }\n",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u64 }\n",
+            ),
+        ];
+        for (name, a, b) in rotate_cases {
+            let na = normalize_rust_tokens(a);
+            let nb = normalize_rust_tokens(b);
+            assert!(
+                !na.starts_with("RAW\0"),
+                "{name}: valid generic-param #[cfg(test)] must not trigger whole-file RAW fallback"
+            );
+            assert_ne!(
+                na, nb,
+                "{name}: production code after generic-param #[cfg(test)] must rotate the hash"
+            );
+        }
+
+        // 음성: 테스트 전용 제네릭 매개변수의 이름·경계·기본값 변경은 정규화 출력을 바꾸지 않는다.
+        // 일반 `#[cfg(test)]` 필드·아이템·매개변수 제거도 그대로 보존된다.
+        let invariant_cases: [(&str, &str, &str); 7] = [
+            (
+                "test-only generic param name edit",
+                "pub struct S<A, #[cfg(test)] T> { pub x: A }\n",
+                "pub struct S<A, #[cfg(test)] U> { pub x: A }\n",
+            ),
+            (
+                "test-only generic param bound edit",
+                "pub struct S<#[cfg(test)] T: Clone> { pub x: u32 }\n",
+                "pub struct S<#[cfg(test)] T: Copy + Send> { pub x: u32 }\n",
+            ),
+            (
+                "test-only generic param default type edit (nested `>>`)",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u64>>(a: A) -> A { a }\n",
+            ),
+            (
+                "test-only const generic param name/default edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const M: usize = 4> { pub x: [u8; N] }\n",
+            ),
+            (
+                "regular #[cfg(test)] struct field type edit",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: Vec<u8> }\n",
+            ),
+            (
+                "regular #[cfg(test)] item body edit",
+                "#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n",
+                "#[cfg(test)]\nfn helper() -> u32 { 99 }\npub fn live() -> u32 { 2 }\n",
+            ),
+            (
+                "regular #[cfg(test)] fn parameter edit",
+                "pub fn run(x: u32, #[cfg(test)] _probe: u32) -> u32 { x + 1 }\n",
+                "pub fn run(x: u32, #[cfg(test)] _probe: &str) -> u32 { x + 1 }\n",
+            ),
+        ];
+        for (name, a, b) in invariant_cases {
+            assert_eq!(
+                normalize_rust_tokens(a),
+                normalize_rust_tokens(b),
+                "{name}: test-only edit must stay invariant"
+            );
+        }
+
+        // 일반 `#[cfg(test)]` 필드·아이템은 실제로 제거되어 프로덕션 토큰만 남아야 한다.
+        let with_test_items = "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n";
+        let without_test_items = "pub struct S { pub a: u32, }\npub fn live() -> u32 { 2 }\n";
+        let norm_with = normalize_rust_tokens(with_test_items);
+        assert_eq!(norm_with, normalize_rust_tokens(without_test_items));
+        assert!(!norm_with.contains("hook"), "#[cfg(test)] field must be stripped: {norm_with}");
+        assert!(!norm_with.contains("helper"), "#[cfg(test)] item must be stripped: {norm_with}");
+        assert_ne!(
+            norm_with,
+            normalize_rust_tokens(&with_test_items.replace("pub fn live() -> u32 { 2 }", "pub fn live() -> u32 { 3 }")),
+            "production edit after removed #[cfg(test)] items must still rotate"
+        );
+    }
+
+    #[test]
     fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
