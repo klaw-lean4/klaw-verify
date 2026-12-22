@@ -1990,6 +1990,98 @@ mod tests {
         assert_eq!((st_rehit.head_cache_hits, st_rehit.head_cache_misses), (3, 0));
         assert_eq!((st_rehit.cache_hits, st_rehit.cache_misses), (Some(3), 0));
 
+        // INV-07 등급 B LawHead(KLWRH01) 4종 표준 손상 대조:
+        // (a) 0B 빈 파일, (b) 페이로드 중간 절단, (c) 유효 길이 내부 0x00 페이지 손상(다중 4KiB 페이지 LawHead 포함), (d) 타 키 유효 봉투 치환
+        {
+            let mut hp2 = Vec::new();
+            collect_files(&cache_dir, &mut hp2, &mut Vec::new());
+            hp2.sort();
+            assert_eq!(hp2.len(), 3);
+            let wrong_key_head_pack = fs::read(&hp2[2]).unwrap();
+            assert_ne!(hp2[0], hp2[2]);
+
+            // (d) hp2[0]: 다른 법령 키의 유효 KLWRH01 봉투 복사 치환
+            fs::write(&hp2[0], &wrong_key_head_pack).unwrap();
+            // (a) hp2[1]: 0B 빈 파일
+            fs::write(&hp2[1], b"").unwrap();
+            // (c) hp2[2]: 파일 길이·헤더 유지 + 내부 페이로드 0x00 페이지 손상
+            {
+                let mut raw = fs::read(&hp2[2]).unwrap();
+                for byte in &mut raw[48..] {
+                    *byte = 0;
+                }
+                fs::write(&hp2[2], &raw).unwrap();
+            }
+
+            let out_tier_b = root.join("out_tier_b");
+            let st_tier_b = run_stats(&laws_p, &out_tier_b, Some(&cache_dir));
+            assert_eq!(
+                (st_tier_b.head_cache_hits, st_tier_b.head_cache_misses),
+                (0, 3),
+                "wrong-key, 0B, and zeroed-page KLWRH01 packs must all miss and self-heal"
+            );
+            for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+                assert_eq!(
+                    fs::read(out_cold.join(f)).unwrap(),
+                    fs::read(out_tier_b.join(f)).unwrap(),
+                    "resolve Tier B 4-class self-heal 0-Diff mismatch on {f}"
+                );
+            }
+
+            // 다중 4KiB 페이지(>10KiB) LawHead 에서 중간 4KiB 페이지 0x00 손상 및 페이로드 중간 절단 단위 검증
+            let mut big_articles = String::new();
+            for a in 1..=260 {
+                if a > 1 {
+                    big_articles.push(',');
+                }
+                let code = a * 1000;
+                big_articles.push_str(&format!(
+                    r#"{{"code":{code},"text":"제{a}조 「기본절차법」 제1조에 따른다.","deleted":false,"paras":[]}}"#
+                ));
+            }
+            let big_line = format!(
+                r#"{{"id":"999901","name":"대형테스트법","org":"","annex_known":false,"articles":[{big_articles}]}}"#
+            );
+            let big_laws_p = root.join("big_laws.jsonl");
+            fs::write(&big_laws_p, format!("{l1}\n{big_line}\n")).unwrap();
+            let out_big_cold = root.join("out_big_cold");
+            run_stats(&big_laws_p, &out_big_cold, None);
+            let big_cache = root.join("big_cache");
+            let st_big_seed = run_stats(&big_laws_p, &root.join("out_big_seed"), Some(&big_cache));
+            assert_eq!((st_big_seed.head_cache_hits, st_big_seed.head_cache_misses), (0, 2));
+
+            let big_vdir = big_cache.join(klaw_resolve::resolve_cache_version_dir());
+            let big_pack = klaw_resolve::resolve_head_cache_entry_path(&big_vdir, false, &big_line);
+            let big_raw = fs::read(&big_pack).unwrap();
+            assert!(
+                big_raw.len() > 48 + 8192,
+                "multi-page LawHead pack must exceed 8 KiB, got {}",
+                big_raw.len()
+            );
+
+            // 중간 4KiB 페이지 0x00 손상 -> load None + 퇴거
+            let mut big_zero_page = big_raw.clone();
+            for byte in &mut big_zero_page[48 + 2048..48 + 6144] {
+                *byte = 0;
+            }
+            fs::write(&big_pack, &big_zero_page).unwrap();
+            assert!(klaw_resolve::load_resolve_head_cache(&big_vdir, false, &big_line).is_none());
+            assert!(!big_pack.exists(), "zeroed inner 4KiB page LawHead pack must be evicted");
+
+            // 페이로드 중간 절단 -> load None + 퇴거 + end-to-end 재계산 0-Diff
+            fs::write(&big_pack, &big_raw[..48 + 4096]).unwrap();
+            let out_big_heal = root.join("out_big_heal");
+            let st_big_heal = run_stats(&big_laws_p, &out_big_heal, Some(&big_cache));
+            assert_eq!((st_big_heal.head_cache_hits, st_big_heal.head_cache_misses), (1, 1));
+            for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+                assert_eq!(
+                    fs::read(out_big_cold.join(f)).unwrap(),
+                    fs::read(out_big_heal.join(f)).unwrap(),
+                    "multi-page LawHead self-heal 0-Diff mismatch on {f}"
+                );
+            }
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

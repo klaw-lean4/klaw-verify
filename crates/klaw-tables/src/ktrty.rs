@@ -933,12 +933,15 @@ pub(crate) fn run_trty_cached(
     out_dir: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<(J, bool), String> {
-    use crate::subpass_cache::{load_subpass, store_subpass, subpass_key, SubpassPack};
+    use crate::subpass_cache::{
+        evict_corrupt_if_same_file, load_subpass_with_meta, store_subpass, subpass_key,
+        subpass_path, SubpassPack,
+    };
     if let Some(croot) = cache_dir {
         if let Some(in_sha) = trty_input_sha(dirs, laws_p, refs_p) {
             let cdir = croot.join("tables_v1");
             let sig = subpass_key("ktrty", env!("KLAW_TABLES_SUB_KTRTY_HASH"), &in_sha);
-            if let Some(raw_pack) = load_subpass(&cdir, "ktrty", &sig) {
+            if let Some((raw_pack, opened_md)) = load_subpass_with_meta(&cdir, "ktrty", &sig) {
                 match SubpassPack::decode(&raw_pack)
                     .and_then(|pack| restore_ktrty_pack_staged(out_dir, &pack.files).map(|()| pack))
                 {
@@ -948,9 +951,11 @@ pub(crate) fn run_trty_cached(
                             "[주의] klaw-tables: ktrty 캐시 복원 거부({}) — 폐기 후 재계산합니다: {e}",
                             cdir.display()
                         );
-                        let _ = fs::remove_file(crate::subpass_cache::subpass_path(
-                            &cdir, "ktrty", &sig,
-                        ));
+                        evict_corrupt_if_same_file(
+                            &cdir,
+                            &subpass_path(&cdir, "ktrty", &sig),
+                            &opened_md,
+                        );
                     }
                 }
             }

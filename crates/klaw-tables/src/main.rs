@@ -1303,8 +1303,8 @@ pub(crate) fn run_all_with_hashes(
     hashes: SubHashes<'_>,
 ) -> (J, Option<subpass_cache::SubpassStats>) {
     use subpass_cache::{
-        harvest_stage_files, load_subpass, materialize_stage_files, run_subpasses_cached,
-        subpass_key, SubpassPack,
+        evict_corrupt_if_same_file, harvest_stage_files, load_subpass, materialize_stage_files,
+        run_subpasses_cached_with_meta, subpass_key, SubpassPack,
     };
 
     std::fs::create_dir_all(out)
@@ -1507,7 +1507,7 @@ pub(crate) fn run_all_with_hashes(
         let stage = Stage::new(out);
         let mut corpus_opt: Option<LoadedCorpus> = None;
 
-        let cached_res = run_subpasses_cached(&cdir, &keys, |subpass| {
+        let cached_res = run_subpasses_cached_with_meta(&cdir, &keys, |subpass| {
             if subpass == "ktrty" {
                 return Ok(Vec::new());
             }
@@ -1806,7 +1806,7 @@ pub(crate) fn run_all_with_hashes(
             Ok((rows, stats)) => {
                 let mut by_name: HashMap<String, SubpassPack> = HashMap::with_capacity(rows.len());
                 let mut decode_ok = true;
-                for (name, raw) in rows {
+                for (name, raw, opened_md_opt) in rows {
                     if name == "ktrty" {
                         continue;
                     }
@@ -1825,10 +1825,15 @@ pub(crate) fn run_all_with_hashes(
                             eprintln!(
                                 "[주의] klaw-tables: subpass_cache 패킷 손상({name}): {e} — 폐기 후 비캐시 재실행합니다"
                             );
-                            if let Some((_, sig)) = keys.iter().find(|(n, _)| *n == name) {
-                                let _ = std::fs::remove_file(subpass_cache::subpass_path(
-                                    &cdir, &name, sig,
-                                ));
+                            if let (Some((_, sig)), Some(opened_md)) = (
+                                keys.iter().find(|(n, _)| *n == name),
+                                opened_md_opt.as_ref(),
+                            ) {
+                                evict_corrupt_if_same_file(
+                                    &cdir,
+                                    &subpass_cache::subpass_path(&cdir, &name, sig),
+                                    opened_md,
+                                );
                             }
                             decode_ok = false;
                             break;
