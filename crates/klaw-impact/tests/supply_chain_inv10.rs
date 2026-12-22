@@ -1469,25 +1469,42 @@ struct PendingStep {
 impl PendingStep {
     fn record_direct_with_kv(&mut self, line_no: usize, wk: &str, wv: &str) {
         let wt = wv.trim();
-        if wk == "persist-credentials" {
-            if wt == "false" {
+        if wk.eq_ignore_ascii_case("persist-credentials") {
+            if wk == "persist-credentials" && wt == "false" {
                 self.with_persist_false_count += 1;
-            } else {
+            } else if wk == "persist-credentials" {
                 self.with_persist_bad_values.push((line_no, wv.to_string()));
+            } else {
+                self.with_persist_bad_values
+                    .push((line_no, format!("{wk}: {wv}")));
             }
-        } else if wk == "path" {
+        } else if wk.eq_ignore_ascii_case("path") {
+            if wk != "path" {
+                self.malformed_with = true;
+            }
             self.with_paths.push((line_no, wv.to_string()));
         } else if wt.starts_with('{') {
             let mut nested = Vec::new();
             let mut dummy_errs = Vec::new();
             collect_yaml_flow_kvs(wt, "", line_no, &mut nested, &mut dummy_errs);
             for (nk, nv) in nested {
-                if nk == "persist-credentials" {
+                if nk.eq_ignore_ascii_case("persist-credentials") {
                     self.misplaced_persist_lines.push(line_no);
                 }
-                if nk == "path" {
+                if nk.eq_ignore_ascii_case("path") {
                     self.misplaced_paths.push((line_no, nv));
                 }
+            }
+        }
+    }
+
+    fn record_misplaced_line_kvs(&mut self, line_no: usize, line_kvs: &[(String, String)]) {
+        for (k, v) in line_kvs {
+            if k.eq_ignore_ascii_case("persist-credentials") {
+                self.misplaced_persist_lines.push(line_no);
+            }
+            if k.eq_ignore_ascii_case("path") {
+                self.misplaced_paths.push((line_no, v.clone()));
             }
         }
     }
@@ -1631,14 +1648,7 @@ fn observe_step_line(
         ps.in_with_block = false;
         ps.with_child_indent = None;
         ps.malformed_with = true;
-        for (k, v) in line_kvs {
-            if k == "persist-credentials" {
-                ps.misplaced_persist_lines.push(line_no);
-            }
-            if k == "path" {
-                ps.misplaced_paths.push((line_no, v.clone()));
-            }
-        }
+        ps.record_misplaced_line_kvs(line_no, line_kvs);
         return;
     }
 
@@ -1647,8 +1657,8 @@ fn observe_step_line(
         ps.with_child_indent = None;
         if !is_nested_seq && !top_cur.starts_with('{') {
             if let Some((top_k, top_v)) = split_yaml_kv(top_cur) {
-                if top_k == "with" {
-                    if ps.saw_with_key {
+                if top_k.eq_ignore_ascii_case("with") {
+                    if ps.saw_with_key || top_k != "with" {
                         ps.malformed_with = true;
                     }
                     ps.saw_with_key = true;
@@ -1686,28 +1696,14 @@ fn observe_step_line(
                 }
             }
         }
-        for (k, v) in line_kvs {
-            if k == "persist-credentials" {
-                ps.misplaced_persist_lines.push(line_no);
-            }
-            if k == "path" {
-                ps.misplaced_paths.push((line_no, v.clone()));
-            }
-        }
+        ps.record_misplaced_line_kvs(line_no, line_kvs);
         return;
     }
 
     if ps.in_with_block {
         if is_nested_seq || top_cur.starts_with('{') {
             ps.malformed_with = true;
-            for (k, v) in line_kvs {
-                if k == "persist-credentials" {
-                    ps.misplaced_persist_lines.push(line_no);
-                }
-                if k == "path" {
-                    ps.misplaced_paths.push((line_no, v.clone()));
-                }
-            }
+            ps.record_misplaced_line_kvs(line_no, line_kvs);
             return;
         }
         if let Some((wk, wv)) = split_yaml_kv(top_cur) {
@@ -1718,27 +1714,13 @@ fn observe_step_line(
                 if line_key_col < w_indent {
                     ps.malformed_with = true;
                 }
-                for (k, v) in line_kvs {
-                    if k == "persist-credentials" {
-                        ps.misplaced_persist_lines.push(line_no);
-                    }
-                    if k == "path" {
-                        ps.misplaced_paths.push((line_no, v.clone()));
-                    }
-                }
+                ps.record_misplaced_line_kvs(line_no, line_kvs);
             }
         } else {
             ps.malformed_with = true;
         }
     } else {
-        for (k, v) in line_kvs {
-            if k == "persist-credentials" {
-                ps.misplaced_persist_lines.push(line_no);
-            }
-            if k == "path" {
-                ps.misplaced_paths.push((line_no, v.clone()));
-            }
-        }
+        ps.record_misplaced_line_kvs(line_no, line_kvs);
     }
 }
 
@@ -6412,6 +6394,105 @@ fn round7_cue_5283_checkout_with_parent_controls() {
         assert!(
             e_pos.is_empty(),
             "Round 7 valid direct-with checkout forms must pass: {e_pos:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn round8_muse_7962830757_case_variant_with_keys_controls() {
+    let real_root = workspace_root();
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_r8_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let install_step = "      - name: Install klaw-gov\n";
+    let pinned_checkout = "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd";
+
+    for (i, bad_step) in [
+        format!("      - uses: {pinned_checkout}\n        with:\n          persist-credentials: false\n          Persist-Credentials: true\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          Persist-Credentials: true\n          persist-credentials: false\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          Persist-Credentials: false\n"),
+        format!("      - uses: {pinned_checkout}\n        with: {{ persist-credentials: false, Persist-Credentials: true }}\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          persist-credentials: false\n          Path: subdir\n"),
+        format!("      - uses: {pinned_checkout}\n        with: {{ persist-credentials: false, Path: subdir }}\n"),
+        format!("      - uses: {pinned_checkout}\n        With: {{ persist-credentials: false, Path: subdir }}\n"),
+        format!("      - uses: {pinned_checkout}\n        with: {{ persist-credentials: false }}\n        With: {{ Persist-Credentials: true }}\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          persist-credentials: false\n        env:\n          Path: subdir\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("r8_wf_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(install_step, &format!("{bad_step}{install_step}"), 1);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            !errs.is_empty(),
+            "Round 8 workflow case-variant `with:` key smuggling case #{i} must be rejected: {errs:#?}"
+        );
+    }
+
+    for (i, action_body) in [
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with:\n        persist-credentials: false\n        Persist-Credentials: true\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with: {{ persist-credentials: false, Persist-Credentials: true }}\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with:\n        persist-credentials: false\n        Path: subdir\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with: {{ persist-credentials: false, Path: subdir }}\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("r8_la_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let action_dir = p.join(".github/actions/evil_r8");
+        fs::create_dir_all(&action_dir).unwrap();
+        fs::write(action_dir.join("action.yml"), action_body).unwrap();
+        let mutated = ci_original.replacen(
+            install_step,
+            &format!("      - uses: ./.github/actions/evil_r8\n{install_step}"),
+            1,
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("action.yml")),
+            "Round 8 local action case-variant `with:` key case #{i} must be rejected naming action.yml: {errs:#?}"
+        );
+    }
+
+    {
+        let p = tmp_base.join("r8_pos");
+        copy_fixture(&real_root, &p);
+        let action_dir = p.join(".github/actions/safe_r8");
+        fs::create_dir_all(&action_dir).unwrap();
+        fs::write(
+            action_dir.join("action.yml"),
+            format!(
+                "name: Safe\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with: {{ persist-credentials: false, path: . }}\n"
+            ),
+        )
+        .unwrap();
+        let benign = ci_original.replacen(
+            install_step,
+            &format!(
+                "      - uses: {pinned_checkout}\n        with:\n          persist-credentials: false\n          path: .\n      - uses: ./.github/actions/safe_r8\n{install_step}"
+            ),
+            1,
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &benign).unwrap();
+        let e_pos = audit_supply_chain(&p);
+        assert!(
+            e_pos.is_empty(),
+            "Round 8 canonical lowercase `with:` checkout forms must pass: {e_pos:#?}"
         );
     }
 
