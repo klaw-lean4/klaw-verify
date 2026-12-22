@@ -182,6 +182,153 @@ fn starts_yaml_quoted_token(prev: Option<char>) -> bool {
     }
 }
 
+fn is_yaml_block_scalar_header(val: &str) -> bool {
+    let t = val.trim();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if first != '|' && first != '>' {
+        return false;
+    }
+    let rest = &t[first.len_utf8()..];
+    rest.is_empty()
+        || rest
+            .chars()
+            .all(|c| matches!(c, '+' | '-') || c.is_ascii_digit())
+}
+
+/// 워크플로/액션 YAML 전체에 대해 주석 제거, 큰따옴표(`\"...\"`, `\\uXXXX`/`\\UXXXXXXXX`/`\\xXX` 및
+/// `\\<newline>` 줄 접힘 포함)·작은따옴표(`'...'`)·평문 다중행 스칼라 및 블록 스칼라(`|`/`>`)를
+/// 줄 간 상태를 유지하며 복원한 단일 뷰를 생성하고 `secrets` 컨텍스트 참조를 검사한다.
+fn fold_yaml_document_and_audit_secrets(name: &str, text: &str, errs: &mut Vec<String>) -> String {
+    let mut folded = String::with_capacity(text.len() + 16);
+    let mut in_block_scalar: Option<usize> = None;
+    let mut doc_quote: Option<char> = None;
+    let mut escaped_newline = false;
+
+    for (idx, raw_cr) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let raw = raw_cr.trim_end_matches('\r');
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+
+        if doc_quote.is_none() {
+            if let Some(b_indent) = in_block_scalar {
+                if raw.trim().is_empty() || indent > b_indent {
+                    folded.push(' ');
+                    folded.push_str(raw.trim());
+                    continue;
+                }
+                in_block_scalar = None;
+            }
+        }
+
+        let mut line_slice = raw;
+        if let Some(q) = doc_quote {
+            if q == '"' && escaped_newline {
+                escaped_newline = false;
+                line_slice = raw.trim_start_matches([' ', '\t']);
+            } else {
+                folded.push(' ');
+                line_slice = raw.trim_start_matches([' ', '\t']);
+            }
+        } else if !folded.is_empty() {
+            folded.push(' ');
+        }
+
+        let line_start_folded_len = folded.len();
+        let opened_in_mid_quote = doc_quote.is_some();
+        let mut chars = line_slice.chars().peekable();
+        let mut prev_ws = true;
+        let mut prev_plain: Option<char> = None;
+
+        while let Some(ch) = chars.next() {
+            if doc_quote == Some('"') {
+                if ch == '\\' {
+                    if chars.peek().is_none() {
+                        escaped_newline = true;
+                    } else if let Some(nxt) = chars.next() {
+                        push_yaml_escape(nxt, &mut chars, &mut folded);
+                    }
+                } else if ch == '"' {
+                    doc_quote = None;
+                    folded.push('"');
+                    prev_plain = Some('"');
+                    prev_ws = false;
+                } else {
+                    folded.push(ch);
+                }
+                continue;
+            }
+            if doc_quote == Some('\'') {
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        folded.push('\'');
+                    } else {
+                        doc_quote = None;
+                        folded.push('\'');
+                        prev_plain = Some('\'');
+                        prev_ws = false;
+                    }
+                } else {
+                    folded.push(ch);
+                }
+                continue;
+            }
+            if ch == '#' && prev_ws {
+                break;
+            }
+            if ch == '"' && starts_yaml_quoted_token(prev_plain) {
+                doc_quote = Some('"');
+                escaped_newline = false;
+                folded.push('"');
+                prev_plain = None;
+                prev_ws = false;
+            } else if ch == '\'' && starts_yaml_quoted_token(prev_plain) {
+                doc_quote = Some('\'');
+                folded.push('\'');
+                prev_plain = None;
+                prev_ws = false;
+            } else {
+                folded.push(ch);
+                prev_plain = Some(ch);
+                prev_ws = ch.is_whitespace();
+            }
+        }
+
+        if !opened_in_mid_quote && doc_quote.is_none() {
+            let line_uncommented = folded[line_start_folded_len..].trim();
+            let mut cur = line_uncommented;
+            while cur == "-" || cur.starts_with("- ") {
+                cur = cur[1..].trim();
+            }
+            if is_yaml_block_scalar_header(cur) {
+                in_block_scalar = Some(indent);
+            } else if let Some((_, v)) = split_yaml_kv(cur) {
+                if is_yaml_block_scalar_header(&v) {
+                    in_block_scalar = Some(indent);
+                }
+            }
+        } else if doc_quote.is_some() && line_no == text.lines().count() {
+            errs.push(format!(
+                "{name}:{line_no}: unclosed multi-line quoted YAML scalar is not allowed"
+            ));
+        }
+    }
+
+    let mut expr_open = false;
+    if has_secrets_context_ref_state(&folded, &mut expr_open) {
+        errs.push(format!(
+            "{name}: `secrets.*` reference is forbidden in workflows"
+        ));
+    }
+    if expr_open {
+        errs.push(format!(
+            "{name}: unclosed `${{{{` expression in workflow YAML is not allowed"
+        ));
+    }
+    folded
+}
 /// YAML 큰따옴표 스칼라 안의 `\uXXXX`/`\UXXXXXXXX`/`\xXX` 이스케이프를 YAML 파서와
 /// 동일하게 복원한 줄 뷰를 반환한다(문자열 밖 문자는 그대로 둔다).
 fn decode_yaml_double_quoted_line(line: &str) -> String {
@@ -1338,6 +1485,7 @@ fn audit_local_action_file(
         errs.push(format!("missing local action manifest `{rel}`"));
         return;
     };
+    let _ = fold_yaml_document_and_audit_secrets(&rel, &text, errs);
     let mut in_block_scalar: Option<usize> = None;
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -1578,6 +1726,10 @@ enum ShellOp {
 #[derive(Debug, Default)]
 struct ShellControlState {
     block_depth: usize,
+    brace_depth: usize,
+    paren_depth: usize,
+    pending_fn_body: bool,
+    hijacked_reason: Option<String>,
     pending_operator: bool,
     continuation: bool,
     quote: Option<char>,
@@ -1728,6 +1880,33 @@ fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, ShellOp)>,
                     cmds.push((std::mem::take(&mut cur_toks), op));
                 }
             }
+            '(' | ')' => {
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                cur_toks.push(ch.to_string());
+            }
+            '{' if !in_tok
+                && chars.peek().is_none_or(|nxt| {
+                    nxt.is_whitespace() || matches!(nxt, ';' | '&' | '|' | ')')
+                }) =>
+            {
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), ShellOp::None));
+                }
+                cmds.push((vec!["{".to_string()], ShellOp::None));
+            }
+            '}' if !in_tok
+                && chars.peek().is_none_or(|nxt| {
+                    nxt.is_whitespace() || matches!(nxt, ';' | '&' | '|' | ')' | '}')
+                }) =>
+            {
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), ShellOp::None));
+                }
+                cmds.push((vec!["}".to_string()], ShellOp::None));
+            }
             other => {
                 cur_tok.push(other);
                 in_tok = true;
@@ -1744,6 +1923,34 @@ fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, ShellOp)>,
         cmds.push((cur_toks, ShellOp::None));
     }
     Ok(cmds)
+}
+
+fn is_valid_shell_fn_name(s: &str) -> bool {
+    !s.is_empty()
+        && !is_shell_control_word(s)
+        && !is_env_assignment_word(s)
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';' | '&' | '|'))
+}
+
+fn strip_shell_fn_header(words: &[String]) -> (Option<&str>, &[String]) {
+    if words.first().map(String::as_str) == Some("function") {
+        if let Some(name) = words.get(1).map(String::as_str) {
+            if is_valid_shell_fn_name(name) {
+                if words.get(2).map(String::as_str) == Some("(")
+                    && words.get(3).map(String::as_str) == Some(")")
+                {
+                    return (Some(name), &words[4..]);
+                }
+                return (Some(name), &words[2..]);
+            }
+        }
+    }
+    if words.len() >= 3 && words[1] == "(" && words[2] == ")" && is_valid_shell_fn_name(&words[0]) {
+        return (Some(words[0].as_str()), &words[3..]);
+    }
+    (None, words)
 }
 
 fn audit_ci_run_script_line(
@@ -1854,23 +2061,89 @@ fn audit_ci_run_script_line(
     let mut last_op = ShellOp::None;
     for (raw_words, op) in &cmds {
         last_op = *op;
-        let cmd_word = raw_words
+        if raw_words.as_slice() == ["{"] {
+            ctl.brace_depth += 1;
+            ctl.pending_fn_body = false;
+            continue;
+        }
+        if raw_words.as_slice() == ["}"] {
+            ctl.brace_depth = ctl.brace_depth.saturating_sub(1);
+            continue;
+        }
+        let (fn_hdr, rem_words) = strip_shell_fn_header(raw_words);
+        let is_fn_def = fn_hdr.is_some();
+        let was_pending_fn = ctl.pending_fn_body;
+        if let Some(fname) = fn_hdr {
+            if fname == "klaw-gov"
+                || fname == "cargo"
+                || fname.ends_with("/klaw-gov")
+                || fname.ends_with("/cargo")
+            {
+                errs.push(format!(
+                    "{name}:{line_no}: shell function `{fname}` shadowing required supply-chain command is forbidden"
+                ));
+                ctl.hijacked_reason = Some(format!("shell function shadowing `{fname}`"));
+            }
+            if rem_words.iter().any(|w| w.contains("klaw-gov")) {
+                errs.push(format!(
+                    "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (wrapping inside shell function `{fname}` is forbidden)"
+                ));
+            }
+            if rem_words.is_empty() {
+                ctl.pending_fn_body = true;
+                continue;
+            }
+        }
+
+        let pre_paren_depth = ctl.paren_depth;
+        for tok in rem_words {
+            if tok == "(" {
+                ctl.paren_depth += 1;
+                ctl.pending_fn_body = false;
+            } else if tok == ")" {
+                ctl.paren_depth = ctl.paren_depth.saturating_sub(1);
+            }
+        }
+
+        for tok in rem_words {
+            if is_env_assignment_word(tok) {
+                if let Some((var_name, _)) = tok.split_once('=') {
+                    if matches!(
+                        var_name,
+                        "PATH"
+                            | "CARGO_HOME"
+                            | "BASH_ENV"
+                            | "ENV"
+                            | "LD_PRELOAD"
+                            | "RUSTC"
+                            | "RUSTC_WRAPPER"
+                    ) {
+                        let reason = format!("prior `{var_name}` override");
+                        ctl.hijacked_reason.get_or_insert(reason);
+                    }
+                }
+            }
+        }
+
+        let cmd_word = rem_words
             .iter()
             .find(|w| !is_env_assignment_word(w))
             .map(String::as_str);
         match cmd_word {
             Some("if") | Some("for") | Some("while") | Some("until") | Some("case") => {
                 ctl.block_depth += 1;
+                ctl.pending_fn_body = false;
             }
             Some("fi") | Some("done") | Some("esac") => {
                 ctl.block_depth = ctl.block_depth.saturating_sub(1);
             }
             _ => {}
         }
+
         let mut idx = 0usize;
         let mut prefix_conditional = false;
-        while idx < raw_words.len() {
-            let w = raw_words[idx].as_str();
+        while idx < rem_words.len() {
+            let w = rem_words[idx].as_str();
             if is_env_assignment_word(w) {
                 idx += 1;
                 continue;
@@ -1884,12 +2157,66 @@ fn audit_ci_run_script_line(
         }
         let simple_ok = !line_conditional
             && !prefix_conditional
+            && !is_fn_def
+            && !was_pending_fn
             && ctl.block_depth == 0
+            && ctl.brace_depth == 0
+            && pre_paren_depth == 0
+            && ctl.paren_depth == 0
+            && ctl.hijacked_reason.is_none()
             && *op == ShellOp::None;
-        let words = &raw_words[idx..];
+        let words = &rem_words[idx..];
         if words.is_empty() {
             continue;
         }
+
+        let mut base_idx = 0usize;
+        while base_idx < words.len() && matches!(words[base_idx].as_str(), "builtin" | "command") {
+            base_idx += 1;
+        }
+        if let Some(bcmd) = words.get(base_idx).map(String::as_str) {
+            if matches!(
+                bcmd,
+                "exit"
+                    | "exec"
+                    | "return"
+                    | "eval"
+                    | "source"
+                    | "."
+                    | "trap"
+                    | "alias"
+                    | "shopt"
+                    | "enable"
+                    | "hash"
+            ) {
+                let reason = format!("prior `{bcmd}` command");
+                ctl.hijacked_reason.get_or_insert(reason);
+            } else if matches!(bcmd, "export" | "unset")
+                && words[base_idx + 1..].iter().any(|w| {
+                    matches!(
+                        w.split('=').next().unwrap_or(""),
+                        "PATH"
+                            | "CARGO_HOME"
+                            | "BASH_ENV"
+                            | "ENV"
+                            | "LD_PRELOAD"
+                            | "RUSTC"
+                            | "RUSTC_WRAPPER"
+                    )
+                })
+            {
+                let reason = format!("prior `{bcmd}` environment mutation");
+                ctl.hijacked_reason.get_or_insert(reason);
+            }
+        }
+        if words
+            .iter()
+            .any(|w| w.contains("GITHUB_PATH") || w.contains("GITHUB_ENV"))
+        {
+            ctl.hijacked_reason
+                .get_or_insert_with(|| "prior `GITHUB_PATH`/`GITHUB_ENV` mutation".into());
+        }
+
         if words[0] == "cargo"
             && words.get(1).map(String::as_str) == Some("install")
             && words.iter().any(|w| w == "klaw-gov")
@@ -1915,8 +2242,12 @@ fn audit_ci_run_script_line(
             if simple_ok && has_locked && !has_mutable_ref && git_ok && rev_ok {
                 *saw_klaw_gov_rev = true;
             } else if !simple_ok {
+                let detail = ctl
+                    .hijacked_reason
+                    .as_deref()
+                    .unwrap_or("conditional/short-circuit/function/block/negation");
                 errs.push(format!(
-                    "{name}:{line_no}: `cargo install ... klaw-gov` must run as a standalone simple command (conditional/short-circuit execution via &&/||/;/if/else/then/block/negation is forbidden)"
+                    "{name}:{line_no}: `cargo install ... klaw-gov` must run as a standalone simple command (unreachable, shadowed, or non-simple execution: {detail})"
                 ));
             } else {
                 errs.push(format!(
@@ -1932,8 +2263,12 @@ fn audit_ci_run_script_line(
             if simple_ok && root_ok {
                 *saw_klaw_gov_supply_chain = true;
             } else if !simple_ok {
+                let detail = ctl
+                    .hijacked_reason
+                    .as_deref()
+                    .unwrap_or("conditional/short-circuit/function/block/negation");
                 errs.push(format!(
-                    "{name}:{line_no}: `klaw-gov supply-chain-check` must run as a standalone simple command (conditional/short-circuit execution via &&/||/;/if/else/then/block/negation is forbidden)"
+                    "{name}:{line_no}: `klaw-gov supply-chain-check` must run as a standalone simple command (unreachable, shadowed, or non-simple execution: {detail})"
                 ));
             } else {
                 errs.push(format!(
@@ -1959,10 +2294,33 @@ fn expected_ws_dep_features(dep_name: &str) -> (bool, &'static [&'static str]) {
     }
 }
 
+const ALLOWED_SELF_HOSTED_TRIGGERS: [&str; 4] =
+    ["push", "schedule", "workflow_dispatch", "workflow_call"];
+
+fn record_workflow_trigger(
+    raw_ev: &str,
+    name: &str,
+    line_no: usize,
+    triggers: &mut BTreeSet<String>,
+    errs: &mut Vec<String>,
+) {
+    let ev = raw_ev.trim().to_ascii_lowercase();
+    if ev.is_empty() {
+        return;
+    }
+    if ev == "pull_request_target" {
+        errs.push(format!(
+            "{name}:{line_no}: `pull_request_target` trigger is forbidden"
+        ));
+    }
+    triggers.insert(ev);
+}
+
 #[derive(Debug, Default)]
 struct WfGraphNode {
     name: String,
-    pr_trigger: bool,
+    untrusted_trigger: bool,
+    disallowed_triggers: Vec<String>,
     untrusted_runner: bool,
     calls: BTreeSet<PathBuf>,
 }
@@ -1998,13 +2356,18 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let name = wf.file_name().unwrap().to_string_lossy().to_string();
         let wf_canon = fs::canonicalize(wf).unwrap_or_else(|_| wf.clone());
         let text = fs::read_to_string(wf).unwrap_or_default();
+        let folded_doc = fold_yaml_document_and_audit_secrets(&name, &text, &mut errs);
+        let folded_lower = folded_doc.to_ascii_lowercase();
         let mut saw_top_perm = false;
         let mut in_top_perm = false;
         let mut top_contents_read = false;
         let mut in_on_block = false;
-        let mut saw_pr_trigger = false;
-        let mut saw_self_hosted = false;
+        let mut on_event_indent: Option<usize> = None;
+        let mut triggers: BTreeSet<String> = BTreeSet::new();
+        let mut saw_unparseable_on = false;
+        let mut saw_self_hosted = folded_lower.contains("self-hosted");
         let mut saw_dynamic_runs_on = false;
+        let mut runs_on_indent: Option<usize> = None;
         let mut in_block_scalar: Option<(usize, bool)> = None;
         let mut container_or_services_indent: Option<usize> = None;
         let mut pending_checkout: Option<PendingCheckout> = None;
@@ -2014,6 +2377,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut local_wf_calls: BTreeSet<PathBuf> = BTreeSet::new();
         let mut run_ctl = ShellControlState::default();
         let mut block_expr_state = false;
+        if folded_lower.contains("pull_request_target") {
+            triggers.insert("pull_request_target".into());
+        }
 
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -2080,8 +2446,16 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
+            if let Some(r_indent) = runs_on_indent {
+                if indent <= r_indent {
+                    runs_on_indent = None;
+                } else if decoded_line.contains("${{") {
+                    saw_dynamic_runs_on = true;
+                }
+            }
             if indent == 0 {
                 in_on_block = false;
+                on_event_indent = None;
             }
             if in_top_perm {
                 if indent == 0 {
@@ -2126,7 +2500,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
 
             let mut line_kvs: Vec<(String, String)> = Vec::new();
             let mut starts_block_scalar: Option<bool> = None;
+            let on_child_kv_key: Option<String>;
             if cur.starts_with('{') {
+                on_child_kv_key = None;
                 if is_step_dash {
                     errs.push(format!(
                         "{name}:{line_no}: flow-mapping step `{cur}` is not allowed in workflows"
@@ -2134,6 +2510,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
                 collect_yaml_flow_kvs(cur, &name, line_no, &mut line_kvs, &mut errs);
             } else if let Some((k, v)) = split_yaml_kv(cur) {
+                on_child_kv_key = Some(k.clone());
                 let raw_key_part = cur.split(':').next().unwrap_or("").trim();
                 if raw_key_part.starts_with('"')
                     || raw_key_part.starts_with('\'')
@@ -2159,12 +2536,14 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                         "{name}:{line_no}: YAML alias `{v}` is not allowed in workflows"
                     ));
                 } else if v.starts_with('{') {
-                    collect_yaml_flow_kvs(&v, &name, line_no, &mut line_kvs, &mut errs);
+                    if !(indent == 0 && k == "on") {
+                        collect_yaml_flow_kvs(&v, &name, line_no, &mut line_kvs, &mut errs);
+                    }
                 } else if k != "permissions"
                     && k != "uses"
                     && k != "container"
                     && k != "image"
-                    && (v.starts_with('|') || v.starts_with('>'))
+                    && is_yaml_block_scalar_header(&v)
                 {
                     if k == "run" && v.starts_with('>') {
                         errs.push(format!(
@@ -2174,39 +2553,95 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     starts_block_scalar = Some(k == "run");
                 }
                 line_kvs.insert(0, (k, v));
-            } else if in_on_block
-                && (cur == "pull_request_target"
-                    || unquote_yaml_scalar(cur) == "pull_request_target")
-            {
-                saw_pr_trigger = true;
-                errs.push(format!(
-                    "{name}:{line_no}: `pull_request_target` trigger is forbidden"
-                ));
-            } else if in_on_block
-                && (cur == "pull_request" || unquote_yaml_scalar(cur) == "pull_request")
-            {
-                saw_pr_trigger = true;
+            } else {
+                on_child_kv_key = None;
+                if in_on_block {
+                    let ev_indent = *on_event_indent.get_or_insert(indent);
+                    if indent == ev_indent {
+                        let ev = unquote_yaml_scalar(cur);
+                        record_workflow_trigger(&ev, &name, line_no, &mut triggers, &mut errs);
+                    } else if indent < ev_indent {
+                        saw_unparseable_on = true;
+                        errs.push(format!(
+                            "{name}:{line_no}: inconsistent indentation under `on:` (`{trimmed}`)"
+                        ));
+                    }
+                }
+            }
+
+            if in_on_block && indent > 0 {
+                if let Some(ref ek) = on_child_kv_key {
+                    let ev_indent = *on_event_indent.get_or_insert(indent);
+                    if indent == ev_indent {
+                        record_workflow_trigger(ek, &name, line_no, &mut triggers, &mut errs);
+                    } else if indent < ev_indent {
+                        saw_unparseable_on = true;
+                        errs.push(format!(
+                            "{name}:{line_no}: inconsistent indentation under `on:` (`{trimmed}`)"
+                        ));
+                    }
+                }
             }
 
             for (k, v) in line_kvs {
                 if indent == 0 && k == "on" {
-                    in_on_block = true;
-                    let on_norm = decode_yaml_double_quoted_line(&v);
-                    if on_norm.contains("pull_request_target") {
-                        saw_pr_trigger = true;
+                    let vt = v.trim();
+                    if vt.is_empty() {
+                        in_on_block = true;
+                        on_event_indent = None;
+                    } else if vt.starts_with('[') {
+                        in_on_block = false;
+                        if !vt.ends_with(']') {
+                            saw_unparseable_on = true;
+                            errs.push(format!(
+                                "{name}:{line_no}: multi-line flow sequence in `on:` is not allowed"
+                            ));
+                        } else {
+                            for item in split_flow_items(&vt[1..vt.len() - 1]) {
+                                let ev = unquote_yaml_scalar(item);
+                                record_workflow_trigger(
+                                    &ev,
+                                    &name,
+                                    line_no,
+                                    &mut triggers,
+                                    &mut errs,
+                                );
+                            }
+                        }
+                    } else if vt.starts_with('{') {
+                        in_on_block = false;
+                        if !flow_braces_balanced(vt) {
+                            saw_unparseable_on = true;
+                            errs.push(format!(
+                                "{name}:{line_no}: multi-line or nested-sequence flow mapping in `on:` is not allowed"
+                            ));
+                        }
+                        if vt.len() >= 2 {
+                            for item in split_flow_items(&vt[1..vt.len().saturating_sub(1)]) {
+                                if let Some((ek, _)) = split_yaml_kv(item) {
+                                    record_workflow_trigger(
+                                        &ek,
+                                        &name,
+                                        line_no,
+                                        &mut triggers,
+                                        &mut errs,
+                                    );
+                                } else {
+                                    saw_unparseable_on = true;
+                                }
+                            }
+                        }
+                    } else if is_yaml_block_scalar_header(vt) {
+                        in_on_block = false;
+                        saw_unparseable_on = true;
                         errs.push(format!(
-                            "{name}:{line_no}: `pull_request_target` trigger is forbidden"
+                            "{name}:{line_no}: block-scalar `on:` is not allowed"
                         ));
-                    } else if on_norm.contains("pull_request") {
-                        saw_pr_trigger = true;
+                    } else {
+                        in_on_block = false;
+                        let ev = unquote_yaml_scalar(vt);
+                        record_workflow_trigger(&ev, &name, line_no, &mut triggers, &mut errs);
                     }
-                } else if in_on_block && k == "pull_request_target" {
-                    saw_pr_trigger = true;
-                    errs.push(format!(
-                        "{name}:{line_no}: `pull_request_target` trigger is forbidden"
-                    ));
-                } else if in_on_block && k == "pull_request" {
-                    saw_pr_trigger = true;
                 }
 
                 if k == "secrets" {
@@ -2231,26 +2666,38 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
 
                 if k == "runs-on" {
-                    let runs_norm = decode_yaml_double_quoted_line(&v).to_ascii_lowercase();
-                    if runs_norm.contains("self-hosted") {
-                        saw_self_hosted = true;
-                    }
-                    if runs_norm.contains("${{") {
-                        saw_dynamic_runs_on = true;
+                    if v.trim().is_empty() {
+                        runs_on_indent = Some(indent);
+                    } else {
+                        let runs_norm = decode_yaml_double_quoted_line(&v).to_ascii_lowercase();
+                        if runs_norm.contains("self-hosted") {
+                            saw_self_hosted = true;
+                        }
+                        if runs_norm.contains("${{") {
+                            saw_dynamic_runs_on = true;
+                        }
                     }
                 }
-                if k == "run" && !v.is_empty() && !v.starts_with('|') && !v.starts_with('>') {
-                    let u_run = unquote_yaml_scalar(&v);
-                    let mut inline_ctl = ShellControlState::default();
-                    audit_ci_run_script_line(
-                        &name,
-                        line_no,
-                        &u_run,
-                        &mut saw_klaw_gov_rev,
-                        &mut saw_klaw_gov_supply_chain,
-                        &mut inline_ctl,
-                        &mut errs,
-                    );
+                if k == "run" && !is_yaml_block_scalar_header(&v) {
+                    if v.trim().is_empty() {
+                        errs.push(format!(
+                            "{name}:{line_no}: multi-line plain `run:` without `|` literal block header is forbidden"
+                        ));
+                    } else {
+                        let u_run = unquote_yaml_scalar(&v);
+                        let mut inline_ctl = ShellControlState::default();
+                        for sub_line in u_run.lines() {
+                            audit_ci_run_script_line(
+                                &name,
+                                line_no,
+                                sub_line,
+                                &mut saw_klaw_gov_rev,
+                                &mut saw_klaw_gov_supply_chain,
+                                &mut inline_ctl,
+                                &mut errs,
+                            );
+                        }
+                    }
                 }
 
                 if k == "permissions" {
@@ -2278,6 +2725,15 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                         {
                             let canon =
                                 fs::canonicalize(root.join(rel)).unwrap_or_else(|_| root.join(rel));
+                            local_wf_calls.insert(canon);
+                        }
+                    } else if let Some((_, after_wf)) =
+                        uses_target.split_once("/.github/workflows/")
+                    {
+                        let wf_rel_part = after_wf.split('@').next().unwrap_or(after_wf);
+                        let candidate = root.join(".github/workflows").join(wf_rel_part);
+                        if candidate.is_file() {
+                            let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
                             local_wf_calls.insert(canon);
                         }
                     }
@@ -2335,14 +2791,25 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         }
 
         finalize_checkout(&name, &mut pending_checkout, &mut errs);
+        let mut disallowed_triggers: Vec<String> = triggers
+            .iter()
+            .filter(|t| !ALLOWED_SELF_HOSTED_TRIGGERS.contains(&t.as_str()))
+            .cloned()
+            .collect();
+        if triggers.is_empty() || saw_unparseable_on {
+            disallowed_triggers.push("<missing-or-unparsed-on>".into());
+        }
+        let has_untrusted_trigger = !disallowed_triggers.is_empty();
+        let has_untrusted_runner =
+            name == "gpu-parity.yml" || saw_self_hosted || saw_dynamic_runs_on;
+
         wf_graph.insert(
             wf_canon,
             WfGraphNode {
                 name: name.clone(),
-                pr_trigger: saw_pr_trigger,
-                untrusted_runner: name == "gpu-parity.yml"
-                    || saw_self_hosted
-                    || saw_dynamic_runs_on,
+                untrusted_trigger: has_untrusted_trigger,
+                disallowed_triggers: disallowed_triggers.clone(),
+                untrusted_runner: has_untrusted_runner,
                 calls: local_wf_calls,
             },
         );
@@ -2355,9 +2822,10 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         if uses_count == 0 {
             errs.push(format!("{name}: zero `uses:` steps"));
         }
-        if (name == "gpu-parity.yml" || saw_self_hosted || saw_dynamic_runs_on) && saw_pr_trigger {
+        if has_untrusted_runner && has_untrusted_trigger {
             errs.push(format!(
-                "{name}: self-hosted or dynamic-runner workflow must never define `pull_request` or `pull_request_target` triggers"
+                "{name}: self-hosted or dynamic-runner workflow allows only `push`/`schedule`/`workflow_dispatch`/`workflow_call` triggers (disallowed trigger(s): {})",
+                disallowed_triggers.join(", ")
             ));
         }
         if name == "ci.yml" {
@@ -2375,12 +2843,14 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         }
     }
 
-    // PR 트리거 워크플로가 로컬 reusable workflow(`uses: ./.github/workflows/*.yml`)를
-    // 통해 self-hosted/dynamic 러너에 도달하는 호출 그래프를 차단한다.
+    // 비신뢰 트리거(`pull_request`, `pull_request_target`, `workflow_run`, `issue_comment` 등 허용 목록 외 트리거)
+    // 워크플로가 로컬 reusable workflow(`uses: ./.github/workflows/*.yml`)를 통해
+    // self-hosted/dynamic 러너에 도달하는 호출 그래프를 차단한다.
     for (start_path, start_node) in &wf_graph {
-        if !start_node.pr_trigger {
+        if !start_node.untrusted_trigger {
             continue;
         }
+        let trigger_desc = start_node.disallowed_triggers.join(", ");
         let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
         let mut stack: Vec<PathBuf> = vec![start_path.clone()];
         seen.insert(start_path.clone());
@@ -2401,7 +2871,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 });
                 if callee_node.is_some_and(|n| n.untrusted_runner) {
                     errs.push(format!(
-                        "{}: PR-triggered workflow calls self-hosted or dynamic-runner reusable workflow `{callee_name}`",
+                        "{}: untrusted/PR-triggered workflow calls self-hosted or dynamic-runner reusable workflow `{callee_name}` (disallowed trigger(s): {trigger_desc})",
                         cur_node.name
                     ));
                 }
@@ -3408,6 +3878,67 @@ fn inv10_shell_control_operator_simple_execution_controls() {
         );
     }
 
+    // NEG (Round 3 validNB-1): 선행 `exit 0`·`exec true`·미호출 함수 정의·`klaw-gov()`/`cargo()` 함수 섀도잉·`PATH` 오염 차단
+    let reachability_supply_bypasses = [
+        "exit 0\n          klaw-gov supply-chain-check --root .",
+        "if true; then exit 0; fi\n          klaw-gov supply-chain-check --root .",
+        "exec true\n          klaw-gov supply-chain-check --root .",
+        "never() {\n            klaw-gov supply-chain-check --root .\n          }",
+        "never()\n          {\n            klaw-gov supply-chain-check --root .\n          }",
+        "function never {\n            klaw-gov supply-chain-check --root .\n          }",
+        "klaw-gov() { true; }\n          klaw-gov supply-chain-check --root .",
+        "function klaw-gov { true; }\n          klaw-gov supply-chain-check --root .",
+        "klaw-gov()(:)\n          klaw-gov supply-chain-check --root .",
+        "PATH=/tmp/fake:$PATH\n          klaw-gov supply-chain-check --root .",
+        "export PATH=/tmp/fake:$PATH\n          klaw-gov supply-chain-check --root .",
+    ];
+    for (i, bypass) in reachability_supply_bypasses.iter().enumerate() {
+        let p = tmp_base.join(format!("reach_supply_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(supply_line, bypass, 1);
+        assert_ne!(
+            mutated, ci_original,
+            "reachability mutation {i} did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("standalone simple command"))
+                && errs
+                    .iter()
+                    .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "reachability/shadowing bypass `{bypass}` must fail both standalone and invocation gates: {errs:#?}"
+        );
+    }
+
+    for (i, install_reach_bypass) in [
+        format!("|\n          exit 0\n          {install_line}"),
+        format!("|\n          exec true\n          {install_line}"),
+        format!("|\n          cargo() {{ true; }}\n          {install_line}"),
+        format!("|\n          never() {{\n            {install_line}\n          }}"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("reach_install_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &format!("run: {install_line}"),
+            &format!("run: {install_reach_bypass}"),
+            1,
+        );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("standalone simple command"))
+                && errs
+                    .iter()
+                    .any(|e| e.contains("`klaw-gov` install must be pinned")),
+            "install reachability/shadowing bypass `{install_reach_bypass}` must be rejected: {errs:#?}"
+        );
+    }
+
     // POS: 환경 변수 접두가 붙은 단독 단순 명령은 실제로 실행되는 명령이므로 통과한다.
     let p_ok = tmp_base.join("env_prefix_ok");
     copy_fixture(&real_root, &p_ok);
@@ -3586,6 +4117,73 @@ fn inv10_yaml_escape_and_reusable_workflow_scan_controls() {
         );
     }
 
+    // POS (Round 3 validNB-2): 신뢰 트리거(`push`/`schedule`/`workflow_dispatch`)만 가진 워크플로가
+    // self-hosted reusable workflow를 호출하면 허용된다.
+    let trusted_caller_gpu = "name: TrustedCallerGPU\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  callgpu:\n    uses: ./.github/workflows/reusable-gpu.yml\n";
+    {
+        let p = tmp_base.join("trusted_caller_gpu_ok");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/reusable-gpu.yml"), reusable_gpu).unwrap();
+        fs::write(
+            p.join(".github/workflows/trusted-caller-gpu.yml"),
+            trusted_caller_gpu,
+        )
+        .unwrap();
+        let e_ok = audit_supply_chain(&p);
+        assert!(
+            e_ok.is_empty(),
+            "trusted push/workflow_dispatch caller of self-hosted reusable workflow must pass: {e_ok:#?}"
+        );
+    }
+
+    // NEG (Round 3 validNB-2): `workflow_run`·`issue_comment` 등 비허용 트리거의 self-hosted 직접 실행 및
+    // reusable workflow 직·간접 호출을 모두 차단한다.
+    for (tag, wf_body) in [
+        (
+            "wf_run_self_direct_block",
+            "name: WfRunSelf\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: [self-hosted, klaw-gpu]\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+        (
+            "wf_run_self_flow_array",
+            "name: WfRunArr\non: [push, workflow_run]\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: self-hosted\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+        (
+            "issue_comment_self_direct",
+            "name: CommentSelf\non:\n  issue_comment:\n    types: [created]\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: [self-hosted, klaw-gpu]\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+    ] {
+        let p = tmp_base.join(tag);
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/untrusted-self.yml"), wf_body).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("untrusted-self.yml")
+                    && e.contains("self-hosted")
+                    && (e.contains("workflow_run") || e.contains("issue_comment"))
+            }),
+            "{tag}: untrusted trigger on self-hosted workflow must be rejected: {errs:#?}"
+        );
+    }
+
+    {
+        let p = tmp_base.join("wf_run_reusable_gpu");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/reusable-gpu.yml"), reusable_gpu).unwrap();
+        fs::write(p.join(".github/workflows/reusable-mid.yml"), reusable_mid).unwrap();
+        let wf_run_caller = "name: WfRunCaller\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\npermissions:\n  contents: read\njobs:\n  callmid:\n    uses: ./.github/workflows/reusable-mid.yml\n";
+        fs::write(p.join(".github/workflows/wf-run-caller.yml"), wf_run_caller).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("reusable-gpu.yml")
+                    && e.contains("calls self-hosted")
+                    && e.contains("workflow_run")
+            }),
+            "workflow_run calling self-hosted reusable workflow (transitively) must be rejected: {errs:#?}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp_base);
 }
 
@@ -3698,6 +4296,52 @@ fn inv10_secrets_context_shorthand_and_yaml_escape_controls() {
             errs.iter()
                 .any(|e| e.contains("sec-probe.yml") && e.contains("secrets.")),
             "secrets expression in block-scalar comment line must be rejected: {errs:#?}"
+        );
+    }
+
+    // POS (Round 3 validNB-3): 다중행 큰따옴표/평문 스칼라 안의 안전한 `${{ github.sha }}` 식과
+    // 식 바깥의 `secrets` 일반 단어는 오탐 없이 통과한다.
+    {
+        let p = tmp_base.join("multiline_benign_expr");
+        copy_fixture(&real_root, &p);
+        let step = "      - run: echo ok\n        env:\n          SAFE_Q: \"${{ format('{0}',\n            github.sha) }}\"\n          SAFE_P: ${{ format('{0}',\n            github.ref_name) }}\n          NOTE: \"no secrets\n            word outside expr\"\n";
+        fs::write(
+            p.join(".github/workflows/sec-benign-ml.yml"),
+            pr_wf_with_step(step),
+        )
+        .unwrap();
+        let e_pos_ml = audit_supply_chain(&p);
+        assert!(
+            e_pos_ml.is_empty(),
+            "benign multi-line expression without secrets must pass: {e_pos_ml:#?}"
+        );
+    }
+
+    // NEG (Round 3 validNB-3): 다중행 큰따옴표·작은따옴표·평문 스칼라 및 `\<newline>` 줄 접힘·가짜 `# }}` 주석으로
+    // 쪼갠 `toJSON(secrets)` / `secrets.MY_TOKEN` 식을 모두 차단한다.
+    for (i, ml_step) in [
+        "      - run: echo ok\n        env:\n          ALL: \"${{ toJSON(\n            secrets) }}\"\n",
+        "      - run: echo ok\n        env:\n          ALL: ${{ toJSON(\n            secrets) }}\n",
+        "      - run: echo ok\n        env:\n          ALL: '${{ toJSON(\n            secrets) }}'\n",
+        "      - run: echo ok\n        env:\n          ALL: \"${{ toJSON(sec\\\n            rets) }}\"\n",
+        "      - run: echo ok\n        env:\n          ALL: ${{ toJSON( # }}\n            secrets) }}\n",
+        "      - if:\n          secrets\n          .MY_TOKEN != ''\n        run: echo ok\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("multiline_sec_{i}"));
+        copy_fixture(&real_root, &p);
+        fs::write(
+            p.join(".github/workflows/sec-ml.yml"),
+            pr_wf_with_step(ml_step),
+        )
+        .unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("sec-ml.yml") && e.contains("secrets.")),
+            "multi-line split secrets expression `{ml_step}` must be rejected: {errs:#?}"
         );
     }
 
