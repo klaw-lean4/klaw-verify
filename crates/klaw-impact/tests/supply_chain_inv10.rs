@@ -1450,19 +1450,295 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
     let _ = check_entry("github-actions", "ci(deps)", errs);
 }
 
-#[derive(Debug)]
-struct PendingCheckout {
-    step_indent: usize,
-    line_no: usize,
-    saw_persist_false: bool,
+#[derive(Debug, Default)]
+struct PendingStep {
+    dash_indent: usize,
+    key_indent: Option<usize>,
+    in_with_block: bool,
+    with_child_indent: Option<usize>,
+    saw_with_key: bool,
+    malformed_with: bool,
+    checkout_line: Option<usize>,
+    with_persist_false_count: usize,
+    with_persist_bad_values: Vec<(usize, String)>,
+    misplaced_persist_lines: Vec<usize>,
+    with_paths: Vec<(usize, String)>,
+    misplaced_paths: Vec<(usize, String)>,
 }
 
-fn finalize_checkout(name: &str, pending: &mut Option<PendingCheckout>, errs: &mut Vec<String>) {
-    if let Some(pc) = pending.take().filter(|pc| !pc.saw_persist_false) {
+impl PendingStep {
+    fn record_direct_with_kv(&mut self, line_no: usize, wk: &str, wv: &str) {
+        let wt = wv.trim();
+        if wk == "persist-credentials" {
+            if wt == "false" {
+                self.with_persist_false_count += 1;
+            } else {
+                self.with_persist_bad_values.push((line_no, wv.to_string()));
+            }
+        } else if wk == "path" {
+            self.with_paths.push((line_no, wv.to_string()));
+        } else if wt.starts_with('{') {
+            let mut nested = Vec::new();
+            let mut dummy_errs = Vec::new();
+            collect_yaml_flow_kvs(wt, "", line_no, &mut nested, &mut dummy_errs);
+            for (nk, nv) in nested {
+                if nk == "persist-credentials" {
+                    self.misplaced_persist_lines.push(line_no);
+                }
+                if nk == "path" {
+                    self.misplaced_paths.push((line_no, nv));
+                }
+            }
+        }
+    }
+}
+
+fn finalize_step(
+    name: &str,
+    check_non_root_path: bool,
+    pending: &mut Option<PendingStep>,
+    errs: &mut Vec<String>,
+) {
+    let Some(ps) = pending.take() else {
+        return;
+    };
+    let Some(uses_line) = ps.checkout_line else {
+        return;
+    };
+    if ps.malformed_with {
         errs.push(format!(
-            "{name}:{}: `actions/checkout` step missing `persist-credentials: false`",
-            pc.line_no
+            "{name}:{uses_line}: duplicate or malformed `with:` mapping on `actions/checkout` step is forbidden"
         ));
+    }
+    for (bad_line, bad_val) in &ps.with_persist_bad_values {
+        errs.push(format!(
+            "{name}:{bad_line}: `actions/checkout` must set boolean `persist-credentials: false` under `with:` (got `{bad_val}`)"
+        ));
+    }
+    for mis_line in &ps.misplaced_persist_lines {
+        errs.push(format!(
+            "{name}:{mis_line}: `persist-credentials` on `actions/checkout` step must be a direct child of `with:` (wrong parent key)"
+        ));
+    }
+    if ps.with_persist_false_count > 1 {
+        errs.push(format!(
+            "{name}:{uses_line}: duplicate `persist-credentials` key under `with:` on `actions/checkout` step is forbidden"
+        ));
+    }
+    if ps.with_persist_false_count != 1
+        || !ps.with_persist_bad_values.is_empty()
+        || ps.malformed_with
+    {
+        errs.push(format!(
+            "{name}:{uses_line}: `actions/checkout` step missing `persist-credentials: false`"
+        ));
+    }
+    if check_non_root_path {
+        for (p_line, p_val) in ps.with_paths.iter().chain(ps.misplaced_paths.iter()) {
+            if !is_repo_root_working_dir(p_val) {
+                errs.push(format!(
+                    "{name}:{p_line}: non-root `actions/checkout` `path: {p_val}` is forbidden"
+                ));
+            }
+        }
+    }
+}
+
+fn close_step_if_exited(
+    name: &str,
+    check_non_root_path: bool,
+    pending: &mut Option<PendingStep>,
+    indent: usize,
+    errs: &mut Vec<String>,
+) {
+    if pending.as_ref().is_some_and(|ps| indent <= ps.dash_indent) {
+        finalize_step(name, check_non_root_path, pending, errs);
+    }
+}
+
+fn open_pending_step(indent: usize, clean: &str, pending: &mut Option<PendingStep>) {
+    let after_dash = clean
+        .trim_start_matches(' ')
+        .strip_prefix('-')
+        .unwrap_or("")
+        .trim_start_matches(' ');
+    let malformed = after_dash == "-" || after_dash.starts_with("- ");
+    let key_indent = if after_dash.is_empty() || malformed {
+        None
+    } else {
+        Some(clean.len() - after_dash.len())
+    };
+    *pending = Some(PendingStep {
+        dash_indent: indent,
+        key_indent,
+        malformed_with: malformed,
+        ..Default::default()
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_step_line(
+    ps: &mut PendingStep,
+    line_no: usize,
+    indent: usize,
+    is_step_dash: bool,
+    clean: &str,
+    top_cur: &str,
+    line_kvs: &[(String, String)],
+    checkout_on_line: bool,
+    name: &str,
+    errs: &mut Vec<String>,
+) {
+    let (line_key_col, is_nested_seq) = if indent == ps.dash_indent && is_step_dash {
+        let after_dash = clean
+            .trim_start_matches(' ')
+            .strip_prefix('-')
+            .unwrap_or("")
+            .trim_start_matches(' ');
+        if after_dash.is_empty() {
+            return;
+        }
+        let nested = after_dash == "-" || after_dash.starts_with("- ");
+        (clean.len() - after_dash.len(), nested)
+    } else {
+        if !is_step_dash && ps.key_indent.is_none() {
+            ps.key_indent = Some(indent);
+        }
+        (indent, is_step_dash)
+    };
+
+    if checkout_on_line {
+        if ps.checkout_line.is_some() {
+            errs.push(format!(
+                "{name}:{line_no}: duplicate `uses:` on `actions/checkout` step is forbidden"
+            ));
+            ps.malformed_with = true;
+        }
+        if is_nested_seq || Some(line_key_col) != ps.key_indent {
+            ps.malformed_with = true;
+        }
+        ps.checkout_line = Some(line_no);
+    }
+
+    let Some(step_ki) = ps.key_indent else {
+        if checkout_on_line {
+            ps.malformed_with = true;
+        }
+        return;
+    };
+
+    if line_key_col < step_ki {
+        ps.in_with_block = false;
+        ps.with_child_indent = None;
+        ps.malformed_with = true;
+        for (k, v) in line_kvs {
+            if k == "persist-credentials" {
+                ps.misplaced_persist_lines.push(line_no);
+            }
+            if k == "path" {
+                ps.misplaced_paths.push((line_no, v.clone()));
+            }
+        }
+        return;
+    }
+
+    if line_key_col == step_ki {
+        ps.in_with_block = false;
+        ps.with_child_indent = None;
+        if !is_nested_seq && !top_cur.starts_with('{') {
+            if let Some((top_k, top_v)) = split_yaml_kv(top_cur) {
+                if top_k == "with" {
+                    if ps.saw_with_key {
+                        ps.malformed_with = true;
+                    }
+                    ps.saw_with_key = true;
+                    let vt = top_v.trim();
+                    if vt.is_empty() {
+                        ps.in_with_block = true;
+                        ps.with_child_indent = None;
+                    } else if vt.starts_with('{') {
+                        if !flow_braces_balanced(vt) || vt.len() < 2 {
+                            ps.malformed_with = true;
+                        } else {
+                            for item in split_flow_items(&vt[1..vt.len() - 1]) {
+                                let ic = strip_yaml_node_props(item);
+                                let ic_dec = decode_yaml_double_quoted_line(ic);
+                                if let Some((wk, wv)) = split_yaml_kv(&ic_dec) {
+                                    let raw_wk = ic.split(':').next().unwrap_or("").trim();
+                                    if raw_wk.starts_with('"')
+                                        || raw_wk.starts_with('\'')
+                                        || ic[..ic.find(':').unwrap_or(0)].ends_with(' ')
+                                    {
+                                        errs.push(format!(
+                                            "{name}:{line_no}: non-canonical quoted or spaced YAML key `{raw_wk}` is not allowed"
+                                        ));
+                                    }
+                                    ps.record_direct_with_kv(line_no, &wk, &wv);
+                                } else {
+                                    ps.malformed_with = true;
+                                }
+                            }
+                        }
+                    } else {
+                        ps.malformed_with = true;
+                    }
+                    return;
+                }
+            }
+        }
+        for (k, v) in line_kvs {
+            if k == "persist-credentials" {
+                ps.misplaced_persist_lines.push(line_no);
+            }
+            if k == "path" {
+                ps.misplaced_paths.push((line_no, v.clone()));
+            }
+        }
+        return;
+    }
+
+    if ps.in_with_block {
+        if is_nested_seq || top_cur.starts_with('{') {
+            ps.malformed_with = true;
+            for (k, v) in line_kvs {
+                if k == "persist-credentials" {
+                    ps.misplaced_persist_lines.push(line_no);
+                }
+                if k == "path" {
+                    ps.misplaced_paths.push((line_no, v.clone()));
+                }
+            }
+            return;
+        }
+        if let Some((wk, wv)) = split_yaml_kv(top_cur) {
+            let w_indent = *ps.with_child_indent.get_or_insert(line_key_col);
+            if line_key_col == w_indent {
+                ps.record_direct_with_kv(line_no, &wk, &wv);
+            } else {
+                if line_key_col < w_indent {
+                    ps.malformed_with = true;
+                }
+                for (k, v) in line_kvs {
+                    if k == "persist-credentials" {
+                        ps.misplaced_persist_lines.push(line_no);
+                    }
+                    if k == "path" {
+                        ps.misplaced_paths.push((line_no, v.clone()));
+                    }
+                }
+            }
+        } else {
+            ps.malformed_with = true;
+        }
+    } else {
+        for (k, v) in line_kvs {
+            if k == "persist-credentials" {
+                ps.misplaced_persist_lines.push(line_no);
+            }
+            if k == "path" {
+                ps.misplaced_paths.push((line_no, v.clone()));
+            }
+        }
     }
 }
 
@@ -1492,7 +1768,7 @@ fn audit_local_action_file(
     let mut in_block_scalar: Option<(usize, bool)> = None;
     let mut run_ctl = ShellControlState::default();
     let mut in_env_block_indent: Option<usize> = None;
-    let mut pending_checkout: Option<PendingCheckout> = None;
+    let mut pending_step: Option<PendingStep> = None;
     let mut block_expr_state = false;
     let mut saw_using_composite = false;
     let mut saw_using = false;
@@ -1545,19 +1821,16 @@ fn audit_local_action_file(
             ));
             continue;
         }
-        if let Some(pc) = &pending_checkout {
-            if indent < pc.step_indent
-                || (indent == pc.step_indent && (trimmed == "-" || trimmed.starts_with("- ")))
-            {
-                finalize_checkout(&rel, &mut pending_checkout, errs);
-            }
-        }
+        close_step_if_exited(&rel, true, &mut pending_step, indent, errs);
         if let Some(e_indent) = in_env_block_indent {
             if indent <= e_indent {
                 in_env_block_indent = None;
             }
         }
         let is_step_dash = trimmed == "-" || trimmed.starts_with("- ");
+        if is_step_dash && pending_step.is_none() {
+            open_pending_step(indent, clean, &mut pending_step);
+        }
         let mut cur = trimmed;
         while cur == "-" || cur.starts_with("- ") {
             cur = cur[1..].trim();
@@ -1606,31 +1879,13 @@ fn audit_local_action_file(
             }
             line_kvs.insert(0, (k, v));
         }
+        let line_kvs_for_step = line_kvs.clone();
+        let mut checkout_on_line = false;
         for (k, v) in line_kvs {
             if k == "uses" {
-                let is_checkout = verify_uses_target(root, &rel, line_no, &v, visited, errs);
-                if is_checkout {
-                    finalize_checkout(&rel, &mut pending_checkout, errs);
-                    pending_checkout = Some(PendingCheckout {
-                        step_indent: indent,
-                        line_no,
-                        saw_persist_false: false,
-                    });
+                if verify_uses_target(root, &rel, line_no, &v, visited, errs) {
+                    checkout_on_line = true;
                 }
-            } else if k == "persist-credentials" {
-                if let Some(pc) = &mut pending_checkout {
-                    if v.trim() == "false" {
-                        pc.saw_persist_false = true;
-                    } else {
-                        errs.push(format!(
-                            "{rel}:{line_no}: `actions/checkout` must set boolean `persist-credentials: false` (got `{v}`)"
-                        ));
-                    }
-                }
-            } else if k == "path" && pending_checkout.is_some() && !is_repo_root_working_dir(&v) {
-                errs.push(format!(
-                    "{rel}:{line_no}: non-root `actions/checkout` `path: {v}` is forbidden in local actions"
-                ));
             } else if k == "image" {
                 let img = unquote_yaml_scalar(&v);
                 if img != "docker" && !img.starts_with("Dockerfile") && !is_digest_pinned_image(&v)
@@ -1695,13 +1950,31 @@ fn audit_local_action_file(
                 ));
             }
         }
+        if let Some(ps) = &mut pending_step {
+            observe_step_line(
+                ps,
+                line_no,
+                indent,
+                is_step_dash,
+                clean,
+                &decoded_cur,
+                &line_kvs_for_step,
+                checkout_on_line,
+                &rel,
+                errs,
+            );
+        } else if checkout_on_line {
+            errs.push(format!(
+                "{rel}:{line_no}: `actions/checkout` step missing `persist-credentials: false`"
+            ));
+        }
         if let Some(is_run) = starts_block {
             in_block_scalar = Some((indent, is_run));
             run_ctl = ShellControlState::default();
             block_expr_state = false;
         }
     }
-    finalize_checkout(&rel, &mut pending_checkout, errs);
+    finalize_step(&rel, true, &mut pending_step, errs);
     if !saw_using || !saw_using_composite {
         errs.push(format!(
             "{rel}: local action must declare `runs.using: composite` (unauditable local actions are forbidden)"
@@ -1717,7 +1990,8 @@ fn verify_uses_target(
     visited: &mut BTreeSet<PathBuf>,
     errs: &mut Vec<String>,
 ) -> bool {
-    let target = unquote_yaml_scalar(raw_val);
+    let decoded_val = decode_yaml_double_quoted_line(raw_val);
+    let target = unquote_yaml_scalar(&decoded_val);
     if let Some(docker_img) = target.strip_prefix("docker://") {
         if !is_digest_pinned_image(docker_img) {
             errs.push(format!(
@@ -1766,7 +2040,10 @@ fn verify_uses_target(
         return false;
     }
     match target.rsplit_once('@') {
-        Some((act, sha)) if act.contains('/') && is_lower_hex_40(sha) => act == "actions/checkout",
+        Some((act, sha)) if act.contains('/') && is_lower_hex_40(sha) => {
+            let lower = act.trim().to_ascii_lowercase();
+            lower == "actions/checkout" || lower.starts_with("actions/checkout/")
+        }
         _ => {
             errs.push(format!(
                 "{name}:{line_no}: unpinned action `{target}` (expected 40-char lowercase SHA)"
@@ -1777,7 +2054,10 @@ fn verify_uses_target(
 }
 
 fn act_is_checkout(target: &str) -> bool {
-    target == "actions/checkout" || target.starts_with("actions/checkout@")
+    let lower = target.trim().to_ascii_lowercase();
+    lower == "actions/checkout"
+        || lower.starts_with("actions/checkout@")
+        || lower.starts_with("actions/checkout/")
 }
 
 fn audit_cargo_config(path: &Path, rel: &str, errs: &mut Vec<String>) {
@@ -3366,7 +3646,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut in_env_block_indent: Option<usize> = None;
         let mut in_block_scalar: Option<(usize, bool)> = None;
         let mut container_or_services_indent: Option<usize> = None;
-        let mut pending_checkout: Option<PendingCheckout> = None;
+        let mut pending_step: Option<PendingStep> = None;
         let mut uses_count = 0usize;
         let mut saw_klaw_gov_rev = false;
         let mut saw_klaw_gov_supply_chain = false;
@@ -3435,13 +3715,13 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     container_or_services_indent = None;
                 }
             }
-            if let Some(pc) = &pending_checkout {
-                if indent < pc.step_indent
-                    || (indent == pc.step_indent && (trimmed == "-" || trimmed.starts_with("- ")))
-                {
-                    finalize_checkout(&name, &mut pending_checkout, &mut errs);
-                }
-            }
+            close_step_if_exited(
+                &name,
+                name == "ci.yml",
+                &mut pending_step,
+                indent,
+                &mut errs,
+            );
 
             if let Some(e_indent) = in_env_block_indent {
                 if indent <= e_indent {
@@ -3492,6 +3772,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
             let is_step_dash = trimmed == "-" || trimmed.starts_with("- ");
+            if is_step_dash && pending_step.is_none() {
+                open_pending_step(indent, clean, &mut pending_step);
+            }
             let mut cur = trimmed;
             while cur == "-" || cur.starts_with("- ") {
                 cur = cur[1..].trim();
@@ -3603,6 +3886,8 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
+            let line_kvs_for_step = line_kvs.clone();
+            let mut checkout_on_line = false;
             for (k, v) in line_kvs {
                 if indent == 0 && k == "on" {
                     let vt = v.trim();
@@ -3694,11 +3979,6 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     if k == "shell" && !is_allowed_ci_shell_spec(&v) {
                         errs.push(format!(
                             "{name}:{line_no}: custom or non-executing `shell: {v}` is forbidden in `ci.yml`"
-                        ));
-                    }
-                    if k == "path" && pending_checkout.is_some() && !is_repo_root_working_dir(&v) {
-                        errs.push(format!(
-                            "{name}:{line_no}: non-root `actions/checkout` `path: {v}` is forbidden in `ci.yml`"
                         ));
                     }
                     if k == "env" {
@@ -3819,22 +4099,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                         &mut errs,
                     );
                     if is_checkout {
-                        finalize_checkout(&name, &mut pending_checkout, &mut errs);
-                        pending_checkout = Some(PendingCheckout {
-                            step_indent: indent,
-                            line_no,
-                            saw_persist_false: false,
-                        });
-                    }
-                } else if k == "persist-credentials" {
-                    if let Some(pc) = &mut pending_checkout {
-                        if v.trim() == "false" {
-                            pc.saw_persist_false = true;
-                        } else {
-                            errs.push(format!(
-                                "{name}:{line_no}: `actions/checkout` must set boolean `persist-credentials: false` (got `{v}`)"
-                            ));
-                        }
+                        checkout_on_line = true;
                     }
                 } else if k == "container" {
                     if v.is_empty() {
@@ -3856,6 +4121,26 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
+            let decoded_cur = decode_yaml_double_quoted_line(cur);
+            if let Some(ps) = &mut pending_step {
+                observe_step_line(
+                    ps,
+                    line_no,
+                    indent,
+                    is_step_dash,
+                    clean,
+                    &decoded_cur,
+                    &line_kvs_for_step,
+                    checkout_on_line,
+                    &name,
+                    &mut errs,
+                );
+            } else if checkout_on_line {
+                errs.push(format!(
+                    "{name}:{line_no}: `actions/checkout` step missing `persist-credentials: false`"
+                ));
+            }
+
             if let Some(is_run) = starts_block_scalar {
                 in_block_scalar = Some((indent, is_run));
                 block_expr_state = false;
@@ -3866,7 +4151,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         if runs_on_indent.is_some() && !runs_on_block_saw_item {
             saw_non_github_hosted_runner = true;
         }
-        finalize_checkout(&name, &mut pending_checkout, &mut errs);
+        finalize_step(&name, name == "ci.yml", &mut pending_step, &mut errs);
         let mut disallowed_triggers: Vec<String> = triggers
             .iter()
             .filter(|t| !ALLOWED_SELF_HOSTED_TRIGGERS.contains(&t.as_str()))
@@ -6027,6 +6312,106 @@ fn inv10_round6_local_action_yaml_escapes_and_wrapper_indirection_controls() {
         assert!(
             e_pos.is_empty(),
             "benign local action checkout, `command -v cargo`, and non-sensitive `$a$b` must pass: {e_pos:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn round7_cue_5283_checkout_with_parent_controls() {
+    let real_root = workspace_root();
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_r7_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let install_step = "      - name: Install klaw-gov\n";
+    let pinned_checkout = "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd";
+
+    for (i, bad_step) in [
+        format!("      - uses: {pinned_checkout}\n        env:\n          persist-credentials: false\n"),
+        format!("      - name: EnvFlow\n        uses: {pinned_checkout}\n        env: {{ persist-credentials: false }}\n"),
+        format!("      - uses: {pinned_checkout}\n        persist-credentials: false\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          extra:\n            persist-credentials: false\n"),
+        format!("      - uses: {pinned_checkout}\n        with: {{ extra: {{ persist-credentials: false }} }}\n"),
+        format!("      - uses: {pinned_checkout}\n        with:\n          persist-credentials: false\n          persist-credentials: true\n"),
+        format!("      - uses: {pinned_checkout}\n        with: {{ persist-credentials: false }}\n        with: {{ fetch-depth: 0 }}\n"),
+        format!("      - with:\n          persist-credentials: false\n          path: subdir\n        uses: {pinned_checkout}\n"),
+        "      - uses: \"Actions/Check\\x6fut@de0fac2e4500dabe0009e67214ff5f5447ce83dd\"\n".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("r7_wf_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(install_step, &format!("{bad_step}{install_step}"), 1);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            !errs.is_empty(),
+            "Round 7 workflow checkout wrong-parent/smuggling case #{i} must be rejected: {errs:#?}"
+        );
+    }
+
+    for (i, action_body) in [
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      env:\n        persist-credentials: false\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - name: Checkout\n      uses: {pinned_checkout}\n      env: {{ persist-credentials: false }}\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      persist-credentials: false\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - uses: {pinned_checkout}\n      with:\n        nested:\n          persist-credentials: false\n"),
+        format!("name: Evil\nruns:\n  using: composite\n  steps:\n    - with:\n        persist-credentials: false\n        path: subdir\n      uses: {pinned_checkout}\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("r7_la_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let action_dir = p.join(".github/actions/evil_r7");
+        fs::create_dir_all(&action_dir).unwrap();
+        fs::write(action_dir.join("action.yml"), action_body).unwrap();
+        let mutated = ci_original.replacen(
+            install_step,
+            &format!("      - uses: ./.github/actions/evil_r7\n{install_step}"),
+            1,
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("action.yml")),
+            "Round 7 local action checkout wrong-parent case #{i} must be rejected naming action.yml: {errs:#?}"
+        );
+    }
+
+    {
+        let p = tmp_base.join("r7_pos");
+        copy_fixture(&real_root, &p);
+        let action_dir = p.join(".github/actions/safe_r7");
+        fs::create_dir_all(&action_dir).unwrap();
+        fs::write(
+            action_dir.join("action.yml"),
+            format!(
+                "name: Safe\nruns:\n  using: composite\n  steps:\n    - with: {{ persist-credentials: false, path: . }}\n      uses: {pinned_checkout}\n      env:\n        SAFE_FLAG: 1\n    -\n      uses: {pinned_checkout}\n      with:\n        persist-credentials: false\n        fetch-depth: 1\n"
+            ),
+        )
+        .unwrap();
+        let benign = ci_original.replacen(
+            install_step,
+            &format!(
+                "      - uses: {pinned_checkout}\n        with: {{ persist-credentials: false, path: . }}\n      - uses: ./.github/actions/safe_r7\n{install_step}"
+            ),
+            1,
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &benign).unwrap();
+        let e_pos = audit_supply_chain(&p);
+        assert!(
+            e_pos.is_empty(),
+            "Round 7 valid direct-with checkout forms must pass: {e_pos:#?}"
         );
     }
 
