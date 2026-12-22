@@ -96,15 +96,163 @@ fn has_yaml_anchor_or_tag(raw: &str) -> bool {
     s.starts_with('&') || (s.starts_with('!') && !s.starts_with("!="))
 }
 
+fn yaml_hex_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) -> String {
+    let mut hex = String::new();
+    while hex.len() < max {
+        match chars.peek() {
+            Some(c) if c.is_ascii_hexdigit() => {
+                hex.push(*c);
+                chars.next();
+            }
+            _ => break,
+        }
+    }
+    hex
+}
+
+fn push_yaml_escape(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
+    match first {
+        '0' => out.push('\0'),
+        'a' => out.push('\u{07}'),
+        'b' => out.push('\u{08}'),
+        't' | '\t' => out.push('\t'),
+        'n' => out.push('\n'),
+        'v' => out.push('\u{0b}'),
+        'f' => out.push('\u{0c}'),
+        'r' => out.push('\r'),
+        'e' => out.push('\u{1b}'),
+        ' ' => out.push(' '),
+        '"' => out.push('"'),
+        '/' => out.push('/'),
+        '\\' => out.push('\\'),
+        'N' => out.push('\u{85}'),
+        '_' => out.push('\u{a0}'),
+        'L' => out.push('\u{2028}'),
+        'P' => out.push('\u{2029}'),
+        'x' | 'u' | 'U' => {
+            let want = match first {
+                'x' => 2,
+                'u' => 4,
+                _ => 8,
+            };
+            let hex = yaml_hex_digits(chars, want);
+            if hex.len() != want {
+                out.push('\\');
+                out.push(first);
+                out.push_str(&hex);
+                return;
+            }
+            let Ok(mut cp) = u32::from_str_radix(&hex, 16) else {
+                out.push('\\');
+                out.push(first);
+                out.push_str(&hex);
+                return;
+            };
+            if first == 'u' && (0xD800..=0xDBFF).contains(&cp) {
+                let mut lookahead = chars.clone();
+                if lookahead.next() == Some('\\') && lookahead.next() == Some('u') {
+                    let low_hex = yaml_hex_digits(&mut lookahead, 4);
+                    if low_hex.len() == 4 {
+                        if let Ok(low) = u32::from_str_radix(&low_hex, 16) {
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                                *chars = lookahead;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        }
+        other => {
+            out.push('\\');
+            out.push(other);
+        }
+    }
+}
+
+fn starts_yaml_quoted_token(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ':' | ',' | '[' | '{' | '-' | '?' | '('),
+    }
+}
+
+/// YAML 큰따옴표 스칼라 안의 `\uXXXX`/`\UXXXXXXXX`/`\xXX` 이스케이프를 YAML 파서와
+/// 동일하게 복원한 줄 뷰를 반환한다(문자열 밖 문자는 그대로 둔다).
+fn decode_yaml_double_quoted_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut prev_plain: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if quote == Some('"') {
+            if ch == '\\' {
+                if let Some(nxt) = chars.next() {
+                    push_yaml_escape(nxt, &mut chars, &mut out);
+                } else {
+                    out.push('\\');
+                }
+            } else if ch == '"' {
+                quote = None;
+                out.push('"');
+                prev_plain = Some('"');
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if quote == Some('\'') {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    quote = None;
+                    out.push('\'');
+                    prev_plain = Some('\'');
+                }
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if starts_yaml_quoted_token(prev_plain) => {
+                quote = Some('"');
+                out.push('"');
+                prev_plain = None;
+            }
+            '\'' if starts_yaml_quoted_token(prev_plain) => {
+                quote = Some('\'');
+                out.push('\'');
+                prev_plain = None;
+            }
+            _ => {
+                out.push(ch);
+                prev_plain = Some(ch);
+            }
+        }
+    }
+    out
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
     let v = strip_yaml_node_props(raw.trim()).trim();
     if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let mut out = String::with_capacity(v.len() - 2);
-        let mut chars = v[1..v.len() - 1].chars();
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\\' {
                 if let Some(nxt) = chars.next() {
-                    out.push(nxt);
+                    push_yaml_escape(nxt, &mut chars, &mut out);
+                } else {
+                    out.push('\\');
                 }
             } else {
                 out.push(ch);
@@ -1274,7 +1422,21 @@ fn verify_uses_target(
             ));
             return false;
         }
-        let local_path = root.join(target.trim_start_matches("./"));
+        let rel = target.trim_start_matches("./");
+        let local_path = root.join(rel);
+        let is_local_workflow = rel.starts_with(".github/workflows/")
+            && matches!(
+                Path::new(rel).extension().and_then(|x| x.to_str()),
+                Some("yml") | Some("yaml")
+            );
+        if is_local_workflow {
+            if !local_path.is_file() {
+                errs.push(format!(
+                    "{name}:{line_no}: local reusable workflow `{target}` missing"
+                ));
+            }
+            return false;
+        }
         if local_path.is_file() {
             audit_local_action_file(root, &local_path, visited, errs);
         } else {
@@ -1350,37 +1512,148 @@ fn audit_cargo_config(path: &Path, rel: &str, errs: &mut Vec<String>) {
         }
     }
 }
+fn is_expr_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
 fn has_secrets_context_ref(clean_line: &str) -> bool {
-    let bytes = clean_line.as_bytes();
+    has_secrets_context_ref_state(clean_line, &mut false)
+}
+
+fn has_secrets_context_ref_state(text: &str, in_expr: &mut bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut hit = false;
     let mut i = 0usize;
-    while i + 8 <= bytes.len() {
+    while i + 7 <= bytes.len() {
         if &bytes[i..i + 7] == b"secrets" {
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+            let prev_ok = i == 0 || !is_expr_ident_char(bytes[i - 1]);
             if prev_ok {
                 let mut j = i + 7;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if j < bytes.len() && matches!(bytes[j], b'.' | b'[') {
-                    return true;
+                    hit = true;
                 }
             }
         }
         i += 1;
     }
-    false
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes[i..].starts_with(b"${{") {
+            *in_expr = true;
+            i += 3;
+            continue;
+        }
+        if *in_expr && bytes[i] == b'}' && bytes[i..].starts_with(b"}}") {
+            *in_expr = false;
+            i += 2;
+            continue;
+        }
+        if *in_expr && bytes[i..].starts_with(b"secrets") {
+            let prev_ok = i == 0 || !is_expr_ident_char(bytes[i - 1]);
+            let after = i + 7;
+            let next_ok = after >= bytes.len() || !is_expr_ident_char(bytes[after]);
+            if prev_ok && next_ok {
+                hit = true;
+            }
+        }
+        i += 1;
+    }
+    hit
 }
 
-fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellOp {
+    None,
+    And,
+    Or,
+    Semi,
+    Pipe,
+    Amp,
+}
+
+#[derive(Debug, Default)]
+struct ShellControlState {
+    block_depth: usize,
+    pending_operator: bool,
+    continuation: bool,
+    quote: Option<char>,
+    heredoc: Option<String>,
+}
+
+fn is_env_assignment_word(w: &str) -> bool {
+    let Some((name, _)) = w.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn is_shell_control_word(w: &str) -> bool {
+    matches!(
+        w,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "in"
+            | "select"
+            | "function"
+            | "!"
+            | "{"
+            | "}"
+            | "("
+            | ")"
+    )
+}
+
+fn advance_shell_quote_state(line: &str, quote: &mut Option<char>) {
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        match *quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == q {
+                    *quote = None;
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    *quote = Some(ch);
+                }
+            }
+        }
+    }
+}
+
+fn ends_with_odd_backslashes(s: &str) -> bool {
+    s.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
+}
+
+fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, ShellOp)>, String> {
     let trimmed = clean_line.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    if trimmed.ends_with('\\') {
+    if ends_with_odd_backslashes(trimmed) {
         return Err("backslash line continuation in shell command is not allowed".into());
     }
-    let mut cmds: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut cmds: Vec<(Vec<String>, ShellOp)> = Vec::new();
     let mut cur_toks: Vec<String> = Vec::new();
     let mut cur_tok = String::new();
     let mut in_tok = false;
@@ -1422,34 +1695,37 @@ fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, bool)>, St
                     in_tok = false;
                 }
                 if !cur_toks.is_empty() {
-                    cmds.push((std::mem::take(&mut cur_toks), false));
+                    cmds.push((std::mem::take(&mut cur_toks), ShellOp::Semi));
                 }
             }
             '&' => {
-                if chars.peek() == Some(&'&') {
+                let op = if chars.peek() == Some(&'&') {
                     let _ = chars.next();
-                }
-                if in_tok {
-                    cur_toks.push(std::mem::take(&mut cur_tok));
-                    in_tok = false;
-                }
-                if !cur_toks.is_empty() {
-                    cmds.push((std::mem::take(&mut cur_toks), false));
-                }
-            }
-            '|' => {
-                let is_or = if chars.peek() == Some(&'|') {
-                    let _ = chars.next();
-                    true
+                    ShellOp::And
                 } else {
-                    false
+                    ShellOp::Amp
                 };
                 if in_tok {
                     cur_toks.push(std::mem::take(&mut cur_tok));
                     in_tok = false;
                 }
                 if !cur_toks.is_empty() {
-                    cmds.push((std::mem::take(&mut cur_toks), is_or));
+                    cmds.push((std::mem::take(&mut cur_toks), op));
+                }
+            }
+            '|' => {
+                let op = if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                    ShellOp::Or
+                } else {
+                    ShellOp::Pipe
+                };
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), op));
                 }
             }
             other => {
@@ -1465,7 +1741,7 @@ fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, bool)>, St
         cur_toks.push(cur_tok);
     }
     if !cur_toks.is_empty() {
-        cmds.push((cur_toks, false));
+        cmds.push((cur_toks, ShellOp::None));
     }
     Ok(cmds)
 }
@@ -1476,15 +1752,63 @@ fn audit_ci_run_script_line(
     raw_line: &str,
     saw_klaw_gov_rev: &mut bool,
     saw_klaw_gov_supply_chain: &mut bool,
+    ctl: &mut ShellControlState,
     errs: &mut Vec<String>,
 ) {
+    let raw_trim = raw_line.trim();
+    if let Some(delim) = ctl.heredoc.clone() {
+        if raw_trim == delim {
+            ctl.heredoc = None;
+        }
+        return;
+    }
+    if let Some(q) = ctl.quote {
+        if raw_line.contains("klaw-gov") {
+            errs.push(format!(
+                "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (inline text inside a multi-line `{q}` shell string is forbidden)"
+            ));
+        }
+        advance_shell_quote_state(raw_line, &mut ctl.quote);
+        return;
+    }
     let clean = strip_yaml_comment(raw_line).trim();
     if clean.is_empty() {
+        return;
+    }
+    if ctl.continuation {
+        if clean.contains("klaw-gov") {
+            errs.push(format!(
+                "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (backslash line continuation is forbidden)"
+            ));
+        }
+        ctl.continuation = ends_with_odd_backslashes(clean);
         return;
     }
     let cmds = match split_shell_commands(clean) {
         Ok(c) => c,
         Err(msg) => {
+            if msg.contains("unclosed quote") {
+                if clean.contains("klaw-gov") {
+                    errs.push(format!(
+                        "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (inside multi-line shell quote string is forbidden)"
+                    ));
+                }
+                let mut q: Option<char> = ctl.quote;
+                advance_shell_quote_state(clean, &mut q);
+                ctl.quote = q;
+                ctl.continuation = false;
+                return;
+            }
+            if msg.contains("backslash line continuation") {
+                if clean.contains("klaw-gov") {
+                    errs.push(format!(
+                        "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (backslash line continuation is forbidden)"
+                    ));
+                }
+                ctl.continuation = true;
+                return;
+            }
+            ctl.continuation = false;
             if clean.contains("klaw-gov") {
                 errs.push(format!(
                     "{name}:{line_no}: malformed `klaw-gov` shell line: {msg}"
@@ -1493,18 +1817,75 @@ fn audit_ci_run_script_line(
             return;
         }
     };
-    for (raw_words, followed_by_or) in cmds {
-        let mut idx = 0usize;
-        while idx < raw_words.len() {
-            let w = raw_words[idx].as_str();
-            if matches!(w, "then" | "else" | "do")
-                || (w.contains('=') && !w.starts_with('-') && w != "=")
-            {
-                idx += 1;
-            } else {
-                break;
+
+    // here-document 시작(`cat <<'EOF'` 등)을 기록해 본문 줄을 명령으로 오인하지 않는다.
+    'heredoc: for (raw_words, _) in &cmds {
+        for i in 0..raw_words.len() {
+            let w = raw_words[i].as_str();
+            if let Some(rest) = w.strip_prefix("<<") {
+                if rest.starts_with('<') {
+                    continue;
+                }
+                let rest = rest.strip_prefix('-').unwrap_or(rest);
+                let delim = if rest.is_empty() {
+                    raw_words.get(i + 1).cloned().unwrap_or_default()
+                } else {
+                    rest.to_string()
+                };
+                let delim = delim.trim_matches(|c| c == '\'' || c == '"').to_string();
+                if !delim.is_empty()
+                    && delim
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    ctl.heredoc = Some(delim);
+                    break 'heredoc;
+                }
             }
         }
+    }
+
+    let leading_operator = clean.starts_with("&&")
+        || clean.starts_with("||")
+        || clean.starts_with('|')
+        || clean.starts_with(';')
+        || clean.starts_with('&');
+    let line_conditional = leading_operator || ctl.pending_operator || cmds.len() != 1;
+    let mut last_op = ShellOp::None;
+    for (raw_words, op) in &cmds {
+        last_op = *op;
+        let cmd_word = raw_words
+            .iter()
+            .find(|w| !is_env_assignment_word(w))
+            .map(String::as_str);
+        match cmd_word {
+            Some("if") | Some("for") | Some("while") | Some("until") | Some("case") => {
+                ctl.block_depth += 1;
+            }
+            Some("fi") | Some("done") | Some("esac") => {
+                ctl.block_depth = ctl.block_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        let mut idx = 0usize;
+        let mut prefix_conditional = false;
+        while idx < raw_words.len() {
+            let w = raw_words[idx].as_str();
+            if is_env_assignment_word(w) {
+                idx += 1;
+                continue;
+            }
+            if is_shell_control_word(w) {
+                prefix_conditional = true;
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        let simple_ok = !line_conditional
+            && !prefix_conditional
+            && ctl.block_depth == 0
+            && *op == ShellOp::None;
         let words = &raw_words[idx..];
         if words.is_empty() {
             continue;
@@ -1531,8 +1912,12 @@ fn audit_ci_run_script_line(
             let rev_ok = words
                 .windows(2)
                 .any(|pair| pair[0] == "--rev" && is_lower_hex_40(&pair[1]));
-            if has_locked && !has_mutable_ref && git_ok && rev_ok && !followed_by_or {
+            if simple_ok && has_locked && !has_mutable_ref && git_ok && rev_ok {
                 *saw_klaw_gov_rev = true;
+            } else if !simple_ok {
+                errs.push(format!(
+                    "{name}:{line_no}: `cargo install ... klaw-gov` must run as a standalone simple command (conditional/short-circuit execution via &&/||/;/if/else/then/block/negation is forbidden)"
+                ));
             } else {
                 errs.push(format!(
                     "{name}:{line_no}: `cargo install ... klaw-gov` must pin `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>` without `--tag`/`--branch`/`||`"
@@ -1544,8 +1929,12 @@ fn audit_ci_run_script_line(
             let root_ok = words
                 .windows(2)
                 .any(|pair| pair[0] == "--root" && pair[1] == ".");
-            if root_ok && !followed_by_or {
+            if simple_ok && root_ok {
                 *saw_klaw_gov_supply_chain = true;
+            } else if !simple_ok {
+                errs.push(format!(
+                    "{name}:{line_no}: `klaw-gov supply-chain-check` must run as a standalone simple command (conditional/short-circuit execution via &&/||/;/if/else/then/block/negation is forbidden)"
+                ));
             } else {
                 errs.push(format!(
                     "{name}:{line_no}: `klaw-gov supply-chain-check` must pass `--root .` without `||` fallback"
@@ -1553,6 +1942,7 @@ fn audit_ci_run_script_line(
             }
         }
     }
+    ctl.pending_operator = matches!(last_op, ShellOp::And | ShellOp::Or | ShellOp::Pipe);
 }
 
 fn expected_ws_dep_features(dep_name: &str) -> (bool, &'static [&'static str]) {
@@ -1569,9 +1959,18 @@ fn expected_ws_dep_features(dep_name: &str) -> (bool, &'static [&'static str]) {
     }
 }
 
+#[derive(Debug, Default)]
+struct WfGraphNode {
+    name: String,
+    pr_trigger: bool,
+    untrusted_runner: bool,
+    calls: BTreeSet<PathBuf>,
+}
+
 fn audit_supply_chain(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let mut visited_local_actions = BTreeSet::new();
+    let mut wf_graph: BTreeMap<PathBuf, WfGraphNode> = BTreeMap::new();
 
     let wf_dir = root.join(".github/workflows");
     let mut wf_files: Vec<PathBuf> = match fs::read_dir(&wf_dir) {
@@ -1597,6 +1996,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
 
     for wf in &wf_files {
         let name = wf.file_name().unwrap().to_string_lossy().to_string();
+        let wf_canon = fs::canonicalize(wf).unwrap_or_else(|_| wf.clone());
         let text = fs::read_to_string(wf).unwrap_or_default();
         let mut saw_top_perm = false;
         let mut in_top_perm = false;
@@ -1611,6 +2011,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut uses_count = 0usize;
         let mut saw_klaw_gov_rev = false;
         let mut saw_klaw_gov_supply_chain = false;
+        let mut local_wf_calls: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut run_ctl = ShellControlState::default();
+        let mut block_expr_state = false;
 
         for (idx, raw) in text.lines().enumerate() {
             let line_no = idx + 1;
@@ -1621,8 +2024,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             let indent = raw.len() - raw.trim_start_matches(' ').len();
             if let Some((b_indent, is_run_block)) = in_block_scalar {
                 if raw.trim().is_empty() || indent > b_indent {
-                    let clean_bs = strip_yaml_comment(raw).trim();
-                    if has_secrets_context_ref(clean_bs) {
+                    if has_secrets_context_ref_state(raw.trim(), &mut block_expr_state) {
                         errs.push(format!(
                             "{name}:{line_no}: `secrets.*` reference is forbidden in workflows"
                         ));
@@ -1634,6 +2036,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                             raw,
                             &mut saw_klaw_gov_rev,
                             &mut saw_klaw_gov_supply_chain,
+                            &mut run_ctl,
                             &mut errs,
                         );
                     }
@@ -1646,12 +2049,15 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             if trimmed.is_empty() {
                 continue;
             }
-            if has_secrets_context_ref(trimmed) {
+            let decoded_line = decode_yaml_double_quoted_line(trimmed);
+            if has_secrets_context_ref(trimmed) || has_secrets_context_ref(&decoded_line) {
                 errs.push(format!(
                     "{name}:{line_no}: `secrets.*` reference is forbidden in workflows"
                 ));
             }
-            if trimmed.to_ascii_lowercase().contains("self-hosted") {
+            if trimmed.to_ascii_lowercase().contains("self-hosted")
+                || decoded_line.to_ascii_lowercase().contains("self-hosted")
+            {
                 saw_self_hosted = true;
             }
             if matches!(trimmed, "---" | "...") || trimmed.starts_with('?') {
@@ -1768,24 +2174,30 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     starts_block_scalar = Some(k == "run");
                 }
                 line_kvs.insert(0, (k, v));
-            } else if in_on_block && cur == "pull_request_target" {
+            } else if in_on_block
+                && (cur == "pull_request_target"
+                    || unquote_yaml_scalar(cur) == "pull_request_target")
+            {
                 saw_pr_trigger = true;
                 errs.push(format!(
                     "{name}:{line_no}: `pull_request_target` trigger is forbidden"
                 ));
-            } else if in_on_block && cur == "pull_request" {
+            } else if in_on_block
+                && (cur == "pull_request" || unquote_yaml_scalar(cur) == "pull_request")
+            {
                 saw_pr_trigger = true;
             }
 
             for (k, v) in line_kvs {
                 if indent == 0 && k == "on" {
                     in_on_block = true;
-                    if v.contains("pull_request_target") {
+                    let on_norm = decode_yaml_double_quoted_line(&v);
+                    if on_norm.contains("pull_request_target") {
                         saw_pr_trigger = true;
                         errs.push(format!(
                             "{name}:{line_no}: `pull_request_target` trigger is forbidden"
                         ));
-                    } else if v.contains("pull_request") {
+                    } else if on_norm.contains("pull_request") {
                         saw_pr_trigger = true;
                     }
                 } else if in_on_block && k == "pull_request_target" {
@@ -1819,21 +2231,24 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
 
                 if k == "runs-on" {
-                    if v.to_ascii_lowercase().contains("self-hosted") {
+                    let runs_norm = decode_yaml_double_quoted_line(&v).to_ascii_lowercase();
+                    if runs_norm.contains("self-hosted") {
                         saw_self_hosted = true;
                     }
-                    if v.contains("${{") {
+                    if runs_norm.contains("${{") {
                         saw_dynamic_runs_on = true;
                     }
                 }
                 if k == "run" && !v.is_empty() && !v.starts_with('|') && !v.starts_with('>') {
                     let u_run = unquote_yaml_scalar(&v);
+                    let mut inline_ctl = ShellControlState::default();
                     audit_ci_run_script_line(
                         &name,
                         line_no,
                         &u_run,
                         &mut saw_klaw_gov_rev,
                         &mut saw_klaw_gov_supply_chain,
+                        &mut inline_ctl,
                         &mut errs,
                     );
                 }
@@ -1853,6 +2268,19 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     }
                 } else if k == "uses" {
                     uses_count += 1;
+                    let uses_target = unquote_yaml_scalar(&v);
+                    if let Some(rel) = uses_target.strip_prefix("./") {
+                        if rel.starts_with(".github/workflows/")
+                            && matches!(
+                                Path::new(rel).extension().and_then(|x| x.to_str()),
+                                Some("yml") | Some("yaml")
+                            )
+                        {
+                            let canon =
+                                fs::canonicalize(root.join(rel)).unwrap_or_else(|_| root.join(rel));
+                            local_wf_calls.insert(canon);
+                        }
+                    }
                     let is_checkout = verify_uses_target(
                         root,
                         &name,
@@ -1901,10 +2329,23 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
 
             if let Some(is_run) = starts_block_scalar {
                 in_block_scalar = Some((indent, is_run));
+                block_expr_state = false;
+                run_ctl = ShellControlState::default();
             }
         }
 
         finalize_checkout(&name, &mut pending_checkout, &mut errs);
+        wf_graph.insert(
+            wf_canon,
+            WfGraphNode {
+                name: name.clone(),
+                pr_trigger: saw_pr_trigger,
+                untrusted_runner: name == "gpu-parity.yml"
+                    || saw_self_hosted
+                    || saw_dynamic_runs_on,
+                calls: local_wf_calls,
+            },
+        );
 
         if !saw_top_perm || !top_contents_read {
             errs.push(format!(
@@ -1930,6 +2371,43 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 errs.push(
                     "ci.yml: governance job must invoke `klaw-gov supply-chain-check`".into(),
                 );
+            }
+        }
+    }
+
+    // PR 트리거 워크플로가 로컬 reusable workflow(`uses: ./.github/workflows/*.yml`)를
+    // 통해 self-hosted/dynamic 러너에 도달하는 호출 그래프를 차단한다.
+    for (start_path, start_node) in &wf_graph {
+        if !start_node.pr_trigger {
+            continue;
+        }
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut stack: Vec<PathBuf> = vec![start_path.clone()];
+        seen.insert(start_path.clone());
+        while let Some(cur_path) = stack.pop() {
+            let Some(cur_node) = wf_graph.get(&cur_path) else {
+                continue;
+            };
+            for callee in &cur_node.calls {
+                if !seen.insert(callee.clone()) {
+                    continue;
+                }
+                let callee_node = wf_graph.get(callee);
+                let callee_name = callee_node.map(|n| n.name.clone()).unwrap_or_else(|| {
+                    callee
+                        .file_name()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                });
+                if callee_node.is_some_and(|n| n.untrusted_runner) {
+                    errs.push(format!(
+                        "{}: PR-triggered workflow calls self-hosted or dynamic-runner reusable workflow `{callee_name}`",
+                        cur_node.name
+                    ));
+                }
+                if callee_node.is_some() {
+                    stack.push(callee.clone());
+                }
             }
         }
     }
@@ -2852,6 +3330,376 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         e_valid_quoted.is_empty(),
         "semantically valid quoted workspace inheritance must pass audit: {e_valid_quoted:#?}"
     );
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn inv10_shell_control_operator_simple_execution_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_verify_sc_inv10_shell_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let install_line = "cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 662aeca7c09b88cadb21157d9b7e4ab3e4783b8c klaw-gov";
+    let supply_line = "klaw-gov supply-chain-check --root .";
+    assert!(ci_original.contains(install_line));
+    assert!(ci_original.contains(supply_line));
+
+    // POS: 정상 ci.yml은 `if ...; then ... fi` 블록 뒤에 단독 `supply-chain-check` 줄을 두므로 통과한다.
+    // NEG: 조건부/단락/블록/부정/다중행/히어독/따옴표/백슬래시 연속으로 klaw-gov 실행을 숨기면 거부한다.
+    let supply_bypasses = [
+        "true || klaw-gov supply-chain-check --root .",
+        "if true; then :; else klaw-gov supply-chain-check --root .; fi",
+        "false && klaw-gov supply-chain-check --root .; true",
+        "false && klaw-gov supply-chain-check --root .",
+        "! klaw-gov supply-chain-check --root .",
+        "klaw-gov supply-chain-check --root . && true",
+        "if false; then\n            klaw-gov supply-chain-check --root .\n          fi",
+        "cat <<'EOF'\n            klaw-gov supply-chain-check --root .\n          EOF",
+        "echo \"\n            klaw-gov supply-chain-check --root .\n          \"",
+        "echo ok \\\n            klaw-gov supply-chain-check --root .",
+    ];
+    for (i, bypass) in supply_bypasses.iter().enumerate() {
+        let p = tmp_base.join(format!("supply_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(supply_line, bypass, 1);
+        assert_ne!(mutated, ci_original, "mutation {i} did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            !errs.is_empty() && errs.iter().any(|e| e.contains("klaw-gov")),
+            "supply-chain bypass `{bypass}` must be rejected naming klaw-gov: {errs:#?}"
+        );
+    }
+    for (i, bypass) in supply_bypasses[..6].iter().enumerate() {
+        let p = tmp_base.join(format!("supply_reason_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(supply_line, bypass, 1);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("standalone simple command")),
+            "conditional supply bypass `{bypass}` must be rejected as non-simple: {errs:#?}"
+        );
+    }
+
+    for (i, install_bypass) in [
+        format!("false && {install_line}"),
+        format!("true || {install_line}"),
+        format!("{install_line} && true"),
+        format!("if true; then :; else {install_line}; fi"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("install_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(install_line, install_bypass, 1);
+        assert_ne!(mutated, ci_original, "install mutation {i} did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("standalone simple command")),
+            "conditional install `{install_bypass}` must be rejected as non-simple: {errs:#?}"
+        );
+    }
+
+    // POS: 환경 변수 접두가 붙은 단독 단순 명령은 실제로 실행되는 명령이므로 통과한다.
+    let p_ok = tmp_base.join("env_prefix_ok");
+    copy_fixture(&real_root, &p_ok);
+    let ok_env = ci_original.replacen(
+        supply_line,
+        "KLAW_LOG=info klaw-gov supply-chain-check --root .",
+        1,
+    );
+    assert_ne!(ok_env, ci_original);
+    fs::write(p_ok.join(".github/workflows/ci.yml"), &ok_env).unwrap();
+    let errs_ok = audit_supply_chain(&p_ok);
+    assert!(
+        errs_ok.is_empty(),
+        "simple env-prefixed supply-chain-check must pass: {errs_ok:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn inv10_yaml_escape_and_reusable_workflow_scan_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_verify_sc_inv10_yaml_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+
+    let reusable_cpu = "name: ReusableCPU\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  c:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+    let reusable_gpu = "name: ReusableGPU\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: [self-hosted, klaw-gpu]\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+
+    // POS: PR 워크플로가 호출하는 로컬 reusable workflow가 GitHub-hosted면 통과한다.
+    let p_pos = tmp_base.join("reusable_cpu_ok");
+    copy_fixture(&real_root, &p_pos);
+    fs::write(
+        p_pos.join(".github/workflows/reusable-cpu.yml"),
+        reusable_cpu,
+    )
+    .unwrap();
+    let mut ci_call_cpu = ci_original.clone();
+    ci_call_cpu.push_str("  callcpu:\n    uses: ./.github/workflows/reusable-cpu.yml\n");
+    fs::write(p_pos.join(".github/workflows/ci.yml"), &ci_call_cpu).unwrap();
+    let e_ok = audit_supply_chain(&p_pos);
+    assert!(
+        e_ok.is_empty(),
+        "GitHub-hosted reusable workflow call from PR must pass: {e_ok:#?}"
+    );
+
+    // NEG: YAML 큰따옴표 스칼라 이스케이프(\u, \U, \x)로 self-hosted·pull_request_target을 우회하면 거부한다.
+    let esc_self = "name: EscSelf\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: \"self\\u002dhosted\"\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+    for (tag, wf) in [
+        ("esc_self_u", esc_self.to_string()),
+        (
+            "esc_self_big_u",
+            esc_self.replace("self\\u002dhosted", "self\\U0000002dhosted"),
+        ),
+        (
+            "esc_self_x",
+            esc_self.replace("self\\u002dhosted", "self\\x2dhosted"),
+        ),
+    ] {
+        let p = tmp_base.join(tag);
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/esc-self.yml"), &wf).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("esc-self.yml") && e.contains("self-hosted")),
+            "{tag}: escaped self-hosted PR workflow must be rejected: {errs:#?}"
+        );
+    }
+
+    for (tag, on_line) in [
+        ("esc_on_u", "on: \"pull_request\\u005ftarget\""),
+        (
+            "esc_on_flow_array",
+            "on: [push, \"pull_request\\u005ftarget\"]",
+        ),
+    ] {
+        let wf = format!(
+            "name: EscOn\n{on_line}\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n"
+        );
+        let p = tmp_base.join(tag);
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/esc-on.yml"), &wf).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("esc-on.yml") && e.contains("pull_request_target")),
+            "{tag}: escaped pull_request_target must be rejected: {errs:#?}"
+        );
+    }
+
+    // NEG: PR 워크플로가 self-hosted 로컬 reusable workflow를 직접/이스케이프 경로로 호출하면 거부한다.
+    for (tag, uses_value, expect_self_hosted_call) in [
+        (
+            "reusable_direct",
+            "\"./.github/workflows/reusable-gpu.yml\"",
+            true,
+        ),
+        (
+            "reusable_quoted_escape",
+            "\"./.github/workflows/reusable\\u002dgpu.yml\"",
+            true,
+        ),
+        (
+            "reusable_plain_escape_not_decoded",
+            "./.github/workflows/reusable\\u002dgpu.yml",
+            false,
+        ),
+    ] {
+        let p = tmp_base.join(tag);
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/reusable-gpu.yml"), reusable_gpu).unwrap();
+        let mut ci_call = ci_original.clone();
+        ci_call.push_str(&format!("  callgpu:\n    uses: {uses_value}\n"));
+        fs::write(p.join(".github/workflows/ci.yml"), &ci_call).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            !errs.is_empty(),
+            "{tag}: PR calling self-hosted reusable workflow must be rejected"
+        );
+        if expect_self_hosted_call {
+            assert!(
+                errs.iter().any(|e| {
+                    e.contains("PR-triggered workflow calls self-hosted")
+                        && e.contains("reusable-gpu.yml")
+                }),
+                "{tag}: expected call-graph rejection naming reusable-gpu.yml: {errs:#?}"
+            );
+        } else {
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("reusable-gpu.yml") || e.contains("reusable\\u002dgpu.yml")),
+                "{tag}: expected missing/naming rejection: {errs:#?}"
+            );
+        }
+    }
+
+    // NEG: 간접 호출(PR -> reusable-a -> reusable-gpu)도 호출 그래프로 추적해 거부한다.
+    let reusable_mid = "name: ReusableMid\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  callgpu:\n    uses: ./.github/workflows/reusable-gpu.yml\n";
+    {
+        let p = tmp_base.join("reusable_transitive");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/reusable-gpu.yml"), reusable_gpu).unwrap();
+        fs::write(p.join(".github/workflows/reusable-mid.yml"), reusable_mid).unwrap();
+        let mut ci_call = ci_original.clone();
+        ci_call.push_str("  callmid:\n    uses: ./.github/workflows/reusable-mid.yml\n");
+        fs::write(p.join(".github/workflows/ci.yml"), &ci_call).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("reusable-mid.yml")
+                    && e.contains("PR-triggered workflow calls self-hosted")
+            }),
+            "transitive PR -> reusable-mid -> reusable-gpu must be rejected: {errs:#?}"
+        );
+    }
+
+    // NEG: PR이 호출하는 로컬 reusable workflow 안의 secrets 참조도 차단한다.
+    let reusable_sec = "name: ReusableSec\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  s:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n      - run: echo \"${{ secrets.MY_TOKEN }}\"\n";
+    {
+        let p = tmp_base.join("reusable_secrets");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/reusable-sec.yml"), reusable_sec).unwrap();
+        let mut ci_call = ci_original.clone();
+        ci_call.push_str("  callsec:\n    uses: ./.github/workflows/reusable-sec.yml\n");
+        fs::write(p.join(".github/workflows/ci.yml"), &ci_call).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("reusable-sec.yml") && e.contains("secrets.")),
+            "secrets reference in PR-called reusable workflow must be rejected: {errs:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn inv10_secrets_context_shorthand_and_yaml_escape_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_inv10_secrets_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+
+    // POS: `${{ ... }}` 식 밖의 일반 텍스트·주석 속 `secrets` 단어와 정상 `${{ github.* }}` 식은 통과한다.
+    let benign_wf = "name: Benign\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n      - name: describe (secrets word outside expression)\n        run: echo \"no secrets here ${{ github.sha }}\"\n";
+    {
+        let p = tmp_base.join("benign");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/benign.yml"), benign_wf).unwrap();
+        let e_pos = audit_supply_chain(&p);
+        assert!(
+            e_pos.is_empty(),
+            "benign secrets word outside expression must pass: {e_pos:#?}"
+        );
+    }
+
+    fn pr_wf_with_step(step: &str) -> String {
+        format!(
+            "name: SecProbe\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n{step}"
+        )
+    }
+
+    // NEG: `toJSON(secrets)`·`${{ secrets }}`·함수 인자/공백 변형·flow env·블록 스칼라 참조를 차단한다.
+    for (i, step) in [
+        "      - run: echo '${{ toJSON(secrets) }}'\n",
+        "      - run: echo '${{ toJson( secrets ) }}'\n",
+        "      - run: echo '${{ secrets }}'\n",
+        "      - run: echo ok\n        env:\n          ALL: ${{ toJSON(secrets) }}\n",
+        "      - run: echo ok\n        env: { ALL: ${{ toJSON(secrets) }} }\n",
+        "      - run: |\n          echo \"${{ toJSON(secrets) }}\"\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("neg_step_{i}"));
+        copy_fixture(&real_root, &p);
+        fs::write(
+            p.join(".github/workflows/sec-probe.yml"),
+            pr_wf_with_step(step),
+        )
+        .unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("sec-probe.yml") && e.contains("secrets.")),
+            "step `{step}` must be rejected as secrets context ref: {errs:#?}"
+        );
+    }
+
+    // NEG: YAML 이스케이프로 복원되는 `secrets.` 참조와 이스케이프된 `${{` 식도 차단한다.
+    let escaped_token_ci = ci_original.replacen(
+        "          persist-credentials: false\n",
+        "          persist-credentials: false\n          token: \"${{ secrets\\u002eMY_TOKEN }}\"\n",
+        1,
+    );
+    assert_ne!(escaped_token_ci, ci_original);
+    {
+        let p = tmp_base.join("escaped_token_ci");
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/ci.yml"), &escaped_token_ci).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("ci.yml") && e.contains("secrets.")),
+            "escaped `secrets\\u002eMY_TOKEN` in ci.yml must be rejected: {errs:#?}"
+        );
+    }
+    {
+        let p = tmp_base.join("escaped_expr_open");
+        copy_fixture(&real_root, &p);
+        let step = "      - env:\n          ALL: \"\\u0024\\u007b\\u007b toJSON(secrets) }}\"\n";
+        fs::write(
+            p.join(".github/workflows/sec-probe.yml"),
+            pr_wf_with_step(step),
+        )
+        .unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("sec-probe.yml") && e.contains("secrets.")),
+            "YAML-escaped `${{ toJSON(secrets) }}` must be rejected: {errs:#?}"
+        );
+    }
+
+    // NEG: 블록 스칼라 주석 줄의 식 참조도 GitHub 식 평가 대상이므로 차단한다.
+    {
+        let p = tmp_base.join("block_comment_expr");
+        copy_fixture(&real_root, &p);
+        let step = "      - run: |\n          # ${{ toJSON(secrets) }}\n";
+        fs::write(
+            p.join(".github/workflows/sec-probe.yml"),
+            pr_wf_with_step(step),
+        )
+        .unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("sec-probe.yml") && e.contains("secrets.")),
+            "secrets expression in block-scalar comment line must be rejected: {errs:#?}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp_base);
 }
