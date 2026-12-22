@@ -4,7 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEP_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+const DEP_TABLES: [&str; 5] = [
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "dev_dependencies",
+    "build_dependencies",
+];
 const ALLOWED_WS_DEP_SUBKEYS: [&str; 1] = ["workspace"];
 const EXPECTED_MEMBERS: [&str; 10] = [
     "klaw-check",
@@ -396,6 +402,35 @@ fn unquote_toml_segment(raw: &str) -> Result<String, String> {
         while let Some(ch) = chars.next() {
             if ch == '\\' {
                 match chars.next() {
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if hex.len() == 4 {
+                            if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                                if let Some(c) = char::from_u32(cp) {
+                                    out.push(c);
+                                    continue;
+                                }
+                            }
+                        }
+                        return Err(format!("invalid \\u escape in TOML key `{seg}`"));
+                    }
+                    Some('U') => {
+                        let hex: String = chars.by_ref().take(8).collect();
+                        if hex.len() == 8 {
+                            if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                                if let Some(c) = char::from_u32(cp) {
+                                    out.push(c);
+                                    continue;
+                                }
+                            }
+                        }
+                        return Err(format!("invalid \\U escape in TOML key `{seg}`"));
+                    }
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
                     Some(nxt) => out.push(nxt),
                     None => return Err(format!("dangling escape in TOML key `{seg}`")),
                 }
@@ -793,6 +828,7 @@ struct DepUpdateEntry {
     open_pr_limit: Option<String>,
     commit_prefix: Option<String>,
     groups: BTreeMap<String, Vec<String>>,
+    seen_keys: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -859,6 +895,12 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                            map_ind: usize,
                            errs: &mut Vec<String>| {
         *ctx = DepSubCtx::None;
+        if !upd.seen_keys.insert(key.to_string()) {
+            errs.push(format!(
+                "dependabot.yml:{line_no}: duplicate update key `{key}`"
+            ));
+            return;
+        }
         match key {
             "package-ecosystem" => upd.ecosystem = Some(unquote_yaml_scalar(val)),
             "directory" => upd.directory = Some(unquote_yaml_scalar(val)),
@@ -951,7 +993,15 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
         match &mut sub_ctx {
             DepSubCtx::Schedule(base) if indent > *base => match split_yaml_kv(&trimmed) {
                 Some((k, v)) if k == "interval" => {
-                    upd.schedule_interval = Some(unquote_yaml_scalar(&v));
+                    if upd
+                        .schedule_interval
+                        .replace(unquote_yaml_scalar(&v))
+                        .is_some()
+                    {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate schedule key `interval`"
+                        ));
+                    }
                 }
                 _ => errs.push(format!(
                     "dependabot.yml:{line_no}: unexpected schedule entry `{trimmed}`"
@@ -959,7 +1009,11 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
             },
             DepSubCtx::CommitMessage(base) if indent > *base => match split_yaml_kv(&trimmed) {
                 Some((k, v)) if k == "prefix" => {
-                    upd.commit_prefix = Some(unquote_yaml_scalar(&v));
+                    if upd.commit_prefix.replace(unquote_yaml_scalar(&v)).is_some() {
+                        errs.push(format!(
+                            "dependabot.yml:{line_no}: duplicate commit-message key `prefix`"
+                        ));
+                    }
                 }
                 _ => errs.push(format!(
                     "dependabot.yml:{line_no}: unexpected commit-message entry `{trimmed}`"
@@ -975,6 +1029,11 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                 if indent == g_ind {
                     match split_yaml_kv(&trimmed) {
                         Some((gname, v)) if v.is_empty() => {
+                            if upd.groups.contains_key(&gname) {
+                                errs.push(format!(
+                                    "dependabot.yml:{line_no}: duplicate group `{gname}`"
+                                ));
+                            }
                             upd.groups.entry(gname.clone()).or_default();
                             *current_group = Some(gname);
                             *patterns_indent = None;
@@ -1291,6 +1350,225 @@ fn audit_cargo_config(path: &Path, rel: &str, errs: &mut Vec<String>) {
         }
     }
 }
+fn has_secrets_context_ref(clean_line: &str) -> bool {
+    let bytes = clean_line.as_bytes();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if &bytes[i..i + 7] == b"secrets" {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+            if prev_ok {
+                let mut j = i + 7;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'.' | b'[') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, bool)>, String> {
+    let trimmed = clean_line.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.ends_with('\\') {
+        return Err("backslash line continuation in shell command is not allowed".into());
+    }
+    let mut cmds: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut cur_toks: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                if let Some(nxt) = chars.next() {
+                    cur_tok.push(nxt);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                in_tok = true;
+            }
+            '\\' => {
+                if let Some(nxt) = chars.next() {
+                    cur_tok.push(nxt);
+                    in_tok = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+            }
+            ';' => {
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), false));
+                }
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                }
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), false));
+                }
+            }
+            '|' => {
+                let is_or = if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                    true
+                } else {
+                    false
+                };
+                if in_tok {
+                    cur_toks.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                if !cur_toks.is_empty() {
+                    cmds.push((std::mem::take(&mut cur_toks), is_or));
+                }
+            }
+            other => {
+                cur_tok.push(other);
+                in_tok = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in workflow shell command".into());
+    }
+    if in_tok {
+        cur_toks.push(cur_tok);
+    }
+    if !cur_toks.is_empty() {
+        cmds.push((cur_toks, false));
+    }
+    Ok(cmds)
+}
+
+fn audit_ci_run_script_line(
+    name: &str,
+    line_no: usize,
+    raw_line: &str,
+    saw_klaw_gov_rev: &mut bool,
+    saw_klaw_gov_supply_chain: &mut bool,
+    errs: &mut Vec<String>,
+) {
+    let clean = strip_yaml_comment(raw_line).trim();
+    if clean.is_empty() {
+        return;
+    }
+    let cmds = match split_shell_commands(clean) {
+        Ok(c) => c,
+        Err(msg) => {
+            if clean.contains("klaw-gov") {
+                errs.push(format!(
+                    "{name}:{line_no}: malformed `klaw-gov` shell line: {msg}"
+                ));
+            }
+            return;
+        }
+    };
+    for (raw_words, followed_by_or) in cmds {
+        let mut idx = 0usize;
+        while idx < raw_words.len() {
+            let w = raw_words[idx].as_str();
+            if matches!(w, "then" | "else" | "do")
+                || (w.contains('=') && !w.starts_with('-') && w != "=")
+            {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let words = &raw_words[idx..];
+        if words.is_empty() {
+            continue;
+        }
+        if words[0] == "cargo"
+            && words.get(1).map(String::as_str) == Some("install")
+            && words.iter().any(|w| w == "klaw-gov")
+        {
+            let has_locked = words.iter().any(|w| w == "--locked");
+            let has_mutable_ref = words.iter().any(|w| {
+                w == "--tag"
+                    || w == "--branch"
+                    || w.starts_with("--tag=")
+                    || w.starts_with("--branch=")
+            });
+            let git_ok = words.windows(2).any(|pair| {
+                pair[0] == "--git"
+                    && matches!(
+                        pair[1].as_str(),
+                        "https://github.com/klaw-lean4/klaw-spec"
+                            | "https://github.com/klaw-lean4/klaw-spec.git"
+                    )
+            });
+            let rev_ok = words
+                .windows(2)
+                .any(|pair| pair[0] == "--rev" && is_lower_hex_40(&pair[1]));
+            if has_locked && !has_mutable_ref && git_ok && rev_ok && !followed_by_or {
+                *saw_klaw_gov_rev = true;
+            } else {
+                errs.push(format!(
+                    "{name}:{line_no}: `cargo install ... klaw-gov` must pin `--locked --git https://github.com/klaw-lean4/klaw-spec --rev <40-hex>` without `--tag`/`--branch`/`||`"
+                ));
+            }
+        } else if words[0] == "klaw-gov"
+            && words.get(1).map(String::as_str) == Some("supply-chain-check")
+        {
+            let root_ok = words
+                .windows(2)
+                .any(|pair| pair[0] == "--root" && pair[1] == ".");
+            if root_ok && !followed_by_or {
+                *saw_klaw_gov_supply_chain = true;
+            } else {
+                errs.push(format!(
+                    "{name}:{line_no}: `klaw-gov supply-chain-check` must pass `--root .` without `||` fallback"
+                ));
+            }
+        }
+    }
+}
+
+fn expected_ws_dep_features(dep_name: &str) -> (bool, &'static [&'static str]) {
+    match dep_name {
+        "bytemuck" => (true, &["derive"]),
+        "regex" => (true, &["unicode-case"]),
+        "serde" => (true, &["derive"]),
+        "serde_json" => (
+            true,
+            &["arbitrary_precision", "preserve_order", "raw_value"],
+        ),
+        "zstd" => (false, &["vendored"]),
+        _ => (true, &[]),
+    }
+}
+
 fn audit_supply_chain(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let mut visited_local_actions = BTreeSet::new();
@@ -1326,7 +1604,8 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut in_on_block = false;
         let mut saw_pr_trigger = false;
         let mut saw_self_hosted = false;
-        let mut in_block_scalar: Option<usize> = None;
+        let mut saw_dynamic_runs_on = false;
+        let mut in_block_scalar: Option<(usize, bool)> = None;
         let mut container_or_services_indent: Option<usize> = None;
         let mut pending_checkout: Option<PendingCheckout> = None;
         let mut uses_count = 0usize;
@@ -1340,18 +1619,23 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 continue;
             }
             let indent = raw.len() - raw.trim_start_matches(' ').len();
-            if let Some(b_indent) = in_block_scalar {
+            if let Some((b_indent, is_run_block)) = in_block_scalar {
                 if raw.trim().is_empty() || indent > b_indent {
-                    if raw.contains("klaw-gov") && raw.contains("--rev ") {
-                        if let Some(after_rev) = raw.split("--rev ").nth(1) {
-                            let rev_tok = after_rev.split_whitespace().next().unwrap_or("");
-                            if is_lower_hex_40(rev_tok) && raw.contains("--locked") {
-                                saw_klaw_gov_rev = true;
-                            }
-                        }
+                    let clean_bs = strip_yaml_comment(raw).trim();
+                    if has_secrets_context_ref(clean_bs) {
+                        errs.push(format!(
+                            "{name}:{line_no}: `secrets.*` reference is forbidden in workflows"
+                        ));
                     }
-                    if raw.contains("klaw-gov supply-chain-check") {
-                        saw_klaw_gov_supply_chain = true;
+                    if is_run_block {
+                        audit_ci_run_script_line(
+                            &name,
+                            line_no,
+                            raw,
+                            &mut saw_klaw_gov_rev,
+                            &mut saw_klaw_gov_supply_chain,
+                            &mut errs,
+                        );
                     }
                     continue;
                 }
@@ -1361,6 +1645,14 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             let trimmed = clean.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if has_secrets_context_ref(trimmed) {
+                errs.push(format!(
+                    "{name}:{line_no}: `secrets.*` reference is forbidden in workflows"
+                ));
+            }
+            if trimmed.to_ascii_lowercase().contains("self-hosted") {
+                saw_self_hosted = true;
             }
             if matches!(trimmed, "---" | "...") || trimmed.starts_with('?') {
                 errs.push(format!(
@@ -1399,18 +1691,6 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     continue;
                 }
             }
-            if clean.contains("klaw-gov") && clean.contains("--rev ") {
-                if let Some(after_rev) = clean.split("--rev ").nth(1) {
-                    let rev_tok = after_rev.split_whitespace().next().unwrap_or("");
-                    if is_lower_hex_40(rev_tok) && clean.contains("--locked") {
-                        saw_klaw_gov_rev = true;
-                    }
-                }
-            }
-            if clean.contains("klaw-gov supply-chain-check") {
-                saw_klaw_gov_supply_chain = true;
-            }
-
             let is_step_dash = trimmed == "-" || trimmed.starts_with("- ");
             let mut cur = trimmed;
             while cur == "-" || cur.starts_with("- ") {
@@ -1439,7 +1719,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             }
 
             let mut line_kvs: Vec<(String, String)> = Vec::new();
-            let mut starts_block_scalar = false;
+            let mut starts_block_scalar: Option<bool> = None;
             if cur.starts_with('{') {
                 if is_step_dash {
                     errs.push(format!(
@@ -1480,25 +1760,82 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     && k != "image"
                     && (v.starts_with('|') || v.starts_with('>'))
                 {
-                    starts_block_scalar = true;
+                    if k == "run" && v.starts_with('>') {
+                        errs.push(format!(
+                            "{name}:{line_no}: folded block-scalar `run: {v}` is forbidden"
+                        ));
+                    }
+                    starts_block_scalar = Some(k == "run");
                 }
                 line_kvs.insert(0, (k, v));
-            } else if in_on_block && (cur == "pull_request" || cur == "pull_request_target") {
+            } else if in_on_block && cur == "pull_request_target" {
+                saw_pr_trigger = true;
+                errs.push(format!(
+                    "{name}:{line_no}: `pull_request_target` trigger is forbidden"
+                ));
+            } else if in_on_block && cur == "pull_request" {
                 saw_pr_trigger = true;
             }
 
             for (k, v) in line_kvs {
                 if indent == 0 && k == "on" {
                     in_on_block = true;
-                    if v.contains("pull_request") {
+                    if v.contains("pull_request_target") {
+                        saw_pr_trigger = true;
+                        errs.push(format!(
+                            "{name}:{line_no}: `pull_request_target` trigger is forbidden"
+                        ));
+                    } else if v.contains("pull_request") {
                         saw_pr_trigger = true;
                     }
-                } else if in_on_block && (k == "pull_request" || k == "pull_request_target") {
+                } else if in_on_block && k == "pull_request_target" {
+                    saw_pr_trigger = true;
+                    errs.push(format!(
+                        "{name}:{line_no}: `pull_request_target` trigger is forbidden"
+                    ));
+                } else if in_on_block && k == "pull_request" {
                     saw_pr_trigger = true;
                 }
 
-                if k == "runs-on" && v.contains("self-hosted") {
-                    saw_self_hosted = true;
+                if k == "secrets" {
+                    errs.push(format!(
+                        "{name}:{line_no}: workflow `secrets:` passthrough (`{v}`) is forbidden"
+                    ));
+                }
+                if k == "continue-on-error" && unquote_yaml_scalar(&v) != "false" {
+                    errs.push(format!(
+                        "{name}:{line_no}: `continue-on-error: {v}` is forbidden"
+                    ));
+                }
+                if k == "if"
+                    && matches!(
+                        unquote_yaml_scalar(&v).as_str(),
+                        "false" | "${{ false }}" | "0"
+                    )
+                {
+                    errs.push(format!(
+                        "{name}:{line_no}: unconditional `if: {v}` disablement is forbidden"
+                    ));
+                }
+
+                if k == "runs-on" {
+                    if v.to_ascii_lowercase().contains("self-hosted") {
+                        saw_self_hosted = true;
+                    }
+                    if v.contains("${{") {
+                        saw_dynamic_runs_on = true;
+                    }
+                }
+                if k == "run" && !v.is_empty() && !v.starts_with('|') && !v.starts_with('>') {
+                    let u_run = unquote_yaml_scalar(&v);
+                    audit_ci_run_script_line(
+                        &name,
+                        line_no,
+                        &u_run,
+                        &mut saw_klaw_gov_rev,
+                        &mut saw_klaw_gov_supply_chain,
+                        &mut errs,
+                    );
                 }
 
                 if k == "permissions" {
@@ -1562,8 +1899,8 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
-            if starts_block_scalar {
-                in_block_scalar = Some(indent);
+            if let Some(is_run) = starts_block_scalar {
+                in_block_scalar = Some((indent, is_run));
             }
         }
 
@@ -1577,9 +1914,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         if uses_count == 0 {
             errs.push(format!("{name}: zero `uses:` steps"));
         }
-        if (name == "gpu-parity.yml" || saw_self_hosted) && saw_pr_trigger {
+        if (name == "gpu-parity.yml" || saw_self_hosted || saw_dynamic_runs_on) && saw_pr_trigger {
             errs.push(format!(
-                "{name}: self-hosted workflow must never define `pull_request` or `pull_request_target` triggers"
+                "{name}: self-hosted or dynamic-runner workflow must never define `pull_request` or `pull_request_target` triggers"
             ));
         }
         if name == "ci.yml" {
@@ -1630,6 +1967,26 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
     let root_doc = parse_toml_doc(&root_toml);
     for pe in &root_doc.parse_errors {
         errs.push(format!("root Cargo.toml TOML parse error: {pe}"));
+    }
+    let ws_members_ok = match doc_values(&root_doc, &["workspace", "members"]).as_slice() {
+        [raw] => parse_toml_string_array(raw).as_deref() == Some(&["crates/*".to_string()][..]),
+        _ => false,
+    };
+    if !ws_members_ok {
+        errs.push(
+            "root Cargo.toml must pin exact `members = [\"crates/*\"]` in [workspace]".into(),
+        );
+    }
+    if doc_has_header(&root_doc, &["workspace", "exclude"])
+        || root_doc.entries.iter().any(|e| {
+            e.full_path.len() >= 2
+                && e.full_path[0] == "workspace"
+                && matches!(e.full_path[1].as_str(), "exclude" | "default-members")
+        })
+    {
+        errs.push(
+            "root Cargo.toml `[workspace]` must not declare `exclude` or `default-members`".into(),
+        );
     }
     if doc_values(&root_doc, &["workspace", "resolver"])
         .first()
@@ -1715,6 +2072,8 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut tag_val: Option<String> = None;
         let mut rev_val: Option<String> = None;
         let mut path_val: Option<String> = None;
+        let mut features_val: Option<(usize, String)> = None;
+        let mut default_features_val: Option<(usize, String)> = None;
 
         for ent in entries {
             if ent.full_path.len() == 3 {
@@ -1741,7 +2100,26 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                         "root Cargo.toml:{}: `[workspace.dependencies].{dep_name}` uses disallowed `{sub}` override",
                         ent.line
                     )),
-                    "features" | "default-features" | "package" => {}
+                    "features" => {
+                        if features_val.replace((ent.line, ent.value.clone())).is_some() {
+                            errs.push(format!(
+                                "root Cargo.toml:{}: `[workspace.dependencies].{dep_name}` has duplicate `features`",
+                                ent.line
+                            ));
+                        }
+                    }
+                    "default-features" => {
+                        if default_features_val
+                            .replace((ent.line, ent.value.clone()))
+                            .is_some()
+                        {
+                            errs.push(format!(
+                                "root Cargo.toml:{}: `[workspace.dependencies].{dep_name}` has duplicate `default-features`",
+                                ent.line
+                            ));
+                        }
+                    }
+                    "package" => {}
                     other => errs.push(format!(
                         "root Cargo.toml:{}: `[workspace.dependencies].{dep_name}` has unexpected key `{other}`",
                         ent.line
@@ -1792,20 +2170,54 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 )),
             }
         }
-    }
-
-    let sj_feats = doc_values(
-        &root_doc,
-        &["workspace", "dependencies", "serde_json", "features"],
-    )
-    .first()
-    .and_then(|v| parse_toml_string_array(v))
-    .unwrap_or_default();
-    for req_feat in ["preserve_order", "arbitrary_precision", "raw_value"] {
-        if !sj_feats.iter().any(|f| f == req_feat) {
-            errs.push(format!(
-                "root Cargo.toml: `[workspace.dependencies].serde_json` missing unified feature `{req_feat}`"
-            ));
+        let (expect_default_features, expect_feats) = expected_ws_dep_features(dep_name);
+        let actual_default_features = match &default_features_val {
+            None => Some(true),
+            Some((_, v)) if v == "true" => Some(true),
+            Some((_, v)) if v == "false" => Some(false),
+            Some((ln, v)) => {
+                errs.push(format!(
+                    "root Cargo.toml:{ln}: `[workspace.dependencies].{dep_name}` `default-features` must be boolean literal (got `{v}`)"
+                ));
+                None
+            }
+        };
+        if let Some(actual_df) = actual_default_features {
+            if actual_df != expect_default_features {
+                errs.push(format!(
+                    "root Cargo.toml: `[workspace.dependencies].{dep_name}` `default-features` must be `{expect_default_features}` (got `{actual_df}`)"
+                ));
+            }
+        }
+        let actual_feats: Option<Vec<String>> = match &features_val {
+            None => Some(Vec::new()),
+            Some((ln, raw_arr)) => match parse_toml_string_array(raw_arr) {
+                Some(mut arr) => {
+                    let orig_len = arr.len();
+                    arr.sort();
+                    arr.dedup();
+                    if arr.len() != orig_len {
+                        errs.push(format!(
+                            "root Cargo.toml:{ln}: `[workspace.dependencies].{dep_name}` contains duplicate features"
+                        ));
+                    }
+                    Some(arr)
+                }
+                None => {
+                    errs.push(format!(
+                        "root Cargo.toml:{ln}: `[workspace.dependencies].{dep_name}` `features` must be a string array"
+                    ));
+                    None
+                }
+            },
+        };
+        if let Some(actual_f) = actual_feats {
+            let actual_refs: Vec<&str> = actual_f.iter().map(String::as_str).collect();
+            if actual_refs.as_slice() != expect_feats {
+                errs.push(format!(
+                    "root Cargo.toml: `[workspace.dependencies].{dep_name}` features `{actual_refs:?}` must match exact unified set `{expect_feats:?}`"
+                ));
+            }
         }
     }
     let mut seen_members = BTreeSet::new();
@@ -2177,6 +2589,70 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
             .any(|e| e.contains("gpu-parity.yml") && e.contains("pull_request")),
         "`pull_request` trigger on self-hosted gpu-parity.yml must be rejected: {epr:#?}"
     );
+    fs::write(p2.join(".github/workflows/gpu-parity.yml"), &gpu_original).unwrap();
+
+    // validNB-1: `klaw-gov` echo/주석 부분 문자열 공허 통과 차단
+    let ci_echo_gov = ci_original
+        .replacen(
+            "--rev 662aeca7c09b88cadb21157d9b7e4ab3e4783b8c",
+            "--tag v0.1.0",
+            1,
+        )
+        .replacen(
+            "klaw-gov supply-chain-check --root .",
+            "echo \"klaw-gov supply-chain-check\" # klaw-gov --rev 662aeca7c09b88cadb21157d9b7e4ab3e4783b8c --locked",
+            1,
+        );
+    assert_ne!(ci_echo_gov, ci_original);
+    fs::write(p2.join(".github/workflows/ci.yml"), &ci_echo_gov).unwrap();
+    let e_gov = audit_supply_chain(&p2);
+    assert!(
+        e_gov.iter().any(|e| e.contains("klaw-gov"))
+            && e_gov.iter().any(|e| e.contains("supply-chain-check")),
+        "echo/comment klaw-gov spoof + mutable --tag must fail both install and execution checks: {e_gov:#?}"
+    );
+    fs::write(p2.join(".github/workflows/ci.yml"), &ci_original).unwrap();
+
+    // validNB-2: matrix self-hosted + pull_request, pull_request_target, secrets.* 참조 차단
+    let matrix_self_hosted_wf = "name: MatrixBypass\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  t:\n    strategy:\n      matrix:\n        os: [self-hosted]\n    runs-on: ${{ matrix.os }}\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+    fs::write(
+        p2.join(".github/workflows/matrix-bypass.yml"),
+        matrix_self_hosted_wf,
+    )
+    .unwrap();
+    let e_mat = audit_supply_chain(&p2);
+    fs::remove_file(p2.join(".github/workflows/matrix-bypass.yml")).unwrap();
+    assert!(
+        e_mat
+            .iter()
+            .any(|e| e.contains("matrix-bypass.yml") && e.contains("self-hosted")),
+        "matrix self-hosted + pull_request workflow must be rejected: {e_mat:#?}"
+    );
+
+    let ci_prt = ci_original.replacen("  pull_request:\n", "  pull_request_target:\n", 1);
+    assert_ne!(ci_prt, ci_original);
+    fs::write(p2.join(".github/workflows/ci.yml"), &ci_prt).unwrap();
+    let e_prt = audit_supply_chain(&p2);
+    assert!(
+        e_prt
+            .iter()
+            .any(|e| e.contains("ci.yml") && e.contains("pull_request_target")),
+        "`pull_request_target` in ci.yml must be rejected: {e_prt:#?}"
+    );
+
+    let ci_secret_tok = ci_original.replacen(
+        "          persist-credentials: false\n",
+        "          persist-credentials: false\n          token: ${{ secrets.MY_TOKEN }}\n",
+        1,
+    );
+    assert_ne!(ci_secret_tok, ci_original);
+    fs::write(p2.join(".github/workflows/ci.yml"), &ci_secret_tok).unwrap();
+    let e_sec = audit_supply_chain(&p2);
+    assert!(
+        e_sec.iter().any(|e| e.contains("secrets.")),
+        "`secrets.*` reference in workflow must be rejected: {e_sec:#?}"
+    );
+    fs::write(p2.join(".github/workflows/ci.yml"), &ci_original).unwrap();
 
     // POS 3: dependabot.yml 미허용 키 fail-closed, 주석 우회 차단, target-branch 고정 및 허용 한도 통과
     let p3 = tmp_base.join("pos_bad_dependabot");
@@ -2184,6 +2660,11 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     let dep = fs::read_to_string(p3.join(".github/dependabot.yml")).unwrap();
     for bad_dep in [
         dep.replacen("target-branch: \"develop\"", "target-branch: \"main\"", 1),
+        dep.replacen(
+            "    target-branch: \"develop\"\n",
+            "    target-branch: \"main\"\n    target-branch: \"develop\"\n",
+            1,
+        ),
         format!("{dep}    insecure-external-code-execution: \"allow\"\n"),
         format!("registries:\n  private:\n    type: cargo-registry\n{dep}"),
         format!("{dep}    auto-merge: true\n"),
@@ -2241,6 +2722,32 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         root_orig.replacen("rayon = \"1\"", "rayon = \"*\"", 1),
         root_orig.replacen("overflow-checks = true", "overflow-checks = false", 1),
         root_orig.replacen("debug-assertions = true", "debug-assertions = false", 1),
+        root_orig.replacen(
+            "members = [\"crates/*\"]\n",
+            "members = [\"crates/*\"]\nexclude = [\"crates/klaw-gpu\", \"crates/klaw-impact\"]\n",
+            1,
+        ),
+        root_orig.replacen(
+            "members = [\"crates/*\"]",
+            "members = [\"crates/*\", \"../evil\"]",
+            1,
+        ),
+        root_orig.replacen(
+            "regex = { version = \"1\", features = [\"unicode-case\"] }",
+            "regex = { version = \"1\", default-features = false, features = [\"unicode-case\"] }",
+            1,
+        ),
+        root_orig.replacen(
+            "serde_json = { version = \"1\", features = [\"preserve_order\", \"arbitrary_precision\", \"raw_value\"] }",
+            "serde_json = { version = \"1\", default-features = false, features = [\"preserve_order\", \"arbitrary_precision\", \"raw_value\"] }",
+            1,
+        ),
+        root_orig.replacen(
+            "serde_json = { version = \"1\", features = [\"preserve_order\", \"arbitrary_precision\", \"raw_value\"] }",
+            "serde_json = { version = \"1\", features = [\"preserve_order\", \"arbitrary_precision\", \"raw_value\", \"unbounded_depth\"] }",
+            1,
+        ),
+        format!("{root_orig}\n[\"\\u0070atch\".crates-io]\nserde = {{ path = \"../evil-serde\" }}\n"),
     ] {
         assert_ne!(bad_root, root_orig);
         fs::write(p4.join("Cargo.toml"), &bad_root).unwrap();
