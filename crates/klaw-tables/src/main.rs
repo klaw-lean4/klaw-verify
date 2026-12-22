@@ -2553,6 +2553,383 @@ mod tests {
     }
 
     #[test]
+    fn inv10_buildsig_toml_multiline_lock_closure_and_non_item_cfg_test_controls() {
+        use super::buildsig_for_test::{
+            extract_crate_lock_closure, hash_files, normalize_rust_tokens,
+            push_common_crate_build_meta, strip_toml_comments,
+        };
+
+        // 1. TOML 인라인 주석·공백 불변성 (음성) 대 다중 줄 문자열 선두 공백 보존 (양성, 과소 무효화 금지)
+        let toml_a = "[package]\nname = \"demo\" # inline comment A\nversion=\"0.1.0\"\nhash_lit = \"a # not comment\"\n";
+        let toml_b = "# header\r\n[package]\r\nname=\"demo\"   # inline comment B\r\nversion = \"0.1.0\"\r\nhash_lit = \"a # not comment\"\r\n";
+        assert_eq!(
+            strip_toml_comments(toml_a),
+            strip_toml_comments(toml_b),
+            "TOML inline comments, CRLF, and key/value spacing outside strings must be invariant"
+        );
+        let ml_indented = "desc = \"\"\"\n  hello\n\"\"\"\n";
+        let ml_unindented = "desc = \"\"\"\nhello\n\"\"\"\n";
+        assert_ne!(
+            strip_toml_comments(ml_indented),
+            strip_toml_comments(ml_unindented),
+            "TOML multiline string leading whitespace must never collide"
+        );
+        let ml_lit_a = "desc = '''\n  literal #1\n'''\n";
+        let ml_lit_b = "desc = '''\nliteral #1\n'''\n";
+        assert_ne!(
+            strip_toml_comments(ml_lit_a),
+            strip_toml_comments(ml_lit_b),
+            "TOML multiline literal string leading whitespace must never collide"
+        );
+
+        // 2. 비아이템 #[cfg(test)] (구조체 필드·열거형 변형·함수 매개변수·매치 암·let·else) 및 #[cfg_attr(test, ...)] 대조
+        let non_item_a = r#"
+            #![cfg_attr(test, allow(dead_code))]
+            #[derive(Clone)]
+            #[cfg_attr(test, derive(Debug))]
+            pub struct S {
+                pub a: u32,
+                #[cfg(test)]
+                pub debug_hook: Option<Vec<Result<u32, String>>>,
+                pub b: u8,
+                #[cfg(test)]
+                pub tail_only: u64
+            }
+            pub enum E {
+                Live(u32),
+                #[cfg(test)]
+                Mock { x: u32 }
+            }
+            #[derive(Debug)]
+            #[cfg(test)]
+            struct HelperOnly { v: usize }
+            pub fn run(
+                x: u32,
+                #[cfg(test)] _probe: u32
+            ) -> u32 {
+                #[cfg(test)]
+                let _guard = if x < 10 { 1 } else { 2 } + 3;
+                match x {
+                    #[cfg(test)]
+                    999 if x < 1000 => 42,
+                    v => v + 1,
+                }
+            }
+        "#;
+        let non_item_b = non_item_a
+            .replace("allow(dead_code)", "allow(unused_imports)")
+            .replace("derive(Debug)", "derive(PartialEq)")
+            .replace("Option<Vec<Result<u32, String>>>", "String")
+            .replace("tail_only: u64", "tail_only: u128")
+            .replace("Mock { x: u32 }", "Mock { x: u64, y: bool }")
+            .replace("v: usize", "v: u128")
+            .replace("_probe: u32", "_probe: &str")
+            .replace("{ 1 } else { 2 } + 3", "{ 100 } else { 200 } + 999")
+            .replace("999 if x < 1000 => 42", "888 if x < 900 => 77");
+        let norm_a = normalize_rust_tokens(non_item_a);
+        let norm_b = normalize_rust_tokens(&non_item_b);
+        assert!(
+            !norm_a.starts_with("RAW\0"),
+            "valid non-item #[cfg(test)] constructs must not trigger whole-file RAW fallback"
+        );
+        assert_eq!(
+            norm_a, norm_b,
+            "edits inside non-item #[cfg(test)] fields/variants/params/arms/let-else and #[cfg_attr(test, ...)] must be invariant"
+        );
+        let non_item_prod_edit = non_item_a.replace("v + 1", "v + 2");
+        assert_ne!(
+            norm_a,
+            normalize_rust_tokens(&non_item_prod_edit),
+            "production logic after non-item #[cfg(test)] arms/fields must rotate hash"
+        );
+        // 과소 무효화 금지: #[cfg(any(test, unix))] 는 프로덕션 빌드에 살아 있으므로 절대 제거되면 안 된다.
+        let cfg_any_a = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 1 }\n";
+        let cfg_any_b = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 2 }\n";
+        assert_ne!(
+            normalize_rust_tokens(cfg_any_a),
+            normalize_rust_tokens(cfg_any_b),
+            "#[cfg(any(test, ...))] may be active in production and must NEVER be stripped"
+        );
+
+        // 3. Cargo.lock#<pkg> 전이 의존 클로저 격리 및 공통 빌드 메타(루트 Cargo.toml·rust-toolchain.toml·buildsig.rs·build.rs) 감도
+        let lock_base = r#"version = 4
+
+[[package]]
+name = "alpha-bin"
+version = "0.1.0"
+dependencies = [
+ "shared-dep",
+]
+
+[[package]]
+name = "sibling-gpu"
+version = "0.1.0"
+dependencies = [
+ "gpu-only",
+]
+
+[[package]]
+name = "shared-dep"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111"
+
+[[package]]
+name = "gpu-only"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+"#;
+        let lock_sibling_changed = lock_base.replace("checksum = \"aaaa\"", "checksum = \"bbbb\"");
+        let lock_transitive_changed =
+            lock_base.replace("checksum = \"1111\"", "checksum = \"2222\"");
+        assert_eq!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_sibling_changed, "alpha-bin"),
+            "unrelated sibling crate dependency bump must not invalidate alpha-bin lock closure"
+        );
+        assert_ne!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_transitive_changed, "alpha-bin"),
+            "transitive dependency checksum/tag change must invalidate alpha-bin lock closure"
+        );
+
+        let ws = std::env::temp_dir().join(format!(
+            "klaw_verify_meta_closure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = ws.join("crates").join("alpha-bin");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), lock_base).unwrap();
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"alpha-bin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 1; }\n").unwrap();
+        std::fs::write(
+            crate_dir.join("src").join("main.rs"),
+            "fn main() { println!(\"ok\"); }\n",
+        )
+        .unwrap();
+
+        let eval_ws = || -> String {
+            let mut rels = vec!["src/main.rs".to_string()];
+            push_common_crate_build_meta(&mut rels, "alpha-bin");
+            let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+            hash_files(&crate_dir, &refs, "KLW_ALPHA")
+        };
+
+        let h0 = eval_ws();
+        // 형제 전용 lock 변경 -> 불변
+        std::fs::write(ws.join("Cargo.lock"), &lock_sibling_changed).unwrap();
+        assert_eq!(eval_ws(), h0);
+
+        // 전이 의존 lock 변경 -> 회전
+        std::fs::write(ws.join("Cargo.lock"), &lock_transitive_changed).unwrap();
+        let h1 = eval_ws();
+        assert_ne!(h1, h0);
+
+        // 워크스페이스 루트 Cargo.toml 프로파일 변경 -> 회전
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let h2 = eval_ws();
+        assert_ne!(h2, h1);
+
+        // rust-toolchain.toml 변경 -> 회전
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.101.0\"\n",
+        )
+        .unwrap();
+        let h3 = eval_ws();
+        assert_ne!(h3, h2);
+
+        // crates/buildsig.rs 변경 -> 회전
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 2;\n",
+        )
+        .unwrap();
+        let h4 = eval_ws();
+        assert_ne!(h4, h3);
+
+        // build.rs 변경 -> 회전
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 2; }\n").unwrap();
+        let h5 = eval_ws();
+        assert_ne!(h5, h4);
+
+        // Cargo.lock 삭제 시 침묵 폴백 없이 패닉 (과소 무효화 절대 금지)
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        assert!(
+            std::panic::catch_unwind(eval_ws).is_err(),
+            "missing Cargo.lock must fail loudly instead of silently omitting lock closure"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_buildsig_generic_param_cfg_test_preserves_production_body() {
+        use super::buildsig_for_test::normalize_rust_tokens;
+
+        // 양성: 제네릭 매개변수 목록의 `#[cfg(test)]` 뒤에 오는 프로덕션 본문·필드·변형·타입이
+        // 토큰 스킵에 소비되지 않아야 한다 (구 `skip_annotated_item` 은 지역 `angle=0` 으로 `>` 를
+        // 처리하지 못해 뒤따르는 `{ ... }` 를 통째로 버려 과소 무효화가 났다, #38 validNB-2).
+        let rotate_cases: [(&str, &str, &str); 11] = [
+            (
+                "struct tail cfg(test) generic param: field type edit",
+                "pub struct S<#[cfg(test)] T> { pub x: u32 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+                "pub struct S<#[cfg(test)] T> { pub x: u64 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+            ),
+            (
+                "struct prior param + tail cfg(test) generic param: field edit",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A }\n",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A, pub z: bool }\n",
+            ),
+            (
+                "fn tail cfg(test) generic param: body edit",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 1 }\n",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 2 }\n",
+            ),
+            (
+                "enum tail cfg(test) generic param: variant edit",
+                "pub enum E<#[cfg(test)] T> { A(u32), B }\n",
+                "pub enum E<#[cfg(test)] T> { A(u64), B }\n",
+            ),
+            (
+                "impl tail cfg(test) generic param: method body edit",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 1 } }\n",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "trait tail cfg(test) generic param: default body edit",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 1 } }\n",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "type alias tail cfg(test) generic param: rhs edit",
+                "type Al<#[cfg(test)] T> = Vec<u32>;\n",
+                "type Al<#[cfg(test)] T> = Vec<u64>;\n",
+            ),
+            (
+                "const generic param tail cfg(test): array length edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N + 1] }\n",
+            ),
+            (
+                "prior bound `Into<Vec<u8>>` + tail cfg(test) param: body edit",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { let _ = a; a }\n",
+            ),
+            (
+                "impl block method tail cfg(test) generic param: body edit",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 1 } }\n",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "lifetime generic param tail cfg(test): field type edit",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u32 }\n",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u64 }\n",
+            ),
+        ];
+        for (name, a, b) in rotate_cases {
+            let na = normalize_rust_tokens(a);
+            let nb = normalize_rust_tokens(b);
+            assert!(
+                !na.starts_with("RAW\0"),
+                "{name}: valid generic-param #[cfg(test)] must not trigger whole-file RAW fallback"
+            );
+            assert_ne!(
+                na, nb,
+                "{name}: production code after generic-param #[cfg(test)] must rotate the hash"
+            );
+        }
+
+        // 음성: 테스트 전용 제네릭 매개변수의 이름·경계·기본값 변경은 정규화 출력을 바꾸지 않는다.
+        // 일반 `#[cfg(test)]` 필드·아이템·매개변수 제거도 그대로 보존된다.
+        let invariant_cases: [(&str, &str, &str); 7] = [
+            (
+                "test-only generic param name edit",
+                "pub struct S<A, #[cfg(test)] T> { pub x: A }\n",
+                "pub struct S<A, #[cfg(test)] U> { pub x: A }\n",
+            ),
+            (
+                "test-only generic param bound edit",
+                "pub struct S<#[cfg(test)] T: Clone> { pub x: u32 }\n",
+                "pub struct S<#[cfg(test)] T: Copy + Send> { pub x: u32 }\n",
+            ),
+            (
+                "test-only generic param default type edit (nested `>>`)",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u64>>(a: A) -> A { a }\n",
+            ),
+            (
+                "test-only const generic param name/default edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const M: usize = 4> { pub x: [u8; N] }\n",
+            ),
+            (
+                "regular #[cfg(test)] struct field type edit",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: Vec<u8> }\n",
+            ),
+            (
+                "regular #[cfg(test)] item body edit",
+                "#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n",
+                "#[cfg(test)]\nfn helper() -> u32 { 99 }\npub fn live() -> u32 { 2 }\n",
+            ),
+            (
+                "regular #[cfg(test)] fn parameter edit",
+                "pub fn run(x: u32, #[cfg(test)] _probe: u32) -> u32 { x + 1 }\n",
+                "pub fn run(x: u32, #[cfg(test)] _probe: &str) -> u32 { x + 1 }\n",
+            ),
+        ];
+        for (name, a, b) in invariant_cases {
+            assert_eq!(
+                normalize_rust_tokens(a),
+                normalize_rust_tokens(b),
+                "{name}: test-only edit must stay invariant"
+            );
+        }
+
+        // 일반 `#[cfg(test)]` 필드·아이템은 실제로 제거되어 프로덕션 토큰만 남아야 한다.
+        let with_test_items = "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n";
+        let without_test_items = "pub struct S { pub a: u32, }\npub fn live() -> u32 { 2 }\n";
+        let norm_with = normalize_rust_tokens(with_test_items);
+        assert_eq!(norm_with, normalize_rust_tokens(without_test_items));
+        assert!(!norm_with.contains("hook"), "#[cfg(test)] field must be stripped: {norm_with}");
+        assert!(!norm_with.contains("helper"), "#[cfg(test)] item must be stripped: {norm_with}");
+        assert_ne!(
+            norm_with,
+            normalize_rust_tokens(&with_test_items.replace("pub fn live() -> u32 { 2 }", "pub fn live() -> u32 { 3 }")),
+            "production edit after removed #[cfg(test)] items must still rotate"
+        );
+    }
+
+    #[test]
     fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
