@@ -1740,12 +1740,126 @@ fn is_env_assignment_word(w: &str) -> bool {
     let Some((name, _)) = w.split_once('=') else {
         return false;
     };
+    let name = name.strip_suffix('+').unwrap_or(name);
     !name.is_empty()
         && name
             .chars()
             .next()
             .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
         && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+const SENSITIVE_GATE_ENV_VARS: [&str; 12] = [
+    "PATH",
+    "CARGO_HOME",
+    "BASH_ENV",
+    "ENV",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+];
+
+fn is_sensitive_gate_env_var(var_name: &str) -> bool {
+    let base = var_name
+        .split('[')
+        .next()
+        .unwrap_or(var_name)
+        .trim_end_matches('+');
+    SENSITIVE_GATE_ENV_VARS.contains(&base)
+}
+
+fn token_mentions_sensitive_env_or_gate_bin(w: &str) -> bool {
+    let clean = w.trim_matches(|c: char| matches!(c, '"' | '\'' | ';' | ',' | ')' | '('));
+    if is_sensitive_gate_env_var(clean) {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    lower == "klaw-gov"
+        || lower.ends_with("/klaw-gov")
+        || lower.contains("/.cargo/bin")
+        || lower.contains("$cargo_home/bin")
+        || lower.contains("${cargo_home}/bin")
+}
+
+fn is_allowed_github_hosted_runner_label(raw_label: &str) -> bool {
+    let l = unquote_yaml_scalar(raw_label).trim().to_ascii_lowercase();
+    if l.is_empty() || l.contains("${{") || l.contains("self-hosted") {
+        return false;
+    }
+    matches!(
+        l.as_str(),
+        "ubuntu-latest"
+            | "ubuntu-24.04"
+            | "ubuntu-22.04"
+            | "ubuntu-20.04"
+            | "ubuntu-slim"
+            | "ubuntu-24.04-arm"
+            | "ubuntu-22.04-arm"
+            | "macos-latest"
+            | "macos-15"
+            | "macos-15-intel"
+            | "macos-14"
+            | "macos-13"
+            | "windows-latest"
+            | "windows-2025"
+            | "windows-2022"
+            | "windows-11-arm"
+    )
+}
+
+fn runs_on_value_has_non_github_hosted_runner(raw_val: &str) -> bool {
+    let v = strip_yaml_node_props(raw_val.trim()).trim();
+    if v.is_empty() {
+        return true;
+    }
+    let decoded = decode_yaml_double_quoted_line(v);
+    if decoded.contains("${{") || decoded.to_ascii_lowercase().contains("self-hosted") {
+        return true;
+    }
+    if v.starts_with('[') {
+        if !v.ends_with(']') {
+            return true;
+        }
+        let items = split_flow_items(&v[1..v.len() - 1]);
+        return items.is_empty()
+            || items
+                .into_iter()
+                .any(|item| !is_allowed_github_hosted_runner_label(item));
+    }
+    if v.starts_with('{') || is_yaml_block_scalar_header(v) {
+        return true;
+    }
+    !is_allowed_github_hosted_runner_label(&decoded)
+}
+
+fn is_allowed_ci_shell_spec(raw_val: &str) -> bool {
+    let s = unquote_yaml_scalar(raw_val);
+    let st = s.trim();
+    matches!(
+        st,
+        "bash"
+            | "sh"
+            | "bash -e {0}"
+            | "bash -eo pipefail {0}"
+            | "bash --noprofile --norc -eo pipefail {0}"
+            | "/bin/bash -e {0}"
+            | "/bin/bash -eo pipefail {0}"
+            | "/usr/bin/bash -e {0}"
+            | "/usr/bin/bash -eo pipefail {0}"
+    )
+}
+
+fn is_repo_root_working_dir(raw_val: &str) -> bool {
+    let wd = unquote_yaml_scalar(raw_val);
+    matches!(
+        wd.trim(),
+        "." | "./" | "${{ github.workspace }}" | "${{github.workspace}}"
+    )
 }
 
 fn is_shell_control_word(w: &str) -> bool {
@@ -2108,17 +2222,9 @@ fn audit_ci_run_script_line(
         for tok in rem_words {
             if is_env_assignment_word(tok) {
                 if let Some((var_name, _)) = tok.split_once('=') {
-                    if matches!(
-                        var_name,
-                        "PATH"
-                            | "CARGO_HOME"
-                            | "BASH_ENV"
-                            | "ENV"
-                            | "LD_PRELOAD"
-                            | "RUSTC"
-                            | "RUSTC_WRAPPER"
-                    ) {
-                        let reason = format!("prior `{var_name}` override");
+                    if is_sensitive_gate_env_var(var_name) {
+                        let clean_var = var_name.trim_end_matches('+');
+                        let reason = format!("prior `{clean_var}` override");
                         ctl.hijacked_reason.get_or_insert(reason);
                     }
                 }
@@ -2175,8 +2281,10 @@ fn audit_ci_run_script_line(
             base_idx += 1;
         }
         if let Some(bcmd) = words.get(base_idx).map(String::as_str) {
+            let bcmd_base = bcmd.rsplit('/').next().unwrap_or(bcmd);
+            let tail = &words[base_idx + 1..];
             if matches!(
-                bcmd,
+                bcmd_base,
                 "exit"
                     | "exec"
                     | "return"
@@ -2188,31 +2296,75 @@ fn audit_ci_run_script_line(
                     | "shopt"
                     | "enable"
                     | "hash"
+                    | "cd"
+                    | "pushd"
+                    | "popd"
+                    | "chroot"
             ) {
                 let reason = format!("prior `{bcmd}` command");
                 ctl.hijacked_reason.get_or_insert(reason);
-            } else if matches!(bcmd, "export" | "unset")
-                && words[base_idx + 1..].iter().any(|w| {
-                    matches!(
-                        w.split('=').next().unwrap_or(""),
-                        "PATH"
-                            | "CARGO_HOME"
-                            | "BASH_ENV"
-                            | "ENV"
-                            | "LD_PRELOAD"
-                            | "RUSTC"
-                            | "RUSTC_WRAPPER"
-                    )
-                })
-            {
+            } else if matches!(
+                bcmd_base,
+                "export" | "unset" | "declare" | "typeset" | "local" | "readonly" | "let"
+            ) && tail.iter().any(|w| {
+                let lhs = w.split('=').next().unwrap_or("");
+                is_sensitive_gate_env_var(lhs)
+            }) {
                 let reason = format!("prior `{bcmd}` environment mutation");
                 ctl.hijacked_reason.get_or_insert(reason);
+            } else if bcmd_base == "printf"
+                && (tail
+                    .windows(2)
+                    .any(|pair| pair[0] == "-v" && is_sensitive_gate_env_var(&pair[1]))
+                    || tail.iter().any(|w| {
+                        w.strip_prefix("-v")
+                            .is_some_and(|rest| !rest.is_empty() && is_sensitive_gate_env_var(rest))
+                    }))
+            {
+                let reason = "prior `printf -v` sensitive variable mutation".to_string();
+                ctl.hijacked_reason.get_or_insert(reason);
+            } else if matches!(bcmd_base, "read" | "readarray" | "mapfile")
+                && tail.iter().any(|w| {
+                    !w.starts_with('-')
+                        && is_sensitive_gate_env_var(w.split('=').next().unwrap_or(w))
+                })
+            {
+                let reason = format!("prior `{bcmd}` sensitive variable mutation");
+                ctl.hijacked_reason.get_or_insert(reason);
+            } else if matches!(
+                bcmd_base,
+                "cp" | "mv" | "ln" | "install" | "rm" | "unlink" | "dd" | "tee" | "truncate"
+            ) && tail
+                .iter()
+                .any(|w| token_mentions_sensitive_env_or_gate_bin(w))
+            {
+                let reason = format!("prior `{bcmd}` gate binary tamper");
+                ctl.hijacked_reason.get_or_insert(reason);
             }
+        }
+        if words.iter().any(|w| {
+            (w.contains('>') && token_mentions_sensitive_env_or_gate_bin(w.trim_start_matches('>')))
+                || (w == ">"
+                    && words
+                        .iter()
+                        .any(|t| token_mentions_sensitive_env_or_gate_bin(t)))
+                || (w == ">>"
+                    && words
+                        .iter()
+                        .any(|t| token_mentions_sensitive_env_or_gate_bin(t)))
+        }) {
+            ctl.hijacked_reason
+                .get_or_insert_with(|| "prior redirection tampering gate binary".into());
         }
         if words
             .iter()
             .any(|w| w.contains("GITHUB_PATH") || w.contains("GITHUB_ENV"))
         {
+            if name == "ci.yml" {
+                errs.push(format!(
+                    "{name}:{line_no}: `GITHUB_PATH`/`GITHUB_ENV` mutation is forbidden in `ci.yml` (prevents cross-step `PATH`/`BASH_ENV` hijacking)"
+                ));
+            }
             ctl.hijacked_reason
                 .get_or_insert_with(|| "prior `GITHUB_PATH`/`GITHUB_ENV` mutation".into());
         }
@@ -2367,7 +2519,11 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut saw_unparseable_on = false;
         let mut saw_self_hosted = folded_lower.contains("self-hosted");
         let mut saw_dynamic_runs_on = false;
+        let mut saw_non_github_hosted_runner = false;
+        let mut saw_any_runs_on_or_reusable_call = false;
         let mut runs_on_indent: Option<usize> = None;
+        let mut runs_on_block_saw_item = false;
+        let mut in_env_block_indent: Option<usize> = None;
         let mut in_block_scalar: Option<(usize, bool)> = None;
         let mut container_or_services_indent: Option<usize> = None;
         let mut pending_checkout: Option<PendingCheckout> = None;
@@ -2446,11 +2602,34 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
+            if let Some(e_indent) = in_env_block_indent {
+                if indent <= e_indent {
+                    in_env_block_indent = None;
+                }
+            }
             if let Some(r_indent) = runs_on_indent {
                 if indent <= r_indent {
+                    if !runs_on_block_saw_item {
+                        saw_non_github_hosted_runner = true;
+                    }
                     runs_on_indent = None;
-                } else if decoded_line.contains("${{") {
-                    saw_dynamic_runs_on = true;
+                    runs_on_block_saw_item = false;
+                } else {
+                    if decoded_line.contains("${{") {
+                        saw_dynamic_runs_on = true;
+                        saw_non_github_hosted_runner = true;
+                    }
+                    let item = trimmed.trim_start_matches('-').trim();
+                    if item.contains(':') {
+                        // `runs-on: { group: ..., labels: ... }` 등 group/labels 블록 매핑은 커스텀/self-hosted 러너 풀이다.
+                        runs_on_block_saw_item = true;
+                        saw_non_github_hosted_runner = true;
+                    } else if !item.is_empty() {
+                        runs_on_block_saw_item = true;
+                        if !is_allowed_github_hosted_runner_label(item) {
+                            saw_non_github_hosted_runner = true;
+                        }
+                    }
                 }
             }
             if indent == 0 {
@@ -2665,9 +2844,52 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     ));
                 }
 
+                if name == "ci.yml" {
+                    if k == "working-directory" && !is_repo_root_working_dir(&v) {
+                        errs.push(format!(
+                            "{name}:{line_no}: non-root `working-directory: {v}` is forbidden in `ci.yml` (prevents `klaw-gov --root .` directory redirection)"
+                        ));
+                    }
+                    if k == "shell" && !is_allowed_ci_shell_spec(&v) {
+                        errs.push(format!(
+                            "{name}:{line_no}: custom or non-executing `shell: {v}` is forbidden in `ci.yml`"
+                        ));
+                    }
+                    if k == "path" && pending_checkout.is_some() && !is_repo_root_working_dir(&v) {
+                        errs.push(format!(
+                            "{name}:{line_no}: non-root `actions/checkout` `path: {v}` is forbidden in `ci.yml`"
+                        ));
+                    }
+                    if k == "env" {
+                        if v.trim().is_empty() {
+                            in_env_block_indent = Some(indent);
+                        } else if !v.trim().starts_with('{') {
+                            errs.push(format!(
+                                "{name}:{line_no}: scalar `env: {v}` is forbidden in `ci.yml`"
+                            ));
+                        }
+                    } else if (in_env_block_indent.is_some() || cur.contains("env:"))
+                        && is_sensitive_gate_env_var(&k)
+                    {
+                        errs.push(format!(
+                            "{name}:{line_no}: overriding sensitive environment variable `{k}` via `env:` is forbidden in `ci.yml`"
+                        ));
+                    }
+                    if k == "run"
+                        && (decoded_line.to_ascii_lowercase().contains("github_path")
+                            || decoded_line.to_ascii_lowercase().contains("github_env"))
+                    {
+                        errs.push(format!(
+                            "{name}:{line_no}: `GITHUB_PATH`/`GITHUB_ENV` mutation is forbidden in `ci.yml`"
+                        ));
+                    }
+                }
+
                 if k == "runs-on" {
+                    saw_any_runs_on_or_reusable_call = true;
                     if v.trim().is_empty() {
                         runs_on_indent = Some(indent);
+                        runs_on_block_saw_item = false;
                     } else {
                         let runs_norm = decode_yaml_double_quoted_line(&v).to_ascii_lowercase();
                         if runs_norm.contains("self-hosted") {
@@ -2675,6 +2897,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                         }
                         if runs_norm.contains("${{") {
                             saw_dynamic_runs_on = true;
+                        }
+                        if runs_on_value_has_non_github_hosted_runner(&v) {
+                            saw_non_github_hosted_runner = true;
                         }
                     }
                 }
@@ -2723,6 +2948,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                                 Some("yml") | Some("yaml")
                             )
                         {
+                            saw_any_runs_on_or_reusable_call = true;
                             let canon =
                                 fs::canonicalize(root.join(rel)).unwrap_or_else(|_| root.join(rel));
                             local_wf_calls.insert(canon);
@@ -2730,11 +2956,15 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     } else if let Some((_, after_wf)) =
                         uses_target.split_once("/.github/workflows/")
                     {
+                        saw_any_runs_on_or_reusable_call = true;
                         let wf_rel_part = after_wf.split('@').next().unwrap_or(after_wf);
                         let candidate = root.join(".github/workflows").join(wf_rel_part);
                         if candidate.is_file() {
                             let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
                             local_wf_calls.insert(canon);
+                        } else {
+                            // 외부 저장소 reusable workflow 호출은 내부 러너를 검증할 수 없으므로 비신뢰 러너로 간주한다.
+                            saw_non_github_hosted_runner = true;
                         }
                     }
                     let is_checkout = verify_uses_target(
@@ -2790,6 +3020,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             }
         }
 
+        if runs_on_indent.is_some() && !runs_on_block_saw_item {
+            saw_non_github_hosted_runner = true;
+        }
         finalize_checkout(&name, &mut pending_checkout, &mut errs);
         let mut disallowed_triggers: Vec<String> = triggers
             .iter()
@@ -2800,8 +3033,11 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             disallowed_triggers.push("<missing-or-unparsed-on>".into());
         }
         let has_untrusted_trigger = !disallowed_triggers.is_empty();
-        let has_untrusted_runner =
-            name == "gpu-parity.yml" || saw_self_hosted || saw_dynamic_runs_on;
+        let has_untrusted_runner = name == "gpu-parity.yml"
+            || saw_self_hosted
+            || saw_dynamic_runs_on
+            || saw_non_github_hosted_runner
+            || !saw_any_runs_on_or_reusable_call;
 
         wf_graph.insert(
             wf_canon,
@@ -4372,4 +4608,211 @@ fn inv06_inv10_serde_json_workspace_feature_unification_determinism() {
     let raw_box: Box<serde_json::value::RawValue> =
         serde_json::from_str(raw_payload).expect("raw_value feature active");
     assert_eq!(raw_box.get(), raw_payload);
+}
+
+#[test]
+fn inv10_round4_reachability_step_and_runner_allowlist_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_verify_sc_inv10_r4_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let supply_line = "klaw-gov supply-chain-check --root .";
+    let install_step = "      - name: Install klaw-gov\n";
+
+    // 1. validNB-1 (shell reachability & indirect env / gate binary tampering inside run: script)
+    for (i, bypass) in [
+        "cd /tmp\n          klaw-gov supply-chain-check --root .",
+        "pushd /tmp\n          klaw-gov supply-chain-check --root .",
+        "popd\n          klaw-gov supply-chain-check --root .",
+        "builtin cd /tmp\n          klaw-gov supply-chain-check --root .",
+        "printf -v PATH '/tmp/fake'\n          klaw-gov supply-chain-check --root .",
+        "printf -vPATH '/tmp/fake'\n          klaw-gov supply-chain-check --root .",
+        "printf -v BASH_ENV '/tmp/evil.sh'\n          klaw-gov supply-chain-check --root .",
+        "read -r PATH <<< /tmp/fake\n          klaw-gov supply-chain-check --root .",
+        "declare PATH=/tmp/fake\n          klaw-gov supply-chain-check --root .",
+        "typeset -x CARGO_HOME=/tmp/fake\n          klaw-gov supply-chain-check --root .",
+        "PATH+=/tmp/fake\n          klaw-gov supply-chain-check --root .",
+        "cp /bin/true $HOME/.cargo/bin/klaw-gov\n          klaw-gov supply-chain-check --root .",
+        "ln -sf /bin/true ~/.cargo/bin/klaw-gov\n          klaw-gov supply-chain-check --root .",
+        "mv /bin/true /tmp/klaw-gov\n          klaw-gov supply-chain-check --root .",
+        "install -m 755 /bin/true $HOME/.cargo/bin/klaw-gov\n          klaw-gov supply-chain-check --root .",
+        "cat /bin/true > $HOME/.cargo/bin/klaw-gov\n          klaw-gov supply-chain-check --root .",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = tmp_base.join(format!("r4_shell_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(supply_line, bypass, 1);
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("standalone simple command"))
+                && errs
+                    .iter()
+                    .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "Round 4 shell reachability/tamper bypass #{i} `{bypass}` must be rejected: {errs:#?}"
+        );
+    }
+
+    // 2. validNB-2 (step/job-level working-directory, shell, checkout path, env, and prior-step GITHUB_PATH/GITHUB_ENV)
+    for (i, mutated) in [
+        ci_original.replacen(
+            "      - name: Run governance checks\n",
+            "      - name: Run governance checks\n        working-directory: /tmp\n",
+            1,
+        ),
+        ci_original.replacen(
+            "  governance:\n    runs-on: ubuntu-latest\n",
+            "  governance:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        working-directory: /tmp\n",
+            1,
+        ),
+        ci_original.replacen(
+            "      - name: Run governance checks\n",
+            "      - name: Run governance checks\n        shell: true {0}\n",
+            1,
+        ),
+        ci_original.replacen(
+            "  governance:\n    runs-on: ubuntu-latest\n",
+            "  governance:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: python3 {0}\n",
+            1,
+        ),
+        ci_original.replacen(
+            "          fetch-depth: 0\n          persist-credentials: false\n",
+            "          fetch-depth: 0\n          persist-credentials: false\n          path: subdir\n",
+            1,
+        ),
+        ci_original.replacen(
+            install_step,
+            "      - name: Hijack PATH\n        run: echo \"/tmp/fake\" >> $GITHUB_PATH\n      - name: Install klaw-gov\n",
+            1,
+        ),
+        ci_original.replacen(
+            install_step,
+            "      - name: Hijack BASH_ENV\n        run: |\n          echo \"BASH_ENV=/tmp/evil.sh\" >> \"$GITHUB_ENV\"\n      - name: Install klaw-gov\n",
+            1,
+        ),
+        ci_original.replacen(
+            "      - name: Run governance checks\n",
+            "      - name: Run governance checks\n        env:\n          PATH: /tmp/fake\n",
+            1,
+        ),
+        ci_original.replacen(
+            "      - name: Run governance checks\n",
+            "      - name: Run governance checks\n        env: { BASH_ENV: /tmp/evil.sh }\n",
+            1,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_ne!(mutated, ci_original, "step mutation {i} did not apply");
+        let p = tmp_base.join(format!("r4_step_{i}"));
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("ci.yml")),
+            "Round 4 step-level bypass #{i} must be rejected: {errs:#?}"
+        );
+    }
+
+    // POS for validNB-2: explicit `shell: bash` and `working-directory: .` on governance step pass cleanly.
+    {
+        let p = tmp_base.join("r4_step_pos");
+        copy_fixture(&real_root, &p);
+        let benign = ci_original.replacen(
+            "      - name: Run governance checks\n",
+            "      - name: Run governance checks\n        working-directory: .\n        shell: bash\n        env:\n          CARGO_TERM_COLOR: always\n",
+            1,
+        );
+        assert_ne!(benign, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &benign).unwrap();
+        let e_pos = audit_supply_chain(&p);
+        assert!(
+            e_pos.is_empty(),
+            "explicit `working-directory: .` and `shell: bash` must pass: {e_pos:#?}"
+        );
+    }
+
+    // 3. validNB-3 (GitHub-hosted runner label allowlist: custom labels like `klaw-gpu` without `self-hosted` literal)
+    let reusable_custom_only = "name: ReusableCustomRunner\non:\n  workflow_call:\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: klaw-gpu\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+    for (tag, wf_body) in [
+        (
+            "t1_wfrun_custom_scalar",
+            "name: T1\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: klaw-gpu\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+        (
+            "t2_pr_custom_array",
+            "name: T2\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: [klaw-gpu]\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+        (
+            "t8_comment_custom_block_seq",
+            "name: T8\non:\n  issue_comment:\n    types: [created]\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on:\n      - klaw-gpu\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+        (
+            "t9_pr_group_labels_map",
+            "name: T9\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on:\n      group: gpu-runners\n      labels: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n",
+        ),
+    ] {
+        let p = tmp_base.join(tag);
+        copy_fixture(&real_root, &p);
+        fs::write(p.join(".github/workflows/custom-runner.yml"), wf_body).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("custom-runner.yml")
+                    && e.contains("self-hosted or dynamic-runner workflow allows only")
+            }),
+            "{tag}: custom runner label without `self-hosted` literal on untrusted trigger must be rejected: {errs:#?}"
+        );
+    }
+
+    // Transitive workflow_run -> reusable-custom-runner (`runs-on: klaw-gpu`) must also be rejected.
+    {
+        let p = tmp_base.join("t3_wfrun_transitive_custom");
+        copy_fixture(&real_root, &p);
+        fs::write(
+            p.join(".github/workflows/reusable-custom.yml"),
+            reusable_custom_only,
+        )
+        .unwrap();
+        let caller = "name: WfRunCustomCaller\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\npermissions:\n  contents: read\njobs:\n  c:\n    uses: ./.github/workflows/reusable-custom.yml\n";
+        fs::write(p.join(".github/workflows/wfrun-custom-caller.yml"), caller).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("wfrun-custom-caller.yml")
+                    && e.contains("reusable-custom.yml")
+                    && e.contains("workflow_run")
+            }),
+            "workflow_run -> reusable workflow with custom `runs-on: klaw-gpu` must be rejected: {errs:#?}"
+        );
+    }
+
+    // POS for validNB-3: trusted `push`/`workflow_dispatch` on `runs-on: klaw-gpu` AND PR on standard GitHub-hosted labels (`ubuntu-24.04`, `macos-15`, `windows-2025`) pass cleanly.
+    {
+        let p = tmp_base.join("r4_runner_pos");
+        copy_fixture(&real_root, &p);
+        let trusted_custom = "name: TrustedCustom\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  g:\n    runs-on: klaw-gpu\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+        let pr_gh_hosted = "name: PrGhHosted\non:\n  pull_request:\npermissions:\n  contents: read\njobs:\n  u:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n  m:\n    runs-on: [macos-15]\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          persist-credentials: false\n";
+        fs::write(
+            p.join(".github/workflows/trusted-custom.yml"),
+            trusted_custom,
+        )
+        .unwrap();
+        fs::write(p.join(".github/workflows/pr-gh-hosted.yml"), pr_gh_hosted).unwrap();
+        let e_pos = audit_supply_chain(&p);
+        assert!(
+            e_pos.is_empty(),
+            "trusted custom runner and PR GitHub-hosted allowlist runners must pass: {e_pos:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
 }
