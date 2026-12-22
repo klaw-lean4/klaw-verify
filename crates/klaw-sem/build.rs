@@ -62,11 +62,12 @@ fn main() {
     let worker_hash = buildsig::hash_files(rust_root, &worker_refs, "KLW_SEM_WORKER");
 
     // 유닛 단위 문장 분석(Earley·품사 격자·IR 직렬화)에 영향을 주는 코어 해시 (#54 B3):
-    // `junyong`/`chains`/`penalty`/`klaw-rec`/`main.rs` 글루만 바뀐 경우에는 이 해시가 불변이므로
+    // `junyong`/`chains`/`penalty`/`main.rs` 글루/`tests.rs` 만 바뀐 경우에는 이 해시가 불변이므로
     // `prepare_sem_dir_for_run` 이 영(0) 델타 `CodeDeltaSpec` 을 안전하게 자동 파생할 수 있다.
-    // (단 `ksem-front`/`klaw-knp` 태그, 루트 프로파일, 툴체인, buildsig 변경 시에는 즉시 회전해야 과소 무효화가 없다.)
-    // `unit_core_files` 는 `sem.rs` 가 직접 호출하는 `unit_cas`·`manifest`·`total`·`pyjson` 과 `klaw-rec/src/**`
-    // 전이 폐쇄를 모두 포함한다 (#38 validNB-1). `junyong`/`chains`/`penalty`/`main.rs` 글루/`tests.rs` 는
+    // (단 `ksem-front`/`klaw-knp` 태그, 루트 프로파일, 툴체인, buildsig, `klaw-rec/src/**` 변경 시에는 즉시 회전해야 과소 무효화가 없다.)
+    // `unit_core_files` 는 `lib.rs`·`sem.rs`·`unit_cas`·`manifest`·`total`·`pyjson` 과 `klaw-rec/src/**` 전이 폐쇄,
+    // `common_sem_meta`(klaw-sem·klaw-rec·루트 매니페스트, 툴체인, `buildsig.rs`, 양쪽 `build.rs`, `Cargo.lock#klaw-sem`)를
+    // 모두 포함하므로 `klaw-rec` 의미가 바뀌면 이 해시도 회전한다 (#38 validNB-1). `junyong`/`chains`/`penalty`/`main.rs` 글루/`tests.rs` 는
     // 여전히 제외되어 이들만 바뀐 경우 영(0) 델타 자동 파생이 승계된다.
     let mut unit_core_files: Vec<String> = vec![
         "klaw-sem/src/lib.rs".into(),
