@@ -2,18 +2,29 @@
 name = "klaw-gpu"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+rust-version = "1.100"
 description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with canonical SPPF DAG reconstruction and CPU fallback (#456)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-gpu"
+path = "src/main.rs"
 
 [dependencies]
-bytemuck = { version = "1.18", features = ["derive"] }
-klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
-klaw-norm = { path = "../klaw-norm" }
-ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
-ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
-libloading = "0.8"
-pollster = "0.4"
-rayon = "1"
-serde_json = "1"
-sha2 = "0.10"
-wgpu = "23"
+bytemuck.workspace = true
+klaw-knp.workspace = true
+klaw-norm.workspace = true
+ksem-earley.workspace = true
+ksem-front.workspace = true
+libloading.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wgpu.workspace = true

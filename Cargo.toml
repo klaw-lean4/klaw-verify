@@ -1,3 +1,42 @@
 [workspace]
 members = ["crates/*"]
 resolver = "2"
+
+[workspace.dependencies]
+aho-corasick = "1"
+bytemuck = { version = "1.18", features = ["derive"] }
+fancy-regex = "0.14"
+indexmap = "2"
+klaw-check = { path = "crates/klaw-check" }
+klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
+klaw-norm = { path = "crates/klaw-norm" }
+klaw-rec = { path = "crates/klaw-rec" }
+klaw-resolve = { path = "crates/klaw-resolve" }
+klaw-sem = { path = "crates/klaw-sem" }
+klaw-spec = { git = "https://github.com/klaw-lean4/klaw-spec.git", tag = "v0.1.1" }
+klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
+ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
+ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
+libc = "0.2"
+libloading = "0.8"
+md-5 = "0.10"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-rational = "0.4"
+num-traits = "0.2"
+pollster = "0.4"
+quick-xml = "0.37"
+rayon = "1"
+regex = { version = "1", features = ["unicode-case"] }
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
+sha2 = "0.10"
+thiserror = "1"
+unicode-normalization = "0.1"
+wgpu = "23"
+zstd = { version = "0.14", default-features = false, features = ["vendored"] }
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true
