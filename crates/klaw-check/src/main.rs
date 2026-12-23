@@ -730,8 +730,9 @@ fn check_envelope_digest_prefix(magic: &[u8; 8], key: &str, payload_len: u64) ->
     h
 }
 
-/// 64 KiB 고정 청크 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 캐시 봉투를 원자 기록한다 (`nb-1`).
-/// `serde_json::to_vec` 전체 버퍼 할당 없이 `BufWriter<File>` 로 직렬화한 뒤 길이를 확정해 헤더를 완성한다.
+/// 64 KiB 고정 청크 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 캐시 봉투를 원자 기록한다 (`nb-1`, `INV-07` 등급 B).
+/// `serde_json::to_vec` 전체 버퍼 할당 없이 `BufWriter<File>` 로 직렬화한 뒤 길이를 확정해 헤더를 완성하며,
+/// 로드 시 기대 키 전 축 바인딩 `SHA-256` 선검증·퇴거가 보장되므로 파일당 `sync_all` 없이 `create_new` + `flush` + `close` + 잠금 `rename` 만 수행한다.
 fn write_cache_envelope_json_streaming<T: Serialize>(
     dst: &Path,
     magic: &[u8; 8],
@@ -783,7 +784,6 @@ fn write_cache_envelope_json_streaming<T: Serialize>(
         f.write_all(&payload_len.to_le_bytes())?;
         f.write_all(&digest)?;
         f.flush()?;
-        f.sync_all()?;
         Ok(())
     })();
     if ok.is_err() || !publish_cache_file(&tmp, dst) {
@@ -2641,6 +2641,135 @@ mod tests {
         let st_post_heal2 = run_check(&a_post_heal2).unwrap();
         assert_eq!((st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses), (3, 0));
         assert_eq!((st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses), (1, 0));
+
+        // E-3) INV-07 등급 B 4종 표준 손상 대조 (0B 빈 파일, 헤더/페이로드 절단, 유효 길이 내부 0x00 페이지 손상, 타 키 유효 봉투 치환):
+        //      이전 전환 단계의 비활성 팩을 먼저 비워 활성 팩만 정확히 시드한 뒤(INV-03 공허 통과 차단),
+        //      KLWCE01(활성 edges/*.pack 3개) 및 KLWCA01(활성 annex/*.pack 1개) 전 파일이 패닉 없이 100% Miss + 퇴거 후 재계산 0-Diff로 자가 치유됨을 검증한다.
+        {
+            let tier_b_cache = root.join("e3_tier_b_cache");
+            let (_, a_seed3) = mk_args("e3_seed", Some(&tier_b_cache));
+            let st_seed3 = run_check(&a_seed3).unwrap();
+            assert_eq!((st_seed3.edge_law_hits, st_seed3.edge_law_misses), (0, 3));
+            assert_eq!((st_seed3.annex_law_hits, st_seed3.annex_law_misses), (0, 1));
+
+            let mut edge_packs = Vec::new();
+            let mut annex_packs = Vec::new();
+            let mut all_packs = Vec::new();
+            collect_packs(&tier_b_cache, &mut all_packs);
+            all_packs.sort();
+            for p in all_packs {
+                if p.to_string_lossy().contains("/annex/") {
+                    annex_packs.push(p);
+                } else if p.to_string_lossy().contains("/edges/") {
+                    edge_packs.push(p);
+                }
+            }
+            assert_eq!(edge_packs.len(), 3);
+            assert_eq!(annex_packs.len(), 1);
+
+            // 타 키 유효 봉투 준비: edge_packs[2] 의 유효 봉투 바이트를 복사해 edge_packs[0] 에 이식할 준비
+            let wrong_key_edge_envelope = fs::read(&edge_packs[2]).unwrap();
+            assert_ne!(
+                edge_packs[0].file_name(),
+                edge_packs[2].file_name(),
+                "distinct edge packs must have distinct key filenames"
+            );
+
+            // (d) edge_packs[0]: 타 키의 완전히 유효한 KLWCE01 봉투 복사 치환 (기대 key 불일치로 Miss·퇴거되어야 함)
+            fs::write(&edge_packs[0], &wrong_key_edge_envelope).unwrap();
+            // (a) edge_packs[1]: 0B 빈 파일
+            fs::write(&edge_packs[1], b"").unwrap();
+            // (c) edge_packs[2]: 외측 헤더·파일 길이는 그대로 두고 페이로드 내부 영역을 0x00 으로 덮어쓴 비순차 페이지 플러시 손상
+            {
+                let mut raw = fs::read(&edge_packs[2]).unwrap();
+                let plen = raw.len() - CHECK_ENVELOPE_HEADER_LEN;
+                assert!(plen >= 8, "edge payload must be non-trivial");
+                let mid_start = CHECK_ENVELOPE_HEADER_LEN + plen / 4;
+                let mid_end = (CHECK_ENVELOPE_HEADER_LEN + (plen * 3) / 4).max(mid_start + 1);
+                for b in &mut raw[mid_start..mid_end] {
+                    *b = 0;
+                }
+                fs::write(&edge_packs[2], &raw).unwrap();
+            }
+            // (a/b/c/d on KLWCA01): annex_packs[0] 에 타 키(다른 key 문자열)로 서명된 유효 KLWCA01 봉투 주입 후 단위 read_cache_envelope_json_streaming 4종 직접 검증 + end-to-end 0-Diff
+            {
+                let annex_p = &annex_packs[0];
+                let valid_annex_bytes = fs::read(annex_p).unwrap();
+                let annex_key = annex_p
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+
+                // KLWCA01 (a) 0B
+                fs::write(annex_p, b"").unwrap();
+                assert!(
+                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                        annex_p,
+                        ANNEX_ENVELOPE_MAGIC,
+                        &annex_key
+                    )
+                    .is_none()
+                );
+                assert!(!annex_p.exists(), "0B annex pack must be evicted");
+
+                // KLWCA01 (b) 유효 헤더 길이보다 짧은 절단 및 페이로드 중간 절단
+                fs::write(annex_p, &valid_annex_bytes[..valid_annex_bytes.len() - 3]).unwrap();
+                assert!(
+                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                        annex_p,
+                        ANNEX_ENVELOPE_MAGIC,
+                        &annex_key
+                    )
+                    .is_none()
+                );
+                assert!(!annex_p.exists(), "truncated annex pack must be evicted");
+
+                // KLWCA01 (c) 파일 길이·헤더 유지 + 내부 바이트 0x00 페이지 손상
+                let mut zeroed_annex = valid_annex_bytes.clone();
+                for b in &mut zeroed_annex[CHECK_ENVELOPE_HEADER_LEN..valid_annex_bytes.len()] {
+                    *b = 0;
+                }
+                fs::write(annex_p, &zeroed_annex).unwrap();
+                assert!(
+                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                        annex_p,
+                        ANNEX_ENVELOPE_MAGIC,
+                        &annex_key
+                    )
+                    .is_none()
+                );
+                assert!(!annex_p.exists(), "zeroed-page annex pack must be evicted");
+
+                // KLWCA01 (d) 타 키로 정상 서명된 유효 KLWCA01 봉투를 annex_p 에 주입 -> end-to-end run_check 에서 Miss + 0-Diff 치유
+                write_cache_envelope_json_streaming(
+                    annex_p,
+                    ANNEX_ENVELOPE_MAGIC,
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    &CachedAnnexRunRef { faults: &[] },
+                );
+                assert!(annex_p.exists());
+            }
+
+            let (d_heal3_inc, a_heal3_inc) = mk_args("e3_tier_b_heal", Some(&tier_b_cache));
+            let st_heal3 = run_check(&a_heal3_inc).unwrap();
+            assert_eq!(
+                (st_heal3.edge_law_hits, st_heal3.edge_law_misses),
+                (0, 3),
+                "wrong-key, 0B, and zeroed-page KLWCE01 packs must all miss and self-heal"
+            );
+            assert_eq!(
+                (st_heal3.annex_law_hits, st_heal3.annex_law_misses),
+                (0, 1),
+                "wrong-key KLWCA01 pack must miss and self-heal"
+            );
+            assert_zero_diff(&d_alt_del_cold, &d_heal3_inc, "tier_b_four_corruptions_self_heal");
+
+            let (_, a_post_heal3) = mk_args("e3_post_heal", Some(&tier_b_cache));
+            let st_post_heal3 = run_check(&a_post_heal3).unwrap();
+            assert_eq!((st_post_heal3.edge_law_hits, st_post_heal3.edge_law_misses), (3, 0));
+            assert_eq!((st_post_heal3.annex_law_hits, st_post_heal3.annex_law_misses), (1, 0));
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

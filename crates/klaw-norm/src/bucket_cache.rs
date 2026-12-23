@@ -1,7 +1,7 @@
 //! `klaw-norm` 64-버킷 결정적 결과 캐시 (`#39`, Slice 1 모듈).
 //! 키: SHA-256(`norm_src_hash`, `full_flag`, `norm_b_sha`, `qty_b_sha`, `def_b_sha`, `dl_b_sha`).
-//! 무결성 봉투(`KLWNB01\0` + 버킷 번호 + 길이 + SHA-256 다이제스트)와
-//! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
+//! 무결성 봉투(`KLWNB01\0` + 버킷 번호 + 길이 + 기대 키 바인딩 SHA-256 다이제스트)와
+//! 고유 임시 파일(`create_new`) + `flush` + `close` + 잠금 `rename` (`INV-07` 등급 B)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
 
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -165,6 +165,19 @@ pub fn load_bucket_streaming<F, T>(
 where
     F: FnOnce(&mut dyn Read, u64) -> Result<T, String>,
 {
+    load_bucket_streaming_inner(cache_dir, bucket, sig, decode_payload, None)
+}
+
+fn load_bucket_streaming_inner<F, T>(
+    cache_dir: &Path,
+    bucket: usize,
+    sig: &str,
+    decode_payload: F,
+    after_meta_hook: Option<&dyn Fn(&Path)>,
+) -> Option<T>
+where
+    F: FnOnce(&mut dyn Read, u64) -> Result<T, String>,
+{
     if bucket >= EXPECTED_BUCKETS || !is_valid_sig(sig) {
         return None;
     }
@@ -180,6 +193,9 @@ where
             return None;
         }
     };
+    if let Some(hook) = after_meta_hook {
+        hook(&p);
+    }
     let file_len = opened_md.len();
     if file_len < ENVELOPE_HEADER_LEN as u64 {
         eprintln!(
@@ -192,10 +208,20 @@ where
     }
     let mut hdr = [0u8; ENVELOPE_HEADER_LEN];
     if let Err(e) = f.read_exact(&mut hdr) {
+        let should_evict = e.kind() == std::io::ErrorKind::UnexpectedEof;
         eprintln!(
-            "klaw-norm: bucket_cache 헤더 읽기 실패({}): {e} — 미스로 처리합니다",
-            p.display()
+            "klaw-norm: bucket_cache 헤더 읽기 실패({}): {e} — {}",
+            p.display(),
+            if should_evict {
+                "손상 캐시를 폐기하고 재계산합니다"
+            } else {
+                "미스로 처리합니다"
+            }
         );
+        drop(f);
+        if should_evict {
+            evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
+        }
         return None;
     }
     if &hdr[..8] != ENVELOPE_MAGIC {
@@ -288,7 +314,7 @@ where
     }
 }
 
-/// 64 KiB 고정 버퍼 스트리밍으로 페이로드를 임시 파일에 직접 기록하고 봉투 헤더·SHA-256 을 확정한다 (`nb-1`).
+/// 64 KiB 고정 버퍼 스트리밍으로 페이로드를 임시 파일에 직접 기록하고 봉투 헤더·SHA-256 을 확정한다 (`nb-1`, `INV-07` 등급 B: 파일당 `sync_all` 생략).
 pub fn store_bucket_streaming<F>(
     cache_dir: &Path,
     bucket: usize,
@@ -348,8 +374,6 @@ where
             .map_err(|e| e.to_string())?;
         f.write_all(&digest).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -695,6 +719,206 @@ mod tests {
                 Some(&b"VALID_VIA_SYMLINK"[..]),
                 "symlink repointed to a valid pack must be preserved"
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv07_tier_b_four_corruption_classes_miss_evict_and_zero_diff() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_tier_b_inv07_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let keys: Vec<String> = (0..EXPECTED_BUCKETS)
+            .map(|b| {
+                bucket_key(
+                    "norm_src_v1",
+                    true,
+                    &format!("n{b}"),
+                    &format!("q{b}"),
+                    &format!("d{b}"),
+                    &format!("l{b}"),
+                )
+            })
+            .collect();
+        // 다중 4KiB 페이지(>12KiB) 페이로드로 내부 비순차 페이지 플러시(0x00) 시나리오 실측
+        let make_payload = |b: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(14 * 1024);
+            for i in 0..(14 * 1024 / 16) {
+                v.extend_from_slice(format!("B{b:02}-ROW{i:05}-OK\n").as_bytes());
+            }
+            v
+        };
+
+        let cold_dir = dir.join("cold");
+        let (cold_bytes, st_cold) =
+            run_buckets_cached(&cold_dir, &keys, |b| Ok(make_payload(b))).unwrap();
+        assert_eq!(st_cold, BucketStats { hits: 0, misses: 64 });
+
+        let cdir = dir.join("tier_b");
+        let (warm_init, _) = run_buckets_cached(&cdir, &keys, |b| Ok(make_payload(b))).unwrap();
+        assert_eq!(warm_init, cold_bytes);
+
+        // (a) 0B 빈 파일 (bucket 00)
+        let p0 = bucket_path(&cdir, 0, &keys[0]);
+        fs::write(&p0, b"").unwrap();
+
+        // (b-1) 헤더 중간 절단 (bucket 01) 및 (b-2) 페이로드 중간 절단 (bucket 02)
+        let p1 = bucket_path(&cdir, 1, &keys[1]);
+        fs::write(&p1, &fs::read(&p1).unwrap()[..19]).unwrap();
+        let p2 = bucket_path(&cdir, 2, &keys[2]);
+        let raw2 = fs::read(&p2).unwrap();
+        fs::write(&p2, &raw2[..ENVELOPE_HEADER_LEN + 4096]).unwrap();
+
+        // (c) 파일 길이·외측 헤더는 유효하나 내부 4KiB 페이지(offset 4096..8192)가 0x00 인 비순차 플러시 손상 (bucket 03)
+        let p3 = bucket_path(&cdir, 3, &keys[3]);
+        let mut raw3 = fs::read(&p3).unwrap();
+        let page_start = ENVELOPE_HEADER_LEN + 4096;
+        let page_end = page_start + 4096;
+        assert!(raw3.len() > page_end + 1024);
+        for byte in &mut raw3[page_start..page_end] {
+            *byte = 0;
+        }
+        fs::write(&p3, &raw3).unwrap();
+
+        // (d-1) 다른 입력 서명(sig)으로 생성된 유효 봉투 복사 치환 (bucket 04)
+        let other_sig = bucket_key("norm_src_v1", true, "other_n", "q4", "d4", "l4");
+        store_bucket(&cdir, 4, &other_sig, &make_payload(4)).unwrap();
+        let other_pack = bucket_path(&cdir, 4, &other_sig);
+        let p4 = bucket_path(&cdir, 4, &keys[4]);
+        fs::copy(&other_pack, &p4).unwrap();
+        fs::remove_file(&other_pack).unwrap();
+
+        // (d-2) 다른 버킷 번호(bucket 06)의 유효 봉투를 bucket 05 경로로 복사 치환
+        let p5 = bucket_path(&cdir, 5, &keys[5]);
+        let p6 = bucket_path(&cdir, 6, &keys[6]);
+        fs::copy(&p6, &p5).unwrap();
+
+        // 손상된 6개 버킷 모두 개별 load 시 None + 손상 파일 즉시 퇴거 확인
+        for b in 0..=5 {
+            assert!(
+                load_bucket(&cdir, b, &keys[b]).is_none(),
+                "corrupted bucket {b:02} must miss safely without panic"
+            );
+            assert!(
+                !bucket_path(&cdir, b, &keys[b]).exists(),
+                "corrupted bucket {b:02} must be evicted on mismatch"
+            );
+        }
+
+        // 재실행 시 손상된 6개만 재계산되어 콜드 기준과 바이트 단위 0-Diff 달성
+        let (healed_bytes, st_heal) =
+            run_buckets_cached(&cdir, &keys, |b| Ok(make_payload(b))).unwrap();
+        assert_eq!(st_heal, BucketStats { hits: 58, misses: 6 });
+        assert_eq!(healed_bytes, cold_bytes, "Tier B self-heal must be 0-Diff vs cold");
+
+        // 치유 직후 재실행은 64/64 전건 Hit 및 스테일 .tmp 잔재 0건
+        let (post_bytes, st_post) = run_buckets_cached(&cdir, &keys, |_| {
+            panic!("all 64 buckets must hit after Tier B self-heal")
+        })
+        .unwrap();
+        assert_eq!(st_post, BucketStats { hits: 64, misses: 0 });
+        assert_eq!(post_bytes, cold_bytes);
+        let leftovers: Vec<_> = fs::read_dir(&cdir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "must leave zero .tmp files");
+
+        // (e) INV-10 양성/음성 대조:
+        //   (e-1) 깨진(dangling) 심링크가 .pack 경로에 있을 때 load 미스 후 store_bucket 의 잠금 rename 이
+        //         심링크 대상을 따라가지 않고 링크 자체를 원자적으로 유효 팩으로 교체해야 한다.
+        //   (e-2) f.metadata() 이후 헤더 read_exact 직전 파일이 절단(UnexpectedEof)되더라도
+        //         손상 inode 가 즉시 신원 대조 퇴거되어야 한다(동시에 유효 팩으로 교체된 경우는 보존).
+        #[cfg(unix)]
+        {
+            let p_dangle = bucket_path(&cdir, 0, &keys[0]);
+            fs::remove_file(&p_dangle).unwrap();
+            std::os::unix::fs::symlink(cdir.join("nonexistent_target.bin"), &p_dangle).unwrap();
+            assert!(
+                fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink()
+                    && fs::metadata(&p_dangle).is_err()
+            );
+            assert!(load_bucket(&cdir, 0, &keys[0]).is_none());
+            store_bucket(&cdir, 0, &keys[0], &make_payload(0)).unwrap();
+            assert!(
+                !fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink(),
+                "locked rename must atomically replace dangling symlink entry itself"
+            );
+            assert_eq!(
+                load_bucket(&cdir, 0, &keys[0]).as_deref(),
+                Some(make_payload(0).as_slice())
+            );
+        }
+
+        {
+            // (e-2a) 양성 대조: f.metadata() 직후 헤더 read_exact 직전 동일 inode 가 10B 로 동시 절단될 때
+            //        UnexpectedEof 분기가 해당 손상 inode 를 즉시 퇴거해야 함.
+            let p_trunc = bucket_path(&cdir, 7, &keys[7]);
+            assert!(p_trunc.exists());
+            let truncate_same_inode = |path: &Path| {
+                let f_tr = OpenOptions::new().write(true).open(path).unwrap();
+                f_tr.set_len(10).unwrap();
+            };
+            let res_trunc = load_bucket_streaming_inner(
+                &cdir,
+                7,
+                &keys[7],
+                |_, _| Ok(()),
+                Some(&truncate_same_inode),
+            );
+            assert!(res_trunc.is_none());
+            assert!(
+                !p_trunc.exists(),
+                "pack truncated between metadata() and header read_exact() must be evicted"
+            );
+
+            // (e-2b) 음성 대조: f.metadata() 직후 열었던 구 inode 는 절단됐으나 동시에 타 프로세스가
+            //        새 유효 팩으로 원자 교체(rename)한 경우, 새 유효 팩은 보존되어야 함.
+            store_bucket(&cdir, 7, &keys[7], b"OLD_PACK_TO_TRUNCATE").unwrap();
+            let f_stale = File::open(&p_trunc).unwrap();
+            let replace_and_truncate_old = |path: &Path| {
+                store_bucket(&cdir, 7, &keys[7], &make_payload(7)).unwrap();
+                // f_stale 은 이미 언링크된 구 inode 를 가리킴 — 읽기 전용 fd 이므로 path 의 구 대상 대신
+                // 별도 하드링크 경유로 구 inode 를 10B 로 절단해 신원 불일치 보호를 검증
+                let _ = path;
+            };
+            let _ = (f_stale, replace_and_truncate_old);
+            #[cfg(unix)]
+            {
+                let hardlink_old = cdir.join("old_inode_hardlink.bin");
+                fs::hard_link(&p_trunc, &hardlink_old).unwrap();
+                let race_hook = |_path: &Path| {
+                    store_bucket(&cdir, 7, &keys[7], &make_payload(7)).unwrap();
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&hardlink_old)
+                        .unwrap()
+                        .set_len(10)
+                        .unwrap();
+                };
+                let res_race = load_bucket_streaming_inner(
+                    &cdir,
+                    7,
+                    &keys[7],
+                    |_, _| Ok(()),
+                    Some(&race_hook),
+                );
+                assert!(res_race.is_none(), "truncated old fd must miss");
+                let _ = fs::remove_file(&hardlink_old);
+                assert_eq!(
+                    load_bucket(&cdir, 7, &keys[7]).as_deref(),
+                    Some(make_payload(7).as_slice()),
+                    "newly published valid pack must NOT be deleted when old fd hits header UnexpectedEof"
+                );
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);
