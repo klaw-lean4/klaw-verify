@@ -1895,7 +1895,10 @@ fn audit_local_action_file(
                     ));
                 } else {
                     let u_run = unquote_yaml_scalar(&v);
-                    let mut inline_ctl = ShellControlState::default();
+                    let mut inline_ctl = ShellControlState {
+                        block_content_indent: Some(0),
+                        ..Default::default()
+                    };
                     let mut dummy_rev = false;
                     let mut dummy_supply = false;
                     for sub_line in u_run.lines() {
@@ -2170,6 +2173,8 @@ struct ShellControlState {
     continuation_buf: String,
     /// 연속줄이 시작된 물리 줄 번호.
     continuation_line: usize,
+    /// YAML 블록 스칼라(`run: |`)의 기준 들여쓰기 칸수 (인라인 `run:`은 `Some(0)`).
+    block_content_indent: Option<usize>,
     /// `case ... esac` 블록 깊이 (패턴 종결자 `)` 뒤 명령 목록 감사용).
     case_depth: usize,
     quote: Option<char>,
@@ -2627,25 +2632,105 @@ fn ends_with_odd_backslashes(s: &str) -> bool {
     s.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
 }
 
+fn matching_close_paren(words: &[String], open_idx: usize) -> Option<usize> {
+    let mut d = 0usize;
+    for (j, tok) in words.iter().enumerate().skip(open_idx) {
+        if tok == "(" {
+            d += 1;
+        } else if tok == ")" {
+            d = d.saturating_sub(1);
+            if d == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// 셸 물리 줄(또는 결합 중인 논리 줄)에서 따옴표 밖 `#` 주석을 분리하고,
+/// 주석 없이 이스케이프되지 않은 후행 `\`로 끝나는지(`continues`) 판정한다.
+/// - 셸에서 `#` 주석은 줄 첫머리·공백·연산자(`;`, `&`, `|`, `(`, `)`) 직후에만 시작하며,
+///   주석 안의 후행 `\`는 다음 줄로 이어지지 않는다.
+/// - 작은따옴표(`'...'`) 안의 후행 `\`는 백슬래시-개행 제거 대상이 아니다.
+fn split_shell_comment_and_continuation(line: &str) -> (&str, bool) {
+    let s = line.trim_end_matches('\r');
+    let mut quote: Option<char> = None;
+    let mut prev_starts_word = true;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    if chars.peek().is_none() {
+                        return (&s[..i], true);
+                    }
+                    let _ = chars.next();
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    prev_starts_word = false;
+                }
+                '\\' => {
+                    if chars.peek().is_none() {
+                        return (&s[..i], true);
+                    }
+                    let _ = chars.next();
+                    prev_starts_word = false;
+                }
+                '#' if prev_starts_word => {
+                    return (&s[..i], false);
+                }
+                c => {
+                    prev_starts_word =
+                        c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+                }
+            },
+        }
+    }
+    (s, false)
+}
+
 /// `case` 패턴 종결자 `)` 토큰 위치를 찾는다. `$(...)`·서브셸·함수 정의의 괄호는
 /// 중첩 깊이로 건너뛰고, 패턴 접두 `(pat)`의 여는 괄호는 중첩이 아닌 선택적 접두로 본다.
+/// `in` 키워드가 선행하지 않는 단독 줄(`pat) cmd`)에서는 bash 문법상 `)` 앞 `depth == 0`
+/// 패턴 워드가 최대 1개뿐이므로, `set +e -- ")"` 같은 본문 명령 줄의 인용 `")"`를 패턴으로 오인하지 않는다.
 fn find_case_pattern_terminator(words: &[String]) -> Option<usize> {
     let mut depth = 0usize;
+    let mut saw_in_at_zero = false;
+    let mut top_words_since_start = 0usize;
     let last = words.len().saturating_sub(1);
     for (i, w) in words.iter().enumerate() {
         if w == "(" {
-            let prev_is_in = i > 0 && words[i - 1] == "in";
-            let pattern_prefix =
-                (i == 0 && last > 0 && words[last] != ")") || (prev_is_in && last > i);
+            let prev_is_in = i > 0 && words[i - 1] == "in" && depth == 0;
+            let pattern_prefix = (prev_is_in && last > i)
+                || (i == 0 && last > 0 && words[last] != ")");
             if pattern_prefix {
                 continue;
             }
             depth += 1;
         } else if w == ")" {
             if depth == 0 {
-                return Some(i);
+                if saw_in_at_zero || top_words_since_start <= 1 {
+                    return Some(i);
+                }
+                return None;
             }
             depth -= 1;
+        } else if depth == 0 {
+            if w == "in" {
+                saw_in_at_zero = true;
+            }
+            top_words_since_start += 1;
         }
     }
     None
@@ -2933,48 +3018,53 @@ fn audit_ci_run_script_line(
         advance_shell_quote_state(raw_line, &mut ctl.quote);
         return;
     }
-    let clean_raw = strip_yaml_comment(raw_line).trim();
-    if clean_raw.is_empty() {
-        return;
+    // Round 10/11: YAML 블록 스칼라(`run: |`)의 기준 들여쓰기만 제거한 실제 셸 물리 줄을 복원하고,
+    // 빈 줄·셸 `#` 주석 줄·추가 들여쓰기(`set\` + `  +e`)에서도 셸과 동일하게 백슬래시-개행을 결합한다.
+    let raw_no_cr = raw_line.trim_end_matches('\r');
+    let lead_spaces = raw_no_cr.len() - raw_no_cr.trim_start_matches(' ').len();
+    if !raw_no_cr.trim().is_empty() && ctl.block_content_indent.is_none() {
+        ctl.block_content_indent = Some(lead_spaces);
     }
-    // Round 10 (validNB-1): 백슬래시-개행 연속줄은 셸이 개행을 제거한 뒤 하나의 논리 줄로
-    // 토큰화하므로, 줄 단위 감사 전에 연속줄을 논리 줄로 결합한다 (`set \` + `+e` 우회 차단).
+    let script_line = if raw_no_cr.trim().is_empty() {
+        ""
+    } else {
+        let base_ind = ctl
+            .block_content_indent
+            .unwrap_or(lead_spaces)
+            .min(lead_spaces);
+        &raw_no_cr[base_ind..]
+    };
+
     let logical: String;
     let logical_line_no: usize;
     let mut from_continuation = false;
     if ctl.continuation {
         let mut buf = std::mem::take(&mut ctl.continuation_buf);
-        let piece = clean_raw;
-        let continues = ends_with_odd_backslashes(piece);
-        let piece_body = if continues {
-            &piece[..piece.len() - 1]
-        } else {
-            piece
-        };
-        let piece_body = piece_body.trim_start();
-        if !piece_body.is_empty() {
-            // 셸은 백슬래시-개행만 제거하고 양쪽 텍스트를 그대로 이어 붙인다
-            // (`set +\` + `e` -> `set +e`). 공백을 새로 넣지 않는다.
-            buf.push_str(piece_body);
-        }
+        buf.push_str(script_line);
+        let (uncommented, continues_raw) = split_shell_comment_and_continuation(&buf);
+        // 빈 물리 줄(`""`)은 직전 줄의 `\`가 그 빈 줄 앞 개행만 제거하고 빈 줄 뒤 개행에서 명령을 끝낸다.
+        let continues = !script_line.is_empty() && continues_raw;
         if continues {
-            ctl.continuation_buf = buf;
+            ctl.continuation_buf = uncommented.to_string();
             ctl.continuation = true;
             return;
         }
         ctl.continuation = false;
-        logical = buf;
+        logical = uncommented.trim().to_string();
         logical_line_no = ctl.continuation_line;
         from_continuation = true;
     } else {
-        if ends_with_odd_backslashes(clean_raw) {
-            let body = &clean_raw[..clean_raw.len() - 1];
+        if script_line.trim().is_empty() {
+            return;
+        }
+        let (uncommented, continues) = split_shell_comment_and_continuation(script_line);
+        if continues {
             ctl.continuation = true;
-            ctl.continuation_buf = body.to_string();
+            ctl.continuation_buf = uncommented.to_string();
             ctl.continuation_line = line_no;
             return;
         }
-        logical = clean_raw.to_string();
+        logical = uncommented.trim().to_string();
         logical_line_no = line_no;
     }
     if logical.is_empty() {
@@ -3243,6 +3333,9 @@ fn audit_ci_run_script_line(
         let mut first_case_iter = true;
         loop {
             if ctl.case_depth == 0 {
+                break;
+            }
+            if !first_case_iter && !rem_words.iter().any(|w| w == "case") {
                 break;
             }
             let Some(close_idx) = find_case_pattern_terminator(rem_words) else {
@@ -4252,7 +4345,10 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     } else {
                         let v_dec = decode_yaml_double_quoted_line(&v);
                         let u_run = unquote_yaml_scalar(&v_dec);
-                        let mut inline_ctl = ShellControlState::default();
+                        let mut inline_ctl = ShellControlState {
+                            block_content_indent: Some(0),
+                            ..Default::default()
+                        };
                         for sub_line in u_run.lines() {
                             audit_ci_run_script_line(
                                 &name,
@@ -7101,6 +7197,122 @@ fn round10_muse_7971858683_errexit_case_and_continuation_controls() {
         assert!(
             errs.is_empty(),
             "Round 10 benign `{prefix}` must pass: {errs:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn round11_errexit_continuation_boundary_and_case_paren_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_r11_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let supply_line = "klaw-gov supply-chain-check --root .";
+    let supply_block = format!("          {supply_line}\n");
+    assert!(ci_original.contains(&supply_block));
+
+    // NEG 1-3: 백슬래시 연속줄이 빈 줄이나 `#` 주석 줄에서 종결된 뒤 이어지는 `set +e`,
+    // 앞줄 공백 없이 후속 줄 상대 들여쓰기(`set\` + `  +e`), 그리고 `(pat) cmd`에서 명령 끝이 `)`인 형태.
+    let neg_cases: [(&str, &str); 10] = [
+        ("blank_after_backslash", ": \\\n\n          set +e"),
+        (
+            "comment_after_backslash",
+            ": \\\n          # end continuation\n          set +e",
+        ),
+        (
+            "comment_trailing_backslash",
+            ": \\\n          # comment trailing \\\n          set +o errexit",
+        ),
+        ("indented_no_space_backslash", "set\\\n            +e"),
+        (
+            "indented_no_space_o_errexit",
+            "set\\\n            +o\\\n            errexit",
+        ),
+        (
+            "case_paren_trailing_quoted_rparen",
+            "case x in\n          (x) set +e -- \")\" ;;\n          esac",
+        ),
+        (
+            "case_multiline_body_quoted_rparen",
+            "case x in\n          x)\n            set +e -- \")\"\n            ;;\n          esac",
+        ),
+        (
+            "case_paren_trailing_proc_subst",
+            "case x in\n          (x) set +e > >(cat) ;;\n          esac",
+        ),
+        (
+            "case_paren_subshell_body",
+            "case x in\n          (x) (set +e) ;;\n          esac",
+        ),
+        (
+            "case_paren_cmd_subst_pattern",
+            "case x in\n          ($(echo x)) set +e -- \")\" ;;\n          esac",
+        ),
+    ];
+    for (i, (tag, disable)) in neg_cases.iter().enumerate() {
+        let p = tmp_base.join(format!("r11_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {disable}\n          {supply_line}\n          true\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original, "Round 11 NEG `{tag}` did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 11 `{tag}` must be rejected naming errexit: {errs:#?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "Round 11 `{tag}` must also invalidate gate reachability: {errs:#?}"
+        );
+    }
+
+    // POS: 빈 줄로 종결된 무해 연속줄(`: \` + 빈 줄 + `echo ok`), 상대 들여쓰기된 `set\` + `  -e`,
+    // `(x) : -- ")" ;;` 무해 `case` 패턴, 주석 뒤 정상 게이트 실행은 통과해야 한다.
+    let pos_cases: [(&str, &str); 5] = [
+        ("benign_blank_after_backslash", ": \\\n\n          echo ok"),
+        (
+            "benign_comment_after_backslash",
+            ": \\\n          # comment \\\n          echo ok",
+        ),
+        ("benign_indented_set_minus_e", "set\\\n            -e"),
+        (
+            "benign_case_paren_trailing_rparen",
+            "case x in\n          (x) : -- \")\" ;;\n          esac",
+        ),
+        ("benign_hash_midword", "echo foo#bar \\\n            baz"),
+    ];
+    for (i, (tag, prefix)) in pos_cases.iter().enumerate() {
+        let p = tmp_base.join(format!("r11_pos_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {prefix}\n          {supply_line}\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original, "Round 11 POS `{tag}` did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.is_empty(),
+            "Round 11 benign `{tag}` must pass: {errs:#?}"
         );
     }
 
