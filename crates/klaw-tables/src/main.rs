@@ -1832,8 +1832,18 @@ pub(crate) fn run_all_with_hashes(
                             }
                             if let Err(e) = materialize_stage_files(&stage.dir, &p.files) {
                                 eprintln!(
-                                    "[주의] klaw-tables: subpass_cache 산출물 복원 실패({name}): {e} — 비캐시 재실행합니다"
+                                    "[주의] klaw-tables: subpass_cache 산출물 복원 실패({name}): {e} — 폐기 후 비캐시 재실행합니다"
                                 );
+                                if let (Some((_, sig)), Some(opened_md)) = (
+                                    keys.iter().find(|(n, _)| *n == name),
+                                    opened_md_opt.as_ref(),
+                                ) {
+                                    evict_corrupt_if_same_file(
+                                        &cdir,
+                                        &subpass_cache::subpass_path(&cdir, &name, sig),
+                                        opened_md,
+                                    );
+                                }
                                 decode_ok = false;
                                 break;
                             }
@@ -2943,11 +2953,20 @@ checksum = "aaaa"
         let without_test_items = "pub struct S { pub a: u32, }\npub fn live() -> u32 { 2 }\n";
         let norm_with = normalize_rust_tokens(with_test_items);
         assert_eq!(norm_with, normalize_rust_tokens(without_test_items));
-        assert!(!norm_with.contains("hook"), "#[cfg(test)] field must be stripped: {norm_with}");
-        assert!(!norm_with.contains("helper"), "#[cfg(test)] item must be stripped: {norm_with}");
+        assert!(
+            !norm_with.contains("hook"),
+            "#[cfg(test)] field must be stripped: {norm_with}"
+        );
+        assert!(
+            !norm_with.contains("helper"),
+            "#[cfg(test)] item must be stripped: {norm_with}"
+        );
         assert_ne!(
             norm_with,
-            normalize_rust_tokens(&with_test_items.replace("pub fn live() -> u32 { 2 }", "pub fn live() -> u32 { 3 }")),
+            normalize_rust_tokens(
+                &with_test_items
+                    .replace("pub fn live() -> u32 { 2 }", "pub fn live() -> u32 { 3 }")
+            ),
             "production edit after removed #[cfg(test)] items must still rotate"
         );
     }
@@ -3671,6 +3690,7 @@ checksum = "aaaa"
                             format!("{}|{}|{}", base_h.ktax, base_h.kmirror, base_h.kamend);
                         subpass_cache::subpass_key("kamend", &kamend_code, &base_in)
                     }
+                    "klimit" => subpass_cache::subpass_key("klimit", base_h.klimit, &base_in),
                     _ => unreachable!(),
                 }
             };
@@ -3775,7 +3795,11 @@ checksum = "aaaa"
             let stage_leftovers: Vec<_> = std::fs::read_dir(&root)
                 .unwrap()
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains(".klaw_tables_stage"))
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".klaw_tables_stage")
+                })
                 .collect();
             assert!(
                 stage_leftovers.is_empty(),
@@ -3798,6 +3822,122 @@ checksum = "aaaa"
                 Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
             );
             assert_eq!(sum_mid_recover.dumps(), sum_race_ref.dumps());
+
+            // (E-3) 외측 봉투(KLWTS01)와 내측 SubpassPack::decode(KLWTPK1)를 모두 통과하지만
+            //       materialize_stage_files 에서 결정적으로 실패하는 패킷(동일 경로의 파일/디렉터리 충돌):
+            //       폴백으로 출력 무결성을 지키는 동시에 해당 패킷을 신원 대조 퇴거해 영구 폴백을 방지하고,
+            //       다음 실행에서 9 hit / 1 miss 로 자기치유되어야 한다 (#67 validNB-1, INV-03/INV-10).
+            let klimit_sig = find_sig("klimit");
+            let valid_klimit_raw =
+                subpass_cache::load_subpass(&cdir_many, "klimit", &klimit_sig).unwrap();
+            let unmaterializable_pack = subpass_cache::SubpassPack {
+                summary_json: "{}".to_string(),
+                extra_jsons: Vec::new(),
+                mods: Vec::new(),
+                warnings: Vec::new(),
+                files: vec![
+                    ("conflict_entry".to_string(), b"as-file\n".to_vec()),
+                    (
+                        "conflict_entry/nested.jsonl".to_string(),
+                        b"as-child\n".to_vec(),
+                    ),
+                ],
+            };
+            let unmaterializable_bytes = unmaterializable_pack.encode().unwrap();
+            assert!(
+                subpass_cache::SubpassPack::decode(&unmaterializable_bytes).is_ok(),
+                "precondition: pack must pass decode() so materialize_stage_files Err branch is exercised"
+            );
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            assert!(subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists());
+
+            let out_mat_fail = root.join("out_mat_fail");
+            let (sum_mat_fail, st_mat_fail) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_fail,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(st_mat_fail, None);
+            assert!(
+                !subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists(),
+                "unmaterializable subpass pack must be evicted on materialize_stage_files failure"
+            );
+            assert_eq!(sum_mat_fail.dumps(), sum_race_ref.dumps());
+            assert_eq!(
+                subpass_cache::harvest_stage_files(&out_mat_fail).unwrap(),
+                ref_race_tree
+            );
+
+            // 동시 복구 신원 보존 대조: 이미 열었던 깨진 inode 가 다른 프로세스에 의해 유효 팩으로 교체된 뒤에는
+            // evict_corrupt_if_same_file 이 새 유효 팩을 지우지 않아야 한다.
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            let (_, stale_bad_md) =
+                subpass_cache::load_subpass_with_meta(&cdir_many, "klimit", &klimit_sig).unwrap();
+            subpass_cache::store_subpass(&cdir_many, "klimit", &klimit_sig, &valid_klimit_raw)
+                .unwrap();
+            subpass_cache::evict_corrupt_if_same_file(
+                &cdir_many,
+                &subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig),
+                &stale_bad_md,
+            );
+            assert!(
+                subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists(),
+                "concurrently replaced valid pack must not be deleted by stale inode eviction"
+            );
+            // 다시 깨진 팩을 심고 퇴거 -> 직후 실행에서 9 hit / 1 miss 로 자기치유 확인
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            let out_mat_fail2 = root.join("out_mat_fail2");
+            let (_, st_mat_fail2) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_fail2,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(st_mat_fail2, None);
+
+            let out_mat_recover = root.join("out_mat_recover");
+            let (sum_mat_recover, st_mat_recover) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_recover,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(
+                st_mat_recover,
+                Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+            );
+            assert_eq!(sum_mat_recover.dumps(), sum_race_ref.dumps());
         }
 
         let _ = std::fs::remove_dir_all(&root);
