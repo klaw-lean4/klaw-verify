@@ -5,12 +5,13 @@ use klaw_rec::rec::KnpTable;
 use klaw_rec::util::{truthy, R};
 use ksem_front::V;
 use num_traits::ToPrimitive;
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -2566,6 +2567,29 @@ pub struct WorkOut {
     pub err: Option<String>,
 }
 
+impl WorkOut {
+    fn failed(err: String) -> Self {
+        WorkOut {
+            st: None,
+            shard_lines: vec![],
+            typing: vec![],
+            expired: [
+                ("norm", 0),
+                ("qty", 0),
+                ("def", 0),
+                ("deadline", 0),
+                ("typing", 0),
+            ],
+            cached: false,
+            penalty: None,
+            sem_meta: None,
+            sem_stamp: None,
+            knp_sig: klaw_rec::rec::LawKnpSig::default(),
+            err: Some(err),
+        }
+    }
+}
+
 /// `absorb` 의 샤드 줄: norms → qtys → defs → dls.
 /// 효력 기한이 지난 조항(#214, #643): 규범은 표지를 단 채 보내고, 수치·정의·기한·법률유보(typing)는 여기서 빼고 집계한다.
 pub fn shard_lines(
@@ -2658,10 +2682,28 @@ fn normalized_law_name(law: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// 내용을 다 썼지만 아직 최종 이름으로 바꾸지 않은 `sem/<법령>.jsonl` 임시 파일.
+/// [`commit_staged`] 가 배치 전체를 한 번에 디스크에 확정한 뒤에만 `rename` 한다 (`INV-07`, #66).
+/// 확정하지 않고 버리면 임시 파일을 지운다.
+pub struct StagedSem {
+    tmp: PathBuf,
+    path: PathBuf,
+    /// 확정 뒤 지울 비바인딩 표식(직전 실행이 커스텀 용어표였을 때)
+    clear_marker: Option<PathBuf>,
+}
+
+impl Drop for StagedSem {
+    fn drop(&mut self) {
+        // 확정되면 `tmp` 는 이미 옮겨져 없다.
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
 fn work_inner_with_ctx(
     law: &Value,
     env: &Env,
     explicit_ctx: Option<&SemExecCtx<'_>>,
+    mut staged: Option<&mut Option<StagedSem>>,
 ) -> R<WorkOut> {
     let id = klaw_rec::text::py_str(key(law, "id")?);
     // id 는 캐시 파일 이름이 된다: 경로를 벗어나는 id 는 법령 오류로 돌려준다 (#760)
@@ -2921,6 +2963,16 @@ fn work_inner_with_ctx(
                 }
                 f.flush().map_err(|e| e.to_string())?;
                 let file = f.into_inner().map_err(|e| e.to_string())?;
+                // 비바인딩 표식과 파일 교체의 순서가 중요한 커스텀 용어표는 미루지 않는다.
+                if let (false, Some(slot)) = (has_custom_table, staged.as_deref_mut()) {
+                    drop(file);
+                    *slot = Some(StagedSem {
+                        tmp: PathBuf::from(&tmp),
+                        path: path.clone(),
+                        clear_marker: prev_was_unbound.then(|| unbound_marker.clone()),
+                    });
+                    return Ok(());
+                }
                 file.sync_all().map_err(|e| format!("OSError: {e}"))?;
                 std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
                 if !has_custom_table && prev_was_unbound {
@@ -2942,7 +2994,10 @@ fn work_inner_with_ctx(
                 rows: res.len() as u64,
                 byte_len,
             });
-            sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&path);
+            // 미룬 파일은 아직 최종 이름이 없으므로 `commit_staged` 가 스탬프를 채운다.
+            if staged.as_deref().is_none_or(|s| s.is_none()) {
+                sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&path);
+            }
             CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if env.compute_penalty {
                 let name_v = normalized_law_name(law);
@@ -3000,7 +3055,113 @@ pub fn worker(law: &Value, env: &Env) -> WorkOut {
 }
 
 pub fn worker_with_ctx(law: &Value, env: &Env, ctx: Option<&SemExecCtx<'_>>) -> WorkOut {
-    match work_inner_with_ctx(law, env, ctx) {
+    worker_impl(law, env, ctx, None)
+}
+
+/// [`worker`] 와 같되 새로 쓴 `sem/<법령>.jsonl` 의 동기화와 `rename` 을 미룬다.
+/// 돌려준 [`StagedSem`] 은 반드시 [`commit_staged`] 로 확정해야 한다.
+pub fn worker_staged(law: &Value, env: &Env) -> (WorkOut, Option<StagedSem>) {
+    let mut staged = None;
+    let w = worker_impl(law, env, None, Some(&mut staged));
+    if w.err.is_some() {
+        staged = None;
+    }
+    (w, staged)
+}
+
+/// 쓰기를 미리 시작시킨다. 배치의 파일을 모두 시작시켜 두면 뒤이은 파일별 `sync_all` 이 저널 커밋을
+/// 나눠 써서, 파일마다 커밋을 기다리지 않는다. 힌트일 뿐이라 실패해도 되고 확정은 `sync_all` 이 한다.
+fn start_writeback(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::raw::{c_int, c_uint};
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) -> c_int;
+        }
+        const SYNC_FILE_RANGE_WRITE: c_uint = 2;
+        if let Ok(f) = std::fs::File::open(path) {
+            // SAFETY: `f` 는 호출 동안 열려 있고 `sync_file_range` 는 메모리를 건드리지 않는다.
+            unsafe { sync_file_range(f.as_raw_fd(), 0, 0, SYNC_FILE_RANGE_WRITE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+/// 배치의 임시 파일을 모두 디스크에 확정한 뒤 최종 이름으로 바꾸고 스탬프를 채운다 (`INV-07`, #66).
+///
+/// 파일마다 쓰자마자 `sync_all` 하던 때와 보장이 같다: 최종 이름의 파일은 언제나 내용이 이미 확정된
+/// 파일이다. 확정에 실패한 법령은 이름을 바꾸지 않고 그 법령만 오류로 남긴다.
+/// `syncfs` 는 같은 파일시스템에 쓰는 다른 프로그램의 데이터까지 기다리므로 쓰지 않는다.
+pub fn commit_staged(batch: Vec<(&mut WorkOut, StagedSem)>) {
+    commit_staged_with(batch, sync_file)
+}
+
+fn commit_staged_with(
+    batch: Vec<(&mut WorkOut, StagedSem)>,
+    sync_one: impl Fn(&Path) -> std::io::Result<()> + Sync,
+) {
+    let t0 = std::time::Instant::now();
+    if batch.len() > 1 {
+        batch.par_iter().for_each(|(_, s)| start_writeback(&s.tmp));
+    }
+    batch.into_par_iter().for_each(|(w, s)| {
+        let res = (|| -> std::io::Result<()> {
+            sync_one(&s.tmp)?;
+            std::fs::rename(&s.tmp, &s.path)?;
+            if let Some(m) = &s.clear_marker {
+                std::fs::remove_file(m)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => w.sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&s.path),
+            Err(e) => *w = WorkOut::failed(format!("OSError: {e}")),
+        }
+    });
+    CACHE_IO_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// 강제 종료된 실행이 남긴 `<법령>.jsonl.tmp-<pid>-<seq>` 를 지운다 (`INV-07`).
+/// 같은 폴더를 함께 쓰는 다른 실행의 파일을 지우지 않도록 `min_age` 보다 오래된 것만 지운다.
+pub fn sweep_stale_tmp(sem_dir: &Path, min_age: std::time::Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(sem_dir) else {
+        return 0;
+    };
+    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    rd.flatten()
+        .filter(|ent| {
+            let name = ent.file_name();
+            name.to_str()
+                .and_then(|n| n.rsplit_once(".jsonl.tmp-"))
+                .and_then(|(_, rest)| rest.split_once('-'))
+                .is_some_and(|(pid, seq)| is_num(pid) && is_num(seq))
+                && std::fs::symlink_metadata(ent.path())
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= min_age)
+        })
+        .filter(|ent| std::fs::remove_file(ent.path()).is_ok())
+        .count()
+}
+
+fn worker_impl(
+    law: &Value,
+    env: &Env,
+    ctx: Option<&SemExecCtx<'_>>,
+    staged: Option<&mut Option<StagedSem>>,
+) -> WorkOut {
+    match work_inner_with_ctx(law, env, ctx, staged) {
         Ok(w) => w,
         Err(e) => {
             if let Ok(id_v) = key(law, "id") {
@@ -3012,24 +3173,7 @@ pub fn worker_with_ctx(law: &Value, env: &Env, ctx: Option<&SemExecCtx<'_>>) -> 
                     }
                 }
             }
-            WorkOut {
-                st: None,
-                shard_lines: vec![],
-                typing: vec![],
-                expired: [
-                    ("norm", 0),
-                    ("qty", 0),
-                    ("def", 0),
-                    ("deadline", 0),
-                    ("typing", 0),
-                ],
-                cached: false,
-                penalty: None,
-                sem_meta: None,
-                sem_stamp: None,
-                knp_sig: klaw_rec::rec::LawKnpSig::default(),
-                err: Some(e),
-            }
+            WorkOut::failed(e)
         }
     }
 }
@@ -4173,6 +4317,150 @@ mod tests {
             !healed.contains("999"),
             "재분석된 캐시에 오염 값이 남아 있으면 안 됨"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn staged_law(id: &str, body: &str) -> Value {
+        json!({
+            "id": id, "sha256": format!("sha_{id}"), "name": "배치동기화법", "kind": "법률",
+            "articles": [{"code": 1000, "text": body, "paras": []}]
+        })
+    }
+
+    fn staged_env(sem_dir: &Path) -> Env<'_> {
+        Env {
+            sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+            compute_penalty: false,
+        }
+    }
+
+    fn staged_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("klaw-sem-staged-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn tmp_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".tmp-"))
+            .collect()
+    }
+
+    /// 양성: 미뤄 쓴 결과가 즉시 쓴 결과와 바이트까지 같고, 확정 전에는 최종 이름이 없으며,
+    /// 모든 파일이 이름을 바꾸기 전에 동기화된다 (`INV-07`, #66).
+    #[test]
+    fn staged_batch_matches_immediate_write_and_syncs_before_rename() {
+        let (now, later) = (staged_dir("now"), staged_dir("later"));
+        let laws: Vec<Value> = (0..5)
+            .map(|i| staged_law(&format!("S{i:03}"), "제1조(목적) 시장은 계획을 수립하여야 한다."))
+            .collect();
+        let direct: Vec<WorkOut> = laws.iter().map(|l| worker(l, &staged_env(&now))).collect();
+        let mut outs: Vec<(WorkOut, Option<StagedSem>)> = laws
+            .iter()
+            .map(|l| worker_staged(l, &staged_env(&later)))
+            .collect();
+        for (i, (w, st)) in outs.iter().enumerate() {
+            assert!(w.err.is_none() && st.is_some() && w.sem_stamp.is_none());
+            assert!(!later.join(format!("S{i:03}.jsonl")).exists());
+        }
+        let synced = Mutex::new(Vec::new());
+        let batch = outs
+            .iter_mut()
+            .filter_map(|(w, st)| st.take().map(|s| (w, s)))
+            .collect();
+        commit_staged_with(batch, |p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let id = name.split(".jsonl").next().unwrap().to_string();
+            assert!(p.exists(), "임시 파일을 동기화해야 한다");
+            assert!(
+                !later.join(format!("{id}.jsonl")).exists(),
+                "동기화하기 전에 이름을 바꾸면 안 된다"
+            );
+            synced.lock().unwrap().push(id);
+            sync_file(p)
+        });
+        let mut synced = synced.into_inner().unwrap();
+        synced.sort();
+        assert_eq!(synced, ["S000", "S001", "S002", "S003", "S004"]);
+        assert!(tmp_names(&later).is_empty());
+        for (i, (w, _)) in outs.iter().enumerate() {
+            let f = format!("S{i:03}.jsonl");
+            assert_eq!(
+                std::fs::read(now.join(&f)).unwrap(),
+                std::fs::read(later.join(&f)).unwrap()
+            );
+            assert_eq!(w.sem_meta, direct[i].sem_meta);
+            assert_eq!(
+                w.sem_stamp,
+                klaw_rec::segpack::SemFileStamp::from_path(&later.join(&f))
+            );
+        }
+        for d in [now, later] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 음성: 동기화에 실패한 법령은 최종 이름을 얻지 못하고, 나머지 법령은 그대로 확정된다.
+    #[test]
+    fn staged_batch_never_publishes_a_file_that_was_not_synced() {
+        let dir = staged_dir("fail");
+        let laws: Vec<Value> = ["F001", "F002", "F003"]
+            .iter()
+            .map(|id| staged_law(id, "제1조(목적) 시장은 계획을 수립하여야 한다."))
+            .collect();
+        let mut outs: Vec<(WorkOut, Option<StagedSem>)> = laws
+            .iter()
+            .map(|l| worker_staged(l, &staged_env(&dir)))
+            .collect();
+        let batch = outs
+            .iter_mut()
+            .filter_map(|(w, st)| st.take().map(|s| (w, s)))
+            .collect();
+        commit_staged_with(batch, |p| {
+            if p.to_string_lossy().contains("F002") {
+                Err(std::io::Error::other("파일 동기화 실패"))
+            } else {
+                sync_file(p)
+            }
+        });
+        for (id, (w, _)) in ["F001", "F002", "F003"].iter().zip(&outs) {
+            let ok = *id != "F002";
+            assert_eq!(dir.join(format!("{id}.jsonl")).exists(), ok, "{id}");
+            assert_eq!(w.err.is_none(), ok, "{id}");
+            assert_eq!(w.sem_stamp.is_some(), ok, "{id}");
+        }
+        assert!(tmp_names(&dir).is_empty(), "실패한 임시 파일도 남지 않아야 한다");
+
+        // 확정하지 않고 버린 임시 파일도 남지 않는다.
+        let (_, st) = worker_staged(&staged_law("F004", "제1조(목적) 이 법은 목적을 정한다."), &staged_env(&dir));
+        assert_eq!(tmp_names(&dir).len(), 1);
+        drop(st);
+        assert!(tmp_names(&dir).is_empty() && !dir.join("F004.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_sweep_removes_only_old_law_tmp_files() {
+        let dir = staged_dir("sweep");
+        for n in ["A1.jsonl.tmp-12-3", "A1.jsonl", "_manifest.jsonl", "A2.jsonl.tmp-x-3"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(sweep_stale_tmp(&dir, hour), 0, "방금 쓴 파일은 다른 실행의 것일 수 있다");
+        assert_eq!(sweep_stale_tmp(&dir, std::time::Duration::ZERO), 1);
+        assert!(!dir.join("A1.jsonl.tmp-12-3").exists());
+        for n in ["A1.jsonl", "_manifest.jsonl", "A2.jsonl.tmp-x-3"] {
+            assert!(dir.join(n).exists(), "{n}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

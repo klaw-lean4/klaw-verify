@@ -197,6 +197,35 @@ fn parse_window(o: &Opts, default: usize) -> Result<usize, String> {
     }
 }
 
+/// 법령을 병렬 분석하는 기본 배치 크기. 배치마다 가장 큰 법령이 끝날 때까지 나머지 스레드가 놀고
+/// 디스크 확정도 배치마다 기다리므로 크게 잡는다 (#66).
+const RUN_BATCH: usize = 1024;
+/// 한 배치에 함께 올리는 법령 줄 바이트 상한. 큰 법령이 몰려도 메모리가 배치 개수에 비례해 늘지 않게 한다.
+const RUN_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// `items` 를 순서대로 `max_len` 건, `max_bytes` 바이트 이하의 배치로 자른다.
+/// 하나가 상한보다 크면 그 하나만 담은 배치가 된다.
+fn batches_by_bytes<T>(
+    items: &[T],
+    max_len: usize,
+    max_bytes: usize,
+    bytes_of: impl Fn(&T) -> usize,
+) -> Vec<&[T]> {
+    let (mut out, mut start, mut sum) = (Vec::new(), 0, 0usize);
+    for (i, it) in items.iter().enumerate() {
+        let b = bytes_of(it);
+        if i > start && (i - start >= max_len || sum.saturating_add(b) > max_bytes) {
+            out.push(&items[start..i]);
+            (start, sum) = (i, 0);
+        }
+        sum = sum.saturating_add(b);
+    }
+    if start < items.len() {
+        out.push(&items[start..]);
+    }
+    out
+}
+
 /// `Vec::with_capacity` 로 미리 잡는 배치 크기 상한
 fn batch_capacity(window: usize) -> usize {
     window.min(4096)
@@ -1446,6 +1475,8 @@ fn cmd_run(o: Opts) {
     let nthreads = threads(&o).unwrap_or_else(|e| die(&e));
     init_pool(nthreads);
     let window: usize = parse_window(&o, nthreads * 4).unwrap_or_else(|e| die(&e));
+    let run_batch: usize =
+        parse_window(&o, RUN_BATCH.max(nthreads * 4)).unwrap_or_else(|e| die(&e));
     let t0 = std::time::Instant::now();
     sem::reset_phase_stats();
 
@@ -2227,6 +2258,7 @@ fn cmd_run(o: Opts) {
         // 부분 적중(CoW / 재구축) 또는 콜드 빌드 경로:
         // 미스(`todo_item_indices`) 법령만 열린 `laws_file` 핸들에서 읽어 `sem::worker` 로 병렬 분석한다.
         let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
+        sem::sweep_stale_tmp(&sem_dir, std::time::Duration::from_secs(24 * 3600));
         let env = Env {
             sem_dir: &sem_dir,
             version: &version,
@@ -2249,7 +2281,10 @@ fn cmd_run(o: Opts) {
             ),
         > = HashMap::with_capacity(todo_item_indices.len());
 
-        for batch_indices in todo_item_indices.chunks(window.max(1)) {
+        let batches = batches_by_bytes(&todo_item_indices, run_batch, RUN_BATCH_BYTES, |&ii| {
+            scanned_items[ii].byte_len
+        });
+        for batch_indices in batches {
             let mut batch_laws: Vec<(usize, Value)> = Vec::with_capacity(batch_indices.len());
             for &ii in batch_indices {
                 let it = &mut scanned_items[ii];
@@ -2278,16 +2313,16 @@ fn cmd_run(o: Opts) {
                     let _ = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items_u);
                 }
             }
-            let outs: Vec<(
+            let mut outs: Vec<(
                 usize,
-                sem::WorkOut,
+                (sem::WorkOut, Option<sem::StagedSem>),
                 Result<Vec<klaw_rec::rec::ExpRow>, String>,
                 Option<Value>,
             )> = batch_laws
                 .into_par_iter()
                 .map(|(ii, l)| {
                     let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    let w = sem::worker(&l, &env);
+                    let w = sem::worker_staged(&l, &env);
                     let exp_res = if need_dst.contains(&lid) {
                         klaw_rec::rec::parse_expired(l.get("expired"))
                     } else {
@@ -2301,7 +2336,13 @@ fn cmd_run(o: Opts) {
                     (ii, w, exp_res, src_opt)
                 })
                 .collect();
-            for (ii, w, exp_res, src_opt) in outs {
+            // 배치의 새 `sem/*.jsonl` 을 한 번에 디스크에 확정한 뒤 최종 이름으로 바꾼다.
+            let staged = outs
+                .iter_mut()
+                .filter_map(|(_, (w, st), _, _)| st.take().map(|s| (w, s)))
+                .collect();
+            sem::commit_staged(staged);
+            for (ii, (w, _), exp_res, src_opt) in outs {
                 todo_results.insert(ii, (w, exp_res, src_opt));
             }
         }
