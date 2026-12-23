@@ -1893,29 +1893,45 @@ mod tests {
 
         // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 laws/env1/*.pack (KLWRL01 봉투)
         // 캐시 손상 주입. 무봉투 구 `.json` 캐시 파일은 새 레이아웃에서 만들지 않는다.
-        fn collect_files(dir: &Path, head_packs: &mut Vec<PathBuf>, law_packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
+        // 형제 PR(`#67`)의 3인자 `collect_files(&cache_dir, &mut hp2, &mut Vec::new())` 호출과
+        // 충돌하지 않도록 3인자 시그니처(LawHead `.pack` + 구 `.json`)를 유지하고,
+        // `laws/env1/*.pack` 은 별도 헬퍼로 모은다.
+        fn collect_files(dir: &Path, packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
             if let Ok(rd) = fs::read_dir(dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
                     if p.is_dir() {
-                        collect_files(&p, head_packs, law_packs, jsons);
+                        collect_files(&p, packs, jsons);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
                         jsons.push(p);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
                         let s = p.to_string_lossy();
                         if s.contains("/heads/") {
-                            head_packs.push(p);
-                        } else if s.contains("/laws/env1/") {
-                            law_packs.push(p);
-                        } else {
+                            packs.push(p);
+                        } else if !s.contains("/laws/env1/") {
                             panic!("unexpected pack path: {}", p.display());
                         }
                     }
                 }
             }
         }
+        fn collect_law_packs(dir: &Path, law_packs: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_law_packs(&p, law_packs);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack")
+                        && p.to_string_lossy().contains("/laws/env1/")
+                    {
+                        law_packs.push(p);
+                    }
+                }
+            }
+        }
         let (mut head_packs, mut law_packs, mut law_jsons) = (Vec::new(), Vec::new(), Vec::new());
-        collect_files(&cache_dir, &mut head_packs, &mut law_packs, &mut law_jsons);
+        collect_files(&cache_dir, &mut head_packs, &mut law_jsons);
+        collect_law_packs(&cache_dir, &mut law_packs);
         head_packs.sort();
         law_packs.sort();
         assert_eq!(head_packs.len(), 3, "expected 3 LawHead .pack entries");

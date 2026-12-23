@@ -2963,6 +2963,401 @@ mod tests {
         assert_eq!((st_post.compact_hits, st_post.compact_misses), (4, 0));
         assert_eq!((st_post.detc_hits, st_post.detc_misses), (4, 0));
 
+        // INV-10 키 축 완전성 음성·양성·비공허(INV-03) 대조 (Round 1 NB-1 + Round 2 validNB-1):
+        // compact_cache_key 의 (date, wrapped, want_amend) 및 detc_cache_key 의 (snapshot, base_nm)
+        // 전 비-본문 축과 길이 프리픽스 경계가 분리되고, 각 축 회전 시 동일 cache_dir 에서 전건 미스할 뿐 아니라
+        // 실제 출력 바이트(faults.jsonl)가 이전 실행과 달라지며 cold 기준선과 0-Diff로 일치함을 검증한다.
+        assert_ne!(
+            compact_cache_key("20261214", false, true, &law_lines[0]),
+            compact_cache_key("20250101", false, true, &law_lines[0]),
+            "compact_cache_key must bind date"
+        );
+        assert_ne!(
+            compact_cache_key("2026121", false, true, "4{\"id\":\"1\"}"),
+            compact_cache_key("20261214", false, true, "{\"id\":\"1\"}"),
+            "compact_cache_key must length-frame date/line boundary"
+        );
+        let flag_keys: std::collections::HashSet<String> = [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ]
+        .into_iter()
+        .map(|(w, a)| compact_cache_key("20261214", w, a, &law_lines[0]))
+        .collect();
+        assert_eq!(
+            flag_keys.len(),
+            4,
+            "compact_cache_key must distinguish all 4 (wrapped, want_amend) combinations"
+        );
+        assert_ne!(
+            detc_cache_key("20261214", "d1.xml", &raw_d1),
+            detc_cache_key("20250101", "d1.xml", &raw_d1),
+            "detc_cache_key must bind snapshot"
+        );
+        assert_ne!(
+            detc_cache_key("20261214", "d1.xml", &raw_d1),
+            detc_cache_key("20261214", "d1_alias.xml", &raw_d1),
+            "detc_cache_key must bind base_nm"
+        );
+        assert_ne!(
+            detc_cache_key("2026121", "4d1.xml", &raw_d1),
+            detc_cache_key("20261214", "d1.xml", &raw_d1),
+            "detc_cache_key must length-frame snapshot/base_nm boundary"
+        );
+        assert_ne!(
+            detc_cache_key("20261214", "ab", b"c<x/>"),
+            detc_cache_key("20261214", "a", b"bc<x/>"),
+            "detc_cache_key must length-frame base_nm/raw boundary"
+        );
+
+        let run_custom = |tag: &str,
+                          laws: &Path,
+                          laws_wrapped: Option<bool>,
+                          refs: &Path,
+                          date: &str,
+                          detc: Vec<PathBuf>,
+                          snapshot: &str,
+                          cdir: Option<&Path>| {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let st = run_check(&Args {
+                laws: laws.to_path_buf(),
+                laws_wrapped,
+                refs: refs.to_path_buf(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: date.into(),
+                detc,
+                snapshot: snapshot.into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            })
+            .unwrap();
+            (d, st)
+        };
+
+        // 1) compact `date` 축 비공허 대조 (M5a): 미래 시행 조문(`effective: 20261220`)이 20261214(M 등급) -> 20270101(A 등급)로
+        //    바뀔 때 동일 cache_dir 에서 전건 미스하고 실제 faults.jsonl 출력이 달라지며 cold와 0-Diff로 일치해야 한다.
+        let laws_date_p = root.join("laws_date.jsonl");
+        fs::write(
+            &laws_date_p,
+            concat!(
+                r#"{"id":"000100","name":"미래시행법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"effective":"20261220","deleted":false,"text":"제1조 미래 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#,
+                "\n",
+                r#"{"id":"000200","name":"인용법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 미래시행법 제1조제2항에 따른다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let refs_date_p = root.join("refs_date.jsonl");
+        fs::write(
+            &refs_date_p,
+            "{\"src\":\"000200\",\"src_name\":\"인용법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"미래시행법\",\"dst_art\":1000,\"dst_para\":2,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"미래시행법 제1조제2항\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+        let c_date = root.join("cache_date_axis");
+        let (d_date1, st_date1) = run_custom(
+            "date1_seed",
+            &laws_date_p,
+            Some(false),
+            &refs_date_p,
+            "20261214",
+            vec![],
+            "20261214",
+            Some(&c_date),
+        );
+        assert_eq!((st_date1.compact_hits, st_date1.compact_misses), (0, 2));
+        let (d_date2_cold, _) = run_custom(
+            "date2_cold",
+            &laws_date_p,
+            Some(false),
+            &refs_date_p,
+            "20270101",
+            vec![],
+            "20261214",
+            None,
+        );
+        let (d_date2_inc, st_date2) = run_custom(
+            "date2_inc",
+            &laws_date_p,
+            Some(false),
+            &refs_date_p,
+            "20270101",
+            vec![],
+            "20261214",
+            Some(&c_date),
+        );
+        assert_eq!(
+            (st_date2.compact_hits, st_date2.compact_misses),
+            (0, 2),
+            "changing --date on shared compact cache must miss every law"
+        );
+        assert_ne!(
+            fs::read(d_date1.join("faults.jsonl")).unwrap(),
+            fs::read(d_date2_inc.join("faults.jsonl")).unwrap(),
+            "INV-03 non-vacuity: faults.jsonl must differ across 20261214 (M) -> 20270101 (A)"
+        );
+        assert_zero_diff(&d_date2_cold, &d_date2_inc, "compact_date_axis");
+
+        // 2a) compact `wrapped` 축 비공허 대조 (M5b_wrapped): **동일한 `laws.jsonl` 바이트**가 plain(`Some(false)`)과
+        //     wrapped(`Some(true)`) 양쪽으로 모두 유효할 때, wrapped 플래그만 바꾸면 전건 미스·출력 변화·0-Diff여야 한다.
+        let laws_wrap_p = root.join("laws_dual_wrap.jsonl");
+        fs::write(
+            &laws_wrap_p,
+            concat!(
+                r#"{"id":"000100","name":"외곽평문법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 평문이다.","paras":[]}],"law":{"id":"000900","name":"내부래핑법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 래핑이다.","paras":[]}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let detc_wrap_dir = root.join("detc_wrap_axis");
+        fs::create_dir_all(&detc_wrap_dir).unwrap();
+        fs::write(
+            detc_wrap_dir.join("w1.xml"),
+            "<결정례><사건번호>2024헌가901</사건번호><종국일자>20250115</종국일자><주문>내부래핑법 제1조는 헌법에 위반된다.</주문></결정례>",
+        )
+        .unwrap();
+        let c_wrap = root.join("cache_wrap_axis");
+        let (d_wp, st_wp) = run_custom(
+            "wrap_plain_seed",
+            &laws_wrap_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_wrap_dir.clone()],
+            "20261214",
+            Some(&c_wrap),
+        );
+        assert_eq!((st_wp.compact_hits, st_wp.compact_misses), (0, 1));
+        assert!(
+            fs::read_to_string(d_wp.join("faults.jsonl"))
+                .unwrap()
+                .is_empty(),
+            "plain parse loads 외곽평문법 so 내부래핑법 detc fault must not fire"
+        );
+        let (d_wt_cold, _) = run_custom(
+            "wrap_true_cold",
+            &laws_wrap_p,
+            Some(true),
+            &refs_p,
+            "20261214",
+            vec![detc_wrap_dir.clone()],
+            "20261214",
+            None,
+        );
+        let (d_wt_inc, st_wt) = run_custom(
+            "wrap_true_inc",
+            &laws_wrap_p,
+            Some(true),
+            &refs_p,
+            "20261214",
+            vec![detc_wrap_dir],
+            "20261214",
+            Some(&c_wrap),
+        );
+        assert_eq!(
+            (st_wt.compact_hits, st_wt.compact_misses),
+            (0, 1),
+            "switching laws_wrapped false -> true on identical line bytes must miss compact cache"
+        );
+        assert!(
+            fs::read_to_string(d_wt_inc.join("faults.jsonl"))
+                .unwrap()
+                .contains("2024헌가901"),
+            "wrapped parse loads 내부래핑법 so detc fault must fire"
+        );
+        assert_zero_diff(&d_wt_cold, &d_wt_inc, "compact_wrapped_axis");
+
+        // 2b) compact `want_amend` 축 비공허 대조 (M5b_want_amend): `--detc` 미지정(`want_amend=false`, amend/note_detc 생략)으로
+        //     예열된 캐시에 `--detc` 지정(`want_amend=true`)으로 재실행하면 전건 미스해 `amend`·`annotated`가 정확히 복원되어야 한다.
+        let laws_amend_p = root.join("laws_amend_axis.jsonl");
+        fs::write(
+            &laws_amend_p,
+            concat!(
+                r#"{"id":"000300","name":"개정표지법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 조문이다. <개정 2025. 3. 1.>","note_detc":[["위헌",["2024헌가303"]]],"paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let detc_amend_dir = root.join("detc_amend_axis");
+        fs::create_dir_all(&detc_amend_dir).unwrap();
+        fs::write(
+            detc_amend_dir.join("a1.xml"),
+            "<결정례><사건번호>2024헌가303</사건번호><종국일자>20250115</종국일자><주문>개정표지법 제1조는 헌법에 위반된다.</주문></결정례>",
+        )
+        .unwrap();
+        let c_amend = root.join("cache_amend_axis");
+        let (_, st_am0) = run_custom(
+            "amend_off_seed",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![],
+            "20261214",
+            Some(&c_amend),
+        );
+        assert_eq!((st_am0.compact_hits, st_am0.compact_misses), (0, 1));
+        let (d_am1_cold, _) = run_custom(
+            "amend_on_cold",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_amend_dir.clone()],
+            "20261214",
+            None,
+        );
+        let (d_am1_inc, st_am1) = run_custom(
+            "amend_on_inc",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_amend_dir],
+            "20261214",
+            Some(&c_amend),
+        );
+        assert_eq!(
+            (st_am1.compact_hits, st_am1.compact_misses),
+            (0, 1),
+            "toggling want_amend false -> true must miss compact cache"
+        );
+        let am1_faults = fs::read_to_string(d_am1_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            am1_faults.contains("20250301") && am1_faults.contains("\"annotated\": true"),
+            "want_amend=true rebuild must populate amend date and note_detc annotation: {am1_faults}"
+        );
+        assert_zero_diff(&d_am1_cold, &d_am1_inc, "compact_want_amend_axis");
+
+        // 3) detc `snapshot` 축 비공허 대조 (M5c): 헌법불합치 개선입법 시한(20251231) 전(`20250601`)과 후(`20261214`)로
+        //    snapshot만 바꾸면 동일 cache_dir 에서 detc 전건 미스·결함 발생 전환·0-Diff여야 한다.
+        let detc_snap_dir = root.join("detc_snap_axis");
+        fs::create_dir_all(&detc_snap_dir).unwrap();
+        fs::write(
+            detc_snap_dir.join("s1.xml"),
+            "<결정례><사건번호>2024헌바404</사건번호><종국일자>20250115</종국일자><주문>개정표지법 제1조는 헌법에 합치되지 아니한다. 위 조항은 2025. 12. 31.을 시한으로 입법자가 개정할 때까지 계속 적용한다.</주문></결정례>",
+        )
+        .unwrap();
+        let c_snap = root.join("cache_snap_axis");
+        let (d_sn1, st_sn1) = run_custom(
+            "snap1_seed",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_snap_dir.clone()],
+            "20250601",
+            Some(&c_snap),
+        );
+        assert_eq!((st_sn1.detc_hits, st_sn1.detc_misses), (0, 1));
+        assert!(
+            fs::read_to_string(d_sn1.join("faults.jsonl"))
+                .unwrap()
+                .is_empty(),
+            "before legislative deadline (20250601 < 20251231), fault must not fire"
+        );
+        let (d_sn2_cold, _) = run_custom(
+            "snap2_cold",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_snap_dir.clone()],
+            "20261214",
+            None,
+        );
+        let (d_sn2_inc, st_sn2) = run_custom(
+            "snap2_inc",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_snap_dir],
+            "20261214",
+            Some(&c_snap),
+        );
+        assert_eq!(
+            (st_sn2.detc_hits, st_sn2.detc_misses),
+            (0, 1),
+            "changing --snapshot on shared detc cache must miss"
+        );
+        assert!(
+            fs::read_to_string(d_sn2_inc.join("faults.jsonl"))
+                .unwrap()
+                .contains("개선입법 시한 20251231 경과"),
+            "after legislative deadline (20261214 > 20251231), fault must fire"
+        );
+        assert_zero_diff(&d_sn2_cold, &d_sn2_inc, "detc_snapshot_axis");
+
+        // 4) detc `base_nm` 축 비공허 대조 (M5d): `<사건번호>`가 없는 동일 XML 바이트라도 파일명(`basename`)이
+        //    바뀌면 사건번호 폴백이 달라지므로 detc 미스·사건번호 교체·0-Diff여야 한다.
+        let raw_no_case =
+            "<결정례><종국일자>20250115</종국일자><주문>개정표지법 제1조는 헌법에 위반된다.</주문></결정례>";
+        let detc_nm_a = root.join("detc_nm_a");
+        let detc_nm_b = root.join("detc_nm_b");
+        fs::create_dir_all(&detc_nm_a).unwrap();
+        fs::create_dir_all(&detc_nm_b).unwrap();
+        fs::write(detc_nm_a.join("2024헌가101.xml"), raw_no_case).unwrap();
+        fs::write(detc_nm_b.join("2024헌가202.xml"), raw_no_case).unwrap();
+        let c_nm = root.join("cache_nm_axis");
+        let (d_nm1, st_nm1) = run_custom(
+            "nm1_seed",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_nm_a],
+            "20261214",
+            Some(&c_nm),
+        );
+        assert_eq!((st_nm1.detc_hits, st_nm1.detc_misses), (0, 1));
+        assert!(
+            fs::read_to_string(d_nm1.join("faults.jsonl"))
+                .unwrap()
+                .contains("2024헌가101.xml"),
+            "missing <사건번호> must fall back to basename 2024헌가101.xml"
+        );
+        let (d_nm2_cold, _) = run_custom(
+            "nm2_cold",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_nm_b.clone()],
+            "20261214",
+            None,
+        );
+        let (d_nm2_inc, st_nm2) = run_custom(
+            "nm2_inc",
+            &laws_amend_p,
+            Some(false),
+            &refs_p,
+            "20261214",
+            vec![detc_nm_b],
+            "20261214",
+            Some(&c_nm),
+        );
+        assert_eq!(
+            (st_nm2.detc_hits, st_nm2.detc_misses),
+            (0, 1),
+            "identical XML bytes under a new basename must miss detc cache"
+        );
+        let nm2_faults = fs::read_to_string(d_nm2_inc.join("faults.jsonl")).unwrap();
+        assert!(
+            nm2_faults.contains("2024헌가202.xml") && !nm2_faults.contains("2024헌가101.xml"),
+            "rebuilt detc fault must carry new basename 2024헌가202.xml: {nm2_faults}"
+        );
+        assert_zero_diff(&d_nm2_cold, &d_nm2_inc, "detc_base_nm_axis");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
