@@ -1785,6 +1785,9 @@ fn audit_local_action_file(
                 continue;
             }
             in_block_scalar = None;
+            if is_run_block {
+                flush_unterminated_run_continuation(&rel, &mut run_ctl, errs);
+            }
         }
         let clean = strip_yaml_comment(raw).trim_end();
         let trimmed = clean.trim();
@@ -1907,6 +1910,7 @@ fn audit_local_action_file(
                             errs,
                         );
                     }
+                    flush_unterminated_run_continuation(&rel, &mut inline_ctl, errs);
                 }
             } else if k == "shell" && !is_allowed_ci_shell_spec(&v) {
                 errs.push(format!(
@@ -1954,6 +1958,11 @@ fn audit_local_action_file(
             in_block_scalar = Some((indent, is_run));
             run_ctl = ShellControlState::default();
             block_expr_state = false;
+        }
+    }
+    if let Some((_, is_run_block)) = in_block_scalar {
+        if is_run_block {
+            flush_unterminated_run_continuation(&rel, &mut run_ctl, errs);
         }
     }
     finalize_step(&rel, true, &mut pending_step, errs);
@@ -2157,6 +2166,12 @@ struct ShellControlState {
     hijacked_reason: Option<String>,
     pending_operator: bool,
     continuation: bool,
+    /// 백슬래시 연속줄을 결합한 논리 줄 버퍼 (셸은 백슬래시-개행을 제거한 뒤 토큰화한다).
+    continuation_buf: String,
+    /// 연속줄이 시작된 물리 줄 번호.
+    continuation_line: usize,
+    /// `case ... esac` 블록 깊이 (패턴 종결자 `)` 뒤 명령 목록 감사용).
+    case_depth: usize,
     quote: Option<char>,
     heredoc: Option<String>,
     /// 리터럴 대입으로 조립된 변수 값 (`f=GITHUB_P; f+=ATH` 같은 간접 조립 탐지용).
@@ -2612,6 +2627,30 @@ fn ends_with_odd_backslashes(s: &str) -> bool {
     s.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
 }
 
+/// `case` 패턴 종결자 `)` 토큰 위치를 찾는다. `$(...)`·서브셸·함수 정의의 괄호는
+/// 중첩 깊이로 건너뛰고, 패턴 접두 `(pat)`의 여는 괄호는 중첩이 아닌 선택적 접두로 본다.
+fn find_case_pattern_terminator(words: &[String]) -> Option<usize> {
+    let mut depth = 0usize;
+    let last = words.len().saturating_sub(1);
+    for (i, w) in words.iter().enumerate() {
+        if w == "(" {
+            let prev_is_in = i > 0 && words[i - 1] == "in";
+            let pattern_prefix =
+                (i == 0 && last > 0 && words[last] != ")") || (prev_is_in && last > i);
+            if pattern_prefix {
+                continue;
+            }
+            depth += 1;
+        } else if w == ")" {
+            if depth == 0 {
+                return Some(i);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
 fn split_shell_commands(clean_line: &str) -> Result<Vec<(Vec<String>, ShellOp)>, String> {
     let trimmed = clean_line.trim();
     if trimmed.is_empty() {
@@ -2835,6 +2874,23 @@ fn set_disables_errexit(args: &[String]) -> bool {
     false
 }
 
+/// `run:` 블록이 끝났는데 백슬래시 연속줄이 완결되지 않은 경우 fail-closed로 거부한다
+/// (셸은 파일 끝의 백슬래시-개행도 제거하고 마지막 명령을 실행한다).
+fn flush_unterminated_run_continuation(
+    name: &str,
+    ctl: &mut ShellControlState,
+    errs: &mut Vec<String>,
+) {
+    if ctl.continuation {
+        errs.push(format!(
+            "{name}:{}: unterminated backslash line continuation in shell command is forbidden",
+            ctl.continuation_line.max(1)
+        ));
+        ctl.continuation = false;
+        ctl.continuation_buf.clear();
+    }
+}
+
 /// `strict_persistent`: `ci.yml` 본문과 로컬 composite action처럼, 파일시스템 변조·
 /// `GITHUB_PATH`/`GITHUB_ENV` 쓰기가 스텝 간 지속돼 게이트를 오염시킬 수 있는 맥락.
 /// 이 맥락에서는 지속 변조를 후속 도달성 거부(hijacked)가 아니라 즉시 오류로 거부한다.
@@ -2877,19 +2933,63 @@ fn audit_ci_run_script_line(
         advance_shell_quote_state(raw_line, &mut ctl.quote);
         return;
     }
-    let clean = strip_yaml_comment(raw_line).trim();
-    if clean.is_empty() {
+    let clean_raw = strip_yaml_comment(raw_line).trim();
+    if clean_raw.is_empty() {
         return;
     }
+    // Round 10 (validNB-1): 백슬래시-개행 연속줄은 셸이 개행을 제거한 뒤 하나의 논리 줄로
+    // 토큰화하므로, 줄 단위 감사 전에 연속줄을 논리 줄로 결합한다 (`set \` + `+e` 우회 차단).
+    let logical: String;
+    let logical_line_no: usize;
+    let mut from_continuation = false;
     if ctl.continuation {
-        if clean.contains("klaw-gov") {
-            errs.push(format!(
-                "{name}:{line_no}: `klaw-gov` must run as a standalone simple command (backslash line continuation is forbidden)"
-            ));
+        let mut buf = std::mem::take(&mut ctl.continuation_buf);
+        let piece = clean_raw;
+        let continues = ends_with_odd_backslashes(piece);
+        let piece_body = if continues {
+            &piece[..piece.len() - 1]
+        } else {
+            piece
+        };
+        let piece_body = piece_body.trim_start();
+        if !piece_body.is_empty() {
+            // 셸은 백슬래시-개행만 제거하고 양쪽 텍스트를 그대로 이어 붙인다
+            // (`set +\` + `e` -> `set +e`). 공백을 새로 넣지 않는다.
+            buf.push_str(piece_body);
         }
-        ctl.continuation = ends_with_odd_backslashes(clean);
+        if continues {
+            ctl.continuation_buf = buf;
+            ctl.continuation = true;
+            return;
+        }
+        ctl.continuation = false;
+        logical = buf;
+        logical_line_no = ctl.continuation_line;
+        from_continuation = true;
+    } else {
+        if ends_with_odd_backslashes(clean_raw) {
+            let body = &clean_raw[..clean_raw.len() - 1];
+            ctl.continuation = true;
+            ctl.continuation_buf = body.to_string();
+            ctl.continuation_line = line_no;
+            return;
+        }
+        logical = clean_raw.to_string();
+        logical_line_no = line_no;
+    }
+    if logical.is_empty() {
         return;
     }
+    if from_continuation && logical.contains("klaw-gov") {
+        errs.push(format!(
+            "{name}:{logical_line_no}: `klaw-gov` must run as a standalone simple command (backslash line continuation is forbidden)"
+        ));
+        ctl.hijacked_reason
+            .get_or_insert_with(|| "prior backslash line continuation".into());
+        return;
+    }
+    let line_no = logical_line_no;
+    let clean = logical.as_str();
     if strict_persistent && clean.contains("${!") {
         errs.push(format!(
             "{name}:{line_no}: indirect expansion `${{!...}}` is forbidden (prevents assembled `GITHUB_PATH`/`GITHUB_ENV` indirection)"
@@ -3119,12 +3219,55 @@ fn audit_ci_run_script_line(
         match cmd_word {
             Some("if") | Some("for") | Some("while") | Some("until") | Some("case") => {
                 ctl.block_depth += 1;
+                if cmd_word == Some("case") {
+                    ctl.case_depth += 1;
+                }
                 ctl.pending_fn_body = false;
             }
             Some("fi") | Some("done") | Some("esac") => {
                 ctl.block_depth = ctl.block_depth.saturating_sub(1);
+                if cmd_word == Some("esac") {
+                    ctl.case_depth = ctl.case_depth.saturating_sub(1);
+                }
             }
             _ => {}
+        }
+
+        // Round 10 (validNB-1): `case` 패턴 종결자 `)` 뒤에 이어지는 명령 목록
+        // (`x) set +e;;` 의 `set +e`)은 별도 단순 명령으로 감사한다. 종전에는 첫 토큰
+        // 기준 판정이 패턴 토큰(`x`)을 명령어로 보아 errexit 비활성화를 놓쳤다.
+        // 중첩 `case ... y) ...`도 반복 분할하며, 패턴 앞 중첩 `case`/`esac` 키워드를
+        // 깊이에 반영한다(첫 토큰은 위 cmd_word 판정에서 이미 반영됨).
+        let mut case_pattern_split = false;
+        let mut rem_words: &[String] = rem_words;
+        let mut first_case_iter = true;
+        loop {
+            if ctl.case_depth == 0 {
+                break;
+            }
+            let Some(close_idx) = find_case_pattern_terminator(rem_words) else {
+                break;
+            };
+            let skip_idx = if first_case_iter {
+                rem_words.iter().position(|w| !is_env_assignment_word(w))
+            } else {
+                None
+            };
+            for (ti, w) in rem_words[..close_idx].iter().enumerate() {
+                if Some(ti) == skip_idx {
+                    continue;
+                }
+                if w == "case" {
+                    ctl.case_depth += 1;
+                    ctl.block_depth += 1;
+                } else if w == "esac" {
+                    ctl.case_depth = ctl.case_depth.saturating_sub(1);
+                    ctl.block_depth = ctl.block_depth.saturating_sub(1);
+                }
+            }
+            first_case_iter = false;
+            case_pattern_split = true;
+            rem_words = &rem_words[close_idx + 1..];
         }
 
         let mut idx = 0usize;
@@ -3144,6 +3287,7 @@ fn audit_ci_run_script_line(
         }
         let simple_ok = !line_conditional
             && !prefix_conditional
+            && !case_pattern_split
             && !is_fn_def
             && !was_pending_fn
             && ctl.block_depth == 0
@@ -3759,6 +3903,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     continue;
                 }
                 in_block_scalar = None;
+                if is_run_block {
+                    flush_unterminated_run_continuation(&name, &mut run_ctl, &mut errs);
+                }
             }
             let clean = strip_yaml_comment(raw).trim_end();
             let trimmed = clean.trim();
@@ -4118,6 +4265,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                                 &mut errs,
                             );
                         }
+                        flush_unterminated_run_continuation(&name, &mut inline_ctl, &mut errs);
                     }
                 }
 
@@ -4223,6 +4371,11 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
 
         if runs_on_indent.is_some() && !runs_on_block_saw_item {
             saw_non_github_hosted_runner = true;
+        }
+        if let Some((_, is_run_block)) = in_block_scalar {
+            if is_run_block {
+                flush_unterminated_run_continuation(&name, &mut run_ctl, &mut errs);
+            }
         }
         finalize_step(&name, name == "ci.yml", &mut pending_step, &mut errs);
         let mut disallowed_triggers: Vec<String> = triggers
@@ -6751,6 +6904,203 @@ fn round9_muse_7967986279_errexit_disable_masking_controls() {
         assert!(
             errs.is_empty(),
             "Round 9 repeated standalone `klaw-gov supply-chain-check` calls must pass: {errs:#?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn round10_muse_7971858683_errexit_case_and_continuation_controls() {
+    let real_root = workspace_root();
+    let errs = audit_supply_chain(&real_root);
+    assert!(errs.is_empty(), "clean tree must pass: {errs:#?}");
+
+    let tmp_base = std::env::temp_dir().join(format!(
+        "klaw_verify_sc_r10_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp_base);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let supply_line = "klaw-gov supply-chain-check --root .";
+    let supply_block = format!("          {supply_line}\n");
+    assert!(ci_original.contains(&supply_block));
+
+    // NEG (Round 10 validNB-1a): `case` 패턴 종결자 `)` 뒤 명령 목록에서 `set +e`/`set +o errexit`로
+    // errexit를 끄고 후행 성공 명령으로 게이트 실패를 마스킹하는 단일행·다중행·`;&` 형태를 전건 거부한다.
+    let case_variants: [(&str, &str); 12] = [
+        ("single_line", "case x in x) set +e;; esac"),
+        ("single_line_paren", "case x in (x) set +e;; esac"),
+        (
+            "single_line_fallthrough",
+            "case x in x) set +o errexit;& esac",
+        ),
+        ("single_line_continue", "case x in x) set +e;;& esac"),
+        (
+            "single_line_case_word_subst",
+            "case $( echo x ) in x) set +e;; esac",
+        ),
+        (
+            "multi_line",
+            "case x in\n          x) set +e;;\n          esac",
+        ),
+        (
+            "multi_line_paren",
+            "case x in\n          (x) set +o errexit;;\n          esac",
+        ),
+        (
+            "multi_line_fallthrough",
+            "case x in\n          a) set +e;&\n          b) :;;\n          esac",
+        ),
+        (
+            "multi_line_alternatives",
+            "case x in\n          a|b) set +e;;\n          esac",
+        ),
+        ("single_line_builtin", "case x in x) builtin set +e;; esac"),
+        (
+            "single_line_nested",
+            "case x in x) case y in y) set +e;; esac;; esac",
+        ),
+        (
+            "multi_line_body_second_command",
+            "case x in\n          x) : ; set +e;;\n          esac",
+        ),
+    ];
+    for (i, (tag, disable)) in case_variants.iter().enumerate() {
+        let p = tmp_base.join(format!("r10_case_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {disable}\n          {supply_line}\n          true\n"),
+            1,
+        );
+        assert_ne!(
+            mutated, ci_original,
+            "Round 10 case mutation `{tag}` did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 10 case errexit-disable `{tag}` must be rejected naming errexit: {errs:#?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "Round 10 case errexit-disable `{tag}` must also invalidate gate reachability: {errs:#?}"
+        );
+    }
+
+    // NEG (Round 10 validNB-1b): 백슬래시 연속줄로 `set +e`/`set +o errexit` 토큰을 분할해
+    // 줄 단위 감사를 우회하는 형태를 전건 거부한다.
+    let continuation_variants: [(&str, &str); 6] = [
+        ("set_backslash_e", "set \\\n          +e"),
+        ("set_plus_backslash_e", "set +\\\n          e"),
+        ("set_o_backslash_errexit", "set +o \\\n          errexit"),
+        ("set_e_backslash_rest", "set \\\n          +eo pipefail"),
+        ("set_multi_join", "set \\\n          +\\\n          e"),
+        (
+            "case_continuation_join",
+            "case x in x) set \\\n          +e;; esac",
+        ),
+    ];
+    for (i, (tag, disable)) in continuation_variants.iter().enumerate() {
+        let p = tmp_base.join(format!("r10_cont_neg_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {disable}\n          {supply_line}\n          true\n"),
+            1,
+        );
+        assert_ne!(
+            mutated, ci_original,
+            "Round 10 continuation mutation `{tag}` did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 10 continuation errexit-disable `{tag}` must be rejected naming errexit: {errs:#?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("governance job must invoke `klaw-gov supply-chain-check`")),
+            "Round 10 continuation errexit-disable `{tag}` must also invalidate gate reachability: {errs:#?}"
+        );
+    }
+
+    // NEG: run 블록 끝에 미완결 백슬래시 연속줄이 남으면 fail-closed로 거부한다
+    // (셸은 파일 끝 백슬래시-개행도 제거하고 마지막 명령을 실행한다).
+    {
+        let p = tmp_base.join("r10_unterminated_continuation");
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {supply_line}\n          set \\\n          +e\\\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("unterminated backslash line continuation")),
+            "Round 10 unterminated continuation must be rejected fail-closed: {errs:#?}"
+        );
+    }
+
+    // NEG 회귀 대조: 서브셸 `(set +e)`는 종전처럼 errexit 비활성화로 거부돼야 한다
+    // (`case` 패턴 분할이 서브셸 괄호를 패턴 종결자로 오인하지 않는다).
+    {
+        let p = tmp_base.join("r10_subshell_set");
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          (set +e)\n          {supply_line}\n          true\n"),
+            1,
+        );
+        assert_ne!(mutated, ci_original);
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.iter().any(|e| e.contains("errexit")),
+            "Round 10 subshell `(set +e)` must still be rejected naming errexit: {errs:#?}"
+        );
+    }
+
+    // POS: errexit를 건드리지 않는 `case` 제어 구조와 정상 연속줄(`set \` + `-e`, `echo ok \` + `done`),
+    // 패턴 접두 `(x)`는 통과해야 한다.
+    let benign_prefixes = [
+        "case x in x) :;; esac",
+        "case x in (x) :;; esac",
+        "case x in\n          x) :;;\n          esac",
+        "case x in\n          (x) :;;\n          esac",
+        "set \\\n          -e",
+        "set \\\n          -o errexit",
+        "echo ok \\\n          done",
+    ];
+    for (i, prefix) in benign_prefixes.iter().enumerate() {
+        let p = tmp_base.join(format!("r10_pos_{i}"));
+        copy_fixture(&real_root, &p);
+        let mutated = ci_original.replacen(
+            &supply_block,
+            &format!("          {prefix}\n          {supply_line}\n"),
+            1,
+        );
+        assert_ne!(
+            mutated, ci_original,
+            "Round 10 POS mutation #{i} did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let errs = audit_supply_chain(&p);
+        assert!(
+            errs.is_empty(),
+            "Round 10 benign `{prefix}` must pass: {errs:#?}"
         );
     }
 
