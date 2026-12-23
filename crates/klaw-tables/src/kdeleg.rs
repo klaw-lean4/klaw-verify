@@ -289,7 +289,18 @@ pub struct Rec {
 
 struct ParentIdx {
     art_by_code: HashMap<i64, usize>,
+    /// 삭제되지 않은 조문 코드를 오름차순·중복 제거로 담은 색인 (#70). 조문 범위 전개의 중간 조문 수집을
+    /// `articles` 전체 순회 대신 이진 탐색 구간으로 좁힌다(lazy 구축).
+    live_codes: OnceLock<Vec<i64>>,
     units: OnceLock<Vec<(String, String, i64)>>,
+}
+
+/// 부모 법령의 삭제되지 않은 조문 코드를 정렬·중복 제거해 돌려준다 (#70).
+fn live_article_codes(parent: &Law) -> Vec<i64> {
+    let mut codes: Vec<i64> = parent.articles.iter().filter(|a| !truthy(&a.deleted)).map(|a| a.code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
 }
 
 #[derive(Clone, Debug)]
@@ -359,12 +370,17 @@ fn update_last_parent_ref(slice: &str, rx: &Rx, last: &mut Option<ParentRef>) {
 /// 조문 범위(`제N조부터 제M조까지`) 전개는 중간에 끼는 삭제되지 않은 상위 조문 수가 `ART_RANGE_MAX`(50) 이하일 때만
 /// 전개하고, 넘으면 전개하지 않고 양 끝만 남기며 `range_capped` 를 올린다. 정상 범위(≤50조)의 결과는 기존과 같고,
 /// 비정상적으로 큰 범위는 메모리·시간을 늘리지 않고 호출자가 `why` 의 `articleRangeCapped` 통계로 드러낸다.
+/// 중간 조문은 `ParentIdx::live_codes`(삭제되지 않은 조문 코드 정렬·중복 제거 색인)의 이진 탐색 구간에서만 수집해
+/// 범위 수 × 조문 수 이차 비용을 없앤다 (#70).
+/// 상한을 넘어 전개하지 않을 때 양 끝 조문이 삭제되거나 부재이면 구간 안의 살아 있는 첫·마지막 조문을
+/// 그 끝의 대체 경계로 남긴다(살아 있는 대상이 없어 레코드가 통째로 사라지는 회귀 방지).
 /// 항(≤50)·호(≤50)·목(≤28) 범위는 기존 상한을 그대로 둔다.
 fn parse_loc_chain(
     chain: &str,
     rx: &Rx,
     base: Option<&ParentRef>,
     parent: &Law,
+    pidx: &ParentIdx,
     range_capped: &mut i64,
 ) -> Option<Vec<LocTarget>> {
     // 체인 안의 개별 위치 단위(조/항/호/목)를 왼쪽부터 순서대로 묶고,
@@ -490,19 +506,28 @@ fn parse_loc_chain(
         if is_range && idx > 0 {
             let prev = groups[idx - 1].0;
             if prev.para.is_none() && tgt.para.is_none() && prev.item.is_none() && tgt.item.is_none() && prev.mok.is_none() && tgt.mok.is_none() && tgt.art > prev.art {
-                let mut mids: Vec<i64> = parent
-                    .articles
-                    .iter()
-                    .filter(|a| !truthy(&a.deleted) && prev.art < a.code && a.code < tgt.art)
-                    .map(|a| a.code)
-                    .collect();
-                mids.sort();
-                mids.dedup();
+                // 부모 조문 전체를 훑지 않고 정렬된 비삭제 조문 코드 색인에서 (prev.art, tgt.art) 구간만 잘라낸다 (#70).
+                let codes = pidx.live_codes.get_or_init(|| live_article_codes(parent));
+                let lo = codes.partition_point(|&c| c <= prev.art);
+                let hi = codes.partition_point(|&c| c < tgt.art);
+                let mids = &codes[lo..hi];
                 if mids.len() > ART_RANGE_MAX {
                     // 비정상적으로 큰 조문 범위는 전개하지 않고 통계로만 남긴다 (#70).
+                    // 다만 양 끝 조문이 삭제·부재면 남는 살아 있는 대상이 없어 레코드가 통째로 사라지므로,
+                    // 구간 안의 살아 있는 첫·마지막 조문을 그 끝의 대체 경계로 남겨 레코드 유지를 보장한다.
                     *range_capped += 1;
+                    if codes.binary_search(&prev.art).is_err() {
+                        if let Some(&first) = mids.first() {
+                            push_once(&mut out, &mut seen, LocTarget { art: first, para: None, item: None, mok: None });
+                        }
+                    }
+                    if codes.binary_search(&tgt.art).is_err() {
+                        if let Some(&last) = mids.last() {
+                            push_once(&mut out, &mut seen, LocTarget { art: last, para: None, item: None, mok: None });
+                        }
+                    }
                 } else {
-                    for mid in mids {
+                    for &mid in mids {
                         push_once(&mut out, &mut seen, LocTarget { art: mid, para: None, item: None, mok: None });
                     }
                 }
@@ -768,7 +793,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
             for (ai, a) in l.articles.iter().enumerate() {
                 art_by_code.entry(a.code).or_insert(ai);
             }
-            ParentIdx { art_by_code, units: OnceLock::new() }
+            ParentIdx { art_by_code, live_codes: OnceLock::new(), units: OnceLock::new() }
         })
         .collect();
 
@@ -840,7 +865,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         continue;
                     }
                     let excl: Option<&str> = m.name("excl").map(|x| x.as_str());
-                    let Some(targets) = parse_loc_chain(chain_str, rx, use_base.as_ref(), parent, &mut range_capped) else {
+                    let Some(targets) = parse_loc_chain(chain_str, rx, use_base.as_ref(), parent, &parent_indices[pidx], &mut range_capped) else {
                         continue;
                     };
                     if let Some(last_t) = targets.last() {
@@ -1220,6 +1245,38 @@ pub fn main(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    /// 조문 범위 `ranges` 개를 `및` 으로 이은 체인과 조문 `51*ranges+1` 개짜리 부모 법령을 만든다.
+    /// 범위마다 49개 중간 조문이 전개된다(상한 50 이내).
+    fn range_chain_parent(ranges: usize) -> (Law, String) {
+        let maxa = 51 * ranges + 1;
+        let mut s = String::with_capacity(maxa * 110);
+        s.push_str("{\"id\":\"P_RANGE\",\"name\":\"시험위임법\",\"kind\":\"법률\",\"context\":false,\"articles\":[");
+        for n in 1..=maxa {
+            if n > 1 {
+                s.push(',');
+            }
+            write!(
+                s,
+                "{{\"code\":{},\"text\":\"제{n}조(내용) 가나다\",\"deleted\":false,\"paras\":[]}}",
+                n * 1000
+            )
+            .unwrap();
+        }
+        s.push_str("]}");
+        let mut chain = String::new();
+        for k in 0..ranges {
+            if k > 0 {
+                chain.push_str(" 및 ");
+            }
+            let a = 51 * k + 1;
+            let b = 51 * k + 51;
+            write!(chain, "제{a}조부터 제{b}조까지").unwrap();
+        }
+        (crate::law::law_of(&s, false), chain)
+    }
 
     #[test]
     fn scan_preserves_non_context_parent_over_later_context_shadow() {
@@ -1332,5 +1389,40 @@ mod tests {
         assert_eq!(drift.verdict, "drift");
         assert!(!drift.spelling, "총리령↔부령 차이는 표기 차이(spelling=true)로 숨겨지면 안 됨");
         assert_eq!(drift.grade, "M");
+    }
+
+    #[test]
+    fn parse_loc_chain_range_collection_scales_linearly_70() {
+        // 수정 전: 조문 범위마다 부모 `articles` 전체를 훑어 범위 수·조문 수가 함께 커지면 이차가 됐다
+        // (리뷰 실측 300범위·15,301조 0.049s → 600범위·30,601조 0.161s, 3.25배).
+        // 정렬된 비삭제 조문 코드 색인에서 이진 탐색 구간만 수집하면 선형(약 2배)이다 (#70).
+        let rx = rxs();
+        let measure = |ranges: usize| -> (f64, usize) {
+            let (parent, chain) = range_chain_parent(ranges);
+            // 호출마다 새 ParentIdx 로 lazy 색인 구축 비용까지 함께 잰다.
+            let mut best = f64::MAX;
+            let mut n_targets = 0usize;
+            for _ in 0..5 {
+                let pidx = ParentIdx { art_by_code: HashMap::new(), live_codes: OnceLock::new(), units: OnceLock::new() };
+                let t0 = Instant::now();
+                let mut capped = 0i64;
+                let out = parse_loc_chain(&chain, rx, None, &parent, &pidx, &mut capped).expect("범위 체인");
+                let dt = t0.elapsed().as_secs_f64();
+                assert_eq!(capped, 0, "범위 {ranges}: 상한 이내여야 함");
+                assert_eq!(out.len(), 51 * ranges, "범위마다 양 끝+중간 49개 전개");
+                n_targets = out.len();
+                best = best.min(dt);
+            }
+            (best, n_targets)
+        };
+        let (t1, n1) = measure(300);
+        let (t2, n2) = measure(600);
+        assert_eq!((n1, n2), (15_300, 30_600));
+        let ratio = t2 / t1;
+        eprintln!("parse_loc_chain ranges 300={t1:.6}s 600={t2:.6}s ratio={ratio:.2}");
+        assert!(
+            ratio < 2.8,
+            "범위 2배에 수집 시간이 {ratio:.2}배({t1:.6}s → {t2:.6}s): 선형이면 약 2배여야 함 (#70)"
+        );
     }
 }

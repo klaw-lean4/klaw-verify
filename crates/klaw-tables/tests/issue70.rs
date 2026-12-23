@@ -439,6 +439,385 @@ fn witness_multiple_hits_do_not_pick_ambiguous_witness_70() {
     );
 }
 
+#[test]
+fn witness_same_article_two_matches_yields_no_witness_70() {
+    // 신규 분기 고정 (INV-10): 증인 선택의 `same_n == 1` 경계 (#70).
+    //  문구 P: 인용한 조문(제2조) 안에 일치 unit 이 2개(조문 본문+제1항) -> 같은 조문 일치 2개 -> 증인 없음.
+    //          (`>= 1` 로 뮤테이션하면 제1항을 증인으로 골라 misplaced 가 되어 죽는다.)
+    //  문구 B(양성 대조): 인용한 조문(제4조) 안에 일치 unit 이 정확히 1개 -> 그 unit 이 증인.
+    let p = "대통령령으로 정하는 같은조문중복기준";
+    let b = "대통령령으로 정하는 같은조문단일기준";
+    let parent = format!(
+        concat!(
+            r#"{{"id":"P70D","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) 가나다","deleted":false,"paras":[]}},"#,
+            r#"{{"code":2000,"text":"제2조(내용) {p} 가나다","deleted":false,"paras":["#,
+            r#"{{"no":1,"text":"① {p} 세부","deleted":false,"items":[]}},"#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}},"#,
+            r#"{{"code":4000,"text":"제4조(내용) {b} 라마바","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        p = p,
+        b = b
+    );
+    let child = format!(
+        concat!(
+            r#"{{"id":"C70D","name":"가상시험법 시행령","kind":"대통령령","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(위임)","deleted":false,"paras":["#,
+            r#"{{"no":1,"text":"법 제2조제2항에서 “{p}”에 따른다. ","deleted":false,"items":[]}},"#,
+            r#"{{"no":2,"text":"법 제4조제2항에서 “{b}”에 따른다. ","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        p = p,
+        b = b
+    );
+    let d = Dir::new("witness_same_article");
+    let laws = d.write("laws.jsonl", &format!("{parent}\n{child}\n"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 2, "두 문구 모두 레코드가 되어야 함: {line}");
+    assert_eq!(rows[0]["quote"].as_str().unwrap(), p);
+    assert_eq!(
+        rows[0]["wit_loc"].as_str().unwrap(),
+        "",
+        "같은 조문에 일치 unit 이 2개면 증인을 고르지 않는다: {line}"
+    );
+    assert_ne!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "증인이 없으면 misplaced 가 아니다: {}",
+        rows[0]
+    );
+    assert_eq!(rows[1]["quote"].as_str().unwrap(), b);
+    assert_eq!(
+        rows[1]["wit_loc"].as_str().unwrap(),
+        "제4조",
+        "같은 조문 일치 1개는 그 unit 이 증인(양성 대조): {line}"
+    );
+    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    assert_eq!(rows[1]["grade"].as_str().unwrap(), "M");
+}
+
+#[test]
+fn witness_ac_path_dedupes_repeated_phrase_within_one_unit_70() {
+    // 신규 분기 고정 (INV-10): Aho-Corasick 경로의 unit 단위 중복 제거 `last_unit` 경계 (#70).
+    //  문구 P 는 상위 법령 제1조 본문 한 unit 안에 2회 나온다. 질의는 17종(>16)이라 일괄 AC 스캔 경로를 타고,
+    //  같은 unit 이 두 번 들어오더라도 한 번만 세어야 같은 조문 일치 1개 -> 그 unit 이 증인(misplaced, 제1조)이다.
+    //  (`last_unit` 중복 제거를 빼면 hits 가 [0,0] 이 되어 같은 조문 일치 2개 -> 증인 없음으로 뒤바뀐다.)
+    let p = "대통령령으로 정하는 중복단위기준";
+    let parent = format!(
+        concat!(
+            r#"{{"id":"P70E","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) {p} 첫째 {p} 둘째 가나다","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}},"#,
+            r#"{{"code":8000,"text":"제8조(내용) 가나다라","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        p = p
+    );
+    // 문구 P(제1조제2항 인용) + 문구 16종(제8조제2항 인용, 상위 어디에도 없음) = 문구 종류 17 > 16(AC 경로).
+    let mut child = String::new();
+    child.push_str("{\"id\":\"C70E\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
+    write!(
+        child,
+        "{{\"no\":1,\"text\":\"법 제1조제2항에서 “{p}”에 따른다. \",\"deleted\":false,\"items\":[]}}"
+    )
+    .unwrap();
+    for i in 0..16usize {
+        write!(
+            child,
+            ",{{\"no\":{},\"text\":\"법 제8조제2항에서 “대통령령으로 정하는 없음{i} 기준”에 따른다. \",\"deleted\":false,\"items\":[]}}",
+            i + 2
+        )
+        .unwrap();
+    }
+    child.push_str("]}]}\n");
+    let d = Dir::new("ac_unit_dedupe");
+    let laws = d.write("laws.jsonl", &format!("{parent}\n{child}\n"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 17, "17건 모두 레코드: {line}");
+    assert_eq!(rows[0]["quote"].as_str().unwrap(), p);
+    assert_eq!(
+        rows[0]["wit_loc"].as_str().unwrap(),
+        "제1조",
+        "한 unit 안의 2회 일치는 1개로 세어 증인이 되어야 함: {line}"
+    );
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    for r in &rows[1..] {
+        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "없는 문구는 증인 없음: {r}");
+        assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
+    }
+}
+
+#[test]
+fn witness_cache_key_distinguishes_cited_article_70() {
+    // 신규 분기 고정 (INV-10): 증인 캐시 키 `(문구, 인용 조문 tcode)` 경계 (#70).
+    //  문구 P 는 상위 제1조와 제2조 본문 두 곳에 있다(전체 일치 2개).
+    //   레코드 1: 제1조제2항 인용 -> 같은 조문(제1조) 일치 1개 -> 증인 제1조(misplaced).
+    //   레코드 2: 제3조제2항 인용 -> 같은 조문 일치 0개, 전체 2개 -> 증인 없음.
+    //  (캐시 키를 tcode 무시 `(pi, 0)` 으로 뮤테이션하면 레코드 1 이 "같은 조문 없음(2개)" 결과를 재사용해 증인을 잃는다.)
+    let p = "대통령령으로 정하는 캐시키기준";
+    let parent = format!(
+        concat!(
+            r#"{{"id":"P70F","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) {p} 가나다","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}},"#,
+            r#"{{"code":2000,"text":"제2조(내용) {p} 라마바","deleted":false,"paras":[]}},"#,
+            r#"{{"code":3000,"text":"제3조(내용) 사아자","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        p = p
+    );
+    let child = format!(
+        concat!(
+            r#"{{"id":"C70F","name":"가상시험법 시행령","kind":"대통령령","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(위임)","deleted":false,"paras":["#,
+            r#"{{"no":1,"text":"법 제1조제2항에서 “{p}”에 따른다. ","deleted":false,"items":[]}},"#,
+            r#"{{"no":2,"text":"법 제3조제2항에서 “{p}”에 따른다. ","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        p = p
+    );
+    let d = Dir::new("witness_cache_key");
+    let laws = d.write("laws.jsonl", &format!("{parent}\n{child}\n"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 2, "{line}");
+    assert_eq!(rows[0]["quote"].as_str().unwrap(), p);
+    assert_eq!(
+        rows[0]["wit_loc"].as_str().unwrap(),
+        "제1조",
+        "인용 조문(제1조)의 같은 조문 일치 1개를 골라야 한다: {line}"
+    );
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(rows[1]["quote"].as_str().unwrap(), p);
+    assert_eq!(
+        rows[1]["wit_loc"].as_str().unwrap(),
+        "",
+        "인용 조문(제3조)과 무관한 두 일치는 증인 없음: {line}"
+    );
+    assert_ne!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+}
+
+#[test]
+fn witness_query_answers_follow_child_law_offsets_70() {
+    // 신규 분기 고정 (INV-10): 증인 질의 답을 자식 법령별 오프셋 `answers[base + qi]` 로 찾는 경계 (#70).
+    //  자식 법령이 둘(각각 다른 부모와 문구로 증인 질의 1건씩)이라 두 번째 자식의 base=1 이다.
+    //  (뮤테이션 `answers[qi]` 는 두 번째 자식이 첫 자식의 답(이미 take 되어 소진)을 읽어 증인을 잃는다.)
+    let pa = "대통령령으로 정하는 알파오프셋기준";
+    let pb = "대통령령으로 정하는 베타오프셋기준";
+    let p1 = format!(
+        concat!(
+            r#"{{"id":"P70G1","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) {pa} 가나다","deleted":false,"paras":[]}},"#,
+            r#"{{"code":3000,"text":"제3조(내용) 세부","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        pa = pa
+    );
+    let c1 = format!(
+        concat!(
+            r#"{{"id":"C70G1","name":"가상시험법 시행령","kind":"대통령령","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(위임)","deleted":false,"paras":["#,
+            r#"{{"no":1,"text":"법 제3조제2항에서 “{pa}”에 따른다. ","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        pa = pa
+    );
+    let p2 = format!(
+        concat!(
+            r#"{{"id":"P70G2","name":"다른시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":2000,"text":"제2조(내용) {pb} 라마바","deleted":false,"paras":[]}},"#,
+            r#"{{"code":4000,"text":"제4조(내용) 세부","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        pb = pb
+    );
+    let c2 = format!(
+        concat!(
+            r#"{{"id":"C70G2","name":"다른시험법 시행령","kind":"대통령령","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(위임)","deleted":false,"paras":["#,
+            r#"{{"no":1,"text":"법 제4조제2항에서 “{pb}”에 따른다. ","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        pb = pb
+    );
+    let d = Dir::new("witness_offsets");
+    let laws = d.write("laws.jsonl", &format!("{p1}\n{c1}\n{p2}\n{c2}\n"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 2, "두 자식의 질의 모두 레코드: {line}");
+    assert_eq!(rows[0]["dec_name"].as_str().unwrap(), "가상시험법 시행령");
+    assert_eq!(rows[0]["wit_loc"].as_str().unwrap(), "제1조", "{line}");
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(rows[1]["dec_name"].as_str().unwrap(), "다른시험법 시행령");
+    assert_eq!(
+        rows[1]["wit_loc"].as_str().unwrap(),
+        "제2조",
+        "두 번째 자식의 질의는 자기 오프셋의 답(제2조)을 받아야 함: {line}"
+    );
+    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+}
+
+#[test]
+fn article_range_index_skips_deleted_sorts_and_dedupes_codes_70() {
+    // 조문 범위 중간 조문 수집을 정렬된 비삭제 조문 코드 색인(`ParentIdx::live_codes`)의 이진 탐색 구간으로
+    // 바꾼 뒤에도 기존 mids 규칙과 같음을 고정한다 (#70, validNB-2).
+    //  - 부모 articles 는 역순(53조..1조)으로 배치, 제30조는 삭제, 제2조는 중복 기재.
+    //  - 제1조부터 제53조까지: 중간 코드 2..52 = 51개 중 삭제 제30조를 뺀 50개(≤ 상한)라 전개된다.
+    //    (삭제를 세거나 중복을 거르지 않으면 51개/52개가 되어 상한 초과로 뒤집힌다.)
+    //  - 문구는 제29조 본문에 있으므로 전개가 제29조를 포함해야 exact 다.
+    let mut s = String::new();
+    s.push_str("{\"id\":\"P70I\",\"name\":\"가상시험법\",\"kind\":\"법률\",\"context\":false,\"articles\":[");
+    let mut first = true;
+    for n in (1..=53usize).rev() {
+        let body = match n {
+            30 => "삭제된 조문".to_string(),
+            29 => "대통령령으로 정하는 범위색인기준".to_string(),
+            _ => "가나다".to_string(),
+        };
+        for dup in 0..if n == 2 { 2 } else { 1 } {
+            if !first {
+                s.push(',');
+            }
+            first = false;
+            let del = if n == 30 { "true" } else { "false" };
+            let body = if dup == 1 { "중복 기재".to_string() } else { body.clone() };
+            write!(
+                s,
+                "{{\"code\":{},\"text\":\"제{n}조(내용) {body}\",\"deleted\":{del},\"paras\":[]}}",
+                n * 1000
+            )
+            .unwrap();
+        }
+    }
+    s.push_str("]}\n");
+    s.push_str("{\"id\":\"C70I\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{\"no\":1,\"text\":\"법 제1조부터 제53조까지에서 “대통령령으로 정하는 범위색인기준”에 따른다. \",\"deleted\":false,\"items\":[]}]}]}\n");
+    let d = Dir::new("range_index");
+    let laws = d.write("laws.jsonl", &s);
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 1, "{line}");
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "exact",
+        "삭제 조문 제외 50개 전개로 제29조에 도달해야 함: {line}"
+    );
+    assert!(
+        !line.contains("articleRangeCapped"),
+        "삭제 조문을 상한 수에 넣으면 안 된다: {line}"
+    );
+    assert!(!line.contains("targetDeleted"), "삭제 조문은 중간 대상에 없다: {line}");
+    assert!(!line.contains("articleMissing"), "{line}");
+}
+
+#[test]
+fn witness_ac_failure_link_transition_finds_suffix_pattern_70() {
+    // 신규 분기 고정 (INV-10): Aho-Corasick `Ac::scan` 의 비루트 실패 링크 전이 `s = self.fail[s]` (#70).
+    //  본문은 `국토교통부령으로 정하는 기준`만 가진다.
+    //  질의 묶음(18 > 16, AC 경로)에 긴 패턴 `국토교통부령으로 정하는 특례`(본문과 `국토교통부령으로정하는` 까지 일치 후 불일치)와
+    //  접미 패턴 `부령으로 정하는 기준`을 둔다. 실패 링크를 타고 접미 패턴 노드로 내려가야 `부령으로 정하는 기준`이 찾힌다.
+    //  (`s = 0` 으로 뮤테이션하면 접미 패턴을 놓쳐 증인이 사라진다.)
+    let suffix = "부령으로 정하는 기준";
+    let long = "국토교통부령으로 정하는 특례";
+    let parent = format!(
+        concat!(
+            r#"{{"id":"P70J","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) 국토교통부령으로 정하는 기준","deleted":false,"paras":[]}},"#,
+            r#"{{"code":2000,"text":"제2조(인용) 가나다","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        )
+    );
+    let mut child = String::new();
+    child.push_str("{\"id\":\"C70J\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
+    write!(
+        child,
+        "{{\"no\":1,\"text\":\"법 제2조제2항에서 “{suffix}”에 따른다. \",\"deleted\":false,\"items\":[]}},"
+    )
+    .unwrap();
+    write!(
+        child,
+        "{{\"no\":2,\"text\":\"법 제2조제2항에서 “{long}”에 따른다. \",\"deleted\":false,\"items\":[]}}"
+    )
+    .unwrap();
+    for i in 0..16usize {
+        write!(
+            child,
+            ",{{\"no\":{},\"text\":\"법 제2조제2항에서 “대통령령으로 정하는 없음{i} 기준”에 따른다. \",\"deleted\":false,\"items\":[]}}",
+            i + 3
+        )
+        .unwrap();
+    }
+    child.push_str("]}]}\n");
+    let d = Dir::new("ac_fail_link");
+    let laws = d.write("laws.jsonl", &format!("{parent}\n{child}"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 18, "18건 모두 레코드: {line}");
+    assert_eq!(rows[0]["quote"].as_str().unwrap(), suffix);
+    assert_eq!(
+        rows[0]["wit_loc"].as_str().unwrap(),
+        "제1조",
+        "실패 링크 전이로 접미 패턴을 찾아 증인을 골라야 함: {line}"
+    );
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(rows[1]["quote"].as_str().unwrap(), long);
+    for r in &rows[1..] {
+        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "없는 문구는 증인 없음: {r}");
+        assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
+    }
+}
+
+#[test]
+fn article_range_cap_deleted_endpoints_keep_record_70() {
+    // validNB-2 경계: 상위 법령의 양 끝 조문이 삭제되어 있고 중간 생존 조문이 상한(50)을 넘을 때,
+    //  레코드 1: 제1조부터 제52조까지 (삭제 양 끝, 중간 50개 살아 있음) -> 전개 -> 제30조 도달 -> exact.
+    //  레코드 2: 제1조부터 제60조까지 (삭제 양 끝, 중간 57개 > 50) -> 상한 초과로 중간 생략하되,
+    //    삭제된 양 끝 대신 구간 안의 살아 있는 첫(제2조)·마지막(제59조) 조문을 대체 경계로 남긴다.
+    //    따라서 레코드가 통째로 사라지지 않고 misplaced(증인 제30조) + articleRangeCapped 1 로 남는다.
+    let p = "대통령령으로 정하는 경계대체기준";
+    let mut s = String::new();
+    s.push_str("{\"id\":\"P70K\",\"name\":\"가상시험법\",\"kind\":\"법률\",\"context\":false,\"articles\":[");
+    for n in 1..=60usize {
+        if n > 1 {
+            s.push(',');
+        }
+        let del = if n == 1 || n == 52 || n == 60 { "true" } else { "false" };
+        let body = if n == 30 { p } else { "가나다" };
+        write!(
+            s,
+            "{{\"code\":{},\"text\":\"제{n}조(내용) {body}\",\"deleted\":{del},\"paras\":[]}}",
+            n * 1000
+        )
+        .unwrap();
+    }
+    s.push_str("]}\n");
+    write!(
+        s,
+        concat!(
+            "{{\"id\":\"C70K\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[",
+            "{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[",
+            "{{\"no\":1,\"text\":\"법 제1조부터 제52조까지에서 “{p}”에 따른다. \",\"deleted\":false,\"items\":[]}},",
+            "{{\"no\":2,\"text\":\"법 제1조부터 제60조까지에서 “{p}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n"
+        ),
+        p = p
+    )
+    .unwrap();
+    let d = Dir::new("range_cap_deleted_ends");
+    let laws = d.write("laws.jsonl", &s);
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 2, "삭제 양 끝 + 상한 초과에서도 레코드가 유지되어야 함: {line}");
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "exact", "50개 전개는 제30조에 도달: {line}");
+    assert_eq!(
+        rows[1]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "상한 초과는 대체 경계(제2조·제59조)로 비교하고 레코드를 버리지 않는다: {}",
+        rows[1]
+    );
+    assert_eq!(rows[1]["wit_loc"].as_str().unwrap(), "제30조", "{}", rows[1]);
+    assert_eq!(rows[1]["grade"].as_str().unwrap(), "M");
+    assert_eq!(
+        line.matches("articleRangeCapped 1").count(),
+        1,
+        "상한 초과 1건만 통계로 센다: {line}"
+    );
+    assert!(
+        !line.contains("targetDeleted"),
+        "살아 있는 대체 경계가 있으면 targetDeleted 로 세지 않는다: {line}"
+    );
+}
+
 // ---------------------------------------------------------------- 3. 선형 시간 회귀 (입력 2배 비율)
 
 /// H2 벤치 입력: 상위 법령 P개 조문(제1조에 서로 다른 위임 문구 Q개), 자식 시행령이 제2조를 인용하며
