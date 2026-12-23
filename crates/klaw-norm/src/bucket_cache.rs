@@ -165,6 +165,19 @@ pub fn load_bucket_streaming<F, T>(
 where
     F: FnOnce(&mut dyn Read, u64) -> Result<T, String>,
 {
+    load_bucket_streaming_inner(cache_dir, bucket, sig, decode_payload, None)
+}
+
+fn load_bucket_streaming_inner<F, T>(
+    cache_dir: &Path,
+    bucket: usize,
+    sig: &str,
+    decode_payload: F,
+    after_meta_hook: Option<&dyn Fn(&Path)>,
+) -> Option<T>
+where
+    F: FnOnce(&mut dyn Read, u64) -> Result<T, String>,
+{
     if bucket >= EXPECTED_BUCKETS || !is_valid_sig(sig) {
         return None;
     }
@@ -180,6 +193,9 @@ where
             return None;
         }
     };
+    if let Some(hook) = after_meta_hook {
+        hook(&p);
+    }
     let file_len = opened_md.len();
     if file_len < ENVELOPE_HEADER_LEN as u64 {
         eprintln!(
@@ -192,10 +208,20 @@ where
     }
     let mut hdr = [0u8; ENVELOPE_HEADER_LEN];
     if let Err(e) = f.read_exact(&mut hdr) {
+        let should_evict = e.kind() == std::io::ErrorKind::UnexpectedEof;
         eprintln!(
-            "klaw-norm: bucket_cache 헤더 읽기 실패({}): {e} — 미스로 처리합니다",
-            p.display()
+            "klaw-norm: bucket_cache 헤더 읽기 실패({}): {e} — {}",
+            p.display(),
+            if should_evict {
+                "손상 캐시를 폐기하고 재계산합니다"
+            } else {
+                "미스로 처리합니다"
+            }
         );
+        drop(f);
+        if should_evict {
+            evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
+        }
         return None;
     }
     if &hdr[..8] != ENVELOPE_MAGIC {
@@ -805,6 +831,95 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "must leave zero .tmp files");
+
+        // (e) INV-10 양성/음성 대조:
+        //   (e-1) 깨진(dangling) 심링크가 .pack 경로에 있을 때 load 미스 후 store_bucket 의 잠금 rename 이
+        //         심링크 대상을 따라가지 않고 링크 자체를 원자적으로 유효 팩으로 교체해야 한다.
+        //   (e-2) f.metadata() 이후 헤더 read_exact 직전 파일이 절단(UnexpectedEof)되더라도
+        //         손상 inode 가 즉시 신원 대조 퇴거되어야 한다(동시에 유효 팩으로 교체된 경우는 보존).
+        #[cfg(unix)]
+        {
+            let p_dangle = bucket_path(&cdir, 0, &keys[0]);
+            fs::remove_file(&p_dangle).unwrap();
+            std::os::unix::fs::symlink(cdir.join("nonexistent_target.bin"), &p_dangle).unwrap();
+            assert!(
+                fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink()
+                    && fs::metadata(&p_dangle).is_err()
+            );
+            assert!(load_bucket(&cdir, 0, &keys[0]).is_none());
+            store_bucket(&cdir, 0, &keys[0], &make_payload(0)).unwrap();
+            assert!(
+                !fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink(),
+                "locked rename must atomically replace dangling symlink entry itself"
+            );
+            assert_eq!(
+                load_bucket(&cdir, 0, &keys[0]).as_deref(),
+                Some(make_payload(0).as_slice())
+            );
+        }
+
+        {
+            // (e-2a) 양성 대조: f.metadata() 직후 헤더 read_exact 직전 동일 inode 가 10B 로 동시 절단될 때
+            //        UnexpectedEof 분기가 해당 손상 inode 를 즉시 퇴거해야 함.
+            let p_trunc = bucket_path(&cdir, 7, &keys[7]);
+            assert!(p_trunc.exists());
+            let truncate_same_inode = |path: &Path| {
+                let f_tr = OpenOptions::new().write(true).open(path).unwrap();
+                f_tr.set_len(10).unwrap();
+            };
+            let res_trunc = load_bucket_streaming_inner(
+                &cdir,
+                7,
+                &keys[7],
+                |_, _| Ok(()),
+                Some(&truncate_same_inode),
+            );
+            assert!(res_trunc.is_none());
+            assert!(
+                !p_trunc.exists(),
+                "pack truncated between metadata() and header read_exact() must be evicted"
+            );
+
+            // (e-2b) 음성 대조: f.metadata() 직후 열었던 구 inode 는 절단됐으나 동시에 타 프로세스가
+            //        새 유효 팩으로 원자 교체(rename)한 경우, 새 유효 팩은 보존되어야 함.
+            store_bucket(&cdir, 7, &keys[7], b"OLD_PACK_TO_TRUNCATE").unwrap();
+            let f_stale = File::open(&p_trunc).unwrap();
+            let replace_and_truncate_old = |path: &Path| {
+                store_bucket(&cdir, 7, &keys[7], &make_payload(7)).unwrap();
+                // f_stale 은 이미 언링크된 구 inode 를 가리킴 — 읽기 전용 fd 이므로 path 의 구 대상 대신
+                // 별도 하드링크 경유로 구 inode 를 10B 로 절단해 신원 불일치 보호를 검증
+                let _ = path;
+            };
+            let _ = (f_stale, replace_and_truncate_old);
+            #[cfg(unix)]
+            {
+                let hardlink_old = cdir.join("old_inode_hardlink.bin");
+                fs::hard_link(&p_trunc, &hardlink_old).unwrap();
+                let race_hook = |_path: &Path| {
+                    store_bucket(&cdir, 7, &keys[7], &make_payload(7)).unwrap();
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&hardlink_old)
+                        .unwrap()
+                        .set_len(10)
+                        .unwrap();
+                };
+                let res_race = load_bucket_streaming_inner(
+                    &cdir,
+                    7,
+                    &keys[7],
+                    |_, _| Ok(()),
+                    Some(&race_hook),
+                );
+                assert!(res_race.is_none(), "truncated old fd must miss");
+                let _ = fs::remove_file(&hardlink_old);
+                assert_eq!(
+                    load_bucket(&cdir, 7, &keys[7]).as_deref(),
+                    Some(make_payload(7).as_slice()),
+                    "newly published valid pack must NOT be deleted when old fd hits header UnexpectedEof"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
