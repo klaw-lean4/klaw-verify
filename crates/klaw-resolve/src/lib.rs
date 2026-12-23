@@ -377,7 +377,10 @@ pub fn load_resolve_cache_entry(path: &std::path::Path) -> Option<CachedResolveL
     }
 }
 
-/// 임시 파일 작성 + `sync_all` 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 봉투에 기록한다 (`INV-07`).
+/// 등급 B(`INV-07`): `create_new` 임시 파일에 `KLWRL01\0` 봉투를 쓰고 `flush`·닫기 후 잠금 아래
+/// 원자 `rename`만 한다. 파일당 `sync_all` 생략은 `load_resolve_cache_entry`가 소비 전에 매직·
+/// 길이·기대 키 바인딩 SHA-256을 선검증하고 불일치 시 신원 대조 퇴거+미스로 자가 치유하기
+/// 때문에 크래시 뒤 0B·절단·내부 0x00 페이지를 0-Diff 재계산으로 흡수한다.
 pub fn write_resolve_cache_atomic(
     dst: &std::path::Path,
     entry: &CachedResolveLaw,
@@ -411,7 +414,6 @@ pub fn write_resolve_cache_atomic(
         f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(&bytes).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(e) = write_res {

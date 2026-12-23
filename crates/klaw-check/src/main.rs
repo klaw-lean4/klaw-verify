@@ -804,6 +804,45 @@ fn write_cache_envelope_json_streaming<T: Serialize>(
     }
 }
 
+/// 등급 B(`INV-07`) 봉투 기록: `create_new` 임시 파일에 헤더+페이로드를 쓰고 `flush`·닫기 후
+/// 잠금 아래 원자 `rename`만 한다. 파일당 `sync_all` 생략은 로드 경로가 매직·길이·기대 키
+/// 바인딩 SHA-256을 소비 전에 선검증하고 불일치 시 신원 대조 퇴거+미스로 자가 치유하기 때문에
+/// 크래시 뒤 0B·절단·내부 0x00 페이지도 0-Diff 재계산으로 흡수된다.
+fn write_cache_envelope_json_tier_b<T: Serialize>(
+    dst: &Path,
+    magic: &[u8; 8],
+    key: &str,
+    val: &T,
+) {
+    let Some(parent) = dst.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = match serde_json::to_vec(val) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let mut h = check_envelope_digest_prefix(magic, key, payload.len() as u64);
+    h.update(&payload);
+    let digest: [u8; 32] = h.finalize().into();
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(magic)?;
+        f.write_all(&(payload.len() as u64).to_le_bytes())?;
+        f.write_all(&digest)?;
+        f.write_all(&payload)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if ok.is_err() || !publish_cache_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// 2-패스 64 KiB 스트리밍으로 `KLWCE01\0` / `KLWCA01\0` 봉투 무결성을 선검증한 뒤 JSON 역직렬화한다 (`nb-1`).
 /// `fs::read` + `payload.to_vec()` 이중 적재를 제거하며, 봉투 또는 JSON 손상 시 팩을 잠금+신원 대조로 격리 삭제한다.
 fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
@@ -1258,7 +1297,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             match g {
                 Ok((opt_l, hit, store_job)) => {
                     if let Some((dst, key, cached)) = store_job {
-                        write_cache_envelope_json_streaming(
+                        write_cache_envelope_json_tier_b(
                             &dst,
                             COMPACT_ENVELOPE_MAGIC,
                             &key,
@@ -1913,7 +1952,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             for (g, f) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
                 if let Some((dst, key, entry)) = store_job {
-                    write_cache_envelope_json_streaming(
+                    write_cache_envelope_json_tier_b(
                         &dst,
                         DETC_ENVELOPE_MAGIC,
                         &key,
@@ -2671,6 +2710,258 @@ mod tests {
         let st_post_heal2 = run_check(&a_post_heal2).unwrap();
         assert_eq!((st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses), (3, 0));
         assert_eq!((st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses), (1, 0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv07_tier_b_compact_and_detc_envelope_version_separation_four_class_corruption_zero_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_tier_b_pr1b_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+        let detc_dir = root.join("detc");
+        fs::create_dir_all(&detc_dir).unwrap();
+
+        // 법령 0은 조문 본문을 12,000자 넘게 키워 compact(CachedLaw)와 detc(DetcWitness art_probes)
+        // 페이로드를 모두 8 KiB 넘게 만든다(내부 4 KiB 0x00 페이지 손상 클래스용).
+        let big_body = "가".repeat(12_000);
+        let law0 = format!(
+            "{{\"id\":\"000100\",\"name\":\"기본법\",\"effective\":\"20240101\",\"base_date\":\"20240101\",\"articles\":[{{\"code\":1000,\"deleted\":false,\"text\":\"제1조 본문이다. {big_body}\",\"paras\":[]}}],\"annexes\":[],\"addendum\":\"\",\"addendum_date\":\"\"}}"
+        );
+        let law1 = r#"{"id":"000200","name":"시행법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#.to_string();
+        let law2 = r#"{"id":"000300","name":"독립법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 독립 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#.to_string();
+        let law3 = r#"{"id":"000400","name":"보칙법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 보칙이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#.to_string();
+        let law_lines = [law0, law1, law2, law3];
+        let laws_p = root.join("laws.jsonl");
+        fs::write(&laws_p, format!("{}\n", law_lines.join("\n"))).unwrap();
+
+        let detc_files = [
+            ("d1.xml", "기본법"),
+            ("d2.xml", "시행법"),
+            ("d3.xml", "독립법"),
+            ("d4.xml", "보칙법"),
+        ];
+        for (name, law_nm) in detc_files {
+            let xml = format!(
+                "<결정례><사건번호>2024헌가_{name}</사건번호><종국일자>20250115</종국일자><주문>{law_nm} 제1조는 헌법에 위반된다.</주문></결정례>"
+            );
+            fs::write(detc_dir.join(name), xml).unwrap();
+        }
+
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+        fs::write(&refs_p, "").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: vec![detc_dir.clone()],
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+        let assert_zero_diff = |d_cold: &Path, d_inc: &Path, label: &str| {
+            for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+                assert_eq!(
+                    fs::read(d_cold.join(f)).unwrap(),
+                    fs::read(d_inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        let (d_cold, a_cold) = mk_args("cold", None);
+        run_check(&a_cold).unwrap();
+        let (_, a_warm) = mk_args("warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!((st_warm.compact_hits, st_warm.compact_misses), (0, 4));
+        assert_eq!((st_warm.detc_hits, st_warm.detc_misses), (0, 4));
+        let (d_hit, a_hit) = mk_args("hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!((st_hit.compact_hits, st_hit.compact_misses), (4, 0));
+        assert_eq!((st_hit.detc_hits, st_hit.detc_misses), (4, 0));
+        assert_zero_diff(&d_cold, &d_hit, "warm_hit");
+
+        fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_ext(&p, ext, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let bdir = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("check_v_")
+            })
+            .expect("check_v_<hash> cache dir");
+        let compact_dir = bdir.join("compact");
+        let detc_cache_dir = bdir.join("detc");
+        let compact_env = compact_dir.join(CHECK_CACHE_ENV_DIR);
+        let detc_env = detc_cache_dir.join(CHECK_CACHE_ENV_DIR);
+
+        let mut compact_packs = Vec::new();
+        collect_ext(&compact_env, "pack", &mut compact_packs);
+        compact_packs.sort();
+        let mut detc_packs = Vec::new();
+        collect_ext(&detc_env, "pack", &mut detc_packs);
+        detc_packs.sort();
+        assert_eq!(compact_packs.len(), 4, "expected 4 compact env1 packs");
+        assert_eq!(detc_packs.len(), 4, "expected 4 detc env1 packs");
+        for p in &compact_packs {
+            let b = fs::read(p).unwrap();
+            assert_eq!(&b[..8], COMPACT_ENVELOPE_MAGIC, "compact envelope magic: {}", p.display());
+        }
+        for p in &detc_packs {
+            let b = fs::read(p).unwrap();
+            assert_eq!(&b[..8], DETC_ENVELOPE_MAGIC, "detc envelope magic: {}", p.display());
+        }
+        let mut legacy_json = Vec::new();
+        collect_ext(&compact_dir, "json", &mut legacy_json);
+        collect_ext(&detc_cache_dir, "json", &mut legacy_json);
+        assert!(
+            legacy_json.is_empty(),
+            "new writes must not populate legacy unenveloped json paths: {legacy_json:?}"
+        );
+        let big_limit = (CHECK_ENVELOPE_HEADER_LEN + 8192) as u64;
+        assert!(
+            compact_packs
+                .iter()
+                .any(|p| fs::metadata(p).unwrap().len() > big_limit),
+            "compact fixture must exceed one interior 4 KiB page + header"
+        );
+        assert!(
+            detc_packs
+                .iter()
+                .any(|p| fs::metadata(p).unwrap().len() > big_limit),
+            "detc fixture must exceed one interior 4 KiB page + header"
+        );
+
+        // INV-10 버전 분리 음성 대조: 봉투 페이로드를 무봉투 구 경로 `<subdir>/<xx>/<key>.json`에
+        // 심어 두고 새 env1 팩을 지우면, 새 로더는 구 파일을 읽지 않고 미스·재계산해야 한다.
+        // detc 입력이 있으면 want_amend = true 이므로 법령 0 키는 (false, true) 축이다.
+        let ckey = compact_cache_key("20261214", false, true, &law_lines[0]);
+        let cpath = compact_cache_path(&compact_dir, &ckey);
+        let cpayload = fs::read(&cpath).unwrap()[CHECK_ENVELOPE_HEADER_LEN..].to_vec();
+        let legacy_cpath = compact_dir.join(&ckey[0..2]).join(format!("{ckey}.json"));
+        fs::create_dir_all(legacy_cpath.parent().unwrap()).unwrap();
+        fs::write(&legacy_cpath, &cpayload).unwrap();
+        fs::remove_file(&cpath).unwrap();
+
+        let raw_d1 = fs::read(detc_dir.join("d1.xml")).unwrap();
+        let dkey = detc_cache_key("20261214", "d1.xml", &raw_d1);
+        let dpath = detc_cache_path(&detc_cache_dir, &dkey);
+        let dpayload = fs::read(&dpath).unwrap()[CHECK_ENVELOPE_HEADER_LEN..].to_vec();
+        let legacy_dpath = detc_cache_dir.join(&dkey[0..2]).join(format!("{dkey}.json"));
+        fs::create_dir_all(legacy_dpath.parent().unwrap()).unwrap();
+        fs::write(&legacy_dpath, &dpayload).unwrap();
+        fs::remove_file(&dpath).unwrap();
+
+        let (d_sep, a_sep) = mk_args("version_sep", Some(&cache_dir));
+        let st_sep = run_check(&a_sep).unwrap();
+        assert_eq!(
+            (st_sep.compact_hits, st_sep.compact_misses),
+            (3, 1),
+            "legacy raw compact JSON must never be consumed as a hit"
+        );
+        assert_eq!(
+            (st_sep.detc_hits, st_sep.detc_misses),
+            (3, 1),
+            "legacy raw detc JSON must never be consumed as a hit"
+        );
+        assert_zero_diff(&d_cold, &d_sep, "legacy_version_separation");
+        assert!(legacy_cpath.is_file() && legacy_dpath.is_file());
+        let (_, a_sep_rehit) = mk_args("sep_rehit", Some(&cache_dir));
+        let st_sep_rehit = run_check(&a_sep_rehit).unwrap();
+        assert_eq!((st_sep_rehit.compact_hits, st_sep_rehit.compact_misses), (4, 0));
+        assert_eq!((st_sep_rehit.detc_hits, st_sep_rehit.detc_misses), (4, 0));
+
+        // INV-07 4종 손상: 0B · 헤더 절단 · 내부 4 KiB 0x00 페이지 · 타 키 유효 봉투 치환.
+        fn corrupt_four(packs: &[PathBuf]) {
+            assert_eq!(packs.len(), 4);
+            let big_idx = packs
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, p)| fs::metadata(p).unwrap().len())
+                .unwrap()
+                .0;
+            let big_bytes = fs::read(&packs[big_idx]).unwrap();
+            assert!(big_bytes.len() > CHECK_ENVELOPE_HEADER_LEN + 8192);
+            let others: Vec<usize> = (0..packs.len()).filter(|i| *i != big_idx).collect();
+            fs::write(&packs[others[0]], b"").unwrap();
+            fs::write(&packs[others[1]], &big_bytes[..CHECK_ENVELOPE_HEADER_LEN / 2]).unwrap();
+            let mut zeroed = big_bytes.clone();
+            let start = CHECK_ENVELOPE_HEADER_LEN + 4096;
+            for b in &mut zeroed[start..start + 4096] {
+                *b = 0;
+            }
+            assert_ne!(zeroed, big_bytes);
+            fs::write(&packs[big_idx], &zeroed).unwrap();
+            fs::write(&packs[others[2]], &big_bytes).unwrap();
+        }
+        let mut compact_now = Vec::new();
+        collect_ext(&compact_env, "pack", &mut compact_now);
+        compact_now.sort();
+        let mut detc_now = Vec::new();
+        collect_ext(&detc_env, "pack", &mut detc_now);
+        detc_now.sort();
+        corrupt_four(&compact_now);
+        corrupt_four(&detc_now);
+
+        let (d_heal, a_heal) = mk_args("corrupt_heal", Some(&cache_dir));
+        let st_heal = run_check(&a_heal).unwrap();
+        assert_eq!(
+            (st_heal.compact_hits, st_heal.compact_misses),
+            (0, 4),
+            "all 4 compact corruption classes must miss and self-heal"
+        );
+        assert_eq!(
+            (st_heal.detc_hits, st_heal.detc_misses),
+            (0, 4),
+            "all 4 detc corruption classes must miss and self-heal"
+        );
+        assert_zero_diff(&d_cold, &d_heal, "four_class_corruption_self_heal");
+        let (_, a_post) = mk_args("corrupt_post", Some(&cache_dir));
+        let st_post = run_check(&a_post).unwrap();
+        assert_eq!((st_post.compact_hits, st_post.compact_misses), (4, 0));
+        assert_eq!((st_post.detc_hits, st_post.detc_misses), (4, 0));
 
         let _ = fs::remove_dir_all(&root);
     }
