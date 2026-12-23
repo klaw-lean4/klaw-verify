@@ -2713,7 +2713,12 @@ fn find_case_pattern_terminator(words: &[String]) -> Option<usize> {
         if w == "(" {
             let prev_is_in = i > 0 && words[i - 1] == "in" && depth == 0;
             let pattern_prefix = (prev_is_in && last > i)
-                || (i == 0 && last > 0 && words[last] != ")");
+                || (i == 0
+                    && matching_close_paren(words, 0).is_some_and(|close| {
+                        close < last
+                            && !words[close + 1].starts_with('>')
+                            && !words[close + 1].starts_with('<')
+                    }));
             if pattern_prefix {
                 continue;
             }
