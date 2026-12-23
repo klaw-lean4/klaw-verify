@@ -2,8 +2,11 @@
 name = "klaw-resolve"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 description = "인용 링커 (ksem/klawc.py resolve·annex_refs 포팅)"
 license = "Apache-2.0"
+publish = false
+autobins = false
 
 [lib]
 name = "klaw_resolve"
@@ -14,10 +17,10 @@ name = "klaw-resolve"
 path = "src/main.rs"
 
 [dependencies]
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
-libc = "0.2"
-regex = "1"
-rayon = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
+klaw-xml.workspace = true
+libc.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

@@ -2,23 +2,26 @@
 name = "klaw-tables"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 description = "빌드 tables 단계(ksem/ktax.py, kequiv.py, kmirror.py) 포팅"
 license = "Apache-2.0"
+publish = false
+autobins = false
 
 [[bin]]
 name = "klaw-tables"
 path = "src/main.rs"
 
 [dependencies]
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-rayon = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-num-bigint = "0.4"
-num-rational = "0.4"
-num-traits = "0.2"
-num-integer = "0.1"
-unicode-normalization = "0.1"
-quick-xml = "0.37"
-sha2 = "0.10"
+klaw-xml.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+quick-xml.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true

@@ -3,21 +3,25 @@ name: GPU Parity
 on:
   push:
     branches: [main]
-    paths:
-      - "crates/klaw-gpu/**"
+    paths: ["crates/klaw-gpu/**"]
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: gpu-parity-${{ github.ref }}
+  group: "gpu-parity-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
   gpu-parity:
     runs-on: [self-hosted, klaw-gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Require NVIDIA / Vulkan GPU (no vacuous pass)
         run: |
           set -euo pipefail
