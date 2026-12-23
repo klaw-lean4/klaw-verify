@@ -818,6 +818,159 @@ fn article_range_cap_deleted_endpoints_keep_record_70() {
     );
 }
 
+#[test]
+fn article_range_cap_each_substitute_endpoint_matches_exact_phrase_70() {
+    // INV-10 (#70, 재검증 validNB-1): 상한(50) 초과 범위에서 삭제·부재 양 끝을 대체하는
+    // `prev` 쪽 첫 생존 조문(`mids.first()`)과 `tgt` 쪽 마지막 생존 조문(`mids.last()`) 분기를
+    // 각각 개별 고정한다. 한쪽 대체만 끄는 단일 지점 변이가 생존하지 않도록
+    // 문구를 첫 생존 조문(제2조)과 마지막 생존 조문(제59조)에 각각 두어 `exact` 를 단언한다
+    // (양 끝 모두 삭제된 경우 + 한쪽 끝만 삭제된 경우 모두 대조).
+    let p_first = "대통령령으로 정하는 첫생존대체경계기준";
+    let p_last = "대통령령으로 정하는 끝생존대체경계기준";
+    let mk_parent = |id: &str, name: &str, del_first: bool, del_last: bool| -> String {
+        let mut s = String::new();
+        write!(
+            s,
+            "{{\"id\":{id:?},\"name\":{name:?},\"kind\":\"법률\",\"context\":false,\"articles\":["
+        )
+        .unwrap();
+        for n in 1..=60usize {
+            if n > 1 {
+                s.push(',');
+            }
+            let del = (n == 1 && del_first) || (n == 60 && del_last);
+            let body = if n == 2 {
+                p_first
+            } else if n == 59 {
+                p_last
+            } else {
+                "가나다"
+            };
+            write!(
+                s,
+                "{{\"code\":{},\"text\":\"제{n}조(내용) {body}\",\"deleted\":{del},\"paras\":[]}}",
+                n * 1000
+            )
+            .unwrap();
+        }
+        s.push_str("]}\n");
+        s
+    };
+
+    // 1) 양 끝(제1조·제60조) 모두 삭제: 제2조의 p_first 와 제59조의 p_last 모두 대체 경계 본문에 포함되어 exact.
+    let mut laws_txt = mk_parent("P70L1", "첫째시험법", true, true);
+    write!(
+        laws_txt,
+        concat!(
+            "{{\"id\":\"C70L1\",\"name\":\"첫째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[",
+            "{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[",
+            "{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}},",
+            "{{\"no\":2,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n"
+        ),
+        pf = p_first,
+        pl = p_last
+    )
+    .unwrap();
+    // 2) 앞 끝(제1조)만 삭제·뒤 끝(제60조) 생존 -> p_first(제2조) exact.
+    laws_txt.push_str(&mk_parent("P70L2", "둘째시험법", true, false));
+    write!(
+        laws_txt,
+        "{{\"id\":\"C70L2\",\"name\":\"둘째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n",
+        pf = p_first
+    )
+    .unwrap();
+    // 3) 앞 끝(제1조) 생존·뒤 끝(제60조)만 삭제 -> p_last(제59조) exact.
+    laws_txt.push_str(&mk_parent("P70L3", "셋째시험법", false, true));
+    write!(
+        laws_txt,
+        "{{\"id\":\"C70L3\",\"name\":\"셋째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n",
+        pl = p_last
+    )
+    .unwrap();
+
+    let d = Dir::new("range_cap_each_substitute_exact");
+    let laws = d.write("laws.jsonl", &laws_txt);
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 4, "4건 모두 exact 레코드로 남아야 함: {line}");
+    for (idx, r) in rows.iter().enumerate() {
+        assert_eq!(
+            r["verdict"].as_str().unwrap(),
+            "exact",
+            "case {idx} 대체 경계가 살아 있어야 exact(한쪽 대체가 빠지면 misplaced 로 뒤집힘): {r}"
+        );
+        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "{r}");
+    }
+    assert!(
+        line.contains("articleRangeCapped 4"),
+        "상한 초과 4건 집계 확인: {line}"
+    );
+    assert!(!line.contains("targetDeleted"), "{line}");
+}
+
+#[test]
+fn witness_ac_new_multihop_failure_link_inherits_suffix_output_70() {
+    // INV-10 (#70, 재검증 validNB-2): `Ac::new` BFS 실패 링크 구축의 다중 홉 루프(`f = ac.fail[f]`)를 고정한다.
+    //  - 짧은 접미 패턴 P2 = `부령으로 정하는 기준` (`부` -> `령` ...)
+    //  - 긴 패턴 P1 = `부부장부부령으로 정하는 기준` (`부` -> `부` -> `장` -> `부` -> `부` -> `령` ...)
+    //  `Ac::new` 에서 노드 `부부장부부` 의 실패 링크는 `부부`(깊이 2)이고 `부부` 에는 `령` 간선이 없다(`장`만 존재).
+    //  따라서 자식 `부부장부부령` 의 실패 링크를 구할 때 `f = fail["부부"] = "부"` 로 1-hop 더 내려가야
+    //  `next["부"]['령'] = "부령"` 과 연결되어 `out` 상속으로 P2 가 함께 검출된다.
+    //  (`f = ac.fail[f]` 를 `ac.fail[u] = 0; break;` 로 변이하면 상위 제1조 본문 `부부장부부령으로 정하는 기준`
+    //  스캔 시 불일치가 0회라 `Ac::scan` 전이로도 복구되지 않고 P2 증인을 완전히 놓친다.)
+    let p_short = "부령으로 정하는 기준";
+    let p_long = "부부장부부령으로 정하는 기준";
+    let parent = format!(
+        concat!(
+            r#"{{"id":"P70M","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+            r#"{{"code":1000,"text":"제1조(내용) {pl}","deleted":false,"paras":[]}},"#,
+            r#"{{"code":2000,"text":"제2조(인용) 가나다","deleted":false,"paras":["#,
+            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+        ),
+        pl = p_long
+    );
+    let mut child = String::new();
+    child.push_str("{\"id\":\"C70M\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
+    write!(
+        child,
+        "{{\"no\":1,\"text\":\"법 제2조제2항에서 “{p_short}”에 따른다. \",\"deleted\":false,\"items\":[]}},"
+    )
+    .unwrap();
+    write!(
+        child,
+        "{{\"no\":2,\"text\":\"법 제2조제2항에서 “{p_long}”에 따른다. \",\"deleted\":false,\"items\":[]}}"
+    )
+    .unwrap();
+    for i in 0..16usize {
+        write!(
+            child,
+            ",{{\"no\":{},\"text\":\"법 제2조제2항에서 “대통령령으로 정하는 없음{i} 기준”에 따른다. \",\"deleted\":false,\"items\":[]}}",
+            i + 3
+        )
+        .unwrap();
+    }
+    child.push_str("]}]}\n");
+
+    let d = Dir::new("ac_new_multihop_fail");
+    let laws = d.write("laws.jsonl", &format!("{parent}\n{child}"));
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(rows.len(), 18, "18건(>16, AC 경로) 모두 레코드: {line}");
+    assert_eq!(rows[0]["quote"].as_str().unwrap(), p_short);
+    assert_eq!(
+        rows[0]["wit_loc"].as_str().unwrap(),
+        "제1조",
+        "Ac::new 다중 홉 실패 링크(f = ac.fail[f])로 P2 출력이 상속되어야 제1조 증인을 찾는다: {}",
+        rows[0]
+    );
+    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(rows[1]["quote"].as_str().unwrap(), p_long);
+    assert_eq!(rows[1]["wit_loc"].as_str().unwrap(), "제1조", "{}", rows[1]);
+    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    for r in &rows[2..] {
+        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "{r}");
+        assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
+    }
+}
+
 // ---------------------------------------------------------------- 3. 선형 시간 회귀 (입력 2배 비율)
 
 /// H2 벤치 입력: 상위 법령 P개 조문(제1조에 서로 다른 위임 문구 Q개), 자식 시행령이 제2조를 인용하며
