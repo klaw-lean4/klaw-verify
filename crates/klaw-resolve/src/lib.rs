@@ -39,6 +39,8 @@ pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
 
 const LAW_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRL01\0";
 const LAW_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedResolveLaw` 봉투 파일 최대 바이트 상한 (`64 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_LAW_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`<version_dir>/<ckey[0..2]>/<ckey>.json`)과
 /// 섞이지 않도록 `CachedResolveLaw` 봉투 캐시는 `laws/env1/` 아래에만 쓰고 읽는다 (`#66` BLK-1).
@@ -82,6 +84,8 @@ fn law_cache_key_from_path(path: &std::path::Path) -> Option<&str> {
 
 const HEAD_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRH01\0";
 const HEAD_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedLawHead` 봉투 파일 최대 바이트 상한 (`16 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_HEAD_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 1차 패스 경량 `LawHead` 인덱스 캐시 키 (`sha256("klaw-resolve-head-v1\0" || [wrapped] || line)`).
 pub fn head_cache_key_hex(wrapped: bool, line: &str) -> String {
@@ -233,27 +237,50 @@ pub fn load_resolve_head_cache(
     let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
     let mut f = std::fs::File::open(&path).ok()?;
     let opened_md = f.metadata().ok()?;
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
+    if !opened_md.is_file() {
         return None;
     }
-    drop(f);
-    // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로 동시 발행된 유효 팩을
-    // 보존한다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
-    if buf.len() < HEAD_ENVELOPE_HEADER_LEN || &buf[..8] != HEAD_ENVELOPE_MAGIC {
+    // 손상·상한 초과 판정 시 페이로드 전체를 힙에 올리기 전에 헤더·길이를 선검증하고,
+    // 잠금+신원 대조로 동시 발행된 유효 팩을 보존하며 손상 파일만 퇴거한다 (`#62` nb-3, `#68` nb-3).
+    let evict = |f: std::fs::File| {
+        drop(f);
         evict_corrupt_cache_file(&path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < HEAD_ENVELOPE_HEADER_LEN as u64 || file_len > MAX_RESOLVE_HEAD_ENVELOPE_BYTES {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; HEAD_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != HEAD_ENVELOPE_MAGIC {
+        evict(f);
         return None;
     }
     let stored_len = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
-    let stored_hash = &buf[16..48];
-    let payload = &buf[HEAD_ENVELOPE_HEADER_LEN..];
-    if stored_len != payload.len() as u64 || stored_hash != head_envelope_digest(&hkey, payload) {
+    if stored_len != file_len - HEAD_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != head_envelope_digest(&hkey, &payload) {
         evict_corrupt_cache_file(&path, &opened_md);
         return None;
     }
-    match serde_json::from_slice::<CachedLawHead>(payload) {
+    match serde_json::from_slice::<CachedLawHead>(&payload) {
         Ok(ch) => Some(ch.into_head()),
         Err(_) => {
             evict_corrupt_cache_file(&path, &opened_md);
@@ -344,31 +371,59 @@ impl CachedResolveLaw {
 /// (`INV-07`). 파일명 stem(`ckey`)을 다이제스트에 바인딩하므로 다른 키의 유효 봉투를 복사해 와도
 /// 거부된다.
 pub fn load_resolve_cache_entry(path: &std::path::Path) -> Option<CachedResolveLaw> {
+    load_resolve_cache_entry_with_max(path, MAX_RESOLVE_LAW_ENVELOPE_BYTES)
+}
+
+fn load_resolve_cache_entry_with_max(
+    path: &std::path::Path,
+    max_envelope_bytes: u64,
+) -> Option<CachedResolveLaw> {
     use std::io::Read as _;
     let ckey = law_cache_key_from_path(path)?;
     let mut f = std::fs::File::open(path).ok()?;
     let opened_md = f.metadata().ok()?;
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
-        drop(f);
-        evict_corrupt_cache_file(path, &opened_md);
+    if !opened_md.is_file() {
         return None;
     }
-    drop(f);
-    if buf.len() < LAW_ENVELOPE_HEADER_LEN || &buf[..8] != LAW_ENVELOPE_MAGIC {
+    let evict = |f: std::fs::File| {
+        drop(f);
         evict_corrupt_cache_file(path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < LAW_ENVELOPE_HEADER_LEN as u64 || file_len > max_envelope_bytes {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; LAW_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != LAW_ENVELOPE_MAGIC {
+        evict(f);
         return None;
     }
     let stored_len = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
-    let stored_hash = &buf[16..48];
-    let payload = &buf[LAW_ENVELOPE_HEADER_LEN..];
-    if stored_len != payload.len() as u64 || stored_hash != law_envelope_digest(ckey, payload) {
+    if stored_len != file_len - LAW_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != law_envelope_digest(ckey, &payload) {
         evict_corrupt_cache_file(path, &opened_md);
         return None;
     }
-    match serde_json::from_slice::<CachedResolveLaw>(payload) {
+    match serde_json::from_slice::<CachedResolveLaw>(&payload) {
         Ok(entry) => Some(entry),
         Err(_) => {
             evict_corrupt_cache_file(path, &opened_md);
@@ -8281,5 +8336,119 @@ mod tests {
             v["expired"] = bad.clone();
             assert!(serde_json::from_str::<Law>(&v.to_string()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn resolve_envelope_loaders_enforce_size_cap_and_evict_all_corrupt_branches_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_env68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let line = r#"{"id":"000100","name":"기본법","articles":[]}"#;
+        let law_path = resolve_cache_entry_path(&dir, false, true, line);
+        let ckey = law_cache_key_from_path(&law_path).unwrap().to_string();
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: "{\"ref\":1}\n".into(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let exact_len = valid_bytes.len() as u64;
+        assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry.clone()));
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len),
+            Some(valid_entry.clone()),
+            "exact max_envelope_bytes boundary must load"
+        );
+        assert!(law_path.is_file(), "valid law envelope must remain on disk");
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len - 1),
+            None,
+            "valid envelope exceeding max_envelope_bytes by 1 byte must be rejected"
+        );
+        assert!(
+            !law_path.exists(),
+            "valid envelope exceeding max_envelope_bytes must be evicted"
+        );
+
+        {
+            let f = std::fs::File::create(&law_path).unwrap();
+            f.set_len(MAX_RESOLVE_LAW_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(
+            !law_path.exists(),
+            "oversize law envelope (> 64 MiB) must be evicted without loading payload"
+        );
+
+        std::fs::create_dir_all(&law_path).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(law_path.is_dir(), "non-regular directory entry must not be unlinked");
+        std::fs::remove_dir(&law_path).unwrap();
+
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_len = valid_bytes.clone();
+        let fake_len = ((valid_bytes.len() - LAW_ENVELOPE_HEADER_LEN + 1) as u64).to_le_bytes();
+        bad_len[8..16].copy_from_slice(&fake_len);
+        let mut bad_digest = valid_bytes.clone();
+        let last_idx = bad_digest.len() - 1;
+        bad_digest[last_idx] ^= 0x01;
+        let bad_json_payload = b"{not_valid_json";
+        let mut bad_json = Vec::with_capacity(LAW_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        bad_json.extend_from_slice(LAW_ENVELOPE_MAGIC);
+        bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        bad_json.extend_from_slice(&law_envelope_digest(&ckey, bad_json_payload));
+        bad_json.extend_from_slice(bad_json_payload);
+
+        for (label, corrupt_bytes) in [
+            ("short_header", &b"KLWRL01\0short"[..]),
+            ("bad_magic", bad_magic.as_slice()),
+            ("bad_stored_len", bad_len.as_slice()),
+            ("bad_sha256", bad_digest.as_slice()),
+            ("valid_envelope_bad_json", bad_json.as_slice()),
+        ] {
+            std::fs::write(&law_path, corrupt_bytes).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None, "{label}");
+            assert!(!law_path.exists(), "corrupt branch `{label}` must evict pack");
+        }
+
+        let h = head("000100", "법률", "기본법", "", false, &[1000]);
+        store_resolve_head_cache_atomic(&dir, false, line, &h).unwrap();
+        let head_path = resolve_head_cache_entry_path(&dir, false, line);
+        assert!(load_resolve_head_cache(&dir, false, line).is_some());
+        assert!(head_path.is_file());
+
+        {
+            let f = std::fs::File::create(&head_path).unwrap();
+            f.set_len(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "oversize LawHead envelope must be evicted");
+
+        let hkey = head_cache_key_hex(false, line);
+        let mut head_bad_json = Vec::with_capacity(HEAD_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        head_bad_json.extend_from_slice(HEAD_ENVELOPE_MAGIC);
+        head_bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        head_bad_json.extend_from_slice(&head_envelope_digest(&hkey, bad_json_payload));
+        head_bad_json.extend_from_slice(bad_json_payload);
+        std::fs::write(&head_path, &head_bad_json).unwrap();
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "LawHead bad JSON must be evicted");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

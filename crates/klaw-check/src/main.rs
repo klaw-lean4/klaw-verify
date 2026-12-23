@@ -3360,6 +3360,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn streaming_envelope_reader_evicts_all_five_corruption_branches_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_check_evict_branches68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shard = dir.join("env1").join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let pack = shard.join("entry.pack");
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected = serde_json::json!({"id": "000100", "ok": true});
+
+        write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
+        let valid_bytes = fs::read(&pack).unwrap();
+        let loaded: Option<Value> =
+            read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key);
+        assert_eq!(loaded, Some(expected));
+        assert!(pack.is_file(), "valid check envelope must remain on disk");
+
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_len = valid_bytes.clone();
+        let fake_len = ((valid_bytes.len() - CHECK_ENVELOPE_HEADER_LEN + 1) as u64).to_le_bytes();
+        bad_len[8..16].copy_from_slice(&fake_len);
+        let mut bad_digest = valid_bytes.clone();
+        let last_idx = bad_digest.len() - 1;
+        bad_digest[last_idx] ^= 0x01;
+
+        let bad_json_payload = b"{broken_json_payload";
+        let mut h = check_envelope_digest_prefix(
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            bad_json_payload.len() as u64,
+        );
+        h.update(bad_json_payload);
+        let bad_json_digest: [u8; 32] = h.finalize().into();
+        let mut bad_json = Vec::with_capacity(CHECK_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        bad_json.extend_from_slice(COMPACT_ENVELOPE_MAGIC);
+        bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        bad_json.extend_from_slice(&bad_json_digest);
+        bad_json.extend_from_slice(bad_json_payload);
+
+        for (label, corrupt_bytes) in [
+            ("short_header", &b"KLWCC01\0short"[..]),
+            ("bad_magic", bad_magic.as_slice()),
+            ("bad_stored_len", bad_len.as_slice()),
+            ("bad_sha256", bad_digest.as_slice()),
+            ("valid_envelope_bad_json", bad_json.as_slice()),
+        ] {
+            fs::write(&pack, corrupt_bytes).unwrap();
+            let got: Option<Value> =
+                read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key);
+            assert_eq!(got, None, "corrupt branch `{label}` must return None");
+            assert!(
+                !pack.exists(),
+                "corrupt branch `{label}` must evict pack on disk"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 fn cache_sig_json() -> String {
