@@ -820,11 +820,13 @@ fn article_range_cap_deleted_endpoints_keep_record_70() {
 
 #[test]
 fn article_range_cap_each_substitute_endpoint_matches_exact_phrase_70() {
-    // INV-10 (#70, 재검증 validNB-1): 상한(50) 초과 범위에서 삭제·부재 양 끝을 대체하는
-    // `prev` 쪽 첫 생존 조문(`mids.first()`)과 `tgt` 쪽 마지막 생존 조문(`mids.last()`) 분기를
-    // 각각 개별 고정한다. 한쪽 대체만 끄는 단일 지점 변이가 생존하지 않도록
-    // 문구를 첫 생존 조문(제2조)과 마지막 생존 조문(제59조)에 각각 두어 `exact` 를 단언한다
-    // (양 끝 모두 삭제된 경우 + 한쪽 끝만 삭제된 경우 모두 대조).
+    // INV-10 (#70, 재검증 validNB-1 + 댓글 7991148867 validNB-1):
+    // 상한(50) 초과 범위 `제1조부터 제60조까지` 에서 양 끝(제1조·제60조)의 삭제 여부에 따른
+    // 대체 경계(제2조 `mids.first()`, 제59조 `mids.last()`) 양성(`exact`)·음성(`misplaced` + 증인 위치)
+    // 2x2x2 = 8케이스 대조 행렬을 모두 고정한다.
+    //  - 삭제된 끝만 대체 경계로 편입되어 `exact` 가 되어야 하며(M11/M12/N3/N4 검출),
+    //  - 살아 있는 끝 쪽의 중간 조문(제2조 또는 제59조)은 대체 경계로 편입되지 않고 `misplaced` 로
+    //    남아야 한다(`codes.binary_search(&prev.art/&tgt.art).is_err()` 가드를 `true` 로 약화하는 N1/N2 검출).
     let p_first = "대통령령으로 정하는 첫생존대체경계기준";
     let p_last = "대통령령으로 정하는 끝생존대체경계기준";
     let mk_parent = |id: &str, name: &str, del_first: bool, del_last: bool| -> String {
@@ -856,53 +858,170 @@ fn article_range_cap_each_substitute_endpoint_matches_exact_phrase_70() {
         s.push_str("]}\n");
         s
     };
+    let mk_child = |cid: &str, cname: &str| -> String {
+        format!(
+            concat!(
+                "{{\"id\":{cid:?},\"name\":{cname:?},\"kind\":\"대통령령\",\"context\":false,\"articles\":[",
+                "{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[",
+                "{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}},",
+                "{{\"no\":2,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n"
+            ),
+            cid = cid,
+            cname = cname,
+            pf = p_first,
+            pl = p_last
+        )
+    };
 
-    // 1) 양 끝(제1조·제60조) 모두 삭제: 제2조의 p_first 와 제59조의 p_last 모두 대체 경계 본문에 포함되어 exact.
-    let mut laws_txt = mk_parent("P70L1", "첫째시험법", true, true);
-    write!(
-        laws_txt,
-        concat!(
-            "{{\"id\":\"C70L1\",\"name\":\"첫째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[",
-            "{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[",
-            "{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}},",
-            "{{\"no\":2,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n"
-        ),
-        pf = p_first,
-        pl = p_last
-    )
-    .unwrap();
-    // 2) 앞 끝(제1조)만 삭제·뒤 끝(제60조) 생존 -> p_first(제2조) exact.
-    laws_txt.push_str(&mk_parent("P70L2", "둘째시험법", true, false));
-    write!(
-        laws_txt,
-        "{{\"id\":\"C70L2\",\"name\":\"둘째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n",
-        pf = p_first
-    )
-    .unwrap();
-    // 3) 앞 끝(제1조) 생존·뒤 끝(제60조)만 삭제 -> p_last(제59조) exact.
-    laws_txt.push_str(&mk_parent("P70L3", "셋째시험법", false, true));
-    write!(
-        laws_txt,
-        "{{\"id\":\"C70L3\",\"name\":\"셋째시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n",
-        pl = p_last
-    )
-    .unwrap();
+    // 1) 양 끝(제1조·제60조) 모두 삭제 -> (p_first: exact, p_last: exact)
+    // 2) 앞 끝(제1조)만 삭제·뒤 끝(제60조) 생존 -> (p_first: exact, p_last: misplaced@제59조)
+    // 3) 앞 끝(제1조) 생존·뒤 끝(제60조)만 삭제 -> (p_first: misplaced@제2조, p_last: exact)
+    // 4) 양 끝(제1조·제60조) 모두 생존 -> (p_first: misplaced@제2조, p_last: misplaced@제59조)
+    let mut laws_txt = String::new();
+    for (pid, cid, pname, del_first, del_last) in [
+        ("P70L1", "C70L1", "첫째시험법", true, true),
+        ("P70L2", "C70L2", "둘째시험법", true, false),
+        ("P70L3", "C70L3", "셋째시험법", false, true),
+        ("P70L4", "C70L4", "넷째시험법", false, false),
+    ] {
+        laws_txt.push_str(&mk_parent(pid, pname, del_first, del_last));
+        laws_txt.push_str(&mk_child(cid, &format!("{pname} 시행령")));
+    }
 
     let d = Dir::new("range_cap_each_substitute_exact");
     let laws = d.write("laws.jsonl", &laws_txt);
     let (line, rows, _e) = deleg(&d, &laws, "out");
-    assert_eq!(rows.len(), 4, "4건 모두 exact 레코드로 남아야 함: {line}");
-    for (idx, r) in rows.iter().enumerate() {
+    assert_eq!(rows.len(), 8, "2x2x2 대조 8건 모두 레코드로 남아야 함: {line}");
+    let expected: [(&str, &str, &str, &str); 8] = [
+        ("C70L1", p_first, "exact", ""),
+        ("C70L1", p_last, "exact", ""),
+        ("C70L2", p_first, "exact", ""),
+        ("C70L2", p_last, "misplaced", "제59조"),
+        ("C70L3", p_first, "misplaced", "제2조"),
+        ("C70L3", p_last, "exact", ""),
+        ("C70L4", p_first, "misplaced", "제2조"),
+        ("C70L4", p_last, "misplaced", "제59조"),
+    ];
+    for (idx, (r, (want_dec, want_quote, want_verdict, want_wit))) in
+        rows.iter().zip(expected.iter()).enumerate()
+    {
+        assert_eq!(r["dec"].as_str().unwrap(), *want_dec, "case {idx}: {r}");
+        assert_eq!(r["quote"].as_str().unwrap(), *want_quote, "case {idx}: {r}");
         assert_eq!(
             r["verdict"].as_str().unwrap(),
-            "exact",
-            "case {idx} 대체 경계가 살아 있어야 exact(한쪽 대체가 빠지면 misplaced 로 뒤집힘): {r}"
+            *want_verdict,
+            "case {idx} 삭제된 끝만 exact 이고 생존 끝 쪽 중간 조문은 misplaced 여야 함(M11/M12/N1/N2 대조): {r}"
         );
-        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "{r}");
+        assert_eq!(r["wit_loc"].as_str().unwrap(), *want_wit, "case {idx} 증인 위치 불일치: {r}");
     }
     assert!(
-        line.contains("articleRangeCapped 4"),
-        "상한 초과 4건 집계 확인: {line}"
+        line.contains("articleRangeCapped 8"),
+        "상한 초과 8건 집계 확인: {line}"
+    );
+    assert!(!line.contains("targetDeleted"), "{line}");
+}
+
+#[test]
+fn article_range_cap_live_endpoint_does_not_substitute_mid_phrase_70() {
+    // INV-10 (#70, 재검증 댓글 7991148867 validNB-1 음성·양성 대조):
+    // 상한(50) 초과 범위 `제1조부터 제60조까지` 에서 끝 조문이 살아 있을 때는
+    // `codes.binary_search(&prev.art).is_err()` / `(&tgt.art).is_err()` 가드가 대체 경계 편입을 막아,
+    // 첫·마지막 중간 조문(제2조·제59조)에 있는 위임 문구가 `exact` 로 둔갑하지 않고
+    // `misplaced`(증인 `제2조` / `제59조`)로 판정되어야 한다.
+    //  - N1 변이(`prev` 가드 -> `true`): 살아 있는 제1조 뒤 제2조 문구를 `exact` 로 오판.
+    //  - N2 변이(`tgt` 가드 -> `true`): 살아 있는 제60조 앞 제59조 문구를 `exact` 로 오판.
+    // 양 끝 모두 생존(음성 2건) 및 한쪽 끝만 생존·반대쪽 끝 삭제(음성 1건 + 양성 1건씩 총 4건)를 함께 고정한다.
+    let p_first = "대통령령으로 정하는 첫중간비가드대조기준";
+    let p_last = "대통령령으로 정하는 끝중간비가드대조기준";
+    let mk_parent = |id: &str, name: &str, del_first: bool, del_last: bool| -> String {
+        let mut s = String::new();
+        write!(
+            s,
+            "{{\"id\":{id:?},\"name\":{name:?},\"kind\":\"법률\",\"context\":false,\"articles\":["
+        )
+        .unwrap();
+        for n in 1..=60usize {
+            if n > 1 {
+                s.push(',');
+            }
+            let del = (n == 1 && del_first) || (n == 60 && del_last);
+            let body = if n == 2 {
+                p_first
+            } else if n == 59 {
+                p_last
+            } else {
+                "가나다"
+            };
+            write!(
+                s,
+                "{{\"code\":{},\"text\":\"제{n}조(내용) {body}\",\"deleted\":{del},\"paras\":[]}}",
+                n * 1000
+            )
+            .unwrap();
+        }
+        s.push_str("]}\n");
+        s
+    };
+    let mk_child = |cid: &str, cname: &str| -> String {
+        format!(
+            concat!(
+                "{{\"id\":{cid:?},\"name\":{cname:?},\"kind\":\"대통령령\",\"context\":false,\"articles\":[",
+                "{{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[",
+                "{{\"no\":1,\"text\":\"법 제1조부터 제60조까지에서 “{pf}”에 따른다. \",\"deleted\":false,\"items\":[]}},",
+                "{{\"no\":2,\"text\":\"법 제1조부터 제60조까지에서 “{pl}”에 따른다. \",\"deleted\":false,\"items\":[]}}]}}]}}\n"
+            ),
+            cid = cid,
+            cname = cname,
+            pf = p_first,
+            pl = p_last
+        )
+    };
+
+    // 1) 양 끝(제1조·제60조) 모두 생존: 제2조(p_first)·제59조(p_last) 모두 대체 편입 금지 -> misplaced(제2조/제59조).
+    let mut laws_txt = mk_parent("P70G1", "첫째가드법", false, false);
+    laws_txt.push_str(&mk_child("C70G1", "첫째가드법 시행령"));
+    // 2) 앞 끝(제1조) 삭제·뒤 끝(제60조) 생존: p_first 는 대체 편입(exact), 반대쪽 p_last 는 편입 금지(misplaced 제59조).
+    laws_txt.push_str(&mk_parent("P70G2", "둘째가드법", true, false));
+    laws_txt.push_str(&mk_child("C70G2", "둘째가드법 시행령"));
+    // 3) 앞 끝(제1조) 생존·뒤 끝(제60조) 삭제: 반대쪽 p_first 는 편입 금지(misplaced 제2조), p_last 는 대체 편입(exact).
+    laws_txt.push_str(&mk_parent("P70G3", "셋째가드법", false, true));
+    laws_txt.push_str(&mk_child("C70G3", "셋째가드법 시행령"));
+
+    let d = Dir::new("range_cap_live_endpoint_guard_neg");
+    let laws = d.write("laws.jsonl", &laws_txt);
+    let (line, rows, _e) = deleg(&d, &laws, "out");
+    assert_eq!(
+        rows.len(),
+        6,
+        "양 끝 생존·한쪽 생존 대조 6건 모두 레코드로 남아야 함: {line}"
+    );
+
+    let expected: [(&str, &str, &str, &str); 6] = [
+        ("C70G1", p_first, "misplaced", "제2조"),
+        ("C70G1", p_last, "misplaced", "제59조"),
+        ("C70G2", p_first, "exact", ""),
+        ("C70G2", p_last, "misplaced", "제59조"),
+        ("C70G3", p_first, "misplaced", "제2조"),
+        ("C70G3", p_last, "exact", ""),
+    ];
+    for (idx, &(cid, quote, verdict, wit_loc)) in expected.iter().enumerate() {
+        let r = &rows[idx];
+        assert_eq!(r["dec"].as_str().unwrap(), cid, "row {idx}: {r}");
+        assert_eq!(r["quote"].as_str().unwrap(), quote, "row {idx}: {r}");
+        assert_eq!(
+            r["verdict"].as_str().unwrap(),
+            verdict,
+            "row {idx} ({cid}) 살아 있는 끝 조문 쪽 중간 문구는 대체 경계로 전개되면 안 됨: {r}"
+        );
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            wit_loc,
+            "row {idx} ({cid}) 증인 위치 단언 불일치: {r}"
+        );
+    }
+    assert!(
+        line.contains("articleRangeCapped 6"),
+        "상한 초과 6건 집계 확인: {line}"
     );
     assert!(!line.contains("targetDeleted"), "{line}");
 }
