@@ -194,11 +194,13 @@ pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Met
 /// 가리키면 정상 로드 경로로 넘기고, 비정규 대상이면 링크만 퇴거하고 대상은 보존한다.
 /// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
 /// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
-fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metadata> {
+fn precheck_regular_cache_file_info(
+    path: &std::path::Path,
+) -> Option<(std::fs::Metadata, bool)> {
     let link_md = std::fs::symlink_metadata(path).ok()?;
     if link_md.file_type().is_symlink() {
         match std::fs::metadata(path) {
-            Ok(md) if md.is_file() => Some(md),
+            Ok(md) if md.is_file() => Some((md, true)),
             Ok(md) => {
                 evict_corrupt_cache_file(path, &md);
                 None
@@ -209,7 +211,7 @@ fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metada
             }
         }
     } else if link_md.is_file() {
-        Some(link_md)
+        Some((link_md, false))
     } else {
         if !link_md.is_dir() {
             evict_corrupt_cache_file(path, &link_md);
@@ -218,22 +220,23 @@ fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metada
     }
 }
 
-/// `precheck_regular_cache_file` 통과 뒤 `open` 직전에 경로가 FIFO·소켓·장치로 교체되는
-/// TOCTOU 경합(`#68` validNB-1)을 닫는다: `O_NONBLOCK`으로 열어 FIFO에서도 쓰기 쪽을
-/// 기다리며 무기한 블록되지 않고, 연 디스크립터의 메타데이터로 정규 파일 여부를 다시
-/// 확인해 비정규면 즉시 신원 대조 퇴거+미스를 반환한다. 심링크가 비정규 대상으로 바뀐
-/// 경우에도 링크만 퇴거하고 대상은 보존한다. 정규 파일 읽기에는 `O_NONBLOCK`이 영향을
-/// 주지 않는다.
-#[cfg(unix)]
-fn open_regular_cache_file(
+#[cfg(test)]
+fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metadata> {
+    precheck_regular_cache_file_info(path).map(|(md, _)| md)
+}
+
+fn handle_open_cache_error(path: &std::path::Path, err: &std::io::Error) {
+    if let Some((md, _)) = precheck_regular_cache_file_info(path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            evict_corrupt_cache_file(path, &md);
+        }
+    }
+}
+
+fn verify_opened_regular_cache_file(
     path: &std::path::Path,
+    f: std::fs::File,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
     let opened_md = f.metadata().ok()?;
     if !opened_md.is_file() {
         drop(f);
@@ -243,18 +246,66 @@ fn open_regular_cache_file(
     Some((f, opened_md))
 }
 
-#[cfg(not(unix))]
+/// 플랫폼별 TOCTOU 방어 계약:
+/// - Unix: `O_NONBLOCK` open + fd `is_file()` 재확인 + `open` 오류 시 `handle_open_cache_error` 퇴거.
+/// - Windows: 선확인 시 정규 파일(`!was_symlink`)이었으면 `FILE_FLAG_OPEN_REPARSE_POINT`(`0x0020_0000`)로
+///   열어 `regular -> NTFS reparse/심링크(\.\pipe\...)` 교체 경합을 파이프 연결 없이 차단·퇴거한다.
+/// - 기타 비-Unix/비-Windows: 표준 `File::open` + `handle_open_cache_error` (동일 캐시 디렉터리 쓰기 권한자 전제).
+#[cfg(unix)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    was_symlink: bool,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let flags = if was_symlink { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err);
+            None
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    match std::fs::File::open(path) {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 fn open_regular_cache_file(
     path: &std::path::Path,
 ) -> Option<(std::fs::File, std::fs::Metadata)> {
-    let f = std::fs::File::open(path).ok()?;
-    let opened_md = f.metadata().ok()?;
-    if !opened_md.is_file() {
-        drop(f);
-        evict_corrupt_cache_file(path, &opened_md);
-        return None;
-    }
-    Some((f, opened_md))
+    open_regular_cache_file_checked(path, false)
 }
 
 /// 임시 캐시 파일을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않고
@@ -309,9 +360,9 @@ pub fn load_resolve_head_cache(
     use std::io::Read as _;
     let hkey = head_cache_key_hex(wrapped, line);
     let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
-    precheck_regular_cache_file(&path)?;
-    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
-    let (mut f, opened_md) = open_regular_cache_file(&path)?;
+    let (_, was_symlink) = precheck_regular_cache_file_info(&path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(&path, was_symlink)?;
     // 손상·상한 초과 판정 시 페이로드 전체를 힙에 올리기 전에 헤더·길이를 선검증하고,
     // 잠금+신원 대조로 동시 발행된 유효 팩을 보존하며 손상 파일만 퇴거한다 (`#62` nb-3, `#68` nb-3).
     let evict = |f: std::fs::File| {
@@ -453,9 +504,9 @@ fn load_resolve_cache_entry_with_max(
 ) -> Option<CachedResolveLaw> {
     use std::io::Read as _;
     let ckey = law_cache_key_from_path(path)?;
-    precheck_regular_cache_file(path)?;
-    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
-    let (mut f, opened_md) = open_regular_cache_file(path)?;
+    let (_, was_symlink) = precheck_regular_cache_file_info(path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(path, was_symlink)?;
     let evict = |f: std::fs::File| {
         drop(f);
         evict_corrupt_cache_file(path, &opened_md);
@@ -8722,6 +8773,109 @@ mod tests {
             "FIFO target must be preserved"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_error_eviction_and_concurrent_reader_race_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kr68_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = dir.join("01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let law_path = shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+
+        // 1) TOCTOU AF_UNIX socket + symlink-to-socket (target preserved, link evicted)
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        assert!(precheck_regular_cache_file(&law_path).is_some());
+        std::fs::remove_file(&law_path).unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(&law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "AF_UNIX socket must be evicted");
+        drop(sock);
+
+        let sock_target = dir.join("ext_sock");
+        let _sock2 = std::os::unix::net::UnixListener::bind(&sock_target).unwrap();
+        std::os::unix::fs::symlink(&sock_target, &law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "symlink to socket must be evicted");
+        assert!(std::fs::symlink_metadata(&sock_target).is_ok(), "external socket target must be preserved");
+        drop(_sock2);
+
+        // 2) TOCTOU dangling & ELOOP self-symlink
+        std::os::unix::fs::symlink(dir.join("missing"), &law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "dangling symlink must be evicted");
+
+        std::os::unix::fs::symlink(&law_path, &law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "ELOOP self-symlink must be evicted");
+
+        // 3) 0o000 unreadable regular file via full public load_resolve_cache_entry (klaw-g1-gate read-only path)
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: String::new(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        std::fs::set_permissions(&law_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "0o000 unreadable entry must be evicted on first miss");
+
+        // 4) Concurrent full-reader swap race (load_resolve_cache_entry vs atomic swaps)
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = std::sync::Arc::clone(&stop);
+        let shard_w = shard.clone();
+        let law_w = law_path.clone();
+        let writer = std::thread::spawn(move || {
+            for step in 0..120u32 {
+                let stage = shard_w.join(format!(".swap_{step}"));
+                let _ = std::fs::remove_file(&stage);
+                match step % 4 {
+                    0 => {
+                        std::fs::write(&stage, &valid_bytes).unwrap();
+                    }
+                    1 => {
+                        let c = std::ffi::CString::new(stage.as_os_str().as_bytes()).unwrap();
+                        unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+                    }
+                    2 => {
+                        let _s = std::os::unix::net::UnixListener::bind(&stage).unwrap();
+                    }
+                    _ => {
+                        let _ = std::os::unix::fs::symlink(shard_w.join("nonexistent"), &stage);
+                    }
+                }
+                let _ = std::fs::rename(&stage, &law_w);
+            }
+            stop_w.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let law_r = law_path.clone();
+        let expected_r = valid_entry.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) || reads < 40 {
+                if let Some(ent) = load_resolve_cache_entry(&law_r) {
+                    assert_eq!(ent, expected_r);
+                }
+                reads += 1;
+            }
+            let _ = tx.send(reads);
+        });
+        let reads = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("concurrent load_resolve_cache_entry must not block");
+        assert!(reads >= 40);
+        writer.join().unwrap();
+        reader.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
