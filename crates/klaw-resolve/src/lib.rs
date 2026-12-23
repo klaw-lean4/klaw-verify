@@ -119,7 +119,9 @@ pub fn resolve_head_cache_entry_path(
 fn head_envelope_digest(hkey: &str, payload: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"klaw-resolve-head-envelope-v1\0");
+    h.update(b"klaw-resolve-head-envelope-v2\0");
+    h.update((RESOLVE_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(RESOLVE_SRC_HASH.as_bytes());
     h.update((hkey.len() as u64).to_le_bytes());
     h.update(hkey.as_bytes());
     h.update((payload.len() as u64).to_le_bytes());
@@ -326,7 +328,9 @@ pub fn load_resolve_head_cache(
     }
 }
 
-/// 풀 `Law` 스키마 검증을 통과한 법령 줄의 경량 `LawHead` 를 원자적으로 기록한다 (`INV-07`).
+/// 풀 `Law` 스키마 검증을 통과한 법령 줄의 경량 `LawHead` 를 원자적으로 기록한다 (`INV-07` 등급 B).
+/// 로드 시 `(RESOLVE_SRC_HASH, wrapped, line, payload_len, payload)` 전 축 `SHA-256` 선검증·퇴거가 보장되므로
+/// 파일당 `sync_all` 없이 `create_new` + `flush` + `close` + 잠금 `rename` 만 수행한다.
 pub fn store_resolve_head_cache_atomic(
     version_dir: &std::path::Path,
     wrapped: bool,
@@ -365,7 +369,6 @@ pub fn store_resolve_head_cache_atomic(
         f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(&payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(e) = write_res {

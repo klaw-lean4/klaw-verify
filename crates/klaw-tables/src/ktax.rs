@@ -395,41 +395,48 @@ pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<For
 ///
 /// `┌`·`┘` 깊이를 맞춰 짝지으므로 중첩 상자가 있어도 첫 `┘` 에서 잘려 바깥 상자의 뒤쪽이 소실되지 않고,
 /// 닫히지 않은 `┌` 가 앞쪽에 있어도 뒤따르는 정상 상자를 삼키거나 버리지 않는다 (#822).
+/// 한 번의 좌→우 패스로 `┌`↔`┘` 짝을 스택으로 맞춘 뒤 시작 `┌` 순으로 내보내므로, 닫히지 않은 `┌` 가
+/// 겹쳐 있는 본문에서도 문자 방문이 선형 O(L) 이다 (#69).
 pub fn boxes(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while let Some(i) = text[pos..].find('┌') {
-        let s = pos + i;
-        let rest = &text[s + '┌'.len_utf8()..];
-        let mut depth = 1usize;
-        let mut nested = false;
-        let mut matched_end: Option<usize> = None;
-        for (rel, ch) in rest.char_indices() {
-            if ch == '┌' {
-                depth += 1;
-                nested = true;
-            } else if ch == '┘' {
-                depth -= 1;
-                if depth == 0 {
-                    matched_end = Some(s + '┌'.len_utf8() + rel + '┘'.len_utf8());
-                    break;
-                }
+    // 1패스: `┌` 의 바이트 위치를 모으고, 스택으로 각 `┌` 의 짝 `┘` 바로 뒤 바이트 위치를 기록한다.
+    // 스택 매칭은 `┌` 마다 남은 본문을 다시 훑는 이중 루프와 같은 짝을 주되 방문은 문자당 한 번뿐이다.
+    let mut opens: Vec<usize> = Vec::new();
+    let mut close: Vec<Option<usize>> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, ch) in text.char_indices() {
+        if ch == '┌' {
+            opens.push(i);
+            close.push(None);
+            stack.push(opens.len() - 1);
+        } else if ch == '┘' {
+            if let Some(k) = stack.pop() {
+                close[k] = Some(i + '┘'.len_utf8());
             }
         }
-        match matched_end {
+    }
+    // 시작 `┌` 를 좌→우로 훑는다. 짝이 있으면 상자 전체를 내보내고 그 안의 `┌` 는 건너뛴다.
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < opens.len() {
+        let s = opens[k];
+        match close[k] {
             Some(e) => {
-                if nested {
+                // 바로 다음 `┌` 가 이 상자의 `┘` 앞에 있으면 겹친 상자다 (바깥 `┘` 앞에 `┌` 가 또 온다).
+                if k + 1 < opens.len() && opens[k + 1] < e {
                     note_box_problem(
                         "표 상자가 겹쳐 있다 (바깥 ┘ 앞에 ┌ 가 또 온다): 바깥 상자 전체를 읽는다",
                     );
                 }
                 out.push(&text[s..e]);
-                pos = e;
+                k += 1;
+                while k < opens.len() && opens[k] < e {
+                    k += 1;
+                }
             }
             None => {
                 // 닫히지 않은 상자를 경고와 통계로 남기고, 이 `┌` 만 건너뛰어 뒤쪽의 정상 상자는 살린다 (#822).
                 note_box_problem("표 상자가 닫히지 않았다 (┘ 가 없다): 닫히지 않은 상자를 건너뛴다");
-                pos = s + '┌'.len_utf8();
+                k += 1;
             }
         }
     }

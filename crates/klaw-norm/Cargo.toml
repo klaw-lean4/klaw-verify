@@ -2,8 +2,11 @@
 name = "klaw-norm"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100"
 description = "규범 IR 샤드 검사 (ksem/ksemcheck.py run_checks·group_conflicts 포팅)"
 license = "Apache-2.0"
+publish = false
+autobins = false
 
 [lib]
 name = "klaw_norm"
@@ -14,13 +17,13 @@ name = "klaw-norm"
 path = "src/main.rs"
 
 [dependencies]
-klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.1" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
-rayon = "1"
-num-bigint = "0.4"
-num-rational = "0.4"
-num-traits = "0.2"
-num-integer = "0.1"
-sha2 = "0.10"
+klaw-xml.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
