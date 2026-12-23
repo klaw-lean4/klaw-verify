@@ -2836,7 +2836,8 @@ mod tests {
                     read_cache_envelope_json_streaming::<CachedAnnexRun>(
                         annex_p,
                         ANNEX_ENVELOPE_MAGIC,
-                        &annex_key
+                        &annex_key,
+                        MAX_ANNEX_ENVELOPE_BYTES
                     )
                     .is_none()
                 );
@@ -2848,7 +2849,8 @@ mod tests {
                     read_cache_envelope_json_streaming::<CachedAnnexRun>(
                         annex_p,
                         ANNEX_ENVELOPE_MAGIC,
-                        &annex_key
+                        &annex_key,
+                        MAX_ANNEX_ENVELOPE_BYTES
                     )
                     .is_none()
                 );
@@ -2864,7 +2866,8 @@ mod tests {
                     read_cache_envelope_json_streaming::<CachedAnnexRun>(
                         annex_p,
                         ANNEX_ENVELOPE_MAGIC,
-                        &annex_key
+                        &annex_key,
+                        MAX_ANNEX_ENVELOPE_BYTES
                     )
                     .is_none()
                 );
