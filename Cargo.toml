@@ -19,7 +19,7 @@ ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1
 ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 libc = "0.2"
 libloading = "0.8"
-md-5 = "0.10"
+md-5 = "0.11"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-rational = "0.4"
@@ -31,7 +31,7 @@ regex = { version = "1", features = ["unicode-case"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "1"
 unicode-normalization = "0.1"
 wgpu = "23"
