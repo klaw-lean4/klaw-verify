@@ -192,9 +192,8 @@ pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Met
 /// `File::open` 하면 쓰기 쪽이 붙을 때까지 무기한 멈추므로, 비정규 항목은 열지 않고
 /// 즉시 미스+신원 대조 퇴거로 닫는다. 심링크는 대상을 따라가 판정한다: 정규 파일을
 /// 가리키면 정상 로드 경로로 넘기고, 비정규 대상이면 링크만 퇴거하고 대상은 보존한다.
-/// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 반환값은 정규 파일로 확인된
-/// 메타데이터이며, 호출자는 `open` 뒤에도 신원·정규 파일 여부를 재확인한다
-/// (선확인~open 사이 교체 경합의 잔여 한계는 캐시 디렉터리 쓰기 권한자 전제).
+/// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
+/// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
 fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metadata> {
     let link_md = std::fs::symlink_metadata(path).ok()?;
     if link_md.file_type().is_symlink() {
@@ -217,6 +216,45 @@ fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metada
         }
         None
     }
+}
+
+/// `precheck_regular_cache_file` 통과 뒤 `open` 직전에 경로가 FIFO·소켓·장치로 교체되는
+/// TOCTOU 경합(`#68` validNB-1)을 닫는다: `O_NONBLOCK`으로 열어 FIFO에서도 쓰기 쪽을
+/// 기다리며 무기한 블록되지 않고, 연 디스크립터의 메타데이터로 정규 파일 여부를 다시
+/// 확인해 비정규면 즉시 신원 대조 퇴거+미스를 반환한다. 심링크가 비정규 대상으로 바뀐
+/// 경우에도 링크만 퇴거하고 대상은 보존한다. 정규 파일 읽기에는 `O_NONBLOCK`이 영향을
+/// 주지 않는다.
+#[cfg(unix)]
+fn open_regular_cache_file(
+    path: &std::path::Path,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let opened_md = f.metadata().ok()?;
+    if !opened_md.is_file() {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    Some((f, opened_md))
+}
+
+#[cfg(not(unix))]
+fn open_regular_cache_file(
+    path: &std::path::Path,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let f = std::fs::File::open(path).ok()?;
+    let opened_md = f.metadata().ok()?;
+    if !opened_md.is_file() {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    Some((f, opened_md))
 }
 
 /// 임시 캐시 파일을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않고
@@ -272,13 +310,8 @@ pub fn load_resolve_head_cache(
     let hkey = head_cache_key_hex(wrapped, line);
     let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
     precheck_regular_cache_file(&path)?;
-    let mut f = std::fs::File::open(&path).ok()?;
-    let opened_md = f.metadata().ok()?;
-    if !opened_md.is_file() {
-        drop(f);
-        evict_corrupt_cache_file(&path, &opened_md);
-        return None;
-    }
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file(&path)?;
     // 손상·상한 초과 판정 시 페이로드 전체를 힙에 올리기 전에 헤더·길이를 선검증하고,
     // 잠금+신원 대조로 동시 발행된 유효 팩을 보존하며 손상 파일만 퇴거한다 (`#62` nb-3, `#68` nb-3).
     let evict = |f: std::fs::File| {
@@ -421,13 +454,8 @@ fn load_resolve_cache_entry_with_max(
     use std::io::Read as _;
     let ckey = law_cache_key_from_path(path)?;
     precheck_regular_cache_file(path)?;
-    let mut f = std::fs::File::open(path).ok()?;
-    let opened_md = f.metadata().ok()?;
-    if !opened_md.is_file() {
-        drop(f);
-        evict_corrupt_cache_file(path, &opened_md);
-        return None;
-    }
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file(path)?;
     let evict = |f: std::fs::File| {
         drop(f);
         evict_corrupt_cache_file(path, &opened_md);
@@ -8623,6 +8651,76 @@ mod tests {
             assert!(std::fs::symlink_metadata(&law_path).is_ok());
             assert!(real_path.is_file());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1 TOCTOU 회귀: 선확인을 통과한 경로가 `open` 직전에 FIFO로 교체된
+    /// 상황을 실제 FIFO로 재현해 `open_regular_cache_file`을 직접 통과시킨다.
+    /// `O_NONBLOCK` open이므로 쓰기 쪽이 없어도 즉시 반환하고, 디스크립터 메타데이터의
+    /// `is_file()` 재확인으로 미스+즉시 신원 대조 퇴거되어야 한다(INV-10). `O_NONBLOCK`을
+    /// 떼면 open이 무기한 블록되어 이 시험이 시간 초과로 실패한다(뮤테이션 사살).
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_cache_file_fifo_toctou_nonblocking_eviction_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_fifo_toctou68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkfifo = |p: &std::path::Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+        let open_with_timeout = |p: &std::path::Path| -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = p.to_path_buf();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(open_regular_cache_file(&path).is_some());
+            });
+            let opened = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO open must return immediately via O_NONBLOCK");
+            worker.join().unwrap();
+            opened
+        };
+
+        // 선확인 시점엔 정규 파일을 통과시키고, open 직전 FIFO로 교체한 상태.
+        let entry = dir.join("entry.pack");
+        std::fs::write(&entry, b"placeholder").unwrap();
+        assert!(precheck_regular_cache_file(&entry).is_some());
+        std::fs::remove_file(&entry).unwrap();
+        mkfifo(&entry);
+        assert!(
+            !open_with_timeout(&entry),
+            "FIFO replacement must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "FIFO replacement must be evicted immediately"
+        );
+
+        // 심링크→FIFO 교체: 링크만 퇴거하고 FIFO 대상은 보존한다.
+        let fifo_target = dir.join("fifo_target");
+        mkfifo(&fifo_target);
+        std::os::unix::fs::symlink(&fifo_target, &entry).unwrap();
+        assert!(
+            !open_with_timeout(&entry),
+            "symlink to FIFO must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "symlink to FIFO must be evicted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_target).is_ok(),
+            "FIFO target must be preserved"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

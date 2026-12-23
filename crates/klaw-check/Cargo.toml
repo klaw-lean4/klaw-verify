@@ -20,6 +20,7 @@ path = "src/main.rs"
 fancy-regex.workspace = true
 indexmap.workspace = true
 klaw-xml.workspace = true
+libc.workspace = true
 rayon.workspace = true
 regex.workspace = true
 roxmltree.workspace = true
