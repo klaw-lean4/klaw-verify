@@ -658,13 +658,45 @@ fn evict_corrupt_cache_file(path: &Path, opened_md: &fs::Metadata) {
     let cur_md = if link_md.file_type().is_symlink() {
         match fs::metadata(path) {
             Ok(md) => md,
-            Err(_) => return,
+            // 끊긴 심링크: 링크 자체의 신원이 대조 대상과 같을 때만 링크를 제거한다.
+            // 대상 신원을 들고 온 기존 호출자는 링크 신원과 일치할 수 없어 보존된다.
+            Err(_) => link_md,
         }
     } else {
         link_md
     };
     if same_cache_file_identity(opened_md, &cur_md) {
         let _ = fs::remove_file(path);
+    }
+}
+
+/// `open` 전에 정규 파일 여부를 선확인한다 (`#68` validNB-1). FIFO·소켓·장치를
+/// `File::open` 하면 쓰기 쪽이 붙을 때까지 무기한 멈추므로, 비정규 항목은 열지 않고
+/// 즉시 미스+신원 대조 퇴거로 닫는다. 심링크는 대상을 따라가 판정한다: 정규 파일을
+/// 가리키면 정상 로드 경로로 넘기고, 비정규 대상이면 링크만 퇴거하고 대상은 보존한다.
+/// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 호출자는 `open` 뒤에도
+/// 신원·정규 파일 여부를 재확인한다.
+fn precheck_regular_cache_file(path: &Path) -> Option<fs::Metadata> {
+    let link_md = fs::symlink_metadata(path).ok()?;
+    if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) if md.is_file() => Some(md),
+            Ok(md) => {
+                evict_corrupt_cache_file(path, &md);
+                None
+            }
+            Err(_) => {
+                evict_corrupt_cache_file(path, &link_md);
+                None
+            }
+        }
+    } else if link_md.is_file() {
+        Some(link_md)
+    } else {
+        if !link_md.is_dir() {
+            evict_corrupt_cache_file(path, &link_md);
+        }
+        None
     }
 }
 
@@ -683,6 +715,21 @@ const DETC_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCD01\0";
 const EDGE_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCE01\0";
 const ANNEX_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCA01\0";
 const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+
+/// 호출자별 봉투 파일 크기 상한 (`#68` validNB-2, resolve 리더와 같은 위협 모델).
+/// 상한 초과는 해싱·역직렬화 전에 미스+퇴거로 닫아 거대 파일의 해싱 비용과
+/// 위조 다이제스트 거대 JSON의 serde 할당을 함께 막는다. 값은 legit 페이로드
+/// 규모 근거로 정한다(초과 시에도 미스·재계산이라 정확성은 유지된다):
+/// - compact: 단일 법령 `CachedLaw` 전체 구조라 resolve 법령 봉투와 같은 64 MiB.
+/// - detc: 단일 결정례의 witness(조문 probe 포함)+faults라 64 MiB.
+/// - annex: 한 법령 run(최대 `MAX_SRC_RUN_LINES`=16,384줄)의 faults만이라 64 MiB
+///   (줄당 약 4 KiB까지 수용).
+/// - edges: 같은 run 상한에서 줄별 refs/ok/faults 출력 문자열과 recvs/juns를
+///   함께 담으므로 줄당 약 16 KiB까지 수용하는 256 MiB.
+const MAX_COMPACT_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DETC_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ANNEX_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EDGE_ENVELOPE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`compact/<xx>/*.json`, `detc/<xx>/*.json`)과
 /// 섞이지 않도록 봉투 캐시는 이 서브디렉터리 아래에만 쓰고 읽는다 (`#66` BLK-1).
@@ -849,20 +896,29 @@ fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
     path: &Path,
     magic: &[u8; 8],
     key: &str,
+    max_envelope_bytes: u64,
 ) -> Option<T> {
+    precheck_regular_cache_file(path)?;
     let mut f = File::open(path).ok()?;
     let opened_md = match f.metadata() {
         Ok(m) => m,
         Err(_) => return None,
     };
-    let file_len = opened_md.len();
     // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로, 동시 실행이 이미 발행한
     // 유효 팩을 지우지 않는다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
     let evict = |f: File| {
         drop(f);
         evict_corrupt_cache_file(path, &opened_md);
     };
-    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 {
+    if !opened_md.is_file() {
+        evict(f);
+        return None;
+    }
+    let file_len = opened_md.len();
+    // 헤더를 읽기 전에 상한을 선검증한다: 상한 초과 파일은 해싱·역직렬화에
+    // 들어가기 전에 미스+퇴거로 닫는다 (`#68` validNB-2). 아래 `stored_len`
+    // 대조와 `take(stored_len)` 제한 읽기가 resolve 리더와 대칭을 이룬다.
+    if file_len < CHECK_ENVELOPE_HEADER_LEN as u64 || file_len > max_envelope_bytes {
         evict(f);
         return None;
     }
@@ -1283,6 +1339,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                         &cpath,
                         COMPACT_ENVELOPE_MAGIC,
                         &key,
+                        MAX_COMPACT_ENVELOPE_BYTES,
                     ) {
                         return Ok((Some(Law::from_cached(cached)), true, None));
                     }
@@ -1382,6 +1439,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 &apath,
                                 ANNEX_ENVELOPE_MAGIC,
                                 &key,
+                                MAX_ANNEX_ENVELOPE_BYTES,
                             ) {
                                 return Ok((cached.faults, true, None));
                             }
@@ -1549,6 +1607,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 &epath,
                                 EDGE_ENVELOPE_MAGIC,
                                 &key,
+                                MAX_EDGE_ENVELOPE_BYTES,
                             ) {
                                 let dst_ok = entry.dst_states.iter().all(|(dst_id, exp_sha)| {
                                     ck.law_structural_sha_by_id(dst_id) == exp_sha.as_deref()
@@ -1922,6 +1981,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             &cpath,
                             DETC_ENVELOPE_MAGIC,
                             &key,
+                            MAX_DETC_ENVELOPE_BYTES,
                         ) {
                             if entry.witness.is_valid(&ck) {
                                 return Ok((
@@ -3381,7 +3441,12 @@ mod tests {
         write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
         let valid_bytes = fs::read(&pack).unwrap();
         let loaded: Option<Value> =
-            read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key);
+            read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
         assert_eq!(loaded, Some(expected));
         assert!(pack.is_file(), "valid check envelope must remain on disk");
 
@@ -3417,12 +3482,133 @@ mod tests {
         ] {
             fs::write(&pack, corrupt_bytes).unwrap();
             let got: Option<Value> =
-                read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key);
+                read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
             assert_eq!(got, None, "corrupt branch `{label}` must return None");
             assert!(
                 !pack.exists(),
                 "corrupt branch `{label}` must evict pack on disk"
             );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1/2: FIFO·심링크→FIFO 즉시 미스+퇴거, 심링크→정규 파일 정상
+    /// 로드, 상한 `== max` 양성/`max + 1` 음성 경계 대조 (INV-10).
+    #[test]
+    fn streaming_envelope_reader_fifo_precheck_and_size_cap_boundary_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_check_fifo_cap68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let shard = dir.join("env1").join("ab");
+        fs::create_dir_all(&shard).unwrap();
+        let pack = shard.join("entry.pack");
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected = serde_json::json!({"id": "000100", "ok": true});
+
+        write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
+        let exact_len = fs::metadata(&pack).unwrap().len();
+        let loaded: Option<Value> =
+            read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key, exact_len);
+        assert_eq!(loaded, Some(expected.clone()), "envelope exactly at cap must load");
+        assert!(pack.is_file(), "exact-cap envelope must remain on disk");
+        // 파일 길이가 상한 + 1인 경우: 해싱 전에 미스+퇴거된다.
+        let loaded: Option<Value> = read_cache_envelope_json_streaming(
+            &pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            exact_len - 1,
+        );
+        assert_eq!(loaded, None, "envelope at cap + 1 must be rejected");
+        assert!(!pack.exists(), "cap + 1 envelope must be evicted");
+        // 실제 compact 상한을 넘는 희소 파일도 같은 경로로 퇴거된다.
+        {
+            let f = File::create(&pack).unwrap();
+            f.set_len(MAX_COMPACT_ENVELOPE_BYTES + 1).unwrap();
+        }
+        let loaded: Option<Value> = read_cache_envelope_json_streaming(
+            &pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            MAX_COMPACT_ENVELOPE_BYTES,
+        );
+        assert_eq!(loaded, None);
+        assert!(!pack.exists(), "oversize envelope must be evicted");
+
+        #[cfg(unix)]
+        {
+            let mkfifo = |p: &Path| {
+                let st = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+                assert!(st.success(), "mkfifo {p:?}");
+            };
+            mkfifo(&pack);
+            let loaded: Option<Value> = read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(loaded, None, "FIFO entry must miss without opening it");
+            assert!(
+                fs::symlink_metadata(&pack).is_err(),
+                "FIFO entry must be evicted"
+            );
+            // 심링크→FIFO: 링크만 퇴거하고 대상은 보존한다.
+            let fifo_target = dir.join("fifo_target");
+            mkfifo(&fifo_target);
+            std::os::unix::fs::symlink(&fifo_target, &pack).unwrap();
+            let loaded: Option<Value> = read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(loaded, None);
+            assert!(fs::symlink_metadata(&pack).is_err(), "symlink to FIFO must be evicted");
+            assert!(fs::symlink_metadata(&fifo_target).is_ok(), "FIFO target must be preserved");
+            // 끊긴 심링크와 디렉터리: 링크는 퇴거, 디렉터리는 보존.
+            std::os::unix::fs::symlink(dir.join("missing_target"), &pack).unwrap();
+            let loaded: Option<Value> = read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(loaded, None);
+            assert!(fs::symlink_metadata(&pack).is_err(), "dangling symlink must be evicted");
+            fs::create_dir(&pack).unwrap();
+            let loaded: Option<Value> = read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(loaded, None);
+            assert!(pack.is_dir(), "directory entry must not be unlinked");
+            fs::remove_dir(&pack).unwrap();
+            // 심링크→정규 파일(유효 봉투)은 정상 로드된다.
+            let real = dir.join("real_entry.pack");
+            write_cache_envelope_json_tier_b(&real, COMPACT_ENVELOPE_MAGIC, key, &expected);
+            std::os::unix::fs::symlink(&real, &pack).unwrap();
+            let loaded: Option<Value> = read_cache_envelope_json_streaming(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(loaded, Some(expected));
+            assert!(fs::symlink_metadata(&pack).is_ok());
+            assert!(real.is_file());
         }
 
         let _ = fs::remove_dir_all(&dir);
