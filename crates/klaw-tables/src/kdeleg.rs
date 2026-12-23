@@ -12,7 +12,7 @@ use crate::re::rx;
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -289,7 +289,18 @@ pub struct Rec {
 
 struct ParentIdx {
     art_by_code: HashMap<i64, usize>,
+    /// 삭제되지 않은 조문 코드를 오름차순·중복 제거로 담은 색인 (#70). 조문 범위 전개의 중간 조문 수집을
+    /// `articles` 전체 순회 대신 이진 탐색 구간으로 좁힌다(lazy 구축).
+    live_codes: OnceLock<Vec<i64>>,
     units: OnceLock<Vec<(String, String, i64)>>,
+}
+
+/// 부모 법령의 삭제되지 않은 조문 코드를 정렬·중복 제거해 돌려준다 (#70).
+fn live_article_codes(parent: &Law) -> Vec<i64> {
+    let mut codes: Vec<i64> = parent.articles.iter().filter(|a| !truthy(&a.deleted)).map(|a| a.code).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
 }
 
 #[derive(Clone, Debug)]
@@ -300,13 +311,25 @@ struct ParentRef {
     item: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LocTarget {
     art: i64,
     para: Option<i64>,
     item: Option<i64>,
     mok: Option<i64>,
 }
+
+/// `out` 에 같은 `LocTarget` 이 이미 있는지 `HashSet` 으로 O(1) 에 확인하며 순서를 보존해 넣는다 (#70).
+fn push_once(out: &mut Vec<LocTarget>, seen: &mut HashSet<LocTarget>, t: LocTarget) {
+    if seen.insert(t) {
+        out.push(t);
+    }
+}
+
+/// 조문 범위(`제N조부터 제M조까지`)가 끼워 넣을 수 있는 중간 조문 수 상한 (#70).
+/// 항(≤50)·호(≤50)·목(≤28) 전개 상한과 같은 결로, 이를 넘는 범위는 중간 조문을 전개하지 않고
+/// 양 끝만 대상으로 남기며 `why` 에 `articleRangeCapped` 로 센다.
+const ART_RANGE_MAX: usize = 50;
 
 fn update_last_parent_ref(slice: &str, rx: &Rx, last: &mut Option<ParentRef>) {
     for m in rx.ref_scan.captures_iter(slice) {
@@ -342,11 +365,23 @@ fn update_last_parent_ref(slice: &str, rx: &Rx, last: &mut Option<ParentRef>) {
     }
 }
 
+/// 위치 체인을 대상 목록으로 펼친다. 결과 순서와 중복 제거는 `HashSet` 로 O(1) 확인하며 `Vec` 순서를 보존한다 (#70).
+///
+/// 조문 범위(`제N조부터 제M조까지`) 전개는 중간에 끼는 삭제되지 않은 상위 조문 수가 `ART_RANGE_MAX`(50) 이하일 때만
+/// 전개하고, 넘으면 전개하지 않고 양 끝만 남기며 `range_capped` 를 올린다. 정상 범위(≤50조)의 결과는 기존과 같고,
+/// 비정상적으로 큰 범위는 메모리·시간을 늘리지 않고 호출자가 `why` 의 `articleRangeCapped` 통계로 드러낸다.
+/// 중간 조문은 `ParentIdx::live_codes`(삭제되지 않은 조문 코드 정렬·중복 제거 색인)의 이진 탐색 구간에서만 수집해
+/// 범위 수 × 조문 수 이차 비용을 없앤다 (#70).
+/// 상한을 넘어 전개하지 않을 때 양 끝 조문이 삭제되거나 부재이면 구간 안의 살아 있는 첫·마지막 조문을
+/// 그 끝의 대체 경계로 남긴다(살아 있는 대상이 없어 레코드가 통째로 사라지는 회귀 방지).
+/// 항(≤50)·호(≤50)·목(≤28) 범위는 기존 상한을 그대로 둔다.
 fn parse_loc_chain(
     chain: &str,
     rx: &Rx,
     base: Option<&ParentRef>,
     parent: &Law,
+    pidx: &ParentIdx,
+    range_capped: &mut i64,
 ) -> Option<Vec<LocTarget>> {
     // 체인 안의 개별 위치 단위(조/항/호/목)를 왼쪽부터 순서대로 묶고,
     // `부터`/`~`/`～` 로 이어진 인접 쌍을 범위 전개한다.
@@ -466,28 +501,41 @@ fn parse_loc_chain(
     }
 
     let mut out: Vec<LocTarget> = Vec::new();
+    let mut seen: HashSet<LocTarget> = HashSet::new();
     for (idx, &(tgt, is_range)) in groups.iter().enumerate() {
         if is_range && idx > 0 {
             let prev = groups[idx - 1].0;
             if prev.para.is_none() && tgt.para.is_none() && prev.item.is_none() && tgt.item.is_none() && prev.mok.is_none() && tgt.mok.is_none() && tgt.art > prev.art {
-                let mut mids: Vec<i64> = parent
-                    .articles
-                    .iter()
-                    .filter(|a| !truthy(&a.deleted) && prev.art < a.code && a.code < tgt.art)
-                    .map(|a| a.code)
-                    .collect();
-                mids.sort();
-                mids.dedup();
-                for mid in mids {
-                    let t = LocTarget { art: mid, para: None, item: None, mok: None };
-                    if !out.contains(&t) { out.push(t); }
+                // 부모 조문 전체를 훑지 않고 정렬된 비삭제 조문 코드 색인에서 (prev.art, tgt.art) 구간만 잘라낸다 (#70).
+                let codes = pidx.live_codes.get_or_init(|| live_article_codes(parent));
+                let lo = codes.partition_point(|&c| c <= prev.art);
+                let hi = codes.partition_point(|&c| c < tgt.art);
+                let mids = &codes[lo..hi];
+                if mids.len() > ART_RANGE_MAX {
+                    // 비정상적으로 큰 조문 범위는 전개하지 않고 통계로만 남긴다 (#70).
+                    // 다만 양 끝 조문이 삭제·부재면 남는 살아 있는 대상이 없어 레코드가 통째로 사라지므로,
+                    // 구간 안의 살아 있는 첫·마지막 조문을 그 끝의 대체 경계로 남겨 레코드 유지를 보장한다.
+                    *range_capped += 1;
+                    if codes.binary_search(&prev.art).is_err() {
+                        if let Some(&first) = mids.first() {
+                            push_once(&mut out, &mut seen, LocTarget { art: first, para: None, item: None, mok: None });
+                        }
+                    }
+                    if codes.binary_search(&tgt.art).is_err() {
+                        if let Some(&last) = mids.last() {
+                            push_once(&mut out, &mut seen, LocTarget { art: last, para: None, item: None, mok: None });
+                        }
+                    }
+                } else {
+                    for &mid in mids {
+                        push_once(&mut out, &mut seen, LocTarget { art: mid, para: None, item: None, mok: None });
+                    }
                 }
             } else if prev.art == tgt.art && prev.item.is_none() && tgt.item.is_none() && prev.mok.is_none() && tgt.mok.is_none() {
                 if let (Some(p1), Some(p2)) = (prev.para, tgt.para) {
                     if p2 > p1 && p2 - p1 <= 50 {
                         for mid in (p1 + 1)..p2 {
-                            let t = LocTarget { art: prev.art, para: Some(mid), item: None, mok: None };
-                            if !out.contains(&t) { out.push(t); }
+                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: Some(mid), item: None, mok: None });
                         }
                     }
                 }
@@ -495,8 +543,7 @@ fn parse_loc_chain(
                 if let (Some(i1), Some(i2)) = (prev.item, tgt.item) {
                     if i1 % 1000 == 0 && i2 % 1000 == 0 && i2 > i1 && (i2 - i1) / 1000 <= 50 {
                         for mid in ((i1 / 1000) + 1)..(i2 / 1000) {
-                            let t = LocTarget { art: prev.art, para: prev.para, item: Some(mid * 1000), mok: None };
-                            if !out.contains(&t) { out.push(t); }
+                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: prev.para, item: Some(mid * 1000), mok: None });
                         }
                     }
                 }
@@ -504,16 +551,13 @@ fn parse_loc_chain(
                 if let (Some(m1), Some(m2)) = (prev.mok, tgt.mok) {
                     if m2 > m1 && m2 - m1 <= 28 {
                         for mid in (m1 + 1)..m2 {
-                            let t = LocTarget { art: prev.art, para: prev.para, item: prev.item, mok: Some(mid) };
-                            if !out.contains(&t) { out.push(t); }
+                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: prev.para, item: prev.item, mok: Some(mid) });
                         }
                     }
                 }
             }
         }
-        if !out.contains(&tgt) {
-            out.push(tgt);
-        }
+        push_once(&mut out, &mut seen, tgt);
     }
     if out.is_empty() { None } else { Some(out) }
 }
@@ -538,6 +582,199 @@ fn format_single_loc(t: LocTarget) -> String {
     loc
 }
 
+/// 위임 문구가 인용 조문 본문에 없을 때 상위 법령 전체 unit 에서 그 문구를 찾는 질의 (#70).
+struct WitnessQuery {
+    parent: usize,
+    phrase: String,
+    tcode: i64,
+}
+
+/// 증인(`wit_loc`·`wit`) 검색을 나중으로 미룬 위임 레코드 초안. 부모별 일괄 스캔이 끝난 뒤 `verdict` 로 마무리한다 (#70).
+struct PendingRec {
+    dec: Value,
+    dec_name: String,
+    art: i64,
+    para: i64,
+    item: i64,
+    parent: Value,
+    parent_name: String,
+    which: String,
+    loc: String,
+    quote: String,
+    rank: i64,
+    skew: bool,
+    phrase: String,
+    cited: String,
+    query: Option<usize>,
+}
+
+struct LawScan {
+    pending: Vec<PendingRec>,
+    queries: Vec<WitnessQuery>,
+    why: BTreeMap<&'static str, i64>,
+}
+
+/// 부모 하나에 모인 질의 문구가 이 값 이하면 문구마다 `contains` 로 훑고(기존과 같은 상수 비용),
+/// 넘으면 Aho-Corasick 자동자로 unit 본문을 한 번만 지나간다 (#70).
+const WITNESS_BATCH_MIN: usize = 16;
+
+/// 문구 여러 개를 본문 한 번의 좌→우 스캔으로 모두 찾는 Aho-Corasick 자동자 (#70).
+/// 새 의존성 없이 표준 라이브러리만 쓴다. 문구는 유니코드 문자 단위로 맞춘다.
+struct Ac {
+    next: Vec<HashMap<char, usize>>,
+    fail: Vec<usize>,
+    out: Vec<Vec<usize>>,
+}
+
+impl Ac {
+    fn new(pats: &[&str]) -> Ac {
+        let mut ac = Ac { next: vec![HashMap::new()], fail: vec![0], out: vec![Vec::new()] };
+        for (pi, p) in pats.iter().enumerate() {
+            let mut s = 0usize;
+            for ch in p.chars() {
+                if let Some(&nx) = ac.next[s].get(&ch) {
+                    s = nx;
+                    continue;
+                }
+                let n = ac.next.len();
+                ac.next[s].insert(ch, n);
+                ac.next.push(HashMap::new());
+                ac.fail.push(0);
+                ac.out.push(Vec::new());
+                s = n;
+            }
+            ac.out[s].push(pi);
+        }
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for &u in ac.next[0].values() {
+            queue.push_back(u);
+        }
+        while let Some(v) = queue.pop_front() {
+            let children: Vec<(char, usize)> = ac.next[v].iter().map(|(&c, &u)| (c, u)).collect();
+            for (ch, u) in children {
+                let mut f = ac.fail[v];
+                loop {
+                    if let Some(&w) = ac.next[f].get(&ch) {
+                        ac.fail[u] = w;
+                        break;
+                    }
+                    if f == 0 {
+                        ac.fail[u] = 0;
+                        break;
+                    }
+                    f = ac.fail[f];
+                }
+                let inherited = ac.out[ac.fail[u]].clone();
+                ac.out[u].extend(inherited);
+                queue.push_back(u);
+            }
+        }
+        ac
+    }
+
+    /// `text` 의 각 위치에서 끝나는 문구 번호를 `hit` 으로 부른다. 같은 문구가 한 unit 에서 여러 번 나도 호출된다.
+    fn scan(&self, text: &str, mut hit: impl FnMut(usize)) {
+        let mut s = 0usize;
+        for ch in text.chars() {
+            loop {
+                if let Some(&u) = self.next[s].get(&ch) {
+                    s = u;
+                    break;
+                }
+                if s == 0 {
+                    break;
+                }
+                s = self.fail[s];
+            }
+            for &p in &self.out[s] {
+                hit(p);
+            }
+        }
+    }
+}
+
+/// 일치한 unit 들에서 기존 규칙대로 증인 하나를 고른다 (#70).
+fn pick_hit_unit(punits: &[(String, String, i64)], hits: &[usize], tcode: i64) -> Option<usize> {
+    let mut same: Option<usize> = None;
+    let mut same_n = 0usize;
+    for &i in hits {
+        if punits[i].2 == tcode {
+            same = Some(i);
+            same_n += 1;
+        }
+    }
+    if same_n == 1 {
+        same
+    } else if hits.len() == 1 {
+        Some(hits[0])
+    } else {
+        None
+    }
+}
+
+/// 부모 하나의 unit 들과 그 부모에 대한 질의들을 받아, 질의마다 증인 unit 을 고른다 (#70).
+///
+/// 기존 구현은 질의(문구)마다 `punits` 전체를 `contains` 로 다시 훑어 O(unit 수 × unit 길이 × 문구 수)였다.
+/// 여기서는 같은 문구를 한 번만 찾고, 문구가 많으면 Aho-Corasick 으로 unit 본문을 한 번만 지나가
+/// O(unit 전체 길이 + 문구 전체 길이 + 일치 수)로 줄인다. 고르는 규칙은 기존과 같다:
+/// 같은 조문(`tcode`)의 일치가 정확히 1개면 그것, 아니면 전체 일치가 정확히 1개일 때 그것, 아니면 없음.
+fn resolve_witnesses<'a>(
+    punits: &[(String, String, i64)],
+    ids: &[usize],
+    phrase_tcode: impl Fn(usize) -> (&'a str, i64),
+) -> Vec<(usize, Option<(String, String)>)> {
+    let mut phrase_ix: HashMap<&'a str, usize> = HashMap::new();
+    let mut pats: Vec<&'a str> = Vec::new();
+    let mut q_pat: Vec<usize> = Vec::with_capacity(ids.len());
+    let mut q_code: Vec<i64> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let (phrase, tcode) = phrase_tcode(id);
+        let pi = match phrase_ix.get(phrase) {
+            Some(&pi) => pi,
+            None => {
+                let pi = pats.len();
+                phrase_ix.insert(phrase, pi);
+                pats.push(phrase);
+                pi
+            }
+        };
+        q_pat.push(pi);
+        q_code.push(tcode);
+    }
+    let legacy = pats.len() <= WITNESS_BATCH_MIN || pats.iter().any(|p| p.is_empty());
+    let mut hits: Vec<Vec<usize>> = vec![Vec::new(); pats.len()];
+    if legacy {
+        for (pi, pat) in pats.iter().enumerate() {
+            hits[pi] = punits
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, t, _))| t.contains(*pat))
+                .map(|(i, _)| i)
+                .collect();
+        }
+    } else {
+        let ac = Ac::new(&pats);
+        let mut last_unit: Vec<usize> = vec![usize::MAX; pats.len()];
+        for (ui, (_, text, _)) in punits.iter().enumerate() {
+            ac.scan(text, |pi| {
+                if last_unit[pi] != ui {
+                    last_unit[pi] = ui;
+                    hits[pi].push(ui);
+                }
+            });
+        }
+    }
+    let mut cache: HashMap<(usize, i64), Option<usize>> = HashMap::new();
+    ids.iter()
+        .enumerate()
+        .map(|(k, &id)| {
+            let (pi, tcode) = (q_pat[k], q_code[k]);
+            let idx = *cache.entry((pi, tcode)).or_insert_with(|| pick_hit_unit(punits, &hits[pi], tcode));
+            (id, idx.map(|i| (punits[i].0.clone(), punits[i].1.clone())))
+        })
+        .collect()
+}
+
 pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>) {
     // 비문맥(!context) 대상 법령이 이미 있으면 뒤따르는 문맥(context) 그림자가 덮어쓰지 못하게 한다 (#519).
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(laws.len());
@@ -556,22 +793,25 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
             for (ai, a) in l.articles.iter().enumerate() {
                 art_by_code.entry(a.code).or_insert(ai);
             }
-            ParentIdx { art_by_code, units: OnceLock::new() }
+            ParentIdx { art_by_code, live_codes: OnceLock::new(), units: OnceLock::new() }
         })
         .collect();
 
     let rx = rxs();
-    let per_law: Vec<(Vec<Rec>, BTreeMap<&'static str, i64>)> = laws
+    // 1단계: 자식 법령마다 위임 레코드를 초안으로 모으고, 증인 검색이 필요한 문구는 질의로 남긴다 (#70).
+    let per_law: Vec<LawScan> = laws
         .par_iter()
         .map(|dec| {
-            let mut recs = Vec::new();
+            let mut pending: Vec<PendingRec> = Vec::new();
+            let mut queries: Vec<WitnessQuery> = Vec::new();
             let mut why: BTreeMap<&'static str, i64> = BTreeMap::new();
+            let mut range_capped: i64 = 0;
             if dec.is_context() {
-                return (recs, why);
+                return LawScan { pending, queries, why };
             }
             let parents = parent_names(&dec.name);
             if parents.is_empty() {
-                return (recs, why);
+                return LawScan { pending, queries, why };
             }
             let mut prev_art_code: Option<i64> = None;
             let mut last_parent_ref: Option<ParentRef> = None;
@@ -625,7 +865,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         continue;
                     }
                     let excl: Option<&str> = m.name("excl").map(|x| x.as_str());
-                    let Some(targets) = parse_loc_chain(chain_str, rx, use_base.as_ref(), parent) else {
+                    let Some(targets) = parse_loc_chain(chain_str, rx, use_base.as_ref(), parent, &parent_indices[pidx], &mut range_capped) else {
                         continue;
                     };
                     if let Some(last_t) = targets.last() {
@@ -719,40 +959,21 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         cited = bare;
                     }
                     let tcode = targets[0].art;
-                    let (mut wit_loc, mut wit) = (String::new(), String::new());
-                    if !cited.contains(&phrase) {
-                        let punits = parent_indices[pidx].units.get_or_init(|| parent_units(parent));
-                        let hits: Vec<_> = punits.iter().filter(|(_, t, _)| t.contains(&phrase)).collect();
-                        let same: Vec<_> = hits.iter().copied().filter(|(_, _, c)| *c == tcode).collect();
-                        let pick = if same.len() == 1 {
-                            Some(same[0])
-                        } else if hits.len() == 1 {
-                            Some(hits[0])
-                        } else {
-                            None
-                        };
-                        if let Some((wl, wt, _)) = pick {
-                            wit_loc = wl.clone();
-                            wit = wt.clone();
-                        }
-                    }
-                    let v = verdict(rank, &phrase, &cited, &wit);
+                    let query = if !cited.contains(&phrase) {
+                        let qi = queries.len();
+                        queries.push(WitnessQuery { parent: pidx, phrase: phrase.clone(), tcode });
+                        Some(qi)
+                    } else {
+                        None
+                    };
                     let skew = after_date(&parent.effective, date)
                         || live_arts.iter().any(|a_ref| after_date(&a_ref.effective, date) || truthy(&a_ref.future));
-                    let spelling = v == "drift" && spelling_key(&cited).contains(&spelling_key(&phrase));
-                    let grade = if v == "exact" || spelling {
-                        ""
-                    } else if v == "noDeleg" && !skew {
-                        "A"
-                    } else {
-                        "M"
-                    };
                     let loc = if targets.len() == 1 {
                         format_single_loc(targets[0])
                     } else {
                         ns(chain_str)
                     };
-                    recs.push(Rec {
+                    pending.push(PendingRec {
                         dec: dec.id.clone(),
                         dec_name: dec.name.clone(),
                         art: art_code,
@@ -764,26 +985,94 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         loc,
                         quote: q.to_string(),
                         rank,
-                        verdict: v,
-                        spelling,
                         skew,
-                        grade,
-                        wit_loc,
                         phrase,
-                        cited: if v != "exact" { cited } else { String::new() },
-                        wit: if v == "misplaced" { wit } else { String::new() },
+                        cited,
+                        query,
                     });
                 }
             }
-            (recs, why)
+            if range_capped > 0 {
+                *why.entry("articleRangeCapped").or_insert(0) += range_capped;
+            }
+            LawScan { pending, queries, why }
         })
         .collect();
 
-    let mut all_recs = Vec::new();
+    // 2단계: 부모 법령별로 질의를 묶어 unit 본문을 한 번(또는 문구마다 한 번)만 훑어 증인을 정한다 (#70).
+    let mut offsets: Vec<usize> = Vec::with_capacity(per_law.len());
+    let mut q_parent: Vec<usize> = Vec::new();
+    let mut q_phrase: Vec<&str> = Vec::new();
+    let mut q_tcode: Vec<i64> = Vec::new();
+    for ls in &per_law {
+        offsets.push(q_parent.len());
+        for q in &ls.queries {
+            q_parent.push(q.parent);
+            q_phrase.push(q.phrase.as_str());
+            q_tcode.push(q.tcode);
+        }
+    }
+    let mut by_parent: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (qi, &p) in q_parent.iter().enumerate() {
+        by_parent.entry(p).or_default().push(qi);
+    }
+    let groups: Vec<(usize, Vec<usize>)> = by_parent.into_iter().collect();
+    let resolved: Vec<Vec<(usize, Option<(String, String)>)>> = groups
+        .into_par_iter()
+        .map(|(pidx, ids)| {
+            let punits = parent_indices[pidx].units.get_or_init(|| parent_units(&laws[pidx]));
+            resolve_witnesses(punits, &ids, |qi| (q_phrase[qi], q_tcode[qi]))
+        })
+        .collect();
+    let mut answers: Vec<Option<(String, String)>> = vec![None; q_parent.len()];
+    for group in resolved {
+        for (qi, pick) in group {
+            answers[qi] = pick;
+        }
+    }
+
+    // 3단계: 초안을 원래 순서 그대로 최종 레코드로 마무리한다.
+    let mut all_recs: Vec<Rec> = Vec::new();
     let mut all_why: BTreeMap<&'static str, i64> = BTreeMap::new();
-    for (rs, ws) in per_law {
-        all_recs.extend(rs);
-        for (k, v) in ws {
+    for (li, ls) in per_law.into_iter().enumerate() {
+        let base = offsets[li];
+        for p in ls.pending {
+            let (wit_loc, wit) = match p.query {
+                Some(qi) => answers[base + qi].take().unwrap_or_default(),
+                None => (String::new(), String::new()),
+            };
+            let v = verdict(p.rank, &p.phrase, &p.cited, &wit);
+            let spelling = v == "drift" && spelling_key(&p.cited).contains(&spelling_key(&p.phrase));
+            let grade = if v == "exact" || spelling {
+                ""
+            } else if v == "noDeleg" && !p.skew {
+                "A"
+            } else {
+                "M"
+            };
+            all_recs.push(Rec {
+                dec: p.dec,
+                dec_name: p.dec_name,
+                art: p.art,
+                para: p.para,
+                item: p.item,
+                parent: p.parent,
+                parent_name: p.parent_name,
+                which: p.which,
+                loc: p.loc,
+                quote: p.quote,
+                rank: p.rank,
+                verdict: v,
+                spelling,
+                skew: p.skew,
+                grade,
+                wit_loc,
+                phrase: p.phrase,
+                cited: if v != "exact" { p.cited } else { String::new() },
+                wit: if v == "misplaced" { wit } else { String::new() },
+            });
+        }
+        for (k, v) in ls.why {
             *all_why.entry(k).or_insert(0) += v;
         }
     }
@@ -956,6 +1245,38 @@ pub fn main(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    /// 조문 범위 `ranges` 개를 `및` 으로 이은 체인과 조문 `51*ranges+1` 개짜리 부모 법령을 만든다.
+    /// 범위마다 49개 중간 조문이 전개된다(상한 50 이내).
+    fn range_chain_parent(ranges: usize) -> (Law, String) {
+        let maxa = 51 * ranges + 1;
+        let mut s = String::with_capacity(maxa * 110);
+        s.push_str("{\"id\":\"P_RANGE\",\"name\":\"시험위임법\",\"kind\":\"법률\",\"context\":false,\"articles\":[");
+        for n in 1..=maxa {
+            if n > 1 {
+                s.push(',');
+            }
+            write!(
+                s,
+                "{{\"code\":{},\"text\":\"제{n}조(내용) 가나다\",\"deleted\":false,\"paras\":[]}}",
+                n * 1000
+            )
+            .unwrap();
+        }
+        s.push_str("]}");
+        let mut chain = String::new();
+        for k in 0..ranges {
+            if k > 0 {
+                chain.push_str(" 및 ");
+            }
+            let a = 51 * k + 1;
+            let b = 51 * k + 51;
+            write!(chain, "제{a}조부터 제{b}조까지").unwrap();
+        }
+        (crate::law::law_of(&s, false), chain)
+    }
 
     #[test]
     fn scan_preserves_non_context_parent_over_later_context_shadow() {
@@ -1068,5 +1389,40 @@ mod tests {
         assert_eq!(drift.verdict, "drift");
         assert!(!drift.spelling, "총리령↔부령 차이는 표기 차이(spelling=true)로 숨겨지면 안 됨");
         assert_eq!(drift.grade, "M");
+    }
+
+    #[test]
+    fn parse_loc_chain_range_collection_scales_linearly_70() {
+        // 수정 전: 조문 범위마다 부모 `articles` 전체를 훑어 범위 수·조문 수가 함께 커지면 이차가 됐다
+        // (리뷰 실측 300범위·15,301조 0.049s → 600범위·30,601조 0.161s, 3.25배).
+        // 정렬된 비삭제 조문 코드 색인에서 이진 탐색 구간만 수집하면 선형(약 2배)이다 (#70).
+        let rx = rxs();
+        let measure = |ranges: usize| -> (f64, usize) {
+            let (parent, chain) = range_chain_parent(ranges);
+            // 호출마다 새 ParentIdx 로 lazy 색인 구축 비용까지 함께 잰다.
+            let mut best = f64::MAX;
+            let mut n_targets = 0usize;
+            for _ in 0..5 {
+                let pidx = ParentIdx { art_by_code: HashMap::new(), live_codes: OnceLock::new(), units: OnceLock::new() };
+                let t0 = Instant::now();
+                let mut capped = 0i64;
+                let out = parse_loc_chain(&chain, rx, None, &parent, &pidx, &mut capped).expect("범위 체인");
+                let dt = t0.elapsed().as_secs_f64();
+                assert_eq!(capped, 0, "범위 {ranges}: 상한 이내여야 함");
+                assert_eq!(out.len(), 51 * ranges, "범위마다 양 끝+중간 49개 전개");
+                n_targets = out.len();
+                best = best.min(dt);
+            }
+            (best, n_targets)
+        };
+        let (t1, n1) = measure(300);
+        let (t2, n2) = measure(600);
+        assert_eq!((n1, n2), (15_300, 30_600));
+        let ratio = t2 / t1;
+        eprintln!("parse_loc_chain ranges 300={t1:.6}s 600={t2:.6}s ratio={ratio:.2}");
+        assert!(
+            ratio < 2.8,
+            "범위 2배에 수집 시간이 {ratio:.2}배({t1:.6}s → {t2:.6}s): 선형이면 약 2배여야 함 (#70)"
+        );
     }
 }
