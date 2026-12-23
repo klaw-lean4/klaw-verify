@@ -20,7 +20,7 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, evict_corrupt_cache_file, load_resolve_head_cache, resolve_cache_entry_path,
+    annex_scan, load_resolve_cache_entry, load_resolve_head_cache, resolve_cache_entry_path,
     resolve_cache_version_dir,
     resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic, write_annex, write_deleg,
     write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law, LawHead,
@@ -1007,32 +1007,19 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         let cpath = bdir_ref
                             .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
                         if let Some(cpath) = &cpath {
-                            // 손상 항목은 무조건 삭제하지 않는다: 연 파일 신원을 들고 있다가
-                            // 잠금+신원 대조로 퇴거해 동시 발행된 유효 항목을 보존한다 (`#62` nb-3).
-                            let opened = fs::File::open(cpath).and_then(|mut f| {
-                                use std::io::Read as _;
-                                let md = f.metadata()?;
-                                let mut bytes = Vec::new();
-                                f.read_to_end(&mut bytes)?;
-                                Ok((md, bytes))
-                            });
-                            if let Ok((opened_md, cbytes)) = opened {
-                                match serde_json::from_slice::<CachedResolveLaw>(&cbytes) {
-                                    Ok(entry) => {
-                                        if entry.is_valid_in(ctx) {
-                                            return Ok(Some((
-                                                entry.r,
-                                                entry.d,
-                                                entry.j,
-                                                entry.a,
-                                                entry.counts,
-                                                true,
-                                            )));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        evict_corrupt_cache_file(cpath, &opened_md);
-                                    }
+                            // 봉투(`KLWRL01\0`) 검증·손상 격리 퇴거는 `load_resolve_cache_entry` 가
+                            // 잠금+신원 대조로 수행한다 (`#62` nb-3, `#66` PR-1b). 증인이 현재
+                            // 문맥에서 유효할 때만 복원한다.
+                            if let Some(entry) = load_resolve_cache_entry(cpath) {
+                                if entry.is_valid_in(ctx) {
+                                    return Ok(Some((
+                                        entry.r,
+                                        entry.d,
+                                        entry.j,
+                                        entry.a,
+                                        entry.counts,
+                                        true,
+                                    )));
                                 }
                             }
                         }
@@ -1904,27 +1891,40 @@ mod tests {
         assert_eq!((st_hit.head_cache_hits, st_hit.head_cache_misses), (3, 0));
         assert_eq!((st_hit.cache_hits, st_hit.cache_misses), (Some(3), 0));
 
-        // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 법령별 *.json 캐시 손상 주입
-        fn collect_files(dir: &Path, packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
+        // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 laws/env1/*.pack (KLWRL01 봉투)
+        // 캐시 손상 주입. 무봉투 구 `.json` 캐시 파일은 새 레이아웃에서 만들지 않는다.
+        fn collect_files(dir: &Path, head_packs: &mut Vec<PathBuf>, law_packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
             if let Ok(rd) = fs::read_dir(dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
                     if p.is_dir() {
-                        collect_files(&p, packs, jsons);
-                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
-                        packs.push(p);
+                        collect_files(&p, head_packs, law_packs, jsons);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
                         jsons.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        let s = p.to_string_lossy();
+                        if s.contains("/heads/") {
+                            head_packs.push(p);
+                        } else if s.contains("/laws/env1/") {
+                            law_packs.push(p);
+                        } else {
+                            panic!("unexpected pack path: {}", p.display());
+                        }
                     }
                 }
             }
         }
-        let (mut head_packs, mut law_jsons) = (Vec::new(), Vec::new());
-        collect_files(&cache_dir, &mut head_packs, &mut law_jsons);
+        let (mut head_packs, mut law_packs, mut law_jsons) = (Vec::new(), Vec::new(), Vec::new());
+        collect_files(&cache_dir, &mut head_packs, &mut law_packs, &mut law_jsons);
         head_packs.sort();
-        law_jsons.sort();
+        law_packs.sort();
         assert_eq!(head_packs.len(), 3, "expected 3 LawHead .pack entries");
-        assert_eq!(law_jsons.len(), 3, "expected 3 CachedResolveLaw .json entries");
+        assert_eq!(law_packs.len(), 3, "expected 3 CachedResolveLaw .pack entries under laws/env1/");
+        assert!(law_jsons.is_empty(), "legacy unenveloped .json cache files must not exist: {law_jsons:?}");
+        for p in &law_packs {
+            let bytes = fs::read(p).unwrap();
+            assert_eq!(&bytes[..8], b"KLWRL01\0", "law cache must use KLWRL01 envelope: {}", p.display());
+        }
 
         for (i, p) in head_packs.iter().enumerate() {
             match i % 3 {
@@ -1955,14 +1955,14 @@ mod tests {
                 }
             }
         }
-        for (i, p) in law_jsons.iter().enumerate() {
+        for (i, p) in law_packs.iter().enumerate() {
             if i % 2 == 0 {
                 fs::write(p, b"{\"witness\":\"corrupt_truncated").unwrap();
             } else {
-                let mut val: serde_json::Value =
-                    serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
-                val["cited_targets_head_hash"] = serde_json::Value::String(String::new());
-                fs::write(p, serde_json::to_vec(&val).unwrap()).unwrap();
+                let mut b = fs::read(p).unwrap();
+                let last = b.len() - 1;
+                b[last] ^= 0x80;
+                fs::write(p, b).unwrap();
             }
         }
 

@@ -37,7 +37,16 @@ pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
     s
 }
 
-/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 캐시 파일 경로 (`<version_dir>/<ckey[0..2]>/<ckey>.json`).
+const LAW_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRL01\0";
+const LAW_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+
+/// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`<version_dir>/<ckey[0..2]>/<ckey>.json`)과
+/// 섞이지 않도록 `CachedResolveLaw` 봉투 캐시는 `laws/env1/` 아래에만 쓰고 읽는다 (`#66` BLK-1).
+const LAW_CACHE_SUBDIR: &str = "laws";
+const LAW_CACHE_ENV_DIR: &str = "env1";
+
+/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 봉투 캐시 경로
+/// (`<version_dir>/laws/env1/<ckey[0..2]>/<ckey>.pack`).
 pub fn resolve_cache_entry_path(
     version_dir: &std::path::Path,
     wrapped: bool,
@@ -45,7 +54,30 @@ pub fn resolve_cache_entry_path(
     line: &str,
 ) -> std::path::PathBuf {
     let ckey = cache_key_hex(wrapped, annex, line);
-    version_dir.join(&ckey[0..2]).join(format!("{ckey}.json"))
+    version_dir
+        .join(LAW_CACHE_SUBDIR)
+        .join(LAW_CACHE_ENV_DIR)
+        .join(&ckey[0..2])
+        .join(format!("{ckey}.pack"))
+}
+
+/// `CachedResolveLaw` 봉투 다이제스트: `(RESOLVE_SRC_HASH, ckey(wrapped, annex, line), payload)`.
+fn law_envelope_digest(ckey: &str, payload: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-law-envelope-v1\0");
+    h.update((RESOLVE_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(RESOLVE_SRC_HASH.as_bytes());
+    h.update((ckey.len() as u64).to_le_bytes());
+    h.update(ckey.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+fn law_cache_key_from_path(path: &std::path::Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    (stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)
 }
 
 const HEAD_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRH01\0";
@@ -284,7 +316,8 @@ pub fn store_resolve_head_cache_atomic(
 }
 
 /// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`, `#39`).
-/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`.
+/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`. 파일은 `KLWRL01\0` 봉투
+/// (매직 + 길이 + 키 바인딩 SHA-256)로만 쓰고 읽는다 (`#66` PR-1b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedResolveLaw {
     pub witness: ResolveWitness,
@@ -306,7 +339,45 @@ impl CachedResolveLaw {
     }
 }
 
-/// 임시 파일 작성 + `sync_all` 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
+/// `KLWRL01\0` 봉투(매직 + 길이 + 키 바인딩 SHA-256)를 선검증해 `CachedResolveLaw`를 복원한다.
+/// 봉투 또는 JSON 손상 시 잠금+신원 대조로 퇴거하고 `None`을 반환해 미스·재계산으로 자가 치유한다
+/// (`INV-07`). 파일명 stem(`ckey`)을 다이제스트에 바인딩하므로 다른 키의 유효 봉투를 복사해 와도
+/// 거부된다.
+pub fn load_resolve_cache_entry(path: &std::path::Path) -> Option<CachedResolveLaw> {
+    use std::io::Read as _;
+    let ckey = law_cache_key_from_path(path)?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let opened_md = f.metadata().ok()?;
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    drop(f);
+    if buf.len() < LAW_ENVELOPE_HEADER_LEN || &buf[..8] != LAW_ENVELOPE_MAGIC {
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let stored_hash = &buf[16..48];
+    let payload = &buf[LAW_ENVELOPE_HEADER_LEN..];
+    if stored_len != payload.len() as u64 || stored_hash != law_envelope_digest(ckey, payload) {
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    match serde_json::from_slice::<CachedResolveLaw>(payload) {
+        Ok(entry) => Some(entry),
+        Err(_) => {
+            evict_corrupt_cache_file(path, &opened_md);
+            None
+        }
+    }
+}
+
+/// 임시 파일 작성 + `sync_all` 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 봉투에 기록한다 (`INV-07`).
 pub fn write_resolve_cache_atomic(
     dst: &std::path::Path,
     entry: &CachedResolveLaw,
@@ -315,11 +386,15 @@ pub fn write_resolve_cache_atomic(
     use std::sync::atomic::{AtomicU64, Ordering};
     static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    let ckey = law_cache_key_from_path(dst).ok_or_else(|| {
+        format!("resolve cache path has no 64-hex key stem: {}", dst.display())
+    })?;
     let parent = dst
         .parent()
         .ok_or_else(|| format!("resolve cache path has no parent: {}", dst.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| format!("resolve cache mkdir: {e}"))?;
     let bytes = serde_json::to_vec(entry).map_err(|e| format!("resolve cache encode: {e}"))?;
+    let digest = law_envelope_digest(ckey, &bytes);
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
@@ -330,6 +405,10 @@ pub fn write_resolve_cache_atomic(
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("resolve cache write tmp: {e}"))?;
+        f.write_all(LAW_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(bytes.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(&bytes).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;

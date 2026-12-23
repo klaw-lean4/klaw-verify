@@ -585,21 +585,6 @@ struct CachedDetcEntry {
     faults: Vec<Obj>,
 }
 
-fn hex_sha256(parts: &[&[u8]]) -> String {
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update(p);
-        h.update([0xff]);
-    }
-    let d = h.finalize();
-    let mut s = String::with_capacity(64);
-    for b in d {
-        use std::fmt::Write as _;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
 fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(cache_root) else { return };
     let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
@@ -693,30 +678,58 @@ fn publish_cache_file(tmp: &Path, dst: &Path) -> bool {
     fs::rename(tmp, dst).is_ok()
 }
 
-fn write_cache_bytes(dst: &Path, bytes: &[u8]) {
-    let Some(parent) = dst.parent() else { return };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut tmp_os = dst.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
-    let tmp = PathBuf::from(tmp_os);
-    let ok = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if ok.is_err() || fs::rename(&tmp, dst).is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-}
-
+const COMPACT_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCC01\0";
+const DETC_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCD01\0";
 const EDGE_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCE01\0";
 const ANNEX_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCA01\0";
 const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+
+/// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`compact/<xx>/*.json`, `detc/<xx>/*.json`)과
+/// 섞이지 않도록 봉투 캐시는 이 서브디렉터리 아래에만 쓰고 읽는다 (`#66` BLK-1).
+const CHECK_CACHE_ENV_DIR: &str = "env1";
+
+/// compact 캐시 키 축: `(CHECK_SRC_HASH, date, wrapped, want_amend, full law line)`.
+fn compact_cache_key(date: &str, wrapped: bool, want_amend: bool, line: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw-check-compact-cache-v2\0");
+    h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(CHECK_SRC_HASH.as_bytes());
+    h.update((date.len() as u64).to_le_bytes());
+    h.update(date.as_bytes());
+    h.update([wrapped as u8, want_amend as u8]);
+    h.update((line.len() as u64).to_le_bytes());
+    h.update(line.as_bytes());
+    sha256_hex_finish(h)
+}
+
+fn compact_cache_path(compact_dir: &Path, key: &str) -> PathBuf {
+    compact_dir
+        .join(CHECK_CACHE_ENV_DIR)
+        .join(&key[0..2])
+        .join(format!("{key}.pack"))
+}
+
+/// detc 캐시 키 축: `(CHECK_SRC_HASH, snapshot, basename, raw XML bytes)`.
+fn detc_cache_key(snapshot: &str, base_nm: &str, raw: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw-check-detc-cache-v2\0");
+    h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(CHECK_SRC_HASH.as_bytes());
+    h.update((snapshot.len() as u64).to_le_bytes());
+    h.update(snapshot.as_bytes());
+    h.update((base_nm.len() as u64).to_le_bytes());
+    h.update(base_nm.as_bytes());
+    h.update((raw.len() as u64).to_le_bytes());
+    h.update(raw);
+    sha256_hex_finish(h)
+}
+
+fn detc_cache_path(detc_dir: &Path, key: &str) -> PathBuf {
+    detc_dir
+        .join(CHECK_CACHE_ENV_DIR)
+        .join(&key[0..2])
+        .join(format!("{key}.pack"))
+}
 const MAX_SRC_RUN_LINES: usize = 16_384;
 
 const CHECK_STREAM_BUF_LEN: usize = 64 * 1024;
@@ -1164,10 +1177,10 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let bucket_dir = a.cache_dir.as_deref().and_then(|root| {
         let vname = format!("check_v_{CHECK_SRC_HASH}");
         let bdir = root.join(&vname);
-        fs::create_dir_all(bdir.join("compact")).ok()?;
+        fs::create_dir_all(bdir.join("compact").join(CHECK_CACHE_ENV_DIR)).ok()?;
         fs::create_dir_all(bdir.join("edges")).ok()?;
         fs::create_dir_all(bdir.join("annex")).ok()?;
-        fs::create_dir_all(bdir.join("detc")).ok()?;
+        fs::create_dir_all(bdir.join("detc").join(CHECK_CACHE_ENV_DIR)).ok()?;
         gc_check_cache_versions(root, &vname, 2);
         Some(bdir)
     });
@@ -1177,7 +1190,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut detail_err: Option<String> = None;
     let compact_cache = bucket_dir.as_ref().map(|b| b.join("compact"));
     windows(&a.laws, 256, |buf| {
-        let got: Vec<R<(Option<Law>, bool, Option<(PathBuf, Vec<u8>)>)>> = buf
+        let got: Vec<R<(Option<Law>, bool, Option<(PathBuf, String, CachedLaw)>)>> = buf
             .par_iter()
             .map(|line| {
                 check_dup_keys(line, "laws")?;
@@ -1225,18 +1238,17 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     })
                 };
                 if let Some(cdir) = compact_cache.as_deref() {
-                    let flags = [wrapped as u8, want_amend as u8];
-                    let key = hex_sha256(&[date.as_bytes(), &flags, line.as_bytes()]);
-                    let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
-                    if let Ok(cbytes) = fs::read(&cpath) {
-                        if let Ok(Some(cached)) = serde_json::from_slice::<Option<CachedLaw>>(&cbytes) {
-                            return Ok((Some(Law::from_cached(cached)), true, None));
-                        }
+                    let key = compact_cache_key(&date, wrapped, want_amend, line);
+                    let cpath = compact_cache_path(cdir, &key);
+                    if let Some(cached) = read_cache_envelope_json_streaming::<CachedLaw>(
+                        &cpath,
+                        COMPACT_ENVELOPE_MAGIC,
+                        &key,
+                    ) {
+                        return Ok((Some(Law::from_cached(cached)), true, None));
                     }
                     let built = compact_law(parse_law(law_obj)?, &date, want_amend)?;
-                    let to_store = serde_json::to_vec(&Some(built.to_cached()))
-                        .ok()
-                        .map(|bytes| (cpath, bytes));
+                    let to_store = Some((cpath, key, built.to_cached()));
                     return Ok((Some(built), false, to_store));
                 }
                 Ok((Some(compact_law(parse_law(law_obj)?, &date, want_amend)?), false, None))
@@ -1245,8 +1257,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         for g in got {
             match g {
                 Ok((opt_l, hit, store_job)) => {
-                    if let Some((dst, bytes)) = store_job {
-                        write_cache_bytes(&dst, &bytes);
+                    if let Some((dst, key, cached)) = store_job {
+                        write_cache_envelope_json_streaming(
+                            &dst,
+                            COMPACT_ENVELOPE_MAGIC,
+                            &key,
+                            &cached,
+                        );
                     }
                     if hit {
                         cstats.compact_hits += 1;
@@ -1839,7 +1856,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             }
         }
         for chunk in g.files.chunks(256) {
-            let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, Vec<u8>)>)>> = chunk
+            let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, String, CachedDetcEntry)>)>> = chunk
                 .par_iter()
                 .map(|f| {
                     if let Some(cdir) = detc_cache.as_deref() {
@@ -1860,29 +1877,33 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or(f.as_str());
-                        let key = hex_sha256(&[snapshot.as_bytes(), base_nm.as_bytes(), &raw]);
-                        let cpath = cdir.join(&key[0..2]).join(format!("{key}.json"));
-                        if let Ok(cbytes) = fs::read(&cpath) {
-                            if let Ok(entry) = serde_json::from_slice::<CachedDetcEntry>(&cbytes) {
-                                if entry.witness.is_valid(&ck) {
-                                    return Ok((
-                                        DetcFileOut { seen: entry.read, skip: entry.skip, faults: entry.faults },
-                                        true,
-                                        None,
-                                    ));
-                                }
+                        let key = detc_cache_key(&snapshot, base_nm, &raw);
+                        let cpath = detc_cache_path(cdir, &key);
+                        if let Some(entry) = read_cache_envelope_json_streaming::<CachedDetcEntry>(
+                            &cpath,
+                            DETC_ENVELOPE_MAGIC,
+                            &key,
+                        ) {
+                            if entry.witness.is_valid(&ck) {
+                                return Ok((
+                                    DetcFileOut { seen: entry.read, skip: entry.skip, faults: entry.faults },
+                                    true,
+                                    None,
+                                ));
                             }
                         }
                         let (out, wit_opt) = detc_bytes_tracked(&ck, f, &raw, &snapshot)?;
-                        let store_job = wit_opt.and_then(|witness| {
-                            serde_json::to_vec(&CachedDetcEntry {
-                                witness,
-                                read: out.seen,
-                                skip: out.skip.clone(),
-                                faults: out.faults.clone(),
-                            })
-                            .ok()
-                            .map(|bytes| (cpath, bytes))
+                        let store_job = wit_opt.map(|witness| {
+                            (
+                                cpath,
+                                key,
+                                CachedDetcEntry {
+                                    witness,
+                                    read: out.seen,
+                                    skip: out.skip.clone(),
+                                    faults: out.faults.clone(),
+                                },
+                            )
                         });
                         return Ok((out, false, store_job));
                     }
@@ -1891,8 +1912,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 .collect();
             for (g, f) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
-                if let Some((dst, bytes)) = store_job {
-                    write_cache_bytes(&dst, &bytes);
+                if let Some((dst, key, entry)) = store_job {
+                    write_cache_envelope_json_streaming(
+                        &dst,
+                        DETC_ENVELOPE_MAGIC,
+                        &key,
+                        &entry,
+                    );
                 }
                 if hit {
                     cstats.detc_hits += 1;
@@ -2523,7 +2549,11 @@ mod tests {
                     if p.is_dir() {
                         collect_packs(&p, out);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
-                        out.push(p);
+                        let s = p.to_string_lossy();
+                        // edges/annex 봉투만 대상으로 한다(compact/env1·detc/env1 봉투는 별도 테스트).
+                        if s.contains("/edges/") || s.contains("/annex/") {
+                            out.push(p);
+                        }
                     }
                 }
             }
