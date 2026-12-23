@@ -7,21 +7,59 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-fn bin() -> String {
-    if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-resolve") {
-        return p;
+fn find_or_build_bin(pkg_and_bin: &str) -> PathBuf {
+    let env_key = format!("CARGO_BIN_EXE_{pkg_and_bin}");
+    if let Ok(p) = std::env::var(&env_key) {
+        return PathBuf::from(p);
     }
-    // `--test` 로 이 시험만 빌드하면 Cargo 가 이 변수를 정의하지 않는다: 산출물 폴더를 거슬러 올라가 찾는다.
     let exe = std::env::current_exe().expect("current exe");
     let mut dir = exe.parent().map(|p| p.to_path_buf());
     while let Some(d) = dir {
-        let cand = d.join("klaw-resolve");
+        let cand = d.join(pkg_and_bin);
         if cand.is_file() {
-            return cand.to_string_lossy().into_owned();
+            return cand;
         }
         dir = d.parent().map(|p| p.to_path_buf());
     }
-    panic!("klaw-resolve 실행 파일을 찾지 못했다")
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(ws_root)
+        .args(["build", "--locked", "-p", pkg_and_bin, "--bin", pkg_and_bin]);
+    let mut probe = std::env::current_exe().ok();
+    while let Some(p) = probe {
+        if p.file_name().and_then(|s| s.to_str()) == Some("debug") {
+            if let Some(tdir) = p.parent() {
+                cmd.arg("--target-dir").arg(tdir);
+                break;
+            }
+        }
+        probe = p.parent().map(|x| x.to_path_buf());
+    }
+    let st = cmd
+        .status()
+        .expect("cargo build fallback for binary target");
+    assert!(st.success(), "cargo build --bin {pkg_and_bin} failed: {st}");
+    let mut dir = std::env::current_exe()
+        .expect("current exe")
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let cand = d.join(pkg_and_bin);
+        if cand.is_file() {
+            return cand;
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    panic!("binary {pkg_and_bin} not found even after build fallback");
+}
+
+fn bin() -> String {
+    find_or_build_bin("klaw-resolve").to_string_lossy().into_owned()
 }
 
 /// 조 셋짜리 작은 말뭉치. `A` 는 자기 제2조를, `C` 는 문맥 전용 `을법`(B)의 제1조를 인용한다.

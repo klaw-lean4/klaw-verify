@@ -693,21 +693,59 @@ fn spaced_branch_unit_guard_checks_word_boundary_and_units() {
 
 // ---------------------------------------------------------------- 실행 경계 (본체)
 
-fn bin() -> PathBuf {
-    if let Ok(p) = std::env::var("CARGO_BIN_EXE_klaw-resolve") {
+fn find_or_build_bin(pkg_and_bin: &str) -> PathBuf {
+    let env_key = format!("CARGO_BIN_EXE_{pkg_and_bin}");
+    if let Ok(p) = std::env::var(&env_key) {
         return PathBuf::from(p);
     }
-    // `--test` 로 이 시험만 빌드하면 Cargo 가 이 변수를 정의하지 않는다: 산출물 폴더를 거슬러 올라가 찾는다.
     let exe = std::env::current_exe().expect("current exe");
     let mut dir = exe.parent().map(|p| p.to_path_buf());
     while let Some(d) = dir {
-        let cand = d.join("klaw-resolve");
+        let cand = d.join(pkg_and_bin);
         if cand.is_file() {
             return cand;
         }
         dir = d.parent().map(|p| p.to_path_buf());
     }
-    panic!("klaw-resolve 실행 파일을 찾지 못했다")
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(ws_root)
+        .args(["build", "--locked", "-p", pkg_and_bin, "--bin", pkg_and_bin]);
+    let mut probe = std::env::current_exe().ok();
+    while let Some(p) = probe {
+        if p.file_name().and_then(|s| s.to_str()) == Some("debug") {
+            if let Some(tdir) = p.parent() {
+                cmd.arg("--target-dir").arg(tdir);
+                break;
+            }
+        }
+        probe = p.parent().map(|x| x.to_path_buf());
+    }
+    let st = cmd
+        .status()
+        .expect("cargo build fallback for binary target");
+    assert!(st.success(), "cargo build --bin {pkg_and_bin} failed: {st}");
+    let mut dir = std::env::current_exe()
+        .expect("current exe")
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let cand = d.join(pkg_and_bin);
+        if cand.is_file() {
+            return cand;
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    panic!("binary {pkg_and_bin} not found even after build fallback");
+}
+
+fn bin() -> PathBuf {
+    find_or_build_bin("klaw-resolve")
 }
 
 struct Tmp(PathBuf);

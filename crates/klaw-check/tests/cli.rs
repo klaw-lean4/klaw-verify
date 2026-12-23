@@ -9,6 +9,58 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn find_or_build_bin(pkg_and_bin: &str) -> PathBuf {
+    let env_key = format!("CARGO_BIN_EXE_{pkg_and_bin}");
+    if let Ok(p) = std::env::var(&env_key) {
+        return PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let mut dir = exe.parent().map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let cand = d.join(pkg_and_bin);
+        if cand.is_file() {
+            return cand;
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ws_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(ws_root)
+        .args(["build", "--locked", "-p", pkg_and_bin, "--bin", pkg_and_bin]);
+    let mut probe = std::env::current_exe().ok();
+    while let Some(p) = probe {
+        if p.file_name().and_then(|s| s.to_str()) == Some("debug") {
+            if let Some(tdir) = p.parent() {
+                cmd.arg("--target-dir").arg(tdir);
+                break;
+            }
+        }
+        probe = p.parent().map(|x| x.to_path_buf());
+    }
+    let st = cmd
+        .status()
+        .expect("cargo build fallback for binary target");
+    assert!(st.success(), "cargo build --bin {pkg_and_bin} failed: {st}");
+    let mut dir = std::env::current_exe()
+        .expect("current exe")
+        .parent()
+        .map(|p| p.to_path_buf());
+    while let Some(d) = dir {
+        let cand = d.join(pkg_and_bin);
+        if cand.is_file() {
+            return cand;
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    panic!("binary {pkg_and_bin} not found even after build fallback");
+}
+
+
 /// 기준 법령 한 벌: 제1조·제2조.
 const LAW: &str = concat!(
     r#"{"id":"L1","name":"가시험법","effective":"20260101","articles":["#,
@@ -65,7 +117,7 @@ impl Case {
     }
 
     fn run(&self, args: &[String]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_klaw-check"))
+        Command::new(find_or_build_bin("klaw-check"))
             .arg("check")
             .args(args)
             .output()
@@ -427,7 +479,7 @@ fn non_utf8_argument_is_an_error_not_a_panic() {
     let mut args: Vec<std::ffi::OsString> = c.base().into_iter().map(Into::into).collect();
     args.push("--annex".into());
     args.push(std::ffi::OsStr::from_bytes(b"\xff\xfe").to_os_string());
-    let o = Command::new(env!("CARGO_BIN_EXE_klaw-check"))
+    let o = Command::new(find_or_build_bin("klaw-check"))
         .arg("check")
         .args(&args)
         .output()
@@ -1025,4 +1077,132 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
     assert!(st.contains("\"no_child\": 2"), "deleg 통계: {st}");
     assert!(st.contains("\"child_context\": 1"), "deleg 통계: {st}");
     assert!(st.contains("\"other\": 1"), "deleg 통계: {st}");
+}
+
+fn collect_packs_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(collect_packs_under(&p));
+        } else if p.extension().and_then(|s| s.to_str()) == Some("pack") {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn cli_cache_dir_tier_b_envelopes_roundtrip_and_evict_zero_byte_annex_and_compact_68() {
+    let c = Case::new("tier_b_cli_68");
+    let annex = c.write(
+        "annex.jsonl",
+        "{\"law\":\"L1\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":1000,\"quote\":\"별표 1\"}\n",
+    );
+    let cache_dir = c.mkdir("cache");
+    let laws = c.write("laws.jsonl", LAW);
+    let refs = c.write("refs.jsonl", REF);
+    let deleg = c.write("deleg.jsonl", "");
+    let jidx = c.write("jidx.txt", "");
+    let run_with_tag = |tag: &str| {
+        let mut args = vec![
+            "--laws".to_string(),
+            laws.clone(),
+            "--refs".into(),
+            refs.clone(),
+            "--deleg".into(),
+            deleg.clone(),
+            "--junyong-idx".into(),
+            jidx.clone(),
+        ];
+        arg(&mut args, "--annex", &annex);
+        arg(&mut args, "--cache-dir", &cache_dir);
+        arg(
+            &mut args,
+            "--faults-out",
+            &c.s(&format!("{tag}_faults.jsonl")),
+        );
+        arg(&mut args, "--stats-out", &c.s(&format!("{tag}_stats.json")));
+        let o = c.run(&args);
+        assert_eq!(code(&o), 0, "{tag}: {}", stderr(&o));
+    };
+    run_with_tag("cold");
+
+    let vdir = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("check_v_"))
+        })
+        .expect("check_v_* dir created");
+    let annex_packs = collect_packs_under(&vdir.join("annex"));
+    let compact_packs = collect_packs_under(&vdir.join("compact").join("env1"));
+    assert_eq!(
+        annex_packs.len(),
+        1,
+        "expected 1 KLWCA01 pack under annex/<xx>/"
+    );
+    assert_eq!(
+        compact_packs.len(),
+        1,
+        "expected 1 KLWCC01 pack under compact/env1/<xx>/"
+    );
+    assert_eq!(&std::fs::read(&annex_packs[0]).unwrap()[..8], b"KLWCA01\0");
+    assert_eq!(
+        &std::fs::read(&compact_packs[0]).unwrap()[..8],
+        b"KLWCC01\0"
+    );
+
+    std::fs::write(&annex_packs[0], b"").unwrap();
+    std::fs::write(&compact_packs[0], b"").unwrap();
+    run_with_tag("healed");
+    assert_eq!(c.read("cold_faults.jsonl"), c.read("healed_faults.jsonl"));
+    assert_eq!(c.read("cold_stats.json"), c.read("healed_stats.json"));
+    assert!(std::fs::metadata(&annex_packs[0]).unwrap().len() >= 48);
+    assert!(std::fs::metadata(&compact_packs[0]).unwrap().len() >= 48);
+    assert_eq!(&std::fs::read(&annex_packs[0]).unwrap()[..8], b"KLWCA01\0");
+    assert_eq!(
+        &std::fs::read(&compact_packs[0]).unwrap()[..8],
+        b"KLWCC01\0"
+    );
+
+    run_with_tag("warm");
+    assert_eq!(c.read("cold_faults.jsonl"), c.read("warm_faults.jsonl"));
+    assert_eq!(c.read("cold_stats.json"), c.read("warm_stats.json"));
+
+    std::fs::write(&annex_packs[0], b"").unwrap();
+    let annex_abort = c.write(
+        "annex_abort.jsonl",
+        "{\"law\":\"L0\",\"broken\"\n{\"law\":\"L1\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":1000,\"quote\":\"별표 1\"}\n",
+    );
+    let mut abort_args = vec![
+        "--laws".to_string(),
+        laws.clone(),
+        "--refs".into(),
+        refs.clone(),
+        "--deleg".into(),
+        deleg.clone(),
+        "--junyong-idx".into(),
+        jidx.clone(),
+    ];
+    arg(&mut abort_args, "--annex", &annex_abort);
+    arg(&mut abort_args, "--cache-dir", &cache_dir);
+    arg(&mut abort_args, "--faults-out", &c.s("abort_faults.jsonl"));
+    arg(&mut abort_args, "--stats-out", &c.s("abort_stats.json"));
+    let abort_out = c.run(&abort_args);
+    assert_ne!(
+        code(&abort_out),
+        0,
+        "malformed L0 annex line must abort batch before store_job"
+    );
+    assert!(
+        !annex_packs[0].exists(),
+        "0-byte KLWCA01 pack must be immediately evicted on read"
+    );
 }
