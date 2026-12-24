@@ -3,6 +3,7 @@
 
 use crate::pyre::Re;
 use crate::re;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -216,24 +217,43 @@ fn para_array_has_text(ps: &[Value]) -> bool {
     })
 }
 
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `serde_json/preserve_order`(`IndexMap`) 활성 여부와 무관하게 `BTreeMap` 정규 JSON 과
+/// 바이트 단위로 일치하도록 키를 ASCII 사전순(`context`..`type`)으로 고정한 정적 직렬화 구조체.
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload<'a> {
+    context: bool,
+    doc: &'a str,
+    id: &'a str,
+    kind: Option<&'a str>,
+    name: &'a str,
+    old_version: bool,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
 impl Law {
     /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2 첫 조각).
     ///
-    /// 법령 정체성 칸(id·name·kind·doc·old_version·context)만 정규 JSON 으로
-    /// 해시한다. 조 본문이 바뀌어도 같은 법령 참조는 유지되고, 연혁본
-    /// (old_version)·보조 문서(doc)·문맥 사본(context)은 현행본과 갈린다.
-    /// 줄 번호나 입력 순서에 결합하지 않는다(INV-06 결정론).
+    /// 법령 정체성 칸(id·name·kind·doc·old_version·context)과 크레이트 중립 스키마 태그를
+    /// ASCII 사전순 정적 구조체로 정규 JSON 해시한다. 조 본문·별표·만료 행이 바뀌어도 같은
+    /// 법령 참조는 유지되고, 연혁본(old_version)·보조 문서(doc)·문맥 사본(context)은 현행본과
+    /// 갈린다. 줄 번호나 입력 순서·맵 백엔드(`preserve_order` vs `BTreeMap`)에 결합하지 않는다(INV-06).
     pub fn record_id(&self) -> klaw_spec::RecordId {
-        let payload = serde_json::json!({
-            "crate": "klaw-num",
-            "type": "Law",
-            "id": self.id,
-            "name": self.name,
-            "kind": self.kind,
-            "doc": self.doc,
-            "old_version": self.old_version,
-            "context": self.context,
-        });
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context,
+            doc: &self.doc,
+            id: &self.id,
+            kind: self.kind.as_deref(),
+            name: &self.name,
+            old_version: self.old_version,
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
         klaw_spec::RecordId::from_canonical_json(&payload)
             .expect("Law identity canonical JSON serialization must not fail")
     }
@@ -794,27 +814,83 @@ mod level_tests {
         assert!(!units(&l).is_empty());
     }
 
-    /// #2: RecordId 참조는 정체성 칸에만 결합한다. 양성: 같은 정체성·다른 본문은
-    /// 같은 참조. 음성: id·doc·old_version·context 가 갈리면 참조도 갈린다.
+    /// #2: RecordId 참조는 정체성 칸에만 결합한다. 양성: 같은 정체성·다른 본문/별표/만료·다른 입력 키 순서는
+    /// 같은 참조이며 `BTreeMap` 사전순 정규 JSON KAT 와 일치. 음성: id·name·kind·doc·old_version·context 가
+    /// 갈리면 참조도 갈린다.
     #[test]
     fn issue_2_law_record_id_binds_identity_not_body_or_line() {
         let a = Law::from_value(&unit_json());
-        let mut body_changed = unit_json();
-        body_changed["articles"][0]["text"] = serde_json::json!("제1조(목적) 200만원으로 개정");
-        let b = Law::from_value(&body_changed);
-        assert_eq!(a.record_id(), b.record_id(), "본문 변경은 법령 참조를 바꾸지 않는다");
         assert_eq!(a.record_id().0.len(), 64);
-        assert!(a.record_id().0.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            a.record_id()
+                .0
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+
+        // KAT 및 `BTreeMap` 사전순 정규 JSON 바이트 동치 검증(`preserve_order` on/off 무관, validNB-1/2).
+        assert_eq!(
+            a.record_id().0,
+            "49295310f4621a56a80bfd0651786d992034ca70f5973d7a84c558821b8f7481",
+            "정규 JSON KAT 해시 불일치"
+        );
+        let mut btree = std::collections::BTreeMap::new();
+        btree.insert("type", serde_json::json!("Law"));
+        btree.insert("schema", serde_json::json!(super::LAW_IDENTITY_SCHEMA_V1));
+        btree.insert("old_version", serde_json::json!(false));
+        btree.insert("name", serde_json::json!("시험법"));
+        btree.insert("kind", serde_json::json!("법률"));
+        btree.insert("id", serde_json::json!("L1"));
+        btree.insert("doc", serde_json::json!(""));
+        btree.insert("context", serde_json::json!(false));
+        assert_eq!(
+            a.record_id(),
+            klaw_spec::RecordId::from_canonical_json(&btree).unwrap(),
+            "정적 구조체 직렬화는 BTreeMap 사전순 정규 JSON 과 바이트 단위로 같아야 한다"
+        );
+
+        let mut body_changed = unit_json();
+        body_changed["articles"][0]["text"] =
+            serde_json::json!("제1조(목적) 200만원으로 개정");
+        body_changed["annexes"] =
+            serde_json::json!([{"kind": 1, "code": 1000, "title": "별표", "text": "100원"}]);
+        body_changed["expired"] = serde_json::json!([]);
+        body_changed["doc"] = serde_json::Value::Null;
+        let b = Law::from_value(&body_changed);
+        assert_eq!(
+            a.record_id(),
+            b.record_id(),
+            "본문·별표·만료 변경 및 null 기본값은 법령 참조를 바꾸지 않는다"
+        );
 
         for (key, val) in [
             ("id", serde_json::json!("L2")),
+            ("name", serde_json::json!("다른시험법")),
+            ("kind", serde_json::json!("대통령령")),
+            ("kind", serde_json::Value::Null),
+            ("kind", serde_json::json!("")),
             ("doc", serde_json::json!("thdCmp_cite")),
             ("old_version", serde_json::json!(true)),
             ("context", serde_json::json!(true)),
         ] {
             let mut v = unit_json();
-            v[key] = val;
-            assert_ne!(a.record_id(), Law::from_value(&v).record_id(), "{key} 가 갈리면 참조도 갈린다");
+            v[key] = val.clone();
+            assert_ne!(
+                a.record_id(),
+                Law::from_value(&v).record_id(),
+                "{key}={val} 가 갈리면 참조도 갈린다"
+            );
         }
+
+        // `kind: None`(null/누락) 과 `kind: Some("")` 은 서로 다른 정체성으로 구분된다.
+        let mut kind_null = unit_json();
+        kind_null["kind"] = serde_json::Value::Null;
+        let mut kind_empty = unit_json();
+        kind_empty["kind"] = serde_json::json!("");
+        assert_ne!(
+            Law::from_value(&kind_null).record_id(),
+            Law::from_value(&kind_empty).record_id(),
+            "kind: None 과 kind: Some(\"\") 은 구분되어야 한다"
+        );
     }
 }
