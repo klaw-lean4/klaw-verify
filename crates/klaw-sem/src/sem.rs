@@ -2792,42 +2792,6 @@ pub(crate) fn durable_sync_all(
     Ok(())
 }
 
-/// 배치 스테이징(`RUN_BATCH = 1024`) 동안 임시 파일마다 열린 디스크립터와 `flock(LOCK_EX)` 를
-/// `rename` 직후까지 연속 보유해도 기본 소프트 한도(`RLIMIT_NOFILE = 1024`)에 걸리지 않도록 상향한다.
-fn ensure_staged_nofile_headroom() {
-    #[cfg(target_os = "linux")]
-    {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            use std::os::raw::{c_int, c_ulong};
-            #[repr(C)]
-            struct Rlimit {
-                rlim_cur: c_ulong,
-                rlim_max: c_ulong,
-            }
-            extern "C" {
-                fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
-                fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
-            }
-            const RLIMIT_NOFILE: c_int = 7;
-            let mut rl = Rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: 유효한 스택 구조체 포인터로 현재 프로세스의 `RLIMIT_NOFILE` 만 조회·상향한다.
-            unsafe {
-                if getrlimit(RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur < 16384 {
-                    let target = rl.rlim_max.min(65536);
-                    if target > rl.rlim_cur {
-                        rl.rlim_cur = target;
-                        let _ = setrlimit(RLIMIT_NOFILE, &rl);
-                    }
-                }
-            }
-        });
-    }
-}
-
 #[cfg(unix)]
 fn unix_nofollow_nonblock_flags() -> i32 {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2908,13 +2872,18 @@ fn sync_dir_entry_durable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 개별 임시 파일 inode `flock(LOCK_EX)` 연속 보유에 더해, `sem_dir` 당 단일 잠금 파일로도
-/// 살아 있는 배치 작성자 프로세스 소유권을 표시하는 보조 리스 (`#81` blk1).
+/// 살아 있는 배치 작성자를 `sem_dir` 당 잠금 파일 하나(`_sem_writer_<pid>.lock`)로 표시한다 (`#81` blk1).
+///
+/// 임시 파일마다 디스크립터를 열어 두면 배치 크기(최대 1,024)만큼 한꺼번에 열려, 열린 파일 한도가 낮은
+/// 환경에서 `Too many open files` 로 법령이 실패한다. 그래서 배치 동안 여는 파일은 이 잠금 하나뿐이다.
 struct SemWriterLease {
     sem_dir: PathBuf,
     lock_path: PathBuf,
-    #[cfg(unix)]
-    _file: Option<std::fs::File>,
+    /// 잠금을 잡았을 때만 `Some`. 놓을 때 잠금 파일도 지운다.
+    file: Option<std::fs::File>,
+    /// 다른 실행의 [`sweep_stale_tmp`] 가 이 작성자의 임시 파일을 지우지 않는다고 볼 수 있는지.
+    /// 잠금을 잡았거나, `flock` 이 안 되는 파일시스템이라 정리 자체가 fail-closed 인 경우다.
+    protects: bool,
 }
 
 static ACTIVE_WRITER_LEASES: LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<SemWriterLease>>>> =
@@ -2922,65 +2891,87 @@ static ACTIVE_WRITER_LEASES: LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<Sem
 
 impl SemWriterLease {
     fn acquire(sem_dir: &Path) -> Arc<Self> {
-        let mut map = ACTIVE_WRITER_LEASES.lock().unwrap();
-        if let Some(existing) = map.get(sem_dir).and_then(|w| w.upgrade()) {
-            return existing;
-        }
-        let lock_path = sem_dir.join(format!("_sem_writer_{}.lock", std::process::id()));
-        #[cfg(unix)]
-        let file_opt = (|| -> Option<std::fs::File> {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(m) = std::fs::symlink_metadata(&lock_path) {
-                if m.file_type().is_symlink() {
-                    return None;
+        let mut map = loop {
+            let map = ACTIVE_WRITER_LEASES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get(sem_dir).map(|w| w.upgrade()) {
+                Some(Some(existing)) => return existing,
+                // 다른 스레드가 마지막 리스를 놓는 중이다. 그 `Drop` 이 잠금 파일을 지운 뒤에 새로 만들어야
+                // 방금 만든 잠금 파일이 지워지지 않는다.
+                Some(None) => {
+                    drop(map);
+                    std::thread::yield_now();
                 }
+                None => break map,
             }
-            let f = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .custom_flags(unix_nofollow_nonblock_flags())
-                .open(&lock_path)
-                .ok()?;
-            let _ = try_flock_exclusive_nonblocking(sem_dir, &f);
-            Some(f)
-        })();
+        };
+        let lock_path = sem_dir.join(format!("_sem_writer_{}.lock", std::process::id()));
+        let (file, protects) = Self::lock(sem_dir, &lock_path);
         let lease = Arc::new(SemWriterLease {
             sem_dir: sem_dir.to_path_buf(),
             lock_path,
-            #[cfg(unix)]
-            _file: file_opt,
+            file,
+            protects,
         });
         map.insert(sem_dir.to_path_buf(), Arc::downgrade(&lease));
         lease
+    }
+
+    #[cfg(unix)]
+    fn lock(sem_dir: &Path, lock_path: &Path) -> (Option<std::fs::File>, bool) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if std::fs::symlink_metadata(lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return (None, false);
+        }
+        let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(unix_nofollow_nonblock_flags())
+            .open(lock_path)
+        else {
+            return (None, false);
+        };
+        match try_flock_exclusive_nonblocking(sem_dir, &f) {
+            Ok(true) => (Some(f), true),
+            Ok(false) => (None, false),
+            Err(_) => (Some(f), true),
+        }
+    }
+
+    /// 비-Unix 의 [`sweep_stale_tmp`] 는 아무것도 지우지 않으므로 잠금이 필요 없다.
+    #[cfg(not(unix))]
+    fn lock(_sem_dir: &Path, _lock_path: &Path) -> (Option<std::fs::File>, bool) {
+        (None, true)
     }
 }
 
 impl Drop for SemWriterLease {
     fn drop(&mut self) {
-        if let Ok(mut map) = ACTIVE_WRITER_LEASES.lock() {
-            if map
-                .get(&self.sem_dir)
-                .is_some_and(|w| w.strong_count() == 0)
-            {
-                map.remove(&self.sem_dir);
-            }
+        // 잠금 파일을 지우고 닫을 때까지 지도를 잠가, 새 리스가 그 사이에 같은 파일을 잡지 못하게 한다.
+        let mut map = ACTIVE_WRITER_LEASES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = self.file.take() {
+            let _ = std::fs::remove_file(&self.lock_path);
+            drop(f);
         }
-        let _ = std::fs::remove_file(&self.lock_path);
+        map.remove(&self.sem_dir);
     }
 }
 
 /// 내용을 다 썼지만 아직 최종 이름으로 바꾸지 않은 `sem/<법령>.jsonl` 임시 파일.
 /// [`commit_staged`] 가 배치 전체를 한 번에 디스크에 확정한 뒤에만 `rename` 한다 (`INV-07`, #66).
-/// 생성 시점부터 `rename` 직후까지 열린 디스크립터와 `flock(LOCK_EX)` 를 연속 보유한다 (`#81` blk1).
+/// 확정될 때까지 [`SemWriterLease`] 를 함께 쥐어, 다른 실행의 정리에서 보호받는다 (`#81` blk1).
 /// 확정하지 않고 버리면 임시 파일을 지운다.
 pub struct StagedSem {
     tmp: PathBuf,
     path: PathBuf,
     /// 확정 뒤 지울 비바인딩 표식(직전 실행이 커스텀 용어표였을 때)
     clear_marker: Option<PathBuf>,
-    /// `open(&tmp)` 시점부터 `rename(&tmp, &path)` 완료 직후까지 유지하는 열린 파일 + `flock(LOCK_EX)` 핸들
+    /// 리스가 보호하지 못할 때만 `rename` 직후까지 열어 두는 `flock(LOCK_EX)` 핸들
     file: Option<std::fs::File>,
     _writer_lease: Arc<SemWriterLease>,
 }
@@ -3246,7 +3237,6 @@ fn work_inner_with_ctx(
                         let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
                     }
                 }
-                ensure_staged_nofile_headroom();
                 let writer_lease = SemWriterLease::acquire(env.sem_dir);
                 let f = std::fs::OpenOptions::new()
                     .write(true)
@@ -3295,7 +3285,7 @@ fn work_inner_with_ctx(
                         tmp: PathBuf::from(&tmp),
                         path: path.clone(),
                         clear_marker: prev_was_unbound.then(|| unbound_marker.clone()),
-                        file: Some(file),
+                        file: (!writer_lease.protects).then_some(file),
                         _writer_lease: writer_lease,
                     });
                     return Ok(());
@@ -3701,12 +3691,15 @@ fn writer_lease_lock_state(sem_dir: &Path, pid_s: &str) -> LeaseLockState {
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return LeaseLockState::Unlocked;
     }
-    let Ok(f) = std::fs::OpenOptions::new()
+    let f = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(unix_nofollow_nonblock_flags())
         .open(&lock_path)
-    else {
-        return LeaseLockState::Unlocked;
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LeaseLockState::Unlocked,
+        // 열어 볼 수 없으면(권한, 열린 파일 한도) 작성자가 살아 있는 것으로 본다.
+        Err(_) => return LeaseLockState::Locked,
     };
     let Ok(fmeta) = f.metadata() else {
         return LeaseLockState::Locked;
@@ -3797,8 +3790,8 @@ pub struct StaleTmpSweep {
 }
 
 /// 강제 종료된 실행이 남긴 `<법령>.jsonl.tmp-<pid>-<seq>` 를 지운다 (`INV-07`, `#81` blk1).
-/// 같은 폴더를 함께 쓰는 살아 있는 프로세스(임시 파일 inode `flock` 연속 보유·열린 파일 디스크립터 보유·
-/// 배치 스테이징 리스 보유·FD 비가시 생존 프로세스)의 임시 파일은 `min_age` 가 지났더라도 절대 지우지 않는다.
+/// 같은 폴더를 함께 쓰는 살아 있는 프로세스(배치 스테이징 리스 보유·임시 파일 inode `flock` 보유·
+/// 열린 파일 디스크립터 보유·FD 비가시 생존 프로세스)의 임시 파일은 `min_age` 가 지났더라도 절대 지우지 않는다.
 pub fn sweep_stale_tmp(sem_dir: &Path, min_age: std::time::Duration) -> StaleTmpSweep {
     let rd = match std::fs::read_dir(sem_dir) {
         Ok(rd) => rd,
@@ -5263,7 +5256,7 @@ mod tests {
     /// - P3a/P3b: 죽은 고아의 `<pid>` 가 무관한 살아 있는 자식 프로세스에 재사용되었거나(`P3a`) 미수거 좀비(`Z`, `P3b`)인 경우 고아 수거,
     /// - P4: `age < min_age` 경계 미만 보존,
     /// - P5: `.jsonl.tmp-<pid>-<seq>` 심볼릭 링크 및 원본 보존,
-    /// - P6/P6b: 배치 스테이징(`StagedSem` 이 `open` 부터 `rename` 직후까지 개별 inode `flock(LOCK_EX)` + 열린 FD 연속 보유 및 `_sem_writer_<pid>.lock` 보조 리스),
+    /// - P6/P6b: 배치 스테이징(`StagedSem` 이 `rename` 까지 `_sem_writer_<pid>.lock` 리스를 보유하고 임시 파일은 열어 두지 않음),
     /// - P7: 잠금 직전 inode/mtime 교체(TOCTOU seam) 및 다중 스레드 동시 `sweep_stale_tmp` 정확히 1회 수거(`NotFound == 0`),
     /// - P8: 부모 PID 사망 후 자식 프로세스가 `flock` 없이 열린 쓰기 FD만 보유한 채 지연 쓰기·`rename` 수행(`NotFound == 0`),
     /// - P9: `rename` 직전 `flock(LOCK_UN)` 해제 상태에서도 열린 FD가 남아 있으면 post-lock `/proc/*/fd` 재검증으로 보존(`NotFound == 0`),
@@ -5402,7 +5395,7 @@ mod tests {
             assert_eq!(rline.trim(), "READY");
             set_ft(&child_held, past_25h);
 
-            // P6: 16건 배치 스테이징(`StagedSem` 이 각 `.tmp` 에 대해 열린 FD + per-inode `flock(LOCK_EX)` 를 rename 후까지 연속 보유)
+            // P6: 16건 배치 스테이징(임시 파일은 닫혀 있고 `_sem_writer_<pid>.lock` 하나만 잠겨 있다)
             let mut staged_outs: Vec<(WorkOut, Option<StagedSem>)> = (0..16)
                 .map(|i| {
                     worker_staged(
@@ -5419,16 +5412,10 @@ mod tests {
                 assert!(w.err.is_none() && st.is_some());
                 let st_ref = st.as_ref().unwrap();
                 assert!(
-                    st_ref.file.is_some(),
-                    "StagedSem 은 rename 직후까지 열린 파일 핸들을 연속 보유해야 함"
+                    st_ref.file.is_none(),
+                    "리스가 보호하는 동안 임시 파일을 열어 두면 배치 크기만큼 디스크립터가 쌓인다"
                 );
                 let tp = st_ref.tmp.clone();
-                // 외부 프로세스처럼 별도 디스크립터로 flock 시도 시 이미 LOCK_EX 가 잡혀 있어야 한다.
-                let probe_f = std::fs::OpenOptions::new().read(true).open(&tp).unwrap();
-                assert!(
-                    !try_flock_exclusive_nonblocking(&dir, &probe_f).unwrap(),
-                    "StagedSem 임시 inode 는 commit_staged 전까지 flock(LOCK_EX) 상태여야 함"
-                );
                 set_ft(&tp, past_25h);
                 staged_tmps.push(tp);
             }
@@ -5646,6 +5633,85 @@ mod tests {
             assert!(young_tmp.exists() && victim.exists());
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (`#81`): 배치가 커도 열어 두는 파일은 작성자 잠금 하나뿐이고, 그 잠금이 배치를 보호한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_staged_batch_keeps_one_open_file_and_falls_back_when_lease_is_taken() {
+        let body = "제1조(목적) 시장은 계획을 수립하여야 한다.";
+        let stage = |dir: &Path, n: usize| -> Vec<(WorkOut, StagedSem)> {
+            (0..n)
+                .map(|i| {
+                    let (w, st) = worker_staged(&staged_law(&format!("FD{i:03}"), body), &staged_env(dir));
+                    assert!(w.err.is_none(), "{:?}", w.err);
+                    (w, st.unwrap())
+                })
+                .collect()
+        };
+        let probe = |p: &Path| std::fs::OpenOptions::new().read(true).open(p).unwrap();
+
+        // 양성: 64건을 쌓아도 이 폴더에서 열린 파일은 잠금 파일 하나다.
+        let dir = staged_dir("one-open-file");
+        let lock_path = dir.join(format!("_sem_writer_{}.lock", std::process::id()));
+        let batch = stage(&dir, 64);
+        #[cfg(target_os = "linux")]
+        {
+            let real = std::fs::canonicalize(&dir).unwrap();
+            let open: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter(|p| p.starts_with(&real))
+                .collect();
+            assert_eq!(open, vec![real.join(lock_path.file_name().unwrap())]);
+        }
+        assert!(!try_flock_exclusive_nonblocking(&dir, &probe(&lock_path)).unwrap());
+        let (mut outs, staged): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        commit_staged(outs.iter_mut().zip(staged).collect());
+        assert!(outs.iter().all(|w| w.err.is_none()));
+        assert!(!lock_path.exists(), "배치가 끝나면 잠금 파일을 지운다");
+
+        // 음성: 같은 이름의 잠금을 남이 쥐고 있으면 임시 파일을 열어 둔 채 잠가 보호하고, 남의 잠금은 지우지 않는다.
+        let dir2 = staged_dir("lease-taken");
+        let lock2 = dir2.join(format!("_sem_writer_{}.lock", std::process::id()));
+        std::fs::write(&lock2, b"").unwrap();
+        let peer = probe(&lock2);
+        assert!(try_flock_exclusive_nonblocking(&dir2, &peer).unwrap());
+        let batch2 = stage(&dir2, 2);
+        for (_, st) in &batch2 {
+            assert!(st.file.is_some());
+            assert!(!try_flock_exclusive_nonblocking(&dir2, &probe(&st.tmp)).unwrap());
+        }
+        drop(batch2);
+        assert!(lock2.exists());
+        drop(peer);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// INV-10 (`#81`): 마지막 리스를 놓는 스레드가 다른 스레드가 새로 잡은 잠금 파일을 지우면 안 된다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_writer_lease_handover_never_unlinks_a_live_lock() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = staged_dir("lease-handover");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let lease = SemWriterLease::acquire(&dir);
+                        let held = lease.file.as_ref().expect("리스는 언제나 잠겨 있어야 함");
+                        let on_disk = std::fs::symlink_metadata(&lease.lock_path)
+                            .expect("쥐고 있는 동안 잠금 파일이 있어야 함");
+                        assert!(lease.protects);
+                        assert_eq!(held.metadata().unwrap().ino(), on_disk.ino());
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
