@@ -979,6 +979,33 @@ mod level_tests {
             "effective 정수와 십진 문자열은 같은 판본이다"
         );
 
+        // 비-8자리 정수 effective 도 십진 문자열과 같은 판본이다(정수는 `to_string()` 그대로 접고
+        // 0 으로 채우지 않는다 — `{:08}` 패딩 뮤턴트 사살).
+        for (int_val, str_val) in [(42_i64, "42"), (0_i64, "0"), (-5_i64, "-5")] {
+            let mut int_v = unit_json();
+            int_v["effective"] = serde_json::json!(int_val);
+            let mut str_v = unit_json();
+            str_v["effective"] = serde_json::json!(str_val);
+            assert_eq!(
+                Law::from_value(&int_v).record_id(),
+                Law::from_value(&str_v).record_id(),
+                "effective 정수 {int_val} 와 문자열 {str_val:?} 은 같은 판본이다"
+            );
+        }
+
+        // 음성 대조: 정수 42 는 선행 0·후행 공백·0 패딩 문자열과 다른 판본이다(문자열 판본 칸은 그대로 접힌다).
+        let mut eff_42 = unit_json();
+        eff_42["effective"] = serde_json::json!(42);
+        for s in ["042", "42 ", "00000042"] {
+            let mut other = unit_json();
+            other["effective"] = serde_json::json!(s);
+            assert_ne!(
+                Law::from_value(&eff_42).record_id(),
+                Law::from_value(&other).record_id(),
+                "effective 정수 42 와 문자열 {s:?} 는 다른 판본이다"
+            );
+        }
+
         // NFC 정규화: NFD 로 분해된 이름·종류는 NFC 원본과 같은 참조다.
         let mut nfd = unit_json();
         nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
