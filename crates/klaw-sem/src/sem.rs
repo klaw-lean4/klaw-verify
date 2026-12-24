@@ -2790,6 +2790,17 @@ static FORCE_LEASE_OPEN_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<Pat
 static FORCE_LEASE_FMETA_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
+/// `SemWriterLease::lock` 의 `symlink_metadata` 결과를 실제 호출 뒤 비-NotFound 오류로 바꿔치기한다.
+#[cfg(all(unix, test))]
+static FORCE_WRITER_LEASE_METADATA_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// `SemWriterLease::lock` 의 `symlink_metadata` 와 `open` 사이 경로 교체(TOCTOU)를 재현한다.
+/// `sem_dir -> 교체할 FIFO 경로` 를 담아 두면 조회 뒤 열기 직전에 그 FIFO 를 리스 경로로 rename 한다.
+#[cfg(all(unix, test))]
+static SWAP_WRITER_LEASE_TO_FIFO_BEFORE_OPEN: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 실제 `sync_all` 호출을 한곳으로 모은 경계 (`#81` validNB: fsync 생략 민감도).
 /// 마커 임시 파일·법령 파일(즉시/배치)·마커 디렉터리 엔트리 동기화가 모두 이 경계를 거치므로,
 /// 어느 한곳에서 동기화를 빼먹으면 테스트 failpoint 가 발동하지 않아 게시가 진행되고 테스트가 실패한다.
@@ -2969,11 +2980,33 @@ impl SemWriterLease {
         use std::os::unix::fs::OpenOptionsExt;
         // 리스 경로는 정규 파일이어야 한다. 심링크·FIFO·디렉터리 등 비정규 경로에 `flock` 이 성공하더라도
         // 그것을 작성자 잠금으로 채택하면 `sweep_stale_tmp` 가 임시 파일을 살아 있는 작성자로 보지 못한다 (`#81` validNB).
-        match std::fs::symlink_metadata(lock_path) {
+        let lmeta_res = std::fs::symlink_metadata(lock_path);
+        #[cfg(test)]
+        let lmeta_res = if FORCE_WRITER_LEASE_METADATA_ERROR_DIRS
+            .lock()
+            .ok()
+            .is_some_and(|dirs| dirs.contains(sem_dir))
+        {
+            Err(std::io::Error::from_raw_os_error(13))
+        } else {
+            lmeta_res
+        };
+        match lmeta_res {
             Ok(m) if m.is_file() => {}
             Ok(_) => return (None, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return (None, false),
+        }
+        // 시험용: 실제 조회가 정규 파일을 본 뒤 열기 전에 경로를 FIFO 로 바꿔 TOCTOU 창을 재현한다.
+        #[cfg(test)]
+        if let Some(src) = SWAP_WRITER_LEASE_TO_FIFO_BEFORE_OPEN
+            .lock()
+            .ok()
+            .and_then(|map| map.get(sem_dir).cloned())
+        {
+            if std::fs::rename(&src, lock_path).is_err() {
+                return (None, false);
+            }
         }
         let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
@@ -6662,6 +6695,89 @@ mod tests {
         let recovered = sweep_stale_tmp(&dir2, std::time::Duration::from_secs(24 * 3600));
         assert_eq!(recovered.removed, 1, "리스 경로가 정리된 뒤에는 회수돼야 함");
         assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// INV-10 (`#81` validNB1): `SemWriterLease::lock` 의 두 신규 가드가 회귀 시험으로 막혀야 한다.
+    /// - (a) 조회와 열기 사이 리스 경로가 FIFO 로 바뀐 경우: 열린 FD 재확인(`fmeta.is_file()`)이
+    ///   없으면 `flock` 이 FIFO 에서도 성공해 `protects=true` 로 잘못 채택된다.
+    /// - (b) `symlink_metadata` 비-NotFound 오류: `open` 으로 진행하면 정규 파일을 잡아
+    ///   `protects=true` 가 되므로, 오류 가지는 `(None, false)` 로 실패해야 한다.
+    /// 두 경우 모두 `protects=false`·임시 파일 FD `flock` 폴백과 25h 임시 파일 보존을 음성 대조로 단언한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_writer_lease_lock_toctou_and_metadata_error_fail_closed() {
+        let assert_temp_fd_fallback = |dir: &Path, law_id: &str| {
+            let law = staged_law(law_id, "제1조(목적) 시장은 계획을 수립하여야 한다.");
+            let env = staged_env(dir);
+            let (w, st) = worker_staged(&law, &env);
+            assert!(w.err.is_none(), "staging failed: {:?}", w.err);
+            let st = st.expect("staged temp");
+            assert!(
+                st.file.is_some(),
+                "리스 보호 실패 시 임시 파일 FD flock 폴백이 유지돼야 함"
+            );
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&st.tmp)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+            let kept = sweep_stale_tmp(dir, std::time::Duration::from_secs(24 * 3600));
+            assert_eq!(
+                kept.removed, 0,
+                "리스 보호 실패 시 임시 파일 FD flock 폴백이 25h 임시 파일을 지켜야 함"
+            );
+            assert!(st.tmp.exists());
+            drop(st);
+        };
+
+        // (a) 조회와 열기 사이 경로가 FIFO 로 바뀐 TOCTOU 창
+        let dir = staged_dir("lease-toctou-post-open");
+        let lock_path = dir.join(format!("_sem_writer_{}.lock", std::process::id()));
+        std::fs::write(&lock_path, b"").unwrap();
+        let fifo_src = dir.join("swap-before-open.fifo");
+        let mk = std::process::Command::new("mkfifo").arg(&fifo_src).status();
+        assert!(mk.map(|s| s.success()).unwrap_or(false), "mkfifo 실패");
+        SWAP_WRITER_LEASE_TO_FIFO_BEFORE_OPEN
+            .lock()
+            .unwrap()
+            .insert(dir.clone(), fifo_src);
+        let lease = SemWriterLease::acquire(&dir);
+        SWAP_WRITER_LEASE_TO_FIFO_BEFORE_OPEN
+            .lock()
+            .unwrap()
+            .remove(&dir);
+        assert!(
+            !lease.protects,
+            "열기 뒤 비정규 FD(FIFO)로 바뀐 리스를 작성자 잠금으로 채택하면 안 됨"
+        );
+        assert!(lease.file.is_none());
+        assert_temp_fd_fallback(&dir, "TOCTOU01");
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (b) symlink_metadata 비-NotFound 오류 가지 — 실제 정규 리스 파일이 있어도 open 으로 진행하면 안 됨
+        let dir2 = staged_dir("lease-meta-error-branch");
+        let lock2 = dir2.join(format!("_sem_writer_{}.lock", std::process::id()));
+        std::fs::write(&lock2, b"").unwrap();
+        FORCE_WRITER_LEASE_METADATA_ERROR_DIRS
+            .lock()
+            .unwrap()
+            .insert(dir2.clone());
+        let lease2 = SemWriterLease::acquire(&dir2);
+        FORCE_WRITER_LEASE_METADATA_ERROR_DIRS
+            .lock()
+            .unwrap()
+            .remove(&dir2);
+        assert!(
+            !lease2.protects,
+            "비-NotFound 메타데이터 오류에서 open 으로 진행해 리스를 채택하면 안 됨"
+        );
+        assert!(lease2.file.is_none());
+        assert_temp_fd_fallback(&dir2, "METAERR01");
+        drop(lease2);
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
