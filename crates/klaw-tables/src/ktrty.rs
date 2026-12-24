@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -742,6 +742,20 @@ fn walk_trty_dir_following_symlinks(
     res
 }
 
+/// `sha2` 0.11 에서 `Sha256: io::Write` 가 사라졌으므로 파일 전체를 `Digest::update` 루프로 해시한다(0.10 `io::copy` 와 동일 바이트).
+fn update_sha256_file(h: &mut sha2::Sha256, f: &mut File) -> std::io::Result<()> {
+    use sha2::Digest;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(())
+}
+
 fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     if laws_p == "-" || refs_p == "-" {
@@ -752,7 +766,7 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
     for fp in [laws_p, refs_p] {
         let mut f = File::open(fp).ok()?;
         let mut sub = Sha256::new();
-        std::io::copy(&mut f, &mut sub).ok()?;
+        update_sha256_file(&mut sub, &mut f).ok()?;
         h.update((fp.len() as u64).to_le_bytes());
         h.update(fp.as_bytes());
         h.update(sub.finalize());
@@ -776,11 +790,11 @@ fn trty_input_sha(dirs: &[String], laws_p: &str, refs_p: &str) -> Option<String>
             h.update(rel.as_bytes());
             let mut f = File::open(&ep).ok()?;
             let mut sub = Sha256::new();
-            std::io::copy(&mut f, &mut sub).ok()?;
+            update_sha256_file(&mut sub, &mut f).ok()?;
             h.update(sub.finalize());
         }
     }
-    Some(format!("{:x}", h.finalize()))
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 const STALE_STAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(600);

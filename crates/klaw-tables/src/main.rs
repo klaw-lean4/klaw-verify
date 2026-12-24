@@ -1063,7 +1063,7 @@ fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1194,7 +1194,7 @@ fn khours_files_sig(laws_path: &str, files: &[String]) -> Option<String> {
             }
         }
     }
-    Some(format!("{:x}", h.finalize()))
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]

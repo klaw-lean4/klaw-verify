@@ -154,7 +154,16 @@ fn parse_standard_bucket_index(path: &Path, prefix: &str) -> Option<usize> {
 fn sha256_file_strict(path: &Path) -> String {
     let mut file = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     let d = hasher.finalize();
     let mut s = String::with_capacity(64);
     for b in d {

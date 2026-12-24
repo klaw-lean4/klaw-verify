@@ -920,7 +920,10 @@ fn resolve_xml_bytes(law: &Law, paths: &HashMap<String, Vec<String>>) -> Option<
             continue;
         };
         if !want_sha.is_empty() {
-            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
             if digest.eq_ignore_ascii_case(want_sha) {
                 return Some(bytes);
             }
