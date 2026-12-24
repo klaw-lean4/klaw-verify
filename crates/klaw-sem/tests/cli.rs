@@ -1268,3 +1268,69 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #81 validNB3: 비-Pack 경로(`--rec-ver` 미지정) `klaw-sem run` 도 시작 시 24h 지난 임시 파일과
+/// 끊긴 작성자 리스 잠금 파일을 정리하고, 24h 미만 파일은 보존해야 한다.
+#[test]
+fn inv10_non_pack_run_sweeps_stale_tmp_and_leases() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("nonpack_sweep");
+    let laws = d.join("laws.jsonl");
+    let out = d.join("out");
+    let sem_dir = out.join("sem");
+    std::fs::create_dir_all(&sem_dir).unwrap();
+    let law = json!({
+        "id": "SWEEP01",
+        "name": "정리시험법",
+        "kind": "법률",
+        "sha256": "sha_sweep",
+        "articles": [{
+            "code": 1000,
+            "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+            "paras": []
+        }]
+    });
+    std::fs::write(&laws, format!("{law}\n")).unwrap();
+    let stale_tmp = sem_dir.join("OLD.jsonl.tmp-2147483000-0");
+    let fresh_tmp = sem_dir.join("NEW.jsonl.tmp-2147483001-0");
+    let stale_lease = sem_dir.join("_sem_writer_2147483000.lock");
+    for p in [&stale_tmp, &fresh_tmp, &stale_lease] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (p, t) in [(&stale_tmp, old), (&stale_lease, old), (&fresh_tmp, recent)] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+    let status = std::process::Command::new(bin)
+        .args([
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--jobs",
+            "1",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "비-Pack run 이 성공해야 함: {status}");
+    assert!(
+        !stale_tmp.exists(),
+        "24h 지난 임시 파일은 비-Pack 경로에서도 정리돼야 함"
+    );
+    assert!(
+        !stale_lease.exists(),
+        "24h 지난 끊긴 작성자 리스 파일도 정리돼야 함"
+    );
+    assert!(fresh_tmp.exists(), "24h 미만 임시 파일은 보존돼야 함");
+    assert!(sem_dir.join("SWEEP01.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}

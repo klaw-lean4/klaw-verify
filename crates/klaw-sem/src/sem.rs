@@ -923,7 +923,9 @@ pub fn has_unsynced_dir_marker(sem_dir: &Path, law_id: &str) -> bool {
 fn mark_unsynced_dir_or_unlink_published(sem_dir: &Path, published_path: &Path) {
     if let Some(stem) = published_path.file_stem().and_then(|s| s.to_str()) {
         let marker = unsynced_dir_marker_path(sem_dir, stem);
-        if std::fs::write(&marker, b"1").is_ok() {
+        // 고유 임시 파일에 쓴 뒤 `rename` 으로 교체한다. 미리 놓인 심링크가 있으면 `rename` 이 심링크
+        // 자체를 바꿔치기하므로 심링크가 가리키는 대상 파일을 덮어쓰지 않는다 (`#81` validNB).
+        if crate::unit_cas::atomic_write_bytes(&marker, b"1").is_ok() {
             return;
         }
     }
@@ -2784,6 +2786,10 @@ static FORCE_LEASE_METADATA_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet
 static FORCE_LEASE_OPEN_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
+#[cfg(all(unix, test))]
+static FORCE_LEASE_FMETA_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
 /// 실제 `sync_all` 호출을 한곳으로 모은 경계 (`#81` validNB: fsync 생략 민감도).
 /// 마커 임시 파일·법령 파일(즉시/배치)·마커 디렉터리 엔트리 동기화가 모두 이 경계를 거치므로,
 /// 어느 한곳에서 동기화를 빼먹으면 테스트 failpoint 가 발동하지 않아 게시가 진행되고 테스트가 실패한다.
@@ -2961,8 +2967,13 @@ impl SemWriterLease {
     #[cfg(unix)]
     fn lock(sem_dir: &Path, lock_path: &Path) -> (Option<std::fs::File>, bool) {
         use std::os::unix::fs::OpenOptionsExt;
-        if std::fs::symlink_metadata(lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return (None, false);
+        // 리스 경로는 정규 파일이어야 한다. 심링크·FIFO·디렉터리 등 비정규 경로에 `flock` 이 성공하더라도
+        // 그것을 작성자 잠금으로 채택하면 `sweep_stale_tmp` 가 임시 파일을 살아 있는 작성자로 보지 못한다 (`#81` validNB).
+        match std::fs::symlink_metadata(lock_path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return (None, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return (None, false),
         }
         let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
@@ -2974,6 +2985,13 @@ impl SemWriterLease {
         else {
             return (None, false);
         };
+        // 조회와 열기 사이에 경로가 비정규 파일로 바뀌었을 수 있으므로 열린 FD 로 다시 확인한다.
+        let Ok(fmeta) = f.metadata() else {
+            return (None, false);
+        };
+        if !fmeta.is_file() {
+            return (None, false);
+        }
         match try_flock_exclusive_nonblocking(sem_dir, &f) {
             Ok(true) => (Some(f), true),
             Ok(false) => (None, false),
@@ -3777,43 +3795,63 @@ fn writer_lease_lock_state(sem_dir: &Path, pid_s: &str) -> LeaseLockState {
         return LeaseLockState::Locked;
     }
     let lock_path = sem_dir.join(format!("_sem_writer_{pid_s}.lock"));
+    // 아래 시험용 오류 주입은 실제 시스템 호출을 수행한 뒤 그 결과를 오류로 바꿔치기한다.
+    // 주입이 시스템 호출 앞에서 조기 반환하면 실제 오류 분기를 검증하지 못하므로(변이 생존),
+    // 늘 실제 오류 처리 분기를 그대로 거치게 한다 (`#81` validNB).
+    let lmeta_res = std::fs::symlink_metadata(&lock_path);
     #[cfg(test)]
-    if FORCE_LEASE_METADATA_ERROR_DIRS
+    let lmeta_res = if FORCE_LEASE_METADATA_ERROR_DIRS
         .lock()
         .ok()
         .is_some_and(|dirs| dirs.contains(sem_dir))
     {
-        return LeaseLockState::FlockError;
-    }
-    let lmeta = match std::fs::symlink_metadata(&lock_path) {
+        Err(std::io::Error::from_raw_os_error(13))
+    } else {
+        lmeta_res
+    };
+    let lmeta = match lmeta_res {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return LeaseLockState::Unlocked;
         }
         Err(_) => return LeaseLockState::FlockError,
     };
-    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-        return LeaseLockState::Unlocked;
+    if !lmeta.is_file() {
+        // 심링크·FIFO 등 비정규 리스 경로는 잠금 보유 여부를 판정할 수 없으므로 fail-closed 로 보존한다.
+        return LeaseLockState::FlockError;
     }
+    let open_res = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(&lock_path);
     #[cfg(test)]
-    if FORCE_LEASE_OPEN_ERROR_DIRS
+    let open_res = if FORCE_LEASE_OPEN_ERROR_DIRS
         .lock()
         .ok()
         .is_some_and(|dirs| dirs.contains(sem_dir))
     {
-        return LeaseLockState::FlockError;
-    }
-    let f = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(unix_nofollow_nonblock_flags())
-        .open(&lock_path)
-    {
+        Err(std::io::Error::from_raw_os_error(13))
+    } else {
+        open_res
+    };
+    let f = match open_res {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LeaseLockState::Unlocked,
         // 열어 볼 수 없으면(권한, 열린 파일 한도) 잠금 상태 불명으로 fail-closed 집계한다.
         Err(_) => return LeaseLockState::FlockError,
     };
-    let Ok(fmeta) = f.metadata() else {
+    let fmeta_res = f.metadata();
+    #[cfg(test)]
+    let fmeta_res = if FORCE_LEASE_FMETA_ERROR_DIRS
+        .lock()
+        .ok()
+        .is_some_and(|dirs| dirs.contains(sem_dir))
+    {
+        Err(std::io::Error::from_raw_os_error(5))
+    } else {
+        fmeta_res
+    };
+    let Ok(fmeta) = fmeta_res else {
         return LeaseLockState::FlockError;
     };
     if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
@@ -6467,6 +6505,204 @@ mod tests {
             assert!(!orphan.exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// INV-10 (`#81` validNB1): `writer_lease_lock_state` 의 실제 오류 분기 4곳
+    /// (`symlink_metadata` Err · `open` Err · `f.metadata()` Err · `try_flock` Err)이 모두
+    /// `FlockError` 로 fail-closed 해야 한다. 주입 훅은 실제 시스템 호출을 수행한 뒤 결과만 오류로
+    /// 바꿔치기해 각 오류 처리 분기를 그대로 거치고, 메타데이터·열기 오류는 실제 OS 오류로도 음성 대조한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_writer_lease_lock_state_error_branches_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let pid = "2147483647";
+
+        // 1) symlink_metadata 실제 OS 오류(ENOTDIR): 리스 경로의 부모가 디렉터리가 아니다.
+        let base = staged_dir("lease-state-meta-enotdir");
+        let not_dir = base.join("not_a_dir");
+        std::fs::write(&not_dir, b"x").unwrap();
+        assert_eq!(
+            writer_lease_lock_state(&not_dir, pid),
+            LeaseLockState::FlockError,
+            "symlink_metadata 비-NotFound 오류는 fail-closed 여야 함"
+        );
+
+        let dir = staged_dir("lease-state-error-branches");
+        let lease = dir.join(format!("_sem_writer_{pid}.lock"));
+        std::fs::write(&lease, b"").unwrap();
+
+        // 2a) 실제 open 권한 오류(EACCES). root 로 실행하면 DAC 를 우회하므로 프로브가 거부한 경우에만 단언한다.
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied_probe = std::fs::OpenOptions::new().read(true).open(&lease).is_err();
+        let state_eacces = writer_lease_lock_state(&dir, pid);
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if denied_probe {
+            assert_eq!(
+                state_eacces,
+                LeaseLockState::FlockError,
+                "open 권한 오류는 fail-closed 여야 함"
+            );
+        }
+
+        // 1b) metadata 오류 처리 분기
+        FORCE_LEASE_METADATA_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        let state_meta = writer_lease_lock_state(&dir, pid);
+        FORCE_LEASE_METADATA_ERROR_DIRS.lock().unwrap().remove(&dir);
+        assert_eq!(
+            state_meta,
+            LeaseLockState::FlockError,
+            "metadata 오류 처리 분기를 Unlocked 로 바꾸는 변이 탐지"
+        );
+
+        // 2b) open 오류 처리 분기
+        FORCE_LEASE_OPEN_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        let state_open = writer_lease_lock_state(&dir, pid);
+        FORCE_LEASE_OPEN_ERROR_DIRS.lock().unwrap().remove(&dir);
+        assert_eq!(
+            state_open,
+            LeaseLockState::FlockError,
+            "open 오류 처리 분기를 Unlocked 로 바꾸는 변이 탐지"
+        );
+
+        // 3) f.metadata() 오류 처리 분기
+        FORCE_LEASE_FMETA_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        let state_fmeta = writer_lease_lock_state(&dir, pid);
+        FORCE_LEASE_FMETA_ERROR_DIRS.lock().unwrap().remove(&dir);
+        assert_eq!(
+            state_fmeta,
+            LeaseLockState::FlockError,
+            "f.metadata 오류 처리 분기를 Unlocked 로 바꾸는 변이 탐지"
+        );
+
+        // 4) try_flock 오류 처리 분기
+        FORCE_FLOCK_FAIL_DIRS.lock().unwrap().insert(dir.clone());
+        let state_flock = writer_lease_lock_state(&dir, pid);
+        FORCE_FLOCK_FAIL_DIRS.lock().unwrap().remove(&dir);
+        assert_eq!(
+            state_flock,
+            LeaseLockState::FlockError,
+            "try_flock 오류 처리 분기를 Unlocked 로 바꾸는 변이 탐지"
+        );
+
+        // 정상 대조: 리스 파일이 없거나 잠금이 풀린 정규 파일은 Unlocked 다.
+        assert_eq!(
+            writer_lease_lock_state(&dir, "2999999"),
+            LeaseLockState::Unlocked
+        );
+        assert_eq!(writer_lease_lock_state(&dir, pid), LeaseLockState::Unlocked);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (`#81` validNB2): FIFO 리스 잠금 파일은 작성자 잠금으로 채택하지 않고(보호 실패로 폴백),
+    /// 수거자는 비정규 리스 경로를 fail-closed 로 보존해 살아 있는 작성자의 임시 파일을 지우지 않는다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_fifo_writer_lease_is_rejected_and_fails_closed_in_sweep() {
+        // (1) 작성자: FIFO 리스 경로 거부와 임시 파일 FD flock 폴백
+        let dir = staged_dir("fifo-lease-writer");
+        let fifo_lease = dir.join(format!("_sem_writer_{}.lock", std::process::id()));
+        let mk = std::process::Command::new("mkfifo").arg(&fifo_lease).status();
+        assert!(mk.map(|s| s.success()).unwrap_or(false), "mkfifo 실패");
+        let lease = SemWriterLease::acquire(&dir);
+        assert!(!lease.protects, "FIFO 리스는 작성자 잠금으로 채택되면 안 됨");
+        assert!(lease.file.is_none());
+        let law = staged_law("FIFO01", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+        let env = staged_env(&dir);
+        let (w, st) = worker_staged(&law, &env);
+        assert!(w.err.is_none(), "staging failed: {:?}", w.err);
+        let mut st = st.expect("staged temp");
+        assert!(st.file.is_some(), "리스 보호 실패 시 임시 파일 FD flock 폴백이 유지돼야 함");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&st.tmp)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let kept = sweep_stale_tmp(&dir, std::time::Duration::from_secs(24 * 3600));
+        assert_eq!(kept.removed, 0, "FIFO 리스 아래 살아 있는 작성자 임시 파일을 지우면 안 됨");
+        assert!(st.tmp.exists());
+        drop(st);
+        drop(lease);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (2) 수거자: 비정규(FIFO) 리스 경로는 FlockError 로 fail-closed 보존
+        let dir2 = staged_dir("fifo-lease-reader");
+        let fake_pid = "2147483000";
+        let fifo2 = dir2.join(format!("_sem_writer_{fake_pid}.lock"));
+        let mk = std::process::Command::new("mkfifo").arg(&fifo2).status();
+        assert!(mk.map(|s| s.success()).unwrap_or(false), "mkfifo 실패");
+        let orphan = dir2.join(format!("FIFO02.jsonl.tmp-{fake_pid}-0"));
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert_eq!(
+            writer_lease_lock_state(&dir2, fake_pid),
+            LeaseLockState::FlockError,
+            "비정규 리스 경로는 fail-closed 로 판정해야 함"
+        );
+        let blocked = sweep_stale_tmp(&dir2, std::time::Duration::from_secs(24 * 3600));
+        assert_eq!(
+            blocked,
+            StaleTmpSweep {
+                removed: 0,
+                flock_fail_closed: 1
+            },
+            "FIFO 리스는 fail-closed 보존으로 집계돼야 함"
+        );
+        assert!(orphan.exists(), "FIFO 리스가 있는 PID 의 임시 파일을 지우면 안 됨");
+        let _ = std::fs::remove_file(&fifo2);
+        let recovered = sweep_stale_tmp(&dir2, std::time::Duration::from_secs(24 * 3600));
+        assert_eq!(recovered.removed, 1, "리스 경로가 정리된 뒤에는 회수돼야 함");
+        assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// INV-10 (`#81` validNB4): 미확정 디렉터리 마커 경로에 사전 심링크가 있어도
+    /// 디렉터리 fsync 실패 경로가 심링크 대상을 덮어쓰지 않고 마커를 정규 파일로 기록해야 한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_unsynced_dir_marker_write_does_not_follow_symlink() {
+        let dir = staged_dir("unsynced-marker-symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        let marker = unsynced_dir_marker_path(&dir, "SYM01");
+        let law = staged_law("SYM01", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+        let env = staged_env(&dir);
+        let (mut w, st) = worker_staged(&law, &env);
+        assert!(w.err.is_none() && st.is_some());
+        // 스테이징 뒤(확정 직전) 마커 경로에 victim 을 가리키는 심링크를 미리 놓는다.
+        std::os::unix::fs::symlink(&victim, &marker).unwrap();
+        FORCE_SYNC_FAIL
+            .lock()
+            .unwrap()
+            .insert((dir.clone(), DurableSyncKind::Dir));
+        commit_staged(vec![(&mut w, st.unwrap())]);
+        FORCE_SYNC_FAIL
+            .lock()
+            .unwrap()
+            .remove(&(dir.clone(), DurableSyncKind::Dir));
+        assert!(w.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"victim",
+            "사전 심링크가 가리키는 대상을 덮어쓰면 안 됨"
+        );
+        let mm = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(
+            mm.is_file(),
+            "마커는 정규 파일이어야 함: {:?}",
+            mm.file_type()
+        );
+        assert!(dir.join("SYM01.jsonl").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// INV-10 (`#81` blk2 / validNB2): 배치 확정과 즉시 게시 모두 `rename` 뒤 부모 디렉터리를 동기화하며,

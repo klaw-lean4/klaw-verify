@@ -1668,6 +1668,23 @@ fn cmd_run(o: Opts) {
         .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
     }
 
+    // Pack·비-Pack 모든 `run` 경로가 공통으로 강제 종료 잔여 임시 파일을 정리한다 (`#81` validNB).
+    let sweep = sem::sweep_stale_tmp(&sem_dir, std::time::Duration::from_secs(24 * 3600));
+    if sweep.removed > 0 {
+        eprintln!(
+            "klaw-sem: 오래된 임시 파일 {}건을 정리했습니다({})",
+            sweep.removed,
+            sem_dir.display()
+        );
+    }
+    if sweep.flock_fail_closed > 0 {
+        eprintln!(
+            "klaw-sem: 경고: flock 미지원/오류로 오래된 임시 파일 {}건을 지우지 못했습니다(fail-closed, 누적 가능): {}",
+            sweep.flock_fail_closed,
+            sem_dir.display()
+        );
+    }
+
     let use_segpack = rec_ver.is_some() && !o.contains_key("knp-collect");
     let want_penalty = o.contains_key("penalty") || o.contains_key("penalty-stats");
 
@@ -2262,21 +2279,6 @@ fn cmd_run(o: Opts) {
         // 부분 적중(CoW / 재구축) 또는 콜드 빌드 경로:
         // 미스(`todo_item_indices`) 법령만 열린 `laws_file` 핸들에서 읽어 `sem::worker` 로 병렬 분석한다.
         let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
-        let sweep = sem::sweep_stale_tmp(&sem_dir, std::time::Duration::from_secs(24 * 3600));
-        if sweep.removed > 0 {
-            eprintln!(
-                "klaw-sem: 오래된 임시 파일 {}건을 정리했습니다({})",
-                sweep.removed,
-                sem_dir.display()
-            );
-        }
-        if sweep.flock_fail_closed > 0 {
-            eprintln!(
-                "klaw-sem: 경고: flock 미지원/오류로 오래된 임시 파일 {}건을 지우지 못했습니다(fail-closed, 누적 가능): {}",
-                sweep.flock_fail_closed,
-                sem_dir.display()
-            );
-        }
         let env = Env {
             sem_dir: &sem_dir,
             version: &version,
