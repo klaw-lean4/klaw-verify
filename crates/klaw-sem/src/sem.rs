@@ -910,6 +910,26 @@ pub fn has_unbound_table_marker(sem_dir: &Path, law_id: &str) -> bool {
     std::fs::symlink_metadata(unbound_table_marker_path(sem_dir, law_id)).is_ok()
 }
 
+fn unsynced_dir_marker_path(sem_dir: &Path, law_id: &str) -> std::path::PathBuf {
+    sem_dir.join(format!("_unsynced_dir_{law_id}.marker"))
+}
+
+/// `rename` 직후 부모 디렉터리 `fsync` 에 실패한 산출물의 미확정 사이드카 마커 존재 여부 (`#81` blk2).
+/// 마커가 남아 있으면 증분 재시도가 `Exact`/`_rec`/`pack` 캐시 히트로 건너뛰지 않고 재게시 및 디렉터리 동기화를 강제한다.
+pub fn has_unsynced_dir_marker(sem_dir: &Path, law_id: &str) -> bool {
+    std::fs::symlink_metadata(unsynced_dir_marker_path(sem_dir, law_id)).is_ok()
+}
+
+fn mark_unsynced_dir_or_unlink_published(sem_dir: &Path, published_path: &Path) {
+    if let Some(stem) = published_path.file_stem().and_then(|s| s.to_str()) {
+        let marker = unsynced_dir_marker_path(sem_dir, stem);
+        if std::fs::write(&marker, b"1").is_ok() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(published_path);
+}
+
 fn cas_allowed_for_unit(
     cleaned: &str,
     c: &SemExecCtx<'_>,
@@ -2320,7 +2340,7 @@ fn read_cache_state_with_filter(
     explicit_filter: Option<BoundDeltaRuleFilter<'_>>,
 ) -> R<SemCacheState> {
     if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) {
-        if has_unbound_table_marker(parent, stem) {
+        if has_unbound_table_marker(parent, stem) || has_unsynced_dir_marker(parent, stem) {
             return Ok(SemCacheState::Miss);
         }
     }
@@ -2752,6 +2772,18 @@ pub(crate) fn record_confirm_event(sem_dir: &Path, ev: ConfirmOrderEvent) {
 static FORCE_FLOCK_FAIL_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
+#[cfg(all(target_os = "linux", test))]
+static FORCE_FLOCK_ENOLCK_ONCE_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(all(unix, test))]
+static FORCE_LEASE_METADATA_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(all(unix, test))]
+static FORCE_LEASE_OPEN_ERROR_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
 /// 실제 `sync_all` 호출을 한곳으로 모은 경계 (`#81` validNB: fsync 생략 민감도).
 /// 마커 임시 파일·법령 파일(즉시/배치)·마커 디렉터리 엔트리 동기화가 모두 이 경계를 거치므로,
 /// 어느 한곳에서 동기화를 빼먹으면 테스트 failpoint 가 발동하지 않아 게시가 진행되고 테스트가 실패한다.
@@ -2832,6 +2864,14 @@ fn try_flock_exclusive_nonblocking(
             "injected flock unsupported",
         ));
     }
+    #[cfg(all(test, target_os = "linux"))]
+    if FORCE_FLOCK_ENOLCK_ONCE_DIRS
+        .lock()
+        .ok()
+        .is_some_and(|mut dirs| dirs.remove(sem_dir))
+    {
+        return Err(std::io::Error::from_raw_os_error(37));
+    }
     #[cfg(not(test))]
     let _ = sem_dir;
     use std::os::raw::c_int;
@@ -2882,7 +2922,7 @@ struct SemWriterLease {
     /// 잠금을 잡았을 때만 `Some`. 놓을 때 잠금 파일도 지운다.
     file: Option<std::fs::File>,
     /// 다른 실행의 [`sweep_stale_tmp`] 가 이 작성자의 임시 파일을 지우지 않는다고 볼 수 있는지.
-    /// 잠금을 잡았거나, `flock` 이 안 되는 파일시스템이라 정리 자체가 fail-closed 인 경우다.
+    /// 실제 잠금을 잡았거나, 비-Unix 환경처럼 정리 자체가 항상 fail-closed 인 경우다.
     protects: bool,
 }
 
@@ -2937,7 +2977,8 @@ impl SemWriterLease {
         match try_flock_exclusive_nonblocking(sem_dir, &f) {
             Ok(true) => (Some(f), true),
             Ok(false) => (None, false),
-            Err(_) => (Some(f), true),
+            // 일시적 오류(`ENOLCK`/`EINTR`)는 잠금 획득이 아니므로 임시 파일 FD·flock 폴백을 유지한다.
+            Err(_) => (None, false),
         }
     }
 
@@ -2958,6 +2999,7 @@ impl Drop for SemWriterLease {
             let _ = std::fs::remove_file(&self.lock_path);
             drop(f);
         }
+        // 잠금 FD를 쥐지 못한 리스는 소유권을 확립하지 않았으므로 다른 프로세스의 잠금 파일을 건드리지 않는다.
         map.remove(&self.sem_dir);
     }
 }
@@ -2971,6 +3013,8 @@ pub struct StagedSem {
     path: PathBuf,
     /// 확정 뒤 지울 비바인딩 표식(직전 실행이 커스텀 용어표였을 때)
     clear_marker: Option<PathBuf>,
+    /// 직전 게시에서 부모 디렉터리 `fsync` 가 실패해 남긴 미확정 표식
+    clear_unsynced_dir: Option<PathBuf>,
     /// 리스가 보호하지 못할 때만 `rename` 직후까지 열어 두는 `flock(LOCK_EX)` 핸들
     file: Option<std::fs::File>,
     _writer_lease: Arc<SemWriterLease>,
@@ -3022,8 +3066,10 @@ fn work_inner_with_ctx(
     };
     let unbound_marker = unbound_table_marker_path(env.sem_dir, &id);
     let prev_was_unbound = has_unbound_table_marker(env.sem_dir, &id);
-    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으며 비바인딩 커스텀 표가 아닐 때만 즉시 복원한다.
-    if !vol && !has_custom_table && !prev_was_unbound {
+    let unsynced_dir_marker = unsynced_dir_marker_path(env.sem_dir, &id);
+    let prev_dir_unsynced = has_unsynced_dir_marker(env.sem_dir, &id);
+    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으며 비바인딩 커스텀 표나 미확정 디렉터리 엔트리가 아닐 때만 즉시 복원한다.
+    if !vol && !has_custom_table && !prev_was_unbound && !prev_dir_unsynced {
         if let Some(r) = &env.rec {
             if !r.todo.contains(&id) {
                 let t_io = std::time::Instant::now();
@@ -3069,7 +3115,7 @@ fn work_inner_with_ctx(
     }
     let t_rd = std::time::Instant::now();
     let sig = law_input_sig(law);
-    let cache_state = if has_custom_table || prev_was_unbound {
+    let cache_state = if has_custom_table || prev_was_unbound || prev_dir_unsynced {
         SemCacheState::Miss
     } else {
         read_cache_state_with_filter(
@@ -3285,6 +3331,7 @@ fn work_inner_with_ctx(
                         tmp: PathBuf::from(&tmp),
                         path: path.clone(),
                         clear_marker: prev_was_unbound.then(|| unbound_marker.clone()),
+                        clear_unsynced_dir: prev_dir_unsynced.then(|| unsynced_dir_marker.clone()),
                         file: (!writer_lease.protects).then_some(file),
                         _writer_lease: writer_lease,
                     });
@@ -3304,6 +3351,9 @@ fn work_inner_with_ctx(
                 #[cfg(windows)]
                 drop(file);
                 std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                if prev_dir_unsynced {
+                    let _ = std::fs::remove_file(&unsynced_dir_marker);
+                }
                 #[cfg(not(windows))]
                 drop(file);
                 #[cfg(test)]
@@ -3327,6 +3377,10 @@ fn work_inner_with_ctx(
                             marker_exists: has_unbound_table_marker(env.sem_dir, &id),
                         },
                     );
+                }
+                if let Err(e) = sync_dir_entry_durable(env.sem_dir) {
+                    mark_unsynced_dir_or_unlink_published(env.sem_dir, &path);
+                    return Err(format!("OSError: sem directory sync failed: {e}"));
                 }
                 drop(writer_lease);
                 Ok(())
@@ -3467,15 +3521,16 @@ pub fn commit_staged(batch: Vec<(&mut WorkOut, StagedSem)>) {
 }
 
 fn commit_staged_with(
-    batch: Vec<(&mut WorkOut, StagedSem)>,
+    mut batch: Vec<(&mut WorkOut, StagedSem)>,
     sync_one: impl Fn(&Path) -> std::io::Result<()> + Sync,
 ) {
     let t0 = std::time::Instant::now();
     if batch.len() > 1 {
         batch.par_iter().for_each(|(_, s)| start_writeback(&s.tmp));
     }
-    batch.into_par_iter().for_each(|(w, mut s)| {
-        let res = (|| -> std::io::Result<()> {
+    let item_outcomes: Vec<std::io::Result<()>> = batch
+        .par_iter_mut()
+        .map(|(_, s)| {
             let file_guard = s.file.take();
             #[cfg(windows)]
             drop(file_guard);
@@ -3496,6 +3551,9 @@ fn commit_staged_with(
                 );
             }
             std::fs::rename(&s.tmp, &s.path)?;
+            if let Some(um) = &s.clear_unsynced_dir {
+                let _ = std::fs::remove_file(um);
+            }
             #[cfg(not(windows))]
             drop(file_guard);
             #[cfg(test)]
@@ -3528,12 +3586,46 @@ fn commit_staged_with(
                 }
             }
             Ok(())
-        })();
-        match res {
-            Ok(()) => w.sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&s.path),
+        })
+        .collect();
+
+    let mut dir_sync_results: HashMap<PathBuf, Result<(), String>> = HashMap::new();
+    for ((_, s), outcome) in batch.iter().zip(item_outcomes.iter()) {
+        if outcome.is_ok() {
+            let parent = s
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            dir_sync_results
+                .entry(parent)
+                .or_insert_with_key(|dir| sync_dir_entry_durable(dir));
+        }
+    }
+
+    for ((w, s), outcome) in batch.into_iter().zip(item_outcomes) {
+        match outcome {
+            Ok(()) => {
+                let parent = s
+                    .path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                match dir_sync_results.get(parent) {
+                    Some(Ok(())) => {
+                        w.sem_stamp = klaw_rec::segpack::SemFileStamp::from_path(&s.path);
+                    }
+                    Some(Err(e)) => {
+                        mark_unsynced_dir_or_unlink_published(parent, &s.path);
+                        *w = WorkOut::failed(format!("OSError: sem directory sync failed: {e}"));
+                    }
+                    None => unreachable!("renamed staged item parent must have dir sync result"),
+                }
+            }
             Err(e) => *w = WorkOut::failed(format!("OSError: {e}")),
         }
-    });
+    }
     CACHE_IO_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
@@ -3685,11 +3777,31 @@ fn writer_lease_lock_state(sem_dir: &Path, pid_s: &str) -> LeaseLockState {
         return LeaseLockState::Locked;
     }
     let lock_path = sem_dir.join(format!("_sem_writer_{pid_s}.lock"));
-    let Ok(lmeta) = std::fs::symlink_metadata(&lock_path) else {
-        return LeaseLockState::Unlocked;
+    #[cfg(test)]
+    if FORCE_LEASE_METADATA_ERROR_DIRS
+        .lock()
+        .ok()
+        .is_some_and(|dirs| dirs.contains(sem_dir))
+    {
+        return LeaseLockState::FlockError;
+    }
+    let lmeta = match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LeaseLockState::Unlocked;
+        }
+        Err(_) => return LeaseLockState::FlockError,
     };
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return LeaseLockState::Unlocked;
+    }
+    #[cfg(test)]
+    if FORCE_LEASE_OPEN_ERROR_DIRS
+        .lock()
+        .ok()
+        .is_some_and(|dirs| dirs.contains(sem_dir))
+    {
+        return LeaseLockState::FlockError;
     }
     let f = match std::fs::OpenOptions::new()
         .read(true)
@@ -3698,11 +3810,11 @@ fn writer_lease_lock_state(sem_dir: &Path, pid_s: &str) -> LeaseLockState {
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LeaseLockState::Unlocked,
-        // 열어 볼 수 없으면(권한, 열린 파일 한도) 작성자가 살아 있는 것으로 본다.
-        Err(_) => return LeaseLockState::Locked,
+        // 열어 볼 수 없으면(권한, 열린 파일 한도) 잠금 상태 불명으로 fail-closed 집계한다.
+        Err(_) => return LeaseLockState::FlockError,
     };
     let Ok(fmeta) = f.metadata() else {
-        return LeaseLockState::Locked;
+        return LeaseLockState::FlockError;
     };
     if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
         return LeaseLockState::Locked;
@@ -6196,6 +6308,312 @@ mod tests {
             }
         );
         assert!(!orphan.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (`#81` blk1 / Glimmer validNB-1): 일회성 `ENOLCK` 뒤에도 잠금을 잡지 못한 리스가
+    /// 보호를 과장(`protects=true`)해서는 안 되며, 임시 파일 FD·flock 폴백이 25h 지난 활성 작성자를 지켜야 한다.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inv10_enolck_child_helper() {
+        let Ok(dir) = std::env::var("KLAW_SEM_ENOLCK_CHILD_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let env = staged_env(&dir);
+        let law = staged_law("ENOLCK01", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+        FORCE_FLOCK_ENOLCK_ONCE_DIRS
+            .lock()
+            .unwrap()
+            .insert(dir.clone());
+        let (w, st) = worker_staged(&law, &env);
+        assert!(
+            w.err.is_none() && st.is_some(),
+            "writer staging failed: {:?}",
+            w.err
+        );
+        let mut st = st.unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&st.tmp)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert!(st.file.is_some(), "lease failure must retain the temp FD fallback");
+        if std::env::var_os("KLAW_SEM_ENOLCK_MUTATE_OLD_FD_DROP").is_some() {
+            drop(st.file.take());
+        }
+        println!("READY {}", st.tmp.display());
+        std::io::stdout().flush().unwrap();
+        let mut release = String::new();
+        std::io::stdin().read_line(&mut release).unwrap();
+        if release.trim() == "ASSERT" {
+            assert!(
+                st.tmp.exists(),
+                "INV-10 one-shot ENOLCK invariant: live writer temp was removed"
+            );
+        }
+        drop(st);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inv10_one_shot_enolck_recovery_preserves_live_staged_temp() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        let run_child = |dir: &Path, mutate_old_fd_drop: bool| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("enolck_child_helper")
+                .arg("--nocapture")
+                .env("KLAW_SEM_ENOLCK_CHILD_DIR", dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if mutate_old_fd_drop {
+                command.env("KLAW_SEM_ENOLCK_MUTATE_OLD_FD_DROP", "1");
+            }
+            let mut child = command.spawn().expect("spawn one-shot ENOLCK writer child");
+            let mut child_out = BufReader::new(child.stdout.take().unwrap());
+            let mut ready = String::new();
+            loop {
+                let mut line = String::new();
+                if child_out.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if let Some(start) = line.find("READY ") {
+                    ready = line[start..].to_string();
+                    break;
+                }
+            }
+            assert!(
+                ready.starts_with("READY "),
+                "writer child did not stage a temp: {ready:?}"
+            );
+            let tmp = PathBuf::from(ready.trim_start_matches("READY ").trim());
+            let sweep = sweep_stale_tmp(dir, std::time::Duration::from_secs(24 * 3600));
+            let kept_while_writer_alive = tmp.exists();
+            writeln!(child.stdin.take().unwrap(), "ASSERT").unwrap();
+            let status = child.wait().unwrap();
+            let mut stderr = String::new();
+            child
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            (sweep, kept_while_writer_alive, status, stderr)
+        };
+
+        let dir = staged_dir("sweep-one-shot-enolck");
+        let (sweep, kept_while_writer_alive, status, _) = run_child(&dir, false);
+        assert!(status.success(), "fixed writer child exited with {status}");
+        assert_eq!(
+            sweep,
+            StaleTmpSweep {
+                removed: 0,
+                flock_fail_closed: 0
+            },
+            "one-shot ENOLCK recovery must preserve the active writer temp"
+        );
+        assert!(kept_while_writer_alive);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mutant_dir = staged_dir("sweep-one-shot-enolck-mutant");
+        let (mutant_sweep, mutant_kept, mutant_status, mutant_stderr) =
+            run_child(&mutant_dir, true);
+        assert_eq!(mutant_sweep.removed, 1, "old FD-drop mutation must expose deletion");
+        assert!(!mutant_kept, "old FD-drop mutation should delete the aged live temp");
+        assert!(!mutant_status.success(), "one-shot ENOLCK mutation survived the invariant");
+        assert!(
+            mutant_stderr.contains("live writer temp was removed"),
+            "mutant failed for an unexpected reason: {mutant_stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&mutant_dir);
+    }
+
+    /// INV-10 (`#81` Glimmer validNB-2): `NotFound` 가 아닌 리스 메타데이터·열기 오류는 모두 fail-closed 로 보존·집계한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_lease_inspection_errors_fail_closed_and_are_counted() {
+        for (label, inject_metadata_error) in [("metadata", true), ("open", false)] {
+            let dir = staged_dir(&format!("sweep-lease-{label}-error"));
+            let pid = "2147483647";
+            let orphan = dir.join(format!("LEASE_{label}.jsonl.tmp-{pid}-0"));
+            let lease = dir.join(format!("_sem_writer_{pid}.lock"));
+            std::fs::write(&orphan, b"orphan").unwrap();
+            std::fs::write(&lease, b"").unwrap();
+            let injected = if inject_metadata_error {
+                &FORCE_LEASE_METADATA_ERROR_DIRS
+            } else {
+                &FORCE_LEASE_OPEN_ERROR_DIRS
+            };
+            injected.lock().unwrap().insert(dir.clone());
+            let blocked = sweep_stale_tmp(&dir, std::time::Duration::ZERO);
+            injected.lock().unwrap().remove(&dir);
+            assert_eq!(
+                blocked,
+                StaleTmpSweep {
+                    removed: 0,
+                    flock_fail_closed: 1
+                },
+                "{label} errors must be visible as fail-closed"
+            );
+            assert!(orphan.exists(), "{label} error must not delete the orphan");
+            let recovered = sweep_stale_tmp(&dir, std::time::Duration::ZERO);
+            assert_eq!(recovered.removed, 1, "{label} recovery should reap the orphan");
+            assert!(!orphan.exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// INV-10 (`#81` blk2 / validNB2): 배치 확정과 즉시 게시 모두 `rename` 뒤 부모 디렉터리를 동기화하며,
+    /// 디렉터리 동기화가 실패하면 수동 파일 삭제 없이도 증분 재시도가 `Exact` 캐시 히트로 건너뛰지 않고
+    /// 실제로 재게시·디렉터리 `fsync` 를 수행한 뒤에만 정상 캐시 히트로 전환되어야 한다.
+    #[cfg(unix)]
+    #[test]
+    fn inv10_post_rename_dir_sync_is_required_for_immediate_and_staged_publish() {
+        let inject = |dir: &Path| {
+            FORCE_SYNC_FAIL
+                .lock()
+                .unwrap()
+                .insert((dir.to_path_buf(), DurableSyncKind::Dir));
+        };
+        let clear = |dir: &Path| {
+            FORCE_SYNC_FAIL
+                .lock()
+                .unwrap()
+                .remove(&(dir.to_path_buf(), DurableSyncKind::Dir));
+        };
+        let count_dir_syncs = |dir: &Path| {
+            SYNC_CALL_COUNTS
+                .lock()
+                .unwrap()
+                .get(&(dir.to_path_buf(), DurableSyncKind::Dir))
+                .copied()
+                .unwrap_or(0)
+        };
+        let law = staged_law("DIRSYNC01", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+
+        // 1) 배치 경로: rename 뒤 dir-sync 실패 -> 마커 기록 -> 장애 지속 중 재시도도 fail-closed ->
+        //    장애 해제 뒤 수동 unlink 없는 증분 재시도가 재게시+dir-sync 수행 -> 이후 증분 실행은 캐시 히트
+        let staged_dir_path = staged_dir("post-rename-dir-sync-staged");
+        let env_staged = staged_env(&staged_dir_path);
+        let (mut staged_out, staged) = worker_staged(&law, &env_staged);
+        assert!(staged_out.err.is_none() && staged.is_some());
+        inject(&staged_dir_path);
+        commit_staged(vec![(&mut staged_out, staged.unwrap())]);
+        assert!(staged_out.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(staged_dir_path.join("DIRSYNC01.jsonl").exists());
+        assert!(has_unsynced_dir_marker(&staged_dir_path, "DIRSYNC01"));
+
+        // 장애가 남아 있는 동안 증분 재시도도 조용히 캐시 히트되면 안 된다.
+        let (mut still_bad_out, still_bad_staged) = worker_staged(&law, &env_staged);
+        assert!(
+            still_bad_staged.is_some(),
+            "미확정 디렉터리 마커가 있으면 증분 재시도가 캐시 히트로 건너뛰면 안 됨"
+        );
+        commit_staged(vec![(&mut still_bad_out, still_bad_staged.unwrap())]);
+        assert!(still_bad_out.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(has_unsynced_dir_marker(&staged_dir_path, "DIRSYNC01"));
+
+        clear(&staged_dir_path);
+        let before_staged_retry = count_dir_syncs(&staged_dir_path);
+        let (mut staged_retry_out, staged_retry) = worker_staged(&law, &env_staged);
+        assert!(staged_retry.is_some(), "수동 삭제 없는 증분 재시도가 재스테이징해야 함");
+        commit_staged(vec![(&mut staged_retry_out, staged_retry.unwrap())]);
+        assert!(staged_retry_out.err.is_none());
+        assert!(count_dir_syncs(&staged_dir_path) > before_staged_retry);
+        assert!(!has_unsynced_dir_marker(&staged_dir_path, "DIRSYNC01"));
+
+        // 확정 완료 뒤 다음 증분 실행은 정상적으로 Exact 캐시 히트되어야 한다.
+        let (cached_after_staged, restaged_after) = worker_staged(&law, &env_staged);
+        assert!(cached_after_staged.err.is_none() && cached_after_staged.cached && restaged_after.is_none());
+
+        // 2) 즉시 게시 경로: 동일한 fail-closed 및 수동 unlink 없는 증분 복구 검증
+        let immediate_dir_path = staged_dir("post-rename-dir-sync-immediate");
+        let immediate_env = staged_env(&immediate_dir_path);
+        inject(&immediate_dir_path);
+        let failed = worker(&law, &immediate_env);
+        assert!(failed.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(immediate_dir_path.join("DIRSYNC01.jsonl").exists());
+        assert!(has_unsynced_dir_marker(&immediate_dir_path, "DIRSYNC01"));
+
+        let still_failed = worker(&law, &immediate_env);
+        assert!(still_failed.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+
+        clear(&immediate_dir_path);
+        let before_immediate_retry = count_dir_syncs(&immediate_dir_path);
+        let recovered = worker(&law, &immediate_env);
+        assert!(recovered.err.is_none() && !recovered.cached);
+        assert!(count_dir_syncs(&immediate_dir_path) > before_immediate_retry);
+        assert!(!has_unsynced_dir_marker(&immediate_dir_path, "DIRSYNC01"));
+
+        let cached_after_imm = worker(&law, &immediate_env);
+        assert!(cached_after_imm.err.is_none() && cached_after_imm.cached);
+
+        let _ = std::fs::remove_dir_all(&staged_dir_path);
+        let _ = std::fs::remove_dir_all(&immediate_dir_path);
+    }
+
+    /// INV-10 (`#81` validNB1): [`durable_sync_all`] 내부의 실제 `file.sync_all()` 커널 호출을 제거하는
+    /// 뮤턴트를 탐지한다. 정규 파일은 `Ok(())` 및 카운트 증가, `fsync` 가 불가능한 Unix 익명 파이프 FD는
+    /// 커널 `EINVAL` 오류를 그대로 반환해야 한다(`file.sync_all()` 생략 시 `Ok(())` 가 되어 실패).
+    #[cfg(unix)]
+    #[test]
+    fn inv10_durable_sync_all_invokes_real_kernel_fsync() {
+        use std::os::raw::c_int;
+        use std::os::unix::io::FromRawFd;
+        extern "C" {
+            fn pipe(fds: *mut c_int) -> c_int;
+            fn close(fd: c_int) -> c_int;
+        }
+
+        let dir = staged_dir("real-kernel-fsync-probe");
+        let reg_path = dir.join("reg.bin");
+        let reg_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&reg_path)
+            .unwrap();
+        let before = SYNC_CALL_COUNTS
+            .lock()
+            .unwrap()
+            .get(&(dir.clone(), DurableSyncKind::File))
+            .copied()
+            .unwrap_or(0);
+        durable_sync_all(&reg_file, &dir, DurableSyncKind::File)
+            .expect("정규 파일 fsync 는 성공해야 함");
+        let after_ok = SYNC_CALL_COUNTS
+            .lock()
+            .unwrap()
+            .get(&(dir.clone(), DurableSyncKind::File))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_ok, before + 1);
+
+        let mut fds = [-1 as c_int; 2];
+        // SAFETY: 2원소 `c_int` 배열 포인터로 커널 파이프 쌍을 생성하고 읽기 끝만 `File` 소유권으로 감싼다.
+        let rc = unsafe { pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe() failed");
+        unsafe {
+            let _ = close(fds[1]);
+        }
+        let pipe_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let err = durable_sync_all(&pipe_file, &dir, DurableSyncKind::File)
+            .expect_err("파이프 FD에 대한 실제 커널 fsync 는 EINVAL 로 실패해야 함");
+        assert_eq!(err.raw_os_error(), Some(22), "expected EINVAL(22), got {err:?}");
+        let after_err = SYNC_CALL_COUNTS
+            .lock()
+            .unwrap()
+            .get(&(dir.clone(), DurableSyncKind::File))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after_err, after_ok, "실패한 fsync 는 성공 횟수에 집계되면 안 됨");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

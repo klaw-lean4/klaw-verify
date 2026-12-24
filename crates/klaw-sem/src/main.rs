@@ -994,6 +994,7 @@ fn rec_hit(
         ]))
         && rec_file_matches(&klaw_rec::recpkl::rec_path(rec_dir, lid), ver, sha, cs)
         && !sem::has_unbound_table_marker(sem_dir, lid)
+        && !sem::has_unsynced_dir_marker(sem_dir, lid)
         && sem::sem_file_matches_default_table(sem_dir, lid)
         && sem_dir.join(format!("{lid}.jsonl")).exists()
 }
@@ -1274,7 +1275,10 @@ fn scan_sem_dir_metadata(
         let Some(name) = os_name.to_str() else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("_unbound_tbl_") {
+        if let Some(rest) = name
+            .strip_prefix("_unbound_tbl_")
+            .or_else(|| name.strip_prefix("_unsynced_dir_"))
+        {
             if let Some(lid) = rest.strip_suffix(".marker") {
                 unbound.insert(lid.to_string());
             }
