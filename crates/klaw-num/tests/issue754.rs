@@ -182,6 +182,11 @@ fn issue754_read_laws_rejects_duplicate_ids() {
         "중복 id 진단에 정확한 record_id 가 빠짐: {:?}",
         o.stderr
     );
+    assert!(
+        o.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        "중복 id 진단에 선행 줄의 record_id 가 빠짐: {:?}",
+        o.stderr
+    );
 
     // 연혁본(`old_version: true`)과 현행본이 같은 `id` 로 충돌할 때도 중복 줄의 실제 `record_id` 를 찍는다.
     let hist_path = d.join("laws_hist_dup.jsonl");
@@ -207,6 +212,17 @@ fn issue754_read_laws_rejects_duplicate_ids() {
     assert!(
         o2.stderr.contains(&format!("record_id={expected_hist_rid}")),
         "연혁 중복 줄의 record_id 진단 불일치: {:?}",
+        o2.stderr
+    );
+    // 이질 중복(현행 vs 연혁)에서 양쪽 참조를 한 줄에서 비교할 수 있도록 선행 줄의 record_id 도 찍는다.
+    assert!(
+        o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        "연혁 중복 진단에 선행 줄(현행본)의 record_id 가 빠짐: {:?}",
+        o2.stderr
+    );
+    assert!(
+        !o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_hist_rid}")),
+        "연혁 중복 진단의 선행 줄 record_id 가 중복 줄의 값으로 잘못 찍힘: {:?}",
         o2.stderr
     );
 }

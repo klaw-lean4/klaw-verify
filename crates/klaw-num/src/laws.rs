@@ -223,12 +223,16 @@ const LAW_RECORD_TYPE: &str = "Law";
 
 /// `serde_json/preserve_order`(`IndexMap`) 활성 여부와 무관하게 `BTreeMap` 정규 JSON 과
 /// 바이트 단위로 일치하도록 키를 ASCII 사전순(`context`..`type`)으로 고정한 정적 직렬화 구조체.
+///
+/// `kind` 는 `klaw.law_identity.v1` 크로스 크레이트 정규화 규약에 따라 null·누락·`""` 를 모두
+/// `""` 로 접어 해시한다. `klaw-tables::law::Law.kind` 는 `#[serde(default)] String` 으로 누락을
+/// `""` 로 두고, 이 크레이트의 `level_of` 도 `kind.unwrap_or("")` 로 `None` 과 `""` 를 같게 본다.
 #[derive(Serialize)]
 struct CanonicalLawIdentityPayload<'a> {
     context: bool,
     doc: &'a str,
     id: &'a str,
-    kind: Option<&'a str>,
+    kind: &'a str,
     name: &'a str,
     old_version: bool,
     schema: &'static str,
@@ -243,12 +247,14 @@ impl Law {
     /// ASCII 사전순 정적 구조체로 정규 JSON 해시한다. 조 본문·별표·만료 행이 바뀌어도 같은
     /// 법령 참조는 유지되고, 연혁본(old_version)·보조 문서(doc)·문맥 사본(context)은 현행본과
     /// 갈린다. 줄 번호나 입력 순서·맵 백엔드(`preserve_order` vs `BTreeMap`)에 결합하지 않는다(INV-06).
+    /// `kind` 의 `None`(null/누락)과 `Some("")` 는 같은 `""` 로 정규화해, 같은 법령이 다른 크레이트에서도
+    /// 같은 참조를 갖게 한다(`klaw-tables::law::Law.kind` 의 `#[serde(default)] String` 규약과 일치).
     pub fn record_id(&self) -> klaw_spec::RecordId {
         let payload = CanonicalLawIdentityPayload {
             context: self.context,
             doc: &self.doc,
             id: &self.id,
-            kind: self.kind.as_deref(),
+            kind: self.kind.as_deref().unwrap_or(""),
             name: &self.name,
             old_version: self.old_version,
             schema: LAW_IDENTITY_SCHEMA_V1,
@@ -882,15 +888,23 @@ mod level_tests {
             );
         }
 
-        // `kind: None`(null/누락) 과 `kind: Some("")` 은 서로 다른 정체성으로 구분된다.
+        // `kind` 정규화 규약: null·누락·`""` 는 모두 `""` 로 접혀 같은 참조다
+        // (`klaw-tables::law::Law.kind` 의 `#[serde(default)] String`, `level_of` 의 `unwrap_or("")` 와 일치).
         let mut kind_null = unit_json();
         kind_null["kind"] = serde_json::Value::Null;
         let mut kind_empty = unit_json();
         kind_empty["kind"] = serde_json::json!("");
-        assert_ne!(
+        let mut kind_missing = unit_json();
+        kind_missing.as_object_mut().unwrap().remove("kind");
+        assert_eq!(
             Law::from_value(&kind_null).record_id(),
             Law::from_value(&kind_empty).record_id(),
-            "kind: None 과 kind: Some(\"\") 은 구분되어야 한다"
+            "kind: null 은 kind: \"\" 와 같은 정체성이다"
+        );
+        assert_eq!(
+            Law::from_value(&kind_missing).record_id(),
+            Law::from_value(&kind_empty).record_id(),
+            "kind 누락은 kind: \"\" 와 같은 정체성이다"
         );
     }
 }
