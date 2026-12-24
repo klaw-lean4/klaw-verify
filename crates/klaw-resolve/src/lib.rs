@@ -37,7 +37,18 @@ pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
     s
 }
 
-/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 캐시 파일 경로 (`<version_dir>/<ckey[0..2]>/<ckey>.json`).
+const LAW_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRL01\0";
+const LAW_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedResolveLaw` 봉투 파일 최대 바이트 상한 (`64 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_LAW_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`<version_dir>/<ckey[0..2]>/<ckey>.json`)과
+/// 섞이지 않도록 `CachedResolveLaw` 봉투 캐시는 `laws/env1/` 아래에만 쓰고 읽는다 (`#66` BLK-1).
+const LAW_CACHE_SUBDIR: &str = "laws";
+const LAW_CACHE_ENV_DIR: &str = "env1";
+
+/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 봉투 캐시 경로
+/// (`<version_dir>/laws/env1/<ckey[0..2]>/<ckey>.pack`).
 pub fn resolve_cache_entry_path(
     version_dir: &std::path::Path,
     wrapped: bool,
@@ -45,11 +56,36 @@ pub fn resolve_cache_entry_path(
     line: &str,
 ) -> std::path::PathBuf {
     let ckey = cache_key_hex(wrapped, annex, line);
-    version_dir.join(&ckey[0..2]).join(format!("{ckey}.json"))
+    version_dir
+        .join(LAW_CACHE_SUBDIR)
+        .join(LAW_CACHE_ENV_DIR)
+        .join(&ckey[0..2])
+        .join(format!("{ckey}.pack"))
+}
+
+/// `CachedResolveLaw` 봉투 다이제스트: `(RESOLVE_SRC_HASH, ckey(wrapped, annex, line), payload)`.
+fn law_envelope_digest(ckey: &str, payload: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-law-envelope-v1\0");
+    h.update((RESOLVE_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(RESOLVE_SRC_HASH.as_bytes());
+    h.update((ckey.len() as u64).to_le_bytes());
+    h.update(ckey.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+fn law_cache_key_from_path(path: &std::path::Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    (stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)
 }
 
 const HEAD_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRH01\0";
 const HEAD_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedLawHead` 봉투 파일 최대 바이트 상한 (`16 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_HEAD_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 1차 패스 경량 `LawHead` 인덱스 캐시 키 (`sha256("klaw-resolve-head-v1\0" || [wrapped] || line)`).
 pub fn head_cache_key_hex(wrapped: bool, line: &str) -> String {
@@ -137,9 +173,18 @@ pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Met
         return;
     };
     let cur_md = if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Never follow a path-level reparse point while evicting; it may target a pipe.
+            return;
+        }
+        #[cfg(not(windows))]
         match std::fs::metadata(path) {
             Ok(md) => md,
-            Err(_) => return,
+            // 끊긴 심링크: 링크 자체의 신원이 대조 대상과 같을 때만 링크를 제거한다.
+            // 대상 신원(`opened_md`가 대상 파일)을 들고 온 기존 호출자는 링크 신원과
+            // 일치할 수 없으므로 그대로 보존된다(fail-closed).
+            Err(_) => link_md,
         }
     } else {
         link_md
@@ -147,6 +192,154 @@ pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Met
     if same_cache_file_identity(opened_md, &cur_md) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// `open` 전에 정규 파일 여부를 선확인한다 (`#68` validNB-1). FIFO·소켓·장치를
+/// `File::open` 하면 쓰기 쪽이 붙을 때까지 무기한 멈추므로, 비정규 항목은 열지 않고
+/// 즉시 미스+신원 대조 퇴거로 닫는다. Unix/기타 지원 플랫폼에서는 심링크 대상을 판정해 정규 파일만
+/// 읽고, 비정규 대상이면 링크만 퇴거해 대상을 보존한다.
+/// Windows는 경로상의 reparse point를 따라가지 않고 캐시 미스로 처리한다.
+/// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
+/// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
+fn precheck_regular_cache_file_info(
+    path: &std::path::Path,
+) -> Option<(std::fs::Metadata, bool)> {
+    let link_md = std::fs::symlink_metadata(path).ok()?;
+    if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Windows cache contract: path-level symlinks/reparse points are misses, never followed.
+            return None;
+        }
+        #[cfg(not(windows))]
+        match std::fs::metadata(path) {
+            Ok(md) if md.is_file() => Some((md, true)),
+            Ok(md) => {
+                evict_corrupt_cache_file(path, &md);
+                None
+            }
+            Err(_) => {
+                evict_corrupt_cache_file(path, &link_md);
+                None
+            }
+        }
+    } else if link_md.is_file() {
+        Some((link_md, false))
+    } else {
+        if !link_md.is_dir() {
+            evict_corrupt_cache_file(path, &link_md);
+        }
+        None
+    }
+}
+
+fn handle_open_cache_error(
+    path: &std::path::Path,
+    err: &std::io::Error,
+    precheck_md: &std::fs::Metadata,
+) {
+    if let Some((current_md, _)) = precheck_regular_cache_file_info(path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            && same_cache_file_identity(precheck_md, &current_md)
+        {
+            evict_corrupt_cache_file(path, precheck_md);
+        }
+    }
+}
+
+fn verify_opened_regular_cache_file(
+    path: &std::path::Path,
+    f: std::fs::File,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let opened_md = f.metadata().ok()?;
+    if !opened_md.is_file() {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    Some((f, opened_md))
+}
+
+/// 플랫폼별 TOCTOU 방어 계약:
+/// - Unix: `O_NONBLOCK` open + fd `is_file()` 재확인 + `open` 오류 시 `handle_open_cache_error` 퇴거.
+/// - Windows: 선확인 시 정규 파일(`!was_symlink`)이었으면 `FILE_FLAG_OPEN_REPARSE_POINT`(`0x0020_0000`)로
+///   열어 `regular -> NTFS reparse/심링크(\.\pipe\...)` 교체 경합을 파이프 연결 없이 차단·퇴거한다.
+/// - 기타 비-Unix/비-Windows: 표준 `File::open` + `handle_open_cache_error` (동일 캐시 디렉터리 쓰기 권한자 전제).
+#[cfg(unix)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Windows cache contract: symlink/reparse candidates are misses and are never followed or opened.
+    if was_symlink {
+        return None;
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    match std::fs::File::open(path) {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+fn open_regular_cache_file_after_precheck(
+    path: &std::path::Path,
+    was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    open_regular_cache_file_checked(path, was_symlink, precheck_md)
+}
+
+#[cfg(test)]
+fn open_regular_cache_file(
+    path: &std::path::Path,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
+    open_regular_cache_file_after_precheck(path, was_symlink, &precheck_md)
 }
 
 /// 임시 캐시 파일을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않고
@@ -201,29 +394,50 @@ pub fn load_resolve_head_cache(
     use std::io::Read as _;
     let hkey = head_cache_key_hex(wrapped, line);
     let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
-    let mut f = std::fs::File::open(&path).ok()?;
-    let opened_md = f.metadata().ok()?;
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(&path, was_symlink, &precheck_md)?;
+    // 손상·상한 초과 판정 시 페이로드 전체를 힙에 올리기 전에 헤더·길이를 선검증하고,
+    // 잠금+신원 대조로 동시 발행된 유효 팩을 보존하며 손상 파일만 퇴거한다 (`#62` nb-3, `#68` nb-3).
+    let evict = |f: std::fs::File| {
+        drop(f);
+        evict_corrupt_cache_file(&path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < HEAD_ENVELOPE_HEADER_LEN as u64 || file_len > MAX_RESOLVE_HEAD_ENVELOPE_BYTES {
+        evict(f);
         return None;
     }
-    drop(f);
-    // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로 동시 발행된 유효 팩을
-    // 보존한다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
-    if buf.len() < HEAD_ENVELOPE_HEADER_LEN || &buf[..8] != HEAD_ENVELOPE_MAGIC {
-        evict_corrupt_cache_file(&path, &opened_md);
+    let mut hdr = [0u8; HEAD_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != HEAD_ENVELOPE_MAGIC {
+        evict(f);
         return None;
     }
     let stored_len = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
     ]);
-    let stored_hash = &buf[16..48];
-    let payload = &buf[HEAD_ENVELOPE_HEADER_LEN..];
-    if stored_len != payload.len() as u64 || stored_hash != head_envelope_digest(&hkey, payload) {
+    if stored_len != file_len - HEAD_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != head_envelope_digest(&hkey, &payload) {
         evict_corrupt_cache_file(&path, &opened_md);
         return None;
     }
-    match serde_json::from_slice::<CachedLawHead>(payload) {
+    match serde_json::from_slice::<CachedLawHead>(&payload) {
         Ok(ch) => Some(ch.into_head()),
         Err(_) => {
             evict_corrupt_cache_file(&path, &opened_md);
@@ -287,7 +501,8 @@ pub fn store_resolve_head_cache_atomic(
 }
 
 /// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`, `#39`).
-/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`.
+/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`. 파일은 `KLWRL01\0` 봉투
+/// (매직 + 길이 + 키 바인딩 SHA-256)로만 쓰고 읽는다 (`#66` PR-1b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedResolveLaw {
     pub witness: ResolveWitness,
@@ -309,7 +524,74 @@ impl CachedResolveLaw {
     }
 }
 
-/// 임시 파일 작성 + `sync_all` 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
+/// `KLWRL01\0` 봉투(매직 + 길이 + 키 바인딩 SHA-256)를 선검증해 `CachedResolveLaw`를 복원한다.
+/// 봉투 또는 JSON 손상 시 잠금+신원 대조로 퇴거하고 `None`을 반환해 미스·재계산으로 자가 치유한다
+/// (`INV-07`). 파일명 stem(`ckey`)을 다이제스트에 바인딩하므로 다른 키의 유효 봉투를 복사해 와도
+/// 거부된다.
+pub fn load_resolve_cache_entry(path: &std::path::Path) -> Option<CachedResolveLaw> {
+    load_resolve_cache_entry_with_max(path, MAX_RESOLVE_LAW_ENVELOPE_BYTES)
+}
+
+fn load_resolve_cache_entry_with_max(
+    path: &std::path::Path,
+    max_envelope_bytes: u64,
+) -> Option<CachedResolveLaw> {
+    use std::io::Read as _;
+    let ckey = law_cache_key_from_path(path)?;
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(path, was_symlink, &precheck_md)?;
+    let evict = |f: std::fs::File| {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < LAW_ENVELOPE_HEADER_LEN as u64 || file_len > max_envelope_bytes {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; LAW_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != LAW_ENVELOPE_MAGIC {
+        evict(f);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if stored_len != file_len - LAW_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != law_envelope_digest(ckey, &payload) {
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    match serde_json::from_slice::<CachedResolveLaw>(&payload) {
+        Ok(entry) => Some(entry),
+        Err(_) => {
+            evict_corrupt_cache_file(path, &opened_md);
+            None
+        }
+    }
+}
+
+/// 등급 B(`INV-07`): `create_new` 임시 파일에 `KLWRL01\0` 봉투를 쓰고 `flush`·닫기 후 잠금 아래
+/// 원자 `rename`만 한다. 파일당 `sync_all` 생략은 `load_resolve_cache_entry`가 소비 전에 매직·
+/// 길이·기대 키 바인딩 SHA-256을 선검증하고 불일치 시 신원 대조 퇴거+미스로 자가 치유하기
+/// 때문에 크래시 뒤 0B·절단·내부 0x00 페이지를 0-Diff 재계산으로 흡수한다.
 pub fn write_resolve_cache_atomic(
     dst: &std::path::Path,
     entry: &CachedResolveLaw,
@@ -318,11 +600,15 @@ pub fn write_resolve_cache_atomic(
     use std::sync::atomic::{AtomicU64, Ordering};
     static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    let ckey = law_cache_key_from_path(dst).ok_or_else(|| {
+        format!("resolve cache path has no 64-hex key stem: {}", dst.display())
+    })?;
     let parent = dst
         .parent()
         .ok_or_else(|| format!("resolve cache path has no parent: {}", dst.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| format!("resolve cache mkdir: {e}"))?;
     let bytes = serde_json::to_vec(entry).map_err(|e| format!("resolve cache encode: {e}"))?;
+    let digest = law_envelope_digest(ckey, &bytes);
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
@@ -333,9 +619,12 @@ pub fn write_resolve_cache_atomic(
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("resolve cache write tmp: {e}"))?;
+        f.write_all(LAW_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(bytes.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(&bytes).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -8203,5 +8492,521 @@ mod tests {
             v["expired"] = bad.clone();
             assert!(serde_json::from_str::<Law>(&v.to_string()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn resolve_envelope_loaders_enforce_size_cap_and_evict_all_corrupt_branches_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_env68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let line = r#"{"id":"000100","name":"기본법","articles":[]}"#;
+        let law_path = resolve_cache_entry_path(&dir, false, true, line);
+        let ckey = law_cache_key_from_path(&law_path).unwrap().to_string();
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: "{\"ref\":1}\n".into(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let exact_len = valid_bytes.len() as u64;
+        assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry.clone()));
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len),
+            Some(valid_entry.clone()),
+            "exact max_envelope_bytes boundary must load"
+        );
+        assert!(law_path.is_file(), "valid law envelope must remain on disk");
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len - 1),
+            None,
+            "valid envelope exceeding max_envelope_bytes by 1 byte must be rejected"
+        );
+        assert!(
+            !law_path.exists(),
+            "valid envelope exceeding max_envelope_bytes must be evicted"
+        );
+
+        {
+            let f = std::fs::File::create(&law_path).unwrap();
+            f.set_len(MAX_RESOLVE_LAW_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(
+            !law_path.exists(),
+            "oversize law envelope (> 64 MiB) must be evicted without loading payload"
+        );
+
+        std::fs::create_dir_all(&law_path).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(law_path.is_dir(), "non-regular directory entry must not be unlinked");
+        std::fs::remove_dir(&law_path).unwrap();
+
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_len = valid_bytes.clone();
+        let fake_len = ((valid_bytes.len() - LAW_ENVELOPE_HEADER_LEN + 1) as u64).to_le_bytes();
+        bad_len[8..16].copy_from_slice(&fake_len);
+        let mut bad_digest = valid_bytes.clone();
+        let last_idx = bad_digest.len() - 1;
+        bad_digest[last_idx] ^= 0x01;
+        let bad_json_payload = b"{not_valid_json";
+        let mut bad_json = Vec::with_capacity(LAW_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        bad_json.extend_from_slice(LAW_ENVELOPE_MAGIC);
+        bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        bad_json.extend_from_slice(&law_envelope_digest(&ckey, bad_json_payload));
+        bad_json.extend_from_slice(bad_json_payload);
+
+        for (label, corrupt_bytes) in [
+            ("short_header", &b"KLWRL01\0short"[..]),
+            ("bad_magic", bad_magic.as_slice()),
+            ("bad_stored_len", bad_len.as_slice()),
+            ("bad_sha256", bad_digest.as_slice()),
+            ("valid_envelope_bad_json", bad_json.as_slice()),
+        ] {
+            std::fs::write(&law_path, corrupt_bytes).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None, "{label}");
+            assert!(!law_path.exists(), "corrupt branch `{label}` must evict pack");
+        }
+
+        let h = head("000100", "법률", "기본법", "", false, &[1000]);
+        store_resolve_head_cache_atomic(&dir, false, line, &h).unwrap();
+        let head_path = resolve_head_cache_entry_path(&dir, false, line);
+        assert!(load_resolve_head_cache(&dir, false, line).is_some());
+        assert!(head_path.is_file());
+
+        {
+            let f = std::fs::File::create(&head_path).unwrap();
+            f.set_len(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "oversize LawHead envelope must be evicted");
+
+        let hkey = head_cache_key_hex(false, line);
+        let mut head_bad_json = Vec::with_capacity(HEAD_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        head_bad_json.extend_from_slice(HEAD_ENVELOPE_MAGIC);
+        head_bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        head_bad_json.extend_from_slice(&head_envelope_digest(&hkey, bad_json_payload));
+        head_bad_json.extend_from_slice(bad_json_payload);
+        std::fs::write(&head_path, &head_bad_json).unwrap();
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "LawHead bad JSON must be evicted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1/3: FIFO·심링크→FIFO는 open 없이 즉시 미스+퇴거, 심링크→정규
+    /// 파일은 정상 로드, head 봉투 `== 16 MiB` 경계 양성/`+1` 음성 대조 (INV-10).
+    #[test]
+    fn cache_loaders_fifo_precheck_and_head_exact_cap_boundary_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_fifo68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"id":"000100","name":"기본법","articles":[]}"#;
+        let law_path = resolve_cache_entry_path(&dir, false, true, line);
+        let head_path = resolve_head_cache_entry_path(&dir, false, line);
+        std::fs::create_dir_all(law_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+
+        // head == MAX(16 MiB) 유효 봉투는 로드되고, MAX+1 유효 봉투는 퇴거된다.
+        // `>`를 `>=`로 바꾸는 뮤테이션을 이 양성 대조가 사살한다.
+        let hkey = head_cache_key_hex(false, line);
+        let make_head_envelope = |total_len: u64| -> Vec<u8> {
+            let payload_len = (total_len - HEAD_ENVELOPE_HEADER_LEN as u64) as usize;
+            let base = CachedLawHead {
+                id: "000100".into(),
+                kind: "법률".into(),
+                name: String::new(),
+                org: String::new(),
+                context: false,
+                expired: Vec::new(),
+                articles: Vec::new(),
+            };
+            let base_len = serde_json::to_vec(&base).unwrap().len();
+            let padded = CachedLawHead {
+                name: "x".repeat(payload_len - base_len),
+                ..base
+            };
+            let payload = serde_json::to_vec(&padded).unwrap();
+            assert_eq!(payload.len(), payload_len);
+            let mut env = Vec::with_capacity(total_len as usize);
+            env.extend_from_slice(HEAD_ENVELOPE_MAGIC);
+            env.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            env.extend_from_slice(&head_envelope_digest(&hkey, &payload));
+            env.extend_from_slice(&payload);
+            assert_eq!(env.len() as u64, total_len);
+            env
+        };
+        std::fs::write(
+            &head_path,
+            make_head_envelope(MAX_RESOLVE_HEAD_ENVELOPE_BYTES),
+        )
+        .unwrap();
+        let loaded = load_resolve_head_cache(&dir, false, line)
+            .expect("head envelope exactly at 16 MiB cap must load");
+        assert_eq!(loaded.id, "000100");
+        assert!(head_path.is_file(), "exact-cap head envelope must remain");
+        std::fs::write(
+            &head_path,
+            make_head_envelope(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1),
+        )
+        .unwrap();
+        assert!(
+            load_resolve_head_cache(&dir, false, line).is_none(),
+            "head envelope at cap + 1 must be rejected"
+        );
+        assert!(!head_path.exists(), "cap + 1 head envelope must be evicted");
+
+        #[cfg(unix)]
+        {
+            let mkfifo = |p: &std::path::Path| {
+                use std::os::unix::ffi::OsStrExt as _;
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            };
+            // 직접 놓인 FIFO: 멈추지 않고 즉시 미스+퇴거 (law·head 모두).
+            mkfifo(&law_path);
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "FIFO law entry must be evicted without opening it"
+            );
+            mkfifo(&head_path);
+            assert!(load_resolve_head_cache(&dir, false, line).is_none());
+            assert!(
+                std::fs::symlink_metadata(&head_path).is_err(),
+                "FIFO head entry must be evicted without opening it"
+            );
+            // 심링크→FIFO: 링크만 퇴거하고 FIFO 대상은 보존한다.
+            let fifo_target = dir.join("fifo_target");
+            mkfifo(&fifo_target);
+            std::os::unix::fs::symlink(&fifo_target, &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "symlink to FIFO must be evicted"
+            );
+            assert!(
+                std::fs::symlink_metadata(&fifo_target).is_ok(),
+                "FIFO target must be preserved"
+            );
+            // 끊긴 심링크: 링크만 퇴거한다.
+            std::os::unix::fs::symlink(dir.join("missing_target"), &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "dangling symlink must be evicted"
+            );
+            // 심링크→정규 파일(유효 봉투)은 정상 로드되고 링크·대상 모두 남는다.
+            let valid_entry = CachedResolveLaw {
+                witness: ResolveWitness::default(),
+                cited_targets_head_hash: "a".repeat(64),
+                r: String::new(),
+                d: String::new(),
+                j: String::new(),
+                a: String::new(),
+                counts: [0, 0, 0, 0],
+            };
+            let real_path = dir.join("real_entry.pack");
+            // 파일명 stem이 ckey와 달라 다이제스트 바인딩에 걸리므로, 유효 봉투를
+            // law_path에 쓴 뒤 대상 파일로 옮기고 링크를 건다.
+            write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+            std::fs::rename(&law_path, &real_path).unwrap();
+            std::os::unix::fs::symlink(&real_path, &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry));
+            assert!(std::fs::symlink_metadata(&law_path).is_ok());
+            assert!(real_path.is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1 TOCTOU 회귀: 선확인을 통과한 경로가 `open` 직전에 FIFO로 교체된
+    /// 상황을 실제 FIFO로 재현해 `open_regular_cache_file`을 직접 통과시킨다.
+    /// `O_NONBLOCK` open이므로 쓰기 쪽이 없어도 즉시 반환하고, 디스크립터 메타데이터의
+    /// `is_file()` 재확인으로 미스+즉시 신원 대조 퇴거되어야 한다(INV-10). `O_NONBLOCK`을
+    /// 떼면 open이 무기한 블록되어 이 시험이 시간 초과로 실패한다(뮤테이션 사살).
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_cache_file_fifo_toctou_nonblocking_eviction_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_fifo_toctou68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkfifo = |p: &std::path::Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+        let open_with_timeout = |p: &std::path::Path,
+                                 was_symlink: bool,
+                                 precheck_md: &std::fs::Metadata|
+         -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = p.to_path_buf();
+            let precheck_md = precheck_md.clone();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(
+                    open_regular_cache_file_after_precheck(&path, was_symlink, &precheck_md)
+                        .is_some(),
+                );
+            });
+            let opened = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO open must return immediately via O_NONBLOCK");
+            worker.join().unwrap();
+            opened
+        };
+
+        // 선확인 시점엔 정규 파일을 통과시키고, open 직전 FIFO로 교체한 상태.
+        let entry = dir.join("entry.pack");
+        std::fs::write(&entry, b"placeholder").unwrap();
+        let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&entry).unwrap();
+        std::fs::remove_file(&entry).unwrap();
+        mkfifo(&entry);
+        assert!(
+            !open_with_timeout(&entry, was_symlink, &precheck_md),
+            "FIFO replacement must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "FIFO replacement must be evicted immediately"
+        );
+
+        // 심링크→FIFO 교체: 링크만 퇴거하고 FIFO 대상은 보존한다.
+        let fifo_target = dir.join("fifo_target");
+        mkfifo(&fifo_target);
+        std::os::unix::fs::symlink(&fifo_target, &entry).unwrap();
+        assert!(
+            open_regular_cache_file(&entry).is_none(),
+            "symlink to FIFO must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "symlink to FIFO must be evicted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_target).is_ok(),
+            "FIFO target must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_error_eviction_and_concurrent_reader_race_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kr68_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = dir.join("01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let law_path = shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+
+        // 1) TOCTOU AF_UNIX socket + symlink-to-socket (target preserved, link evicted)
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (socket_precheck_md, socket_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(&law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            socket_was_symlink,
+            &socket_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "AF_UNIX socket must be evicted");
+        drop(sock);
+
+        let sock_target = dir.join("ext_sock");
+        let _sock2 = std::os::unix::net::UnixListener::bind(&sock_target).unwrap();
+        std::os::unix::fs::symlink(&sock_target, &law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "symlink to socket must be evicted");
+        assert!(std::fs::symlink_metadata(&sock_target).is_ok(), "external socket target must be preserved");
+        drop(_sock2);
+
+        // 2) TOCTOU dangling & ELOOP self-symlink
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (link_precheck_md, link_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            link_was_symlink,
+            &link_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "dangling symlink must be evicted"
+        );
+
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (loop_precheck_md, loop_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        std::os::unix::fs::symlink(&law_path, &law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            loop_was_symlink,
+            &loop_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "ELOOP self-symlink must be evicted");
+
+        // 3) 0o000 unreadable regular file via full public load_resolve_cache_entry (klaw-g1-gate read-only path)
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: String::new(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        std::fs::set_permissions(&law_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "0o000 unreadable entry must be evicted on first miss");
+
+        // 4) Concurrent full-reader swap race (load_resolve_cache_entry vs atomic swaps)
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = std::sync::Arc::clone(&stop);
+        let shard_w = shard.clone();
+        let law_w = law_path.clone();
+        let writer = std::thread::spawn(move || {
+            for step in 0..120u32 {
+                let stage = shard_w.join(format!(".swap_{step}"));
+                let _ = std::fs::remove_file(&stage);
+                match step % 4 {
+                    0 => {
+                        std::fs::write(&stage, &valid_bytes).unwrap();
+                    }
+                    1 => {
+                        let c = std::ffi::CString::new(stage.as_os_str().as_bytes()).unwrap();
+                        unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+                    }
+                    2 => {
+                        let _s = std::os::unix::net::UnixListener::bind(&stage).unwrap();
+                    }
+                    _ => {
+                        let _ = std::os::unix::fs::symlink(shard_w.join("nonexistent"), &stage);
+                    }
+                }
+                let _ = std::fs::rename(&stage, &law_w);
+            }
+            stop_w.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let law_r = law_path.clone();
+        let expected_r = valid_entry.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) || reads < 40 {
+                if let Some(ent) = load_resolve_cache_entry(&law_r) {
+                    assert_eq!(ent, expected_r);
+                }
+                reads += 1;
+            }
+            let _ = tx.send(reads);
+        });
+        let reads = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("concurrent load_resolve_cache_entry must not block");
+        assert!(reads >= 40);
+        writer.join().unwrap();
+        reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_error_eviction_is_bound_to_precheck_identity_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_precheck_identity68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let entry =
+            shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+        let expected = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: String::new(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+        let permission_denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "probe");
+
+        // Positive control: the exact prechecked inode is still evicted on PermissionDenied.
+        std::fs::write(&entry, b"unreadable-entry").unwrap();
+        let (same_md, _) = precheck_regular_cache_file_info(&entry).unwrap();
+        handle_open_cache_error(&entry, &permission_denied, &same_md);
+        assert!(std::fs::symlink_metadata(&entry).is_err());
+
+        // Negative control (INV-10): atomically publish a new valid file after precheck;
+        // a delayed PermissionDenied for the old inode must not evict the replacement.
+        std::fs::write(&entry, b"stale-entry").unwrap();
+        let (stale_md, _) = precheck_regular_cache_file_info(&entry).unwrap();
+        write_resolve_cache_atomic(&entry, &expected).unwrap();
+        handle_open_cache_error(&entry, &permission_denied, &stale_md);
+        assert!(
+            entry.is_file(),
+            "delayed error must preserve the concurrent cache publish"
+        );
+        assert_eq!(load_resolve_cache_entry(&entry), Some(expected));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prechecked_symlink_is_miss_without_opening_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_windows_link68_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("entry.pack");
+        std::fs::write(&entry, b"regular target stays intact").unwrap();
+        let precheck_md = std::fs::metadata(&entry).unwrap();
+        assert!(open_regular_cache_file_checked(&entry, true, &precheck_md).is_none());
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            b"regular target stays intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

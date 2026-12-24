@@ -618,6 +618,7 @@ dependencies = [
  "fancy-regex",
  "indexmap",
  "klaw-xml",
+ "libc",
  "rayon",
  "regex",
  "roxmltree",

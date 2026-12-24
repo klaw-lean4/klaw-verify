@@ -14,9 +14,9 @@ use indexmap::IndexMap;
 use klaw_check::py::{dumps as check_dumps, Code};
 use klaw_check::{compact_law, CachedLaw, Checker, Law as CheckLaw, LawIn, Node};
 use klaw_resolve::{
-    annex_one, resolve_cache_entry_path, resolve_cache_version_dir, resolve_one,
-    resolve_one_tracked, write_annex, write_deleg, write_ref, write_resolve_cache_atomic,
-    CachedResolveLaw, Ctx as ResolveCtx, Law as ResolveLaw, LawHead,
+    annex_one, load_resolve_cache_entry, resolve_cache_entry_path, resolve_cache_version_dir,
+    resolve_one, resolve_one_tracked, write_annex, write_deleg, write_ref,
+    write_resolve_cache_atomic, CachedResolveLaw, Ctx as ResolveCtx, Law as ResolveLaw, LawHead,
 };
 use klaw_sem::chains::{delegation_chains, LawBrief};
 use klaw_sem::junyong::{self, JunyongEnv};
@@ -228,18 +228,17 @@ fn run_pipeline_snapshot_opts(
             continue;
         }
         if let Some(rcd) = &res_cache_dir {
-            // G1 게이트는 항상 annex_one 결과를 함께 기록하므로 annex=true 키와 2자리 샤딩 경로를 공유한다.
+            // G1 게이트는 항상 annex_one 결과를 함께 기록하므로 annex=true 키와
+            // `laws/env1/<xx>/<ckey>.pack` 봉투 경로를 공유한다 (`#66` PR-1b).
             let cp = resolve_cache_entry_path(rcd, false, true, line);
-            if let Ok(cb) = fs::read(&cp) {
-                if let Ok(ent) = serde_json::from_slice::<CachedResolveLaw>(&cb) {
-                    if !check_witness || ent.is_valid_in(&rctx) {
-                        counters.resolve_hits += 1;
-                        refs_buf.push_str(&ent.r);
-                        deleg_buf.push_str(&ent.d);
-                        jun_buf.push_str(&ent.j);
-                        annex_buf.push_str(&ent.a);
-                        continue;
-                    }
+            if let Some(ent) = load_resolve_cache_entry(&cp) {
+                if !check_witness || ent.is_valid_in(&rctx) {
+                    counters.resolve_hits += 1;
+                    refs_buf.push_str(&ent.r);
+                    deleg_buf.push_str(&ent.d);
+                    jun_buf.push_str(&ent.j);
+                    annex_buf.push_str(&ent.a);
+                    continue;
                 }
             }
             let rlaw: ResolveLaw = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -1393,11 +1392,18 @@ mod tests {
             "expected sharded annex=true cache entry at {}",
             expected_sharded_path.display()
         );
+        assert!(
+            expected_sharded_path.to_string_lossy().contains("/laws/env1/"),
+            "resolve law cache must live under the versioned laws/env1 subdirectory: {}",
+            expected_sharded_path.display()
+        );
+        let raw_envelope = fs::read(&expected_sharded_path).unwrap();
+        assert_eq!(&raw_envelope[..8], b"KLWRL01\0", "resolve law cache must be KLWRL01-enveloped");
         // annex=false 키로는 항목이 섞이지 않아야 한다 (음성 대조).
         let non_annex_path = resolve_cache_entry_path(&ver_dir, false, false, &law_a_line);
         assert!(!non_annex_path.exists());
-        let decoded: CachedResolveLaw =
-            serde_json::from_slice(&fs::read(&expected_sharded_path).unwrap()).unwrap();
+        let decoded = load_resolve_cache_entry(&expected_sharded_path)
+            .expect("enveloped sharded annex=true cache entry must load");
         assert_eq!(decoded.counts[0], 2, "expected 2 expanded refs in counts[0]");
 
         // 2) 클린 빌드 (v2)

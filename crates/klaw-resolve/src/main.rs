@@ -20,7 +20,7 @@
 //! 입력과 겹치는 자리(입력을 절삭하게 되는 자리)는 시작 전에 거부한다 (#762).
 
 use klaw_resolve::{
-    annex_scan, evict_corrupt_cache_file, load_resolve_head_cache, resolve_cache_entry_path,
+    annex_scan, load_resolve_cache_entry, load_resolve_head_cache, resolve_cache_entry_path,
     resolve_cache_version_dir,
     resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic, write_annex, write_deleg,
     write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law, LawHead,
@@ -1007,32 +1007,19 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         let cpath = bdir_ref
                             .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
                         if let Some(cpath) = &cpath {
-                            // 손상 항목은 무조건 삭제하지 않는다: 연 파일 신원을 들고 있다가
-                            // 잠금+신원 대조로 퇴거해 동시 발행된 유효 항목을 보존한다 (`#62` nb-3).
-                            let opened = fs::File::open(cpath).and_then(|mut f| {
-                                use std::io::Read as _;
-                                let md = f.metadata()?;
-                                let mut bytes = Vec::new();
-                                f.read_to_end(&mut bytes)?;
-                                Ok((md, bytes))
-                            });
-                            if let Ok((opened_md, cbytes)) = opened {
-                                match serde_json::from_slice::<CachedResolveLaw>(&cbytes) {
-                                    Ok(entry) => {
-                                        if entry.is_valid_in(ctx) {
-                                            return Ok(Some((
-                                                entry.r,
-                                                entry.d,
-                                                entry.j,
-                                                entry.a,
-                                                entry.counts,
-                                                true,
-                                            )));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        evict_corrupt_cache_file(cpath, &opened_md);
-                                    }
+                            // 봉투(`KLWRL01\0`) 검증·손상 격리 퇴거는 `load_resolve_cache_entry` 가
+                            // 잠금+신원 대조로 수행한다 (`#62` nb-3, `#66` PR-1b). 증인이 현재
+                            // 문맥에서 유효할 때만 복원한다.
+                            if let Some(entry) = load_resolve_cache_entry(cpath) {
+                                if entry.is_valid_in(ctx) {
+                                    return Ok(Some((
+                                        entry.r,
+                                        entry.d,
+                                        entry.j,
+                                        entry.a,
+                                        entry.counts,
+                                        true,
+                                    )));
                                 }
                             }
                         }
@@ -1904,27 +1891,56 @@ mod tests {
         assert_eq!((st_hit.head_cache_hits, st_hit.head_cache_misses), (3, 0));
         assert_eq!((st_hit.cache_hits, st_hit.cache_misses), (Some(3), 0));
 
-        // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 법령별 *.json 캐시 손상 주입
+        // heads/*.pack (KLWRH01 봉투: 비트 반전·헤더 절단) 및 laws/env1/*.pack (KLWRL01 봉투)
+        // 캐시 손상 주입. 무봉투 구 `.json` 캐시 파일은 새 레이아웃에서 만들지 않는다.
+        // 형제 PR(`#67`)의 3인자 `collect_files(&cache_dir, &mut hp2, &mut Vec::new())` 호출과
+        // 충돌하지 않도록 3인자 시그니처(LawHead `.pack` + 구 `.json`)를 유지하고,
+        // `laws/env1/*.pack` 은 별도 헬퍼로 모은다.
         fn collect_files(dir: &Path, packs: &mut Vec<PathBuf>, jsons: &mut Vec<PathBuf>) {
             if let Ok(rd) = fs::read_dir(dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
                     if p.is_dir() {
                         collect_files(&p, packs, jsons);
-                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
-                        packs.push(p);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("json") {
                         jsons.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack") {
+                        let s = p.to_string_lossy();
+                        if s.contains("/heads/") {
+                            packs.push(p);
+                        } else if !s.contains("/laws/env1/") {
+                            panic!("unexpected pack path: {}", p.display());
+                        }
                     }
                 }
             }
         }
-        let (mut head_packs, mut law_jsons) = (Vec::new(), Vec::new());
+        fn collect_law_packs(dir: &Path, law_packs: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_law_packs(&p, law_packs);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("pack")
+                        && p.to_string_lossy().contains("/laws/env1/")
+                    {
+                        law_packs.push(p);
+                    }
+                }
+            }
+        }
+        let (mut head_packs, mut law_packs, mut law_jsons) = (Vec::new(), Vec::new(), Vec::new());
         collect_files(&cache_dir, &mut head_packs, &mut law_jsons);
+        collect_law_packs(&cache_dir, &mut law_packs);
         head_packs.sort();
-        law_jsons.sort();
+        law_packs.sort();
         assert_eq!(head_packs.len(), 3, "expected 3 LawHead .pack entries");
-        assert_eq!(law_jsons.len(), 3, "expected 3 CachedResolveLaw .json entries");
+        assert_eq!(law_packs.len(), 3, "expected 3 CachedResolveLaw .pack entries under laws/env1/");
+        assert!(law_jsons.is_empty(), "legacy unenveloped .json cache files must not exist: {law_jsons:?}");
+        for p in &law_packs {
+            let bytes = fs::read(p).unwrap();
+            assert_eq!(&bytes[..8], b"KLWRL01\0", "law cache must use KLWRL01 envelope: {}", p.display());
+        }
 
         for (i, p) in head_packs.iter().enumerate() {
             match i % 3 {
@@ -1955,14 +1971,14 @@ mod tests {
                 }
             }
         }
-        for (i, p) in law_jsons.iter().enumerate() {
+        for (i, p) in law_packs.iter().enumerate() {
             if i % 2 == 0 {
                 fs::write(p, b"{\"witness\":\"corrupt_truncated").unwrap();
             } else {
-                let mut val: serde_json::Value =
-                    serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
-                val["cited_targets_head_hash"] = serde_json::Value::String(String::new());
-                fs::write(p, serde_json::to_vec(&val).unwrap()).unwrap();
+                let mut b = fs::read(p).unwrap();
+                let last = b.len() - 1;
+                b[last] ^= 0x80;
+                fs::write(p, b).unwrap();
             }
         }
 
@@ -2081,6 +2097,188 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv07_tier_b_resolve_law_cache_envelope_version_separation_four_class_corruption_zero_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_resolve_tier_b_pr1b_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+
+        let run_stats = |law_file: &Path, out_dir: &Path, cdir: Option<&Path>| -> Stats {
+            resolve_all(Opts {
+                probe: false,
+                help: false,
+                jobs: Some(2),
+                annex: true,
+                out: Some(out_dir.to_path_buf()),
+                inputs: vec![law_file.to_path_buf()],
+                cache_dir: cdir.map(Path::to_path_buf),
+            })
+            .unwrap()
+        };
+
+        let l0 = r#"{"id":"000100","name":"기본절차법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 세부 사항은 대통령령으로 정하며 별표 1과 같다.","deleted":false,"paras":[]},{"code":2000,"text":"제2조 기준이다.","deleted":false,"paras":[]}]}"#.to_string();
+        // 시행령 1건이 「기본절차법」 제2조를 160개 조문에서 인용해 `CachedResolveLaw` 페이로드(r 필드)를
+        // 8 KiB 넘게 키운다(내부 4 KiB 0x00 페이지 손상 클래스용).
+        let mut arts = Vec::with_capacity(160);
+        for i in 0..160 {
+            arts.push(format!(
+                "{{\"code\":{},\"text\":\"제{}조 「기본절차법」 제2조를 준용한다.\",\"deleted\":false,\"paras\":[]}}",
+                1000 + i * 10,
+                i + 1
+            ));
+        }
+        let big_law = format!(
+            "{{\"id\":\"000200\",\"name\":\"기본절차법 시행령\",\"org\":\"\",\"annex_known\":false,\"articles\":[{}]}}",
+            arts.join(",")
+        );
+        let l2 = r#"{"id":"000300","name":"연계절차법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「기본절차법」 제1조에 따른다.","deleted":false,"paras":[]}]}"#.to_string();
+        let l3 = r#"{"id":"000400","name":"독립회계법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 보존 기간은 3년이다.","deleted":false,"paras":[]}]}"#.to_string();
+        let law_lines = [l0, big_law, l2, l3];
+        let laws_p = root.join("laws.jsonl");
+        fs::write(&laws_p, format!("{}\n", law_lines.join("\n"))).unwrap();
+
+        let assert_zero_diff = |cold: &Path, inc: &Path, label: &str| {
+            for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+                assert_eq!(
+                    fs::read(cold.join(f)).unwrap(),
+                    fs::read(inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        let out_cold = root.join("out_cold");
+        run_stats(&laws_p, &out_cold, None);
+        let st_warm = run_stats(&laws_p, &root.join("out_warm"), Some(&cache_dir));
+        assert_eq!((st_warm.head_cache_hits, st_warm.head_cache_misses), (0, 4));
+        assert_eq!((st_warm.cache_hits, st_warm.cache_misses), (Some(0), 4));
+        let out_hit = root.join("out_hit");
+        let st_hit = run_stats(&laws_p, &out_hit, Some(&cache_dir));
+        assert_eq!((st_hit.head_cache_hits, st_hit.head_cache_misses), (4, 0));
+        assert_eq!((st_hit.cache_hits, st_hit.cache_misses), (Some(4), 0));
+        assert_zero_diff(&out_cold, &out_hit, "warm_hit");
+
+        fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        collect_ext(&p, ext, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let ver_dir = cache_dir.join(resolve_cache_version_dir());
+        let law_env = ver_dir.join("laws").join("env1");
+        let mut law_packs = Vec::new();
+        collect_ext(&law_env, "pack", &mut law_packs);
+        law_packs.sort();
+        assert_eq!(law_packs.len(), 4, "expected 4 CachedResolveLaw env1 packs");
+        for p in &law_packs {
+            let b = fs::read(p).unwrap();
+            assert_eq!(&b[..8], b"KLWRL01\0", "law envelope magic: {}", p.display());
+        }
+        let mut all_json = Vec::new();
+        collect_ext(&cache_dir, "json", &mut all_json);
+        assert!(
+            all_json.is_empty(),
+            "legacy unenveloped CachedResolveLaw .json files must not exist: {all_json:?}"
+        );
+        assert!(
+            law_packs
+                .iter()
+                .any(|p| fs::metadata(p).unwrap().len() > (8 + 8 + 32 + 8192) as u64),
+            "resolve law fixture payload must exceed one interior 4 KiB page + header"
+        );
+
+        // INV-10 버전 분리 음성 대조: 봉투 페이로드를 무봉투 구 경로 `<ver>/<xx>/<ckey>.json`에
+        // 심어 두고 새 env1 팩을 지우면, 새 로더는 구 파일을 읽지 않고 미스·재계산해야 한다.
+        let cpath = resolve_cache_entry_path(&ver_dir, false, true, &law_lines[0]);
+        assert!(cpath.is_file());
+        let ckey = cpath.file_stem().unwrap().to_str().unwrap().to_string();
+        let payload = fs::read(&cpath).unwrap()[48..].to_vec();
+        let legacy_path = ver_dir.join(&ckey[0..2]).join(format!("{ckey}.json"));
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        fs::write(&legacy_path, &payload).unwrap();
+        fs::remove_file(&cpath).unwrap();
+
+        let out_sep = root.join("out_sep");
+        let st_sep = run_stats(&laws_p, &out_sep, Some(&cache_dir));
+        assert_eq!(
+            (st_sep.cache_hits, st_sep.cache_misses),
+            (Some(3), 1),
+            "legacy raw CachedResolveLaw JSON must never be consumed as a hit"
+        );
+        assert_zero_diff(&out_cold, &out_sep, "legacy_version_separation");
+        assert!(legacy_path.is_file(), "legacy raw file is untouched, never read");
+        let st_sep_rehit = run_stats(&laws_p, &root.join("out_sep_rehit"), Some(&cache_dir));
+        assert_eq!((st_sep_rehit.cache_hits, st_sep_rehit.cache_misses), (Some(4), 0));
+
+        // INV-07 4종 손상: 0B · 헤더 절단 · 내부 4 KiB 0x00 페이지 · 타 키 유효 봉투 치환.
+        let mut packs_now = Vec::new();
+        collect_ext(&law_env, "pack", &mut packs_now);
+        packs_now.sort();
+        assert_eq!(packs_now.len(), 4);
+        let big_idx = packs_now
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| fs::metadata(p).unwrap().len())
+            .unwrap()
+            .0;
+        let big_bytes = fs::read(&packs_now[big_idx]).unwrap();
+        assert!(big_bytes.len() > 48 + 8192);
+        let others: Vec<usize> = (0..4).filter(|i| *i != big_idx).collect();
+        fs::write(&packs_now[others[0]], b"").unwrap();
+        fs::write(&packs_now[others[1]], &big_bytes[..24]).unwrap();
+        let mut zeroed = big_bytes.clone();
+        let start = 48 + 4096;
+        for b in &mut zeroed[start..start + 4096] {
+            *b = 0;
+        }
+        assert_ne!(zeroed, big_bytes);
+        fs::write(&packs_now[big_idx], &zeroed).unwrap();
+        fs::write(&packs_now[others[2]], &big_bytes).unwrap();
+
+        let out_heal = root.join("out_heal");
+        let st_heal = run_stats(&laws_p, &out_heal, Some(&cache_dir));
+        assert_eq!(
+            (st_heal.cache_hits, st_heal.cache_misses),
+            (Some(0), 4),
+            "all 4 CachedResolveLaw corruption classes must miss and self-heal"
+        );
+        assert_zero_diff(&out_cold, &out_heal, "four_class_corruption_self_heal");
+        let st_post = run_stats(&laws_p, &root.join("out_post"), Some(&cache_dir));
+        assert_eq!((st_post.cache_hits, st_post.cache_misses), (Some(4), 0));
+
+        // INV-10 봉투 유효·증인 불일치 대조: 봉투는 정상이지만 `cited_targets_head_hash`를 비운
+        // 항목을 기록하면 로더가 봉투를 통과시킨 뒤 `is_valid_in` 음성 대조로 미스·재계산해야 한다.
+        let mut entry = load_resolve_cache_entry(&cpath).expect("regenerated law envelope must load");
+        entry.cited_targets_head_hash.clear();
+        write_resolve_cache_atomic(&cpath, &entry).unwrap();
+        let out_unbound = root.join("out_unbound");
+        let st_unbound = run_stats(&laws_p, &out_unbound, Some(&cache_dir));
+        assert_eq!(
+            (st_unbound.cache_hits, st_unbound.cache_misses),
+            (Some(3), 1),
+            "valid envelope with unbound cited_targets_head_hash must miss and recompute"
+        );
+        assert_zero_diff(&out_cold, &out_unbound, "valid_envelope_unbound_witness");
+        let st_unbound_rehit = run_stats(&laws_p, &root.join("out_unbound_rehit"), Some(&cache_dir));
+        assert_eq!((st_unbound_rehit.cache_hits, st_unbound_rehit.cache_misses), (Some(4), 0));
 
         let _ = fs::remove_dir_all(&root);
     }
