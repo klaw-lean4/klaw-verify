@@ -894,8 +894,12 @@ pub(crate) fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String>
             .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         f.write_all(bytes).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        crate::sem::durable_sync_all(
+            &f,
+            dst.parent().unwrap_or_else(|| Path::new(".")),
+            crate::sem::DurableSyncKind::File,
+        )
+        .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         #[cfg(test)]
         if let Some(parent) = dst.parent() {
             crate::sem::record_confirm_event(

@@ -2258,7 +2258,21 @@ fn cmd_run(o: Opts) {
         // 부분 적중(CoW / 재구축) 또는 콜드 빌드 경로:
         // 미스(`todo_item_indices`) 법령만 열린 `laws_file` 핸들에서 읽어 `sem::worker` 로 병렬 분석한다.
         let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
-        sem::sweep_stale_tmp(&sem_dir, std::time::Duration::from_secs(24 * 3600));
+        let sweep = sem::sweep_stale_tmp(&sem_dir, std::time::Duration::from_secs(24 * 3600));
+        if sweep.removed > 0 {
+            eprintln!(
+                "klaw-sem: 오래된 임시 파일 {}건을 정리했습니다({})",
+                sweep.removed,
+                sem_dir.display()
+            );
+        }
+        if sweep.flock_fail_closed > 0 {
+            eprintln!(
+                "klaw-sem: 경고: flock 미지원/오류로 오래된 임시 파일 {}건을 지우지 못했습니다(fail-closed, 누적 가능): {}",
+                sweep.flock_fail_closed,
+                sem_dir.display()
+            );
+        }
         let env = Env {
             sem_dir: &sem_dir,
             version: &version,
