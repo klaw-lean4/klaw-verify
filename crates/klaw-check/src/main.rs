@@ -713,11 +713,6 @@ fn precheck_regular_cache_file_info(path: &Path) -> Option<(fs::Metadata, bool)>
     }
 }
 
-#[cfg(test)]
-fn precheck_regular_cache_file(path: &Path) -> Option<fs::Metadata> {
-    precheck_regular_cache_file_info(path).map(|(md, _)| md)
-}
-
 /// `open` 자체가 실패(`ENXIO` AF_UNIX 소켓·장치, `ENOENT`/`ELOOP` 끊긴/순환 심링크,
 /// `EACCES` 읽기 권한 상실 잔여 파일)했을 때 잔여 비정규/불능 항목을 신원 대조 아래 퇴거한다.
 /// 일시적 디스크립터 고갈(`EMFILE`/`ENFILE`)로 열린 정상 파일은 퇴거하지 않는다.

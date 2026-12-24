@@ -233,11 +233,6 @@ fn precheck_regular_cache_file_info(
     }
 }
 
-#[cfg(test)]
-fn precheck_regular_cache_file(path: &std::path::Path) -> Option<std::fs::Metadata> {
-    precheck_regular_cache_file_info(path).map(|(md, _)| md)
-}
-
 fn handle_open_cache_error(
     path: &std::path::Path,
     err: &std::io::Error,
