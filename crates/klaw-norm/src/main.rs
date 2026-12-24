@@ -1944,4 +1944,60 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// INV-10: `sha256_file_strict`의 hex 인코딩(`{b:02x}`)과 64 KiB 스트리밍 루프를 고정한다.
+    /// "abc"·65535/65537B 다이제스트에는 `0x00`(65537B는 선행 바이트) 등 한 자리 hex 바이트가 있어
+    /// `{b:02x}` → `{b:x}` 뮤턴트면 길이 62·값 불일치로 실패한다.
+    #[test]
+    fn inv10_sha256_file_strict_pins_zero_padded_lowercase_hex_and_64k_boundaries() {
+        let root = std::env::temp_dir().join(format!("klaw_norm_sha_hex76_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let abc = root.join("abc.bin");
+        fs::write(&abc, b"abc").unwrap();
+        let got_abc = sha256_file_strict(&abc);
+        assert_eq!(got_abc.len(), 64, "SHA-256 hex는 64자여야 함: {got_abc}");
+        assert!(
+            got_abc
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "소문자 hex 64자여야 함: {got_abc}"
+        );
+        assert_eq!(
+            got_abc, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "알려진 SHA-256('abc') 벡터와 zero-padded 소문자 hex가 바이트 동일해야 함"
+        );
+
+        let empty = root.join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            sha256_file_strict(&empty),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // 64 KiB 고정 버퍼 스트리밍 경계(65535/65536/65537B) — Python hashlib 고정값
+        for (n, want) in [
+            (
+                65535usize,
+                "6e1bebca6a8229364a162a72ef064826c4cd7457bf54f190ef782bd9deff3e42",
+            ),
+            (
+                65536usize,
+                "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a",
+            ),
+            (
+                65537usize,
+                "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430",
+            ),
+        ] {
+            let p = root.join(format!("a-{n}.bin"));
+            fs::write(&p, vec![b'a'; n]).unwrap();
+            let got = sha256_file_strict(&p);
+            assert_eq!(got.len(), 64, "{n}B 경계: SHA-256 hex 길이 64 위반: {got}");
+            assert_eq!(got, want, "{n}B 경계 SHA-256 고정값과 불일치");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

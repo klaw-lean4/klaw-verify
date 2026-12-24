@@ -2247,4 +2247,85 @@ mod tests {
         assert!(iv_covers(&[], (10, Some(10))));
         assert!(!iv_covers(&[], (0, None)));
     }
+
+    /// INV-10: `resolve_xml_bytes`는 후보 XML의 SHA-256을 64자 zero-padded 소문자 hex로 계산해
+    /// `want_sha`와 대소문자 무시 비교한다. `{b:02x}` → `{b:x}` 뮤턴트면 해시 일치가 깨져
+    /// 신원 점수가 높은 decoy가 대신 선택된다.
+    #[test]
+    fn inv10_resolve_xml_bytes_matches_zero_padded_sha256_before_identity_fallback() {
+        let dir = std::env::temp_dir().join(format!("klaw_khours_hex76_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // "abc" SHA-256 = ba7816bf… — 0x01·0x03·0x00 바이트를 포함한다.
+        let p_hash = dir.join("hash-match.xml");
+        let p_decoy = dir.join("identity-decoy.xml");
+        fs::write(&p_hash, b"abc").unwrap();
+        let decoy = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령><기본정보><법령ID>100001</법령ID><법령명_한글>동일법</법령명_한글></기본정보></법령>"#;
+        fs::write(&p_decoy, decoy).unwrap();
+
+        let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+        paths.insert(
+            "same.xml".to_string(),
+            vec![
+                p_decoy.to_string_lossy().into_owned(),
+                p_hash.to_string_lossy().into_owned(),
+            ],
+        );
+
+        let law_lower = crate::law::law_of(
+            r#"{"id":"100001","name":"동일법","kind":"법률","file":"same.xml","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","context":false,"articles":[]}"#,
+            false,
+        );
+        assert_eq!(
+            resolve_xml_bytes(&law_lower, &paths),
+            Some(b"abc".to_vec()),
+            "zero-padded want_sha(소문자)와 바이트 동일한 후보가 decoy보다 우선 선택되어야 함"
+        );
+
+        let law_upper = crate::law::law_of(
+            r#"{"id":"100001","name":"동일법","kind":"법률","file":"same.xml","sha256":"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD","context":false,"articles":[]}"#,
+            false,
+        );
+        assert_eq!(
+            resolve_xml_bytes(&law_upper, &paths),
+            Some(b"abc".to_vec()),
+            "eq_ignore_ascii_case: 대문자 want_sha도 해시 일치로 선택되어야 함"
+        );
+
+        // 해시 불일치 시에는 신원 점수 비교로 폴백한다(양성/음성 대조, INV-10).
+        let law_miss = crate::law::law_of(
+            r#"{"id":"100001","name":"동일법","kind":"법률","file":"same.xml","sha256":"0000000000000000000000000000000000000000000000000000000000000000","context":false,"articles":[]}"#,
+            false,
+        );
+        assert_eq!(
+            resolve_xml_bytes(&law_miss, &paths),
+            Some(decoy.as_bytes().to_vec()),
+            "해시 불일치 시 신원 점수가 높은 decoy로 폴백해야 함"
+        );
+
+        // 64 KiB 경계(65537B) 내용의 다이제스트는 선행 0x00 바이트('008ffc…')로 시작한다.
+        let p_boundary = dir.join("boundary.xml");
+        fs::write(&p_boundary, vec![b'a'; 65537]).unwrap();
+        let mut paths_boundary: HashMap<String, Vec<String>> = HashMap::new();
+        paths_boundary.insert(
+            "same.xml".to_string(),
+            vec![
+                p_decoy.to_string_lossy().into_owned(),
+                p_boundary.to_string_lossy().into_owned(),
+            ],
+        );
+        let law_boundary = crate::law::law_of(
+            r#"{"id":"100001","name":"동일법","kind":"법률","file":"same.xml","sha256":"008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430","context":false,"articles":[]}"#,
+            false,
+        );
+        assert_eq!(
+            resolve_xml_bytes(&law_boundary, &paths_boundary),
+            Some(vec![b'a'; 65537]),
+            "선행 0x00 바이트를 포함한 65537B 다이제스트도 해시 일치로 선택되어야 함"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

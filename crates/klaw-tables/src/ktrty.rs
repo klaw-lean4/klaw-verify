@@ -1482,4 +1482,79 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// INV-10: `trty_input_sha`가 파일 스트리밍(`update_sha256_file`, 64 KiB 루프)과 최종
+    /// `{b:02x}` 인코딩을 거쳐 64자 zero-padded 소문자 hex를 내는지 고정한다.
+    #[test]
+    fn inv10_trty_input_sha_pins_zero_padded_64_char_lowercase_hex() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("klaw_ktrty_hex76_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tdir = dir.join("treaties");
+        fs::create_dir_all(&tdir).unwrap();
+
+        let laws = dir.join("laws.jsonl");
+        let refs = dir.join("refs.jsonl");
+        let t1 = tdir.join("t1.xml");
+        let t2 = tdir.join("t2.xml");
+        // 내용 "abc" 다이제스트는 0x01·0x03·0x00 바이트 포함, 65537B('a')는 선행 0x00 바이트.
+        fs::write(&laws, b"abc").unwrap();
+        fs::write(&refs, vec![b'a'; 65537]).unwrap();
+        fs::write(&t1, b"abc").unwrap();
+        fs::write(&t2, vec![b'a'; 65536]).unwrap();
+
+        let laws_s = laws.to_string_lossy().into_owned();
+        let refs_s = refs.to_string_lossy().into_owned();
+        let dirs = vec![tdir.to_string_lossy().into_owned()];
+        let got = trty_input_sha(&dirs, &laws_s, &refs_s).expect("trty_input_sha");
+
+        // 독립 재현: 파일 해시는 전체 버퍼 1회 다이제스트(64 KiB 청크 루프와 다른 경로),
+        // 최종 hex는 니블 조회표로 인코딩한다.
+        let hex_lower = |bytes: &[u8]| -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                s.push(HEX[(b >> 4) as usize] as char);
+                s.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            s
+        };
+        let sha = |content: &[u8]| -> Vec<u8> { Sha256::digest(content).to_vec() };
+        let mut h = Sha256::new();
+        h.update(b"klaw-tables-ktrty-input-v2\0");
+        let inputs: [(&str, Vec<u8>); 2] =
+            [(&laws_s, b"abc".to_vec()), (&refs_s, vec![b'a'; 65537])];
+        for (fp, content) in &inputs {
+            h.update((fp.len() as u64).to_le_bytes());
+            h.update(fp.as_bytes());
+            h.update(sha(content));
+        }
+        h.update((dirs.len() as u64).to_le_bytes());
+        h.update((dirs[0].len() as u64).to_le_bytes());
+        h.update(dirs[0].as_bytes());
+        let entries: [(&str, Vec<u8>); 2] =
+            [("t1.xml", b"abc".to_vec()), ("t2.xml", vec![b'a'; 65536])];
+        h.update((entries.len() as u64).to_le_bytes());
+        for (rel, content) in &entries {
+            h.update((rel.len() as u64).to_le_bytes());
+            h.update(rel.as_bytes());
+            h.update(sha(content));
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        assert!(
+            digest.iter().any(|&b| b < 0x10),
+            "고정 픽스처의 최종 다이제스트에는 선행 0 바이트가 있어야 뮤턴트를 검출한다: {digest:?}"
+        );
+        let want = hex_lower(&digest);
+
+        assert_eq!(got.len(), 64, "trty_input_sha hex 길이 64 위반: {got}");
+        assert!(
+            got.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "trty_input_sha 소문자 hex 64자 위반: {got}"
+        );
+        assert_eq!(got, want, "trty_input_sha 고정 기대값과 불일치");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
