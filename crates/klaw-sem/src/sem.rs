@@ -6612,7 +6612,7 @@ mod tests {
         let env = staged_env(&dir);
         let (w, st) = worker_staged(&law, &env);
         assert!(w.err.is_none(), "staging failed: {:?}", w.err);
-        let mut st = st.expect("staged temp");
+        let st = st.expect("staged temp");
         assert!(st.file.is_some(), "리스 보호 실패 시 임시 파일 FD flock 폴백이 유지돼야 함");
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
         std::fs::OpenOptions::new()
