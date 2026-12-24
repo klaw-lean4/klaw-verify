@@ -217,6 +217,27 @@ fn para_array_has_text(ps: &[Value]) -> bool {
 }
 
 impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2 첫 조각).
+    ///
+    /// 법령 정체성 칸(id·name·kind·doc·old_version·context)만 정규 JSON 으로
+    /// 해시한다. 조 본문이 바뀌어도 같은 법령 참조는 유지되고, 연혁본
+    /// (old_version)·보조 문서(doc)·문맥 사본(context)은 현행본과 갈린다.
+    /// 줄 번호나 입력 순서에 결합하지 않는다(INV-06 결정론).
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = serde_json::json!({
+            "crate": "klaw-num",
+            "type": "Law",
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "doc": self.doc,
+            "old_version": self.old_version,
+            "context": self.context,
+        });
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
     pub fn out_of_sem_scope(&self) -> bool {
         out_of_sem_scope(&self.doc, self.old_version)
@@ -771,5 +792,29 @@ mod level_tests {
         assert!(Law::from_value(&v).codes_sorted.is_empty(), "범위 전개 코드도 비운다");
         let l = Law::from_value(&unit_json());
         assert!(!units(&l).is_empty());
+    }
+
+    /// #2: RecordId 참조는 정체성 칸에만 결합한다. 양성: 같은 정체성·다른 본문은
+    /// 같은 참조. 음성: id·doc·old_version·context 가 갈리면 참조도 갈린다.
+    #[test]
+    fn issue_2_law_record_id_binds_identity_not_body_or_line() {
+        let a = Law::from_value(&unit_json());
+        let mut body_changed = unit_json();
+        body_changed["articles"][0]["text"] = serde_json::json!("제1조(목적) 200만원으로 개정");
+        let b = Law::from_value(&body_changed);
+        assert_eq!(a.record_id(), b.record_id(), "본문 변경은 법령 참조를 바꾸지 않는다");
+        assert_eq!(a.record_id().0.len(), 64);
+        assert!(a.record_id().0.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        for (key, val) in [
+            ("id", serde_json::json!("L2")),
+            ("doc", serde_json::json!("thdCmp_cite")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+        ] {
+            let mut v = unit_json();
+            v[key] = val;
+            assert_ne!(a.record_id(), Law::from_value(&v).record_id(), "{key} 가 갈리면 참조도 갈린다");
+        }
     }
 }

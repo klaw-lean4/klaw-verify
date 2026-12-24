@@ -75,7 +75,13 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
         }
         let law = laws::Law::from_value(law_v);
         if let Some(prev) = seen_id.insert(law.id.clone(), n + 1) {
-            panic!("{}: 법령 id 가 중복된다: {} ({}번째 줄과 같음)", at, law.id, prev);
+            panic!(
+                "{}: 법령 id 가 중복된다: {} record_id={} ({}번째 줄과 같음)",
+                at,
+                law.id,
+                law.record_id().0,
+                prev
+            );
         }
         // 같은 이름의 법령이 둘이면 이름으로 찾는 쪽(`kfine::Ctx`, `kcap::scan`)이 마지막 것을 쓴다.
         // 문맥 전용 법령이 원본을 가리는 것은 의도된 예외(#576)이므로 그 경우는 알리지 않는다.

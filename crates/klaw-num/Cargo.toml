@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 fancy-regex.workspace = true
+klaw-spec.workspace = true
 klaw-xml.workspace = true
 num-bigint.workspace = true
 num-integer.workspace = true
