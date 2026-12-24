@@ -3958,7 +3958,10 @@ checksum = "aaaa"
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
             "{label}: 소문자 hex 64자여야 함: {got}"
         );
-        assert_eq!(got, want, "{label}: 알려진 SHA-256 벡터와 바이트 동일해야 함");
+        assert_eq!(
+            got, want,
+            "{label}: 알려진 SHA-256 벡터와 바이트 동일해야 함"
+        );
     }
 
     /// 독립 hex 인코딩(니블 조회표). 프로덕션의 `format!("{b:02x}")` 경로를 쓰지 않는다.
@@ -4011,6 +4014,8 @@ checksum = "aaaa"
 
     /// INV-10: `khours_files_sig`가 최종 시그니처를 64자 zero-padded 소문자 hex로 내고,
     /// 파일 내용 해시도 `sha256_file_streaming`의 zero-padded hex를 그대로 접어 넣는지 고정한다.
+    /// 경로 문자열이 해시에 들어가므로, 실행 환경 경로에 무관하게 최종 다이제스트에 선행 0
+    /// 바이트가 있는 고정 입력을 파일 내용 변형으로 결정적으로 찾는다.
     #[test]
     fn inv10_khours_files_sig_pins_zero_padded_64_char_lowercase_hex() {
         use sha2::{Digest, Sha256};
@@ -4022,48 +4027,65 @@ checksum = "aaaa"
         std::fs::create_dir_all(&root).unwrap();
 
         let abc = root.join("abc.xml");
-        std::fs::write(&abc, b"abc").unwrap();
         let boundary = root.join("a-65537.bin");
         std::fs::write(&boundary, vec![b'a'; 65537]).unwrap();
         let abc_s = abc.to_string_lossy().into_owned();
         let boundary_s = boundary.to_string_lossy().into_owned();
-
         let laws = root.join("laws.jsonl");
-        std::fs::write(
-            &laws,
-            format!("{{\"file\":{}}}\n", serde_json::to_string(&abc_s).unwrap()),
-        )
-        .unwrap();
         let laws_s = laws.to_string_lossy().into_owned();
+        let boundary_hex = SHA256_A_65537.to_string();
+
+        // (파일 내용, 기대 시그니처) — 내부 파일 해시와 최종 다이제스트 모두 선행 0 바이트를
+        // 포함해야 `sha256_file_streaming` 뮤턴트와 최종 hex 포맷 뮤턴트가 둘 다 검출된다.
+        let mut chosen_want: Option<String> = None;
+        for i in 0..64u32 {
+            let content = if i == 0 {
+                b"abc".to_vec()
+            } else {
+                format!("abc-{i}").into_bytes()
+            };
+            std::fs::write(&abc, &content).unwrap();
+            let abc_digest = Sha256::digest(&content);
+            if !abc_digest.iter().any(|&b| b < 0x10) {
+                continue;
+            }
+            let abc_hex = hex_lower_independent(&abc_digest);
+            std::fs::write(
+                &laws,
+                format!("{{\"file\":{}}}\n", serde_json::to_string(&abc_s).unwrap()),
+            )
+            .unwrap();
+
+            // 프로덕션 알고리즘 독립 재현: 파일 해시는 전체 버퍼 1회 다이제스트로 구하고,
+            // 최종 hex는 니블 조회표로 인코딩한다.
+            let files = vec![abc_s.clone(), boundary_s.clone()];
+            let mut h = Sha256::new();
+            h.update(b"klaw-tables-khours-files-v2\0");
+            h.update((files.len() as u64).to_le_bytes());
+            for (p, digest_hex) in [(&abc_s, &abc_hex), (&boundary_s, &boundary_hex)] {
+                h.update((p.len() as u64).to_le_bytes());
+                h.update(p.as_bytes());
+                h.update([1u8]);
+                h.update(digest_hex.as_bytes());
+            }
+            // laws.jsonl의 {"file": abc_s} → law_file_refs 1건(전체 경로는 basename 후보가
+            // 아니라 digest_map 조회 경로로 접힌다).
+            h.update(1u64.to_le_bytes());
+            h.update((abc_s.len() as u64).to_le_bytes());
+            h.update(abc_s.as_bytes());
+            h.update([1u8]);
+            h.update(abc_hex.as_bytes());
+            let digest: [u8; 32] = h.finalize().into();
+            if digest.iter().any(|&b| b < 0x10) {
+                chosen_want = Some(hex_lower_independent(&digest));
+                break;
+            }
+        }
+        let want = chosen_want
+            .expect("64회 내용 변형 안에서 선행 0 바이트를 포함한 고정 픽스처를 찾지 못함");
 
         let files = vec![abc_s.clone(), boundary_s.clone()];
         let sig = khours_files_sig(&laws_s, &files).expect("khours_files_sig");
-
-        // 프로덕션 알고리즘 독립 재현: 파일 해시는 전체 버퍼 1회 다이제스트로 구하고,
-        // 최종 hex는 니블 조회표로 인코딩한다.
-        let mut h = Sha256::new();
-        h.update(b"klaw-tables-khours-files-v2\0");
-        h.update((files.len() as u64).to_le_bytes());
-        for (p, digest) in [(&abc_s, SHA256_ABC), (&boundary_s, SHA256_A_65537)] {
-            h.update((p.len() as u64).to_le_bytes());
-            h.update(p.as_bytes());
-            h.update([1u8]);
-            h.update(digest.as_bytes());
-        }
-        // laws.jsonl의 {"file": abc_s} → law_file_refs 1건(전체 경로는 basename 후보가 아니라
-        // digest_map 조회 경로로 접힌다).
-        h.update(1u64.to_le_bytes());
-        h.update((abc_s.len() as u64).to_le_bytes());
-        h.update(abc_s.as_bytes());
-        h.update([1u8]);
-        h.update(SHA256_ABC.as_bytes());
-        let digest: [u8; 32] = h.finalize().into();
-        assert!(
-            digest.iter().any(|&b| b < 0x10),
-            "고정 픽스처의 최종 다이제스트에는 선행 0 바이트가 있어야 뮤턴트를 검출한다: {digest:?}"
-        );
-        let want = hex_lower_independent(&digest);
-
         assert_eq!(sig.len(), 64, "khours_files_sig hex 길이 64 위반: {sig}");
         assert!(
             sig.bytes()
