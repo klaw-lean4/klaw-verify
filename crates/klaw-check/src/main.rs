@@ -656,6 +656,12 @@ fn evict_corrupt_cache_file(path: &Path, opened_md: &fs::Metadata) {
         return;
     };
     let cur_md = if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Never follow a path-level reparse point while evicting; it may target a pipe.
+            return;
+        }
+        #[cfg(not(windows))]
         match fs::metadata(path) {
             Ok(md) => md,
             // 끊긴 심링크: 링크 자체의 신원이 대조 대상과 같을 때만 링크를 제거한다.
@@ -672,13 +678,20 @@ fn evict_corrupt_cache_file(path: &Path, opened_md: &fs::Metadata) {
 
 /// `open` 전에 정규 파일 여부를 선확인한다 (`#68` validNB-1). FIFO·소켓·장치를
 /// `File::open` 하면 쓰기 쪽이 붙을 때까지 무기한 멈추므로, 비정규 항목은 열지 않고
-/// 즉시 미스+신원 대조 퇴거로 닫는다. 심링크는 대상을 따라가 판정한다: 정규 파일을
-/// 가리키면 정상 로드 경로로 넘기고, 비정규 대상이면 링크만 퇴거하고 대상은 보존한다.
+/// 즉시 미스+신원 대조 퇴거로 닫는다. Unix/기타 지원 플랫폼에서는 심링크 대상을 판정하고,
+/// 비정규 대상이면 링크만 퇴거해 대상은 보존한다. Windows는 경로상의 reparse point를
+/// 따라가지 않고 캐시 미스로 처리한다.
 /// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
 /// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
 fn precheck_regular_cache_file_info(path: &Path) -> Option<(fs::Metadata, bool)> {
     let link_md = fs::symlink_metadata(path).ok()?;
     if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Windows cache contract: path-level symlinks/reparse points are misses, never followed.
+            return None;
+        }
+        #[cfg(not(windows))]
         match fs::metadata(path) {
             Ok(md) if md.is_file() => Some((md, true)),
             Ok(md) => {
@@ -708,10 +721,13 @@ fn precheck_regular_cache_file(path: &Path) -> Option<fs::Metadata> {
 /// `open` 자체가 실패(`ENXIO` AF_UNIX 소켓·장치, `ENOENT`/`ELOOP` 끊긴/순환 심링크,
 /// `EACCES` 읽기 권한 상실 잔여 파일)했을 때 잔여 비정규/불능 항목을 신원 대조 아래 퇴거한다.
 /// 일시적 디스크립터 고갈(`EMFILE`/`ENFILE`)로 열린 정상 파일은 퇴거하지 않는다.
-fn handle_open_cache_error(path: &Path, err: &std::io::Error) {
-    if let Some((md, _)) = precheck_regular_cache_file_info(path) {
-        if err.kind() == std::io::ErrorKind::PermissionDenied {
-            evict_corrupt_cache_file(path, &md);
+/// PermissionDenied 재확인에서 다른 정규 파일이 발견되면 최초 선확인 파일만 기준으로 삼아 새 파일을 보존한다.
+fn handle_open_cache_error(path: &Path, err: &std::io::Error, precheck_md: &fs::Metadata) {
+    if let Some((current_md, _)) = precheck_regular_cache_file_info(path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            && same_cache_file_identity(precheck_md, &current_md)
+        {
+            evict_corrupt_cache_file(path, precheck_md);
         }
     }
 }
@@ -732,7 +748,11 @@ fn verify_opened_regular_cache_file(path: &Path, f: File) -> Option<(File, fs::M
 ///   열어 `regular -> NTFS reparse/심링크(\.\pipe\...)` 교체 경합을 파이프 연결 없이 차단·퇴거한다.
 /// - 기타 비-Unix/비-Windows: 표준 `File::open` + `handle_open_cache_error` (동일 캐시 디렉터리 쓰기 권한자 전제).
 #[cfg(unix)]
-fn open_regular_cache_file_checked(path: &Path, _was_symlink: bool) -> Option<(File, fs::Metadata)> {
+fn open_regular_cache_file_checked(
+    path: &Path,
+    _was_symlink: bool,
+    precheck_md: &fs::Metadata,
+) -> Option<(File, fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     match OpenOptions::new()
         .read(true)
@@ -741,40 +761,65 @@ fn open_regular_cache_file_checked(path: &Path, _was_symlink: bool) -> Option<(F
     {
         Ok(f) => verify_opened_regular_cache_file(path, f),
         Err(err) => {
-            handle_open_cache_error(path, &err);
+            handle_open_cache_error(path, &err, precheck_md);
             None
         }
     }
 }
 
 #[cfg(windows)]
-fn open_regular_cache_file_checked(path: &Path, was_symlink: bool) -> Option<(File, fs::Metadata)> {
+fn open_regular_cache_file_checked(
+    path: &Path,
+    was_symlink: bool,
+    precheck_md: &fs::Metadata,
+) -> Option<(File, fs::Metadata)> {
     use std::os::windows::fs::OpenOptionsExt as _;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let flags = if was_symlink { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
-    match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+    // Windows cache contract: symlink/reparse candidates are misses and are never followed or opened.
+    if was_symlink {
+        return None;
+    }
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
         Ok(f) => verify_opened_regular_cache_file(path, f),
         Err(err) => {
-            handle_open_cache_error(path, &err);
+            handle_open_cache_error(path, &err, precheck_md);
             None
         }
     }
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn open_regular_cache_file_checked(path: &Path, _was_symlink: bool) -> Option<(File, fs::Metadata)> {
+fn open_regular_cache_file_checked(
+    path: &Path,
+    _was_symlink: bool,
+    precheck_md: &fs::Metadata,
+) -> Option<(File, fs::Metadata)> {
     match File::open(path) {
         Ok(f) => verify_opened_regular_cache_file(path, f),
         Err(err) => {
-            handle_open_cache_error(path, &err);
+            handle_open_cache_error(path, &err, precheck_md);
             None
         }
     }
 }
 
 #[cfg(test)]
+fn open_regular_cache_file_after_precheck(
+    path: &Path,
+    was_symlink: bool,
+    precheck_md: &fs::Metadata,
+) -> Option<(File, fs::Metadata)> {
+    open_regular_cache_file_checked(path, was_symlink, precheck_md)
+}
+
+#[cfg(test)]
 fn open_regular_cache_file(path: &Path) -> Option<(File, fs::Metadata)> {
-    open_regular_cache_file_checked(path, false)
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
+    open_regular_cache_file_after_precheck(path, was_symlink, &precheck_md)
 }
 
 /// 임시 팩을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않는다(fail-closed).
@@ -975,9 +1020,9 @@ fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
     key: &str,
     max_envelope_bytes: u64,
 ) -> Option<T> {
-    let (_, was_symlink) = precheck_regular_cache_file_info(path)?;
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
     // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
-    let (mut f, opened_md) = open_regular_cache_file_checked(path, was_symlink)?;
+    let (mut f, opened_md) = open_regular_cache_file_checked(path, was_symlink, &precheck_md)?;
     // 손상 판정 시 무조건 삭제하지 않는다: 잠금+신원 대조로, 동시 실행이 이미 발행한
     // 유효 팩을 지우지 않는다 (`#62` nb-3). 잠금 실패 시 퇴거를 건너뛰고 미스만 반환한다.
     let evict = |f: File| {
@@ -3839,11 +3884,15 @@ mod tests {
             let st = std::process::Command::new("mkfifo").arg(p).status().unwrap();
             assert!(st.success(), "mkfifo {p:?}");
         };
-        let open_with_timeout = |p: &Path| -> bool {
+        let open_with_timeout = |p: &Path, precheck_md: &fs::Metadata, was_symlink: bool| -> bool {
             let (tx, rx) = std::sync::mpsc::channel();
             let path = p.to_path_buf();
+            let precheck_md = precheck_md.clone();
             let worker = std::thread::spawn(move || {
-                let _ = tx.send(open_regular_cache_file(&path).is_some());
+                let _ = tx.send(
+                    open_regular_cache_file_after_precheck(&path, was_symlink, &precheck_md)
+                        .is_some(),
+                );
             });
             let opened = rx
                 .recv_timeout(std::time::Duration::from_secs(5))
@@ -3854,10 +3903,13 @@ mod tests {
 
         // 선확인 시점엔 정규 파일을 통과시키고, open 직전 FIFO로 교체한 상태.
         fs::write(&pack, b"placeholder").unwrap();
-        assert!(precheck_regular_cache_file(&pack).is_some());
+        let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&pack).unwrap();
         fs::remove_file(&pack).unwrap();
         mkfifo(&pack);
-        assert!(!open_with_timeout(&pack), "FIFO replacement must be rejected as non-regular");
+        assert!(
+            !open_with_timeout(&pack, &precheck_md, was_symlink),
+            "FIFO replacement must be rejected as non-regular"
+        );
         assert!(
             fs::symlink_metadata(&pack).is_err(),
             "FIFO replacement must be evicted immediately"
@@ -3867,7 +3919,10 @@ mod tests {
         let fifo_target = dir.join("fifo_target");
         mkfifo(&fifo_target);
         std::os::unix::fs::symlink(&fifo_target, &pack).unwrap();
-        assert!(!open_with_timeout(&pack), "symlink to FIFO must be rejected as non-regular");
+        assert!(
+            open_regular_cache_file(&pack).is_none(),
+            "symlink to FIFO must be rejected as non-regular"
+        );
         assert!(
             fs::symlink_metadata(&pack).is_err(),
             "symlink to FIFO must be evicted"
@@ -3899,25 +3954,72 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let expected = serde_json::json!({"id": "000100", "ok": true});
 
+        // INV-10 (#68 validNB-1): open error eviction is anchored to the first precheck inode.
+        let permission_denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "probe");
+        fs::write(&pack, b"unreadable-entry").unwrap();
+        let (same_md, _) = precheck_regular_cache_file_info(&pack).unwrap();
+        handle_open_cache_error(&pack, &permission_denied, &same_md);
+        assert!(
+            fs::symlink_metadata(&pack).is_err(),
+            "same prechecked inode must be evicted"
+        );
+
+        fs::write(&pack, b"stale-entry").unwrap();
+        let (stale_md, _) = precheck_regular_cache_file_info(&pack).unwrap();
+        write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
+        handle_open_cache_error(&pack, &permission_denied, &stale_md);
+        assert!(
+            pack.is_file(),
+            "delayed error for stale inode must preserve concurrent publish"
+        );
+        assert_eq!(
+            read_cache_envelope_json_streaming::<Value>(
+                &pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            ),
+            Some(expected.clone()),
+            "published replacement must remain a valid cache hit"
+        );
+
         // 1) TOCTOU AF_UNIX socket replacement (open fails with ENXIO) -> immediate eviction
         fs::write(&pack, b"placeholder").unwrap();
-        assert!(precheck_regular_cache_file(&pack).is_some());
+        let (socket_precheck_md, socket_was_symlink) =
+            precheck_regular_cache_file_info(&pack).unwrap();
         fs::remove_file(&pack).unwrap();
         let sock = std::os::unix::net::UnixListener::bind(&pack).unwrap();
-        assert!(open_regular_cache_file(&pack).is_none());
+        assert!(open_regular_cache_file_after_precheck(
+            &pack,
+            socket_was_symlink,
+            &socket_precheck_md
+        )
+        .is_none());
         assert!(fs::symlink_metadata(&pack).is_err(), "AF_UNIX socket must be evicted on open error");
         drop(sock);
 
         // 2) TOCTOU dangling & ELOOP symlink replacement -> immediate link eviction
         fs::write(&pack, b"placeholder").unwrap();
-        assert!(precheck_regular_cache_file(&pack).is_some());
+        let (link_precheck_md, link_was_symlink) = precheck_regular_cache_file_info(&pack).unwrap();
         fs::remove_file(&pack).unwrap();
         std::os::unix::fs::symlink(dir.join("missing"), &pack).unwrap();
-        assert!(open_regular_cache_file(&pack).is_none());
-        assert!(fs::symlink_metadata(&pack).is_err(), "dangling symlink must be evicted on open error");
+        assert!(
+            open_regular_cache_file_after_precheck(&pack, link_was_symlink, &link_precheck_md)
+                .is_none()
+        );
+        assert!(
+            fs::symlink_metadata(&pack).is_err(),
+            "dangling symlink must be evicted on open error"
+        );
 
+        fs::write(&pack, b"placeholder").unwrap();
+        let (loop_precheck_md, loop_was_symlink) = precheck_regular_cache_file_info(&pack).unwrap();
+        fs::remove_file(&pack).unwrap();
         std::os::unix::fs::symlink(&pack, &pack).unwrap();
-        assert!(open_regular_cache_file(&pack).is_none());
+        assert!(
+            open_regular_cache_file_after_precheck(&pack, loop_was_symlink, &loop_precheck_md)
+                .is_none()
+        );
         assert!(fs::symlink_metadata(&pack).is_err(), "ELOOP self-symlink must be evicted on open error");
 
         // 3) 0o000 unreadable regular file through full reader -> evicted on first miss (no repeated miss)
@@ -3981,6 +4083,20 @@ mod tests {
         assert!(reads >= 40);
         writer.join().unwrap();
         reader.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prechecked_symlink_is_miss_without_opening_68() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_check_windows_link68_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join("entry.pack");
+        fs::write(&pack, b"regular target stays intact").unwrap();
+        let precheck_md = fs::metadata(&pack).unwrap();
+        assert!(open_regular_cache_file_checked(&pack, true, &precheck_md).is_none());
+        assert_eq!(fs::read(&pack).unwrap(), b"regular target stays intact");
         let _ = fs::remove_dir_all(&dir);
     }
 }
