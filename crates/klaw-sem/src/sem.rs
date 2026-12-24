@@ -2682,18 +2682,271 @@ fn normalized_law_name(law: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfirmOrderEvent {
+    MarkerTempSynced {
+        marker_dst: PathBuf,
+        tmp_exists: bool,
+        dst_exists: bool,
+    },
+    MarkerPublished {
+        marker_dst: PathBuf,
+        dst_exists: bool,
+    },
+    MarkerDirSynced {
+        marker_dst: PathBuf,
+        dst_exists: bool,
+    },
+    LawTempCreated {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    LawDeferredStaged {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    LawImmediateSynced {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    LawImmediatePublished {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    LawStagedSynced {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    LawStagedPublished {
+        law_path: PathBuf,
+        marker_exists: bool,
+        law_exists: bool,
+    },
+    MarkerCleared {
+        marker_dst: PathBuf,
+        law_exists: bool,
+        marker_exists: bool,
+    },
+}
+
+#[cfg(test)]
+static CONFIRM_EVENT_LOG: LazyLock<Mutex<HashMap<PathBuf, Vec<ConfirmOrderEvent>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn record_confirm_event(sem_dir: &Path, ev: ConfirmOrderEvent) {
+    if let Ok(mut map) = CONFIRM_EVENT_LOG.lock() {
+        if let Some(log) = map.get_mut(sem_dir) {
+            log.push(ev);
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+static FORCE_FLOCK_FAIL_DIRS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// 배치 스테이징(`RUN_BATCH = 1024`) 동안 임시 파일마다 열린 디스크립터와 `flock(LOCK_EX)` 를
+/// `rename` 직후까지 연속 보유해도 기본 소프트 한도(`RLIMIT_NOFILE = 1024`)에 걸리지 않도록 상향한다.
+fn ensure_staged_nofile_headroom() {
+    #[cfg(target_os = "linux")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use std::os::raw::{c_int, c_ulong};
+            #[repr(C)]
+            struct Rlimit {
+                rlim_cur: c_ulong,
+                rlim_max: c_ulong,
+            }
+            extern "C" {
+                fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+                fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+            }
+            const RLIMIT_NOFILE: c_int = 7;
+            let mut rl = Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: 유효한 스택 구조체 포인터로 현재 프로세스의 `RLIMIT_NOFILE` 만 조회·상향한다.
+            unsafe {
+                if getrlimit(RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur < 16384 {
+                    let target = rl.rlim_max.min(65536);
+                    if target > rl.rlim_cur {
+                        rl.rlim_cur = target;
+                        let _ = setrlimit(RLIMIT_NOFILE, &rl);
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        0o100000 | 0o4000
+    }
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        target_os = "macos"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive_nonblocking(
+    sem_dir: &Path,
+    file: &std::fs::File,
+) -> Result<bool, std::io::Error> {
+    #[cfg(test)]
+    if FORCE_FLOCK_FAIL_DIRS
+        .lock()
+        .ok()
+        .is_some_and(|s| s.contains(sem_dir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "injected flock unsupported",
+        ));
+    }
+    #[cfg(not(test))]
+    let _ = sem_dir;
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    // SAFETY: `file` 은 유효한 열린 디스크립터이며 `flock` 은 커널 자문 잠금만 설정한다.
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+fn sync_dir_entry_durable(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            if let Err(e) = d.sync_all() {
+                // 일부 가상/네트워크 파일시스템의 디렉터리 fsync 미지원(`EINVAL`/`EBADF`/`EROFS`)만 허용한다.
+                if !matches!(e.raw_os_error(), Some(22 | 9 | 30)) {
+                    return Err(format!("dir sync {}: {e}", dir.display()));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// 개별 임시 파일 inode `flock(LOCK_EX)` 연속 보유에 더해, `sem_dir` 당 단일 잠금 파일로도
+/// 살아 있는 배치 작성자 프로세스 소유권을 표시하는 보조 리스 (`#81` blk1).
+struct SemWriterLease {
+    sem_dir: PathBuf,
+    lock_path: PathBuf,
+    #[cfg(unix)]
+    _file: Option<std::fs::File>,
+}
+
+static ACTIVE_WRITER_LEASES: LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<SemWriterLease>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl SemWriterLease {
+    fn acquire(sem_dir: &Path) -> Arc<Self> {
+        let mut map = ACTIVE_WRITER_LEASES.lock().unwrap();
+        if let Some(existing) = map.get(sem_dir).and_then(|w| w.upgrade()) {
+            return existing;
+        }
+        let lock_path = sem_dir.join(format!("_sem_writer_{}.lock", std::process::id()));
+        #[cfg(unix)]
+        let file_opt = (|| -> Option<std::fs::File> {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(m) = std::fs::symlink_metadata(&lock_path) {
+                if m.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(unix_nofollow_nonblock_flags())
+                .open(&lock_path)
+                .ok()?;
+            let _ = try_flock_exclusive_nonblocking(sem_dir, &f);
+            Some(f)
+        })();
+        let lease = Arc::new(SemWriterLease {
+            sem_dir: sem_dir.to_path_buf(),
+            lock_path,
+            #[cfg(unix)]
+            _file: file_opt,
+        });
+        map.insert(sem_dir.to_path_buf(), Arc::downgrade(&lease));
+        lease
+    }
+}
+
+impl Drop for SemWriterLease {
+    fn drop(&mut self) {
+        if let Ok(mut map) = ACTIVE_WRITER_LEASES.lock() {
+            if map
+                .get(&self.sem_dir)
+                .is_some_and(|w| w.strong_count() == 0)
+            {
+                map.remove(&self.sem_dir);
+            }
+        }
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
 /// 내용을 다 썼지만 아직 최종 이름으로 바꾸지 않은 `sem/<법령>.jsonl` 임시 파일.
 /// [`commit_staged`] 가 배치 전체를 한 번에 디스크에 확정한 뒤에만 `rename` 한다 (`INV-07`, #66).
+/// 생성 시점부터 `rename` 직후까지 열린 디스크립터와 `flock(LOCK_EX)` 를 연속 보유한다 (`#81` blk1).
 /// 확정하지 않고 버리면 임시 파일을 지운다.
 pub struct StagedSem {
     tmp: PathBuf,
     path: PathBuf,
     /// 확정 뒤 지울 비바인딩 표식(직전 실행이 커스텀 용어표였을 때)
     clear_marker: Option<PathBuf>,
+    /// `open(&tmp)` 시점부터 `rename(&tmp, &path)` 완료 직후까지 유지하는 열린 파일 + `flock(LOCK_EX)` 핸들
+    file: Option<std::fs::File>,
+    _writer_lease: Arc<SemWriterLease>,
 }
 
 impl Drop for StagedSem {
     fn drop(&mut self) {
+        drop(self.file.take());
         // 확정되면 `tmp` 는 이미 옮겨져 없다.
         let _ = std::fs::remove_file(&self.tmp);
     }
@@ -2934,19 +3187,42 @@ fn work_inner_with_ctx(
             let mut byte_len: u64 = 0;
             let write_res = (|| -> R<()> {
                 if has_custom_table {
-                    // `B-B2`: 산출물 교체 전에 고유 임시 파일 기반 원자적 쓰기로 마커를 먼저 기록하고,
-                    // 실패하면 법령 파일 교체를 중단하고 기존 산출물을 제거해 fail-closed 를 보장한다.
+                    // `B-B2`: 산출물 교체 전에 고유 임시 파일 기반 원자적 쓰기 + 부모 디렉터리 엔트리 동기화로
+                    // 마커를 먼저 확정하고, 실패하면 법령 파일 교체를 중단하고 기존 산출물을 제거해 fail-closed 를 보장한다.
                     crate::unit_cas::atomic_write_bytes(&unbound_marker, b"1")
                         .map_err(|e| format!("OSError: unbound marker write failed: {e}"))?;
+                    sync_dir_entry_durable(env.sem_dir)
+                        .map_err(|e| format!("OSError: unbound marker dir sync failed: {e}"))?;
+                    #[cfg(test)]
+                    record_confirm_event(
+                        env.sem_dir,
+                        ConfirmOrderEvent::MarkerDirSynced {
+                            marker_dst: unbound_marker.clone(),
+                            dst_exists: unbound_marker.exists(),
+                        },
+                    );
                     if let Some(r) = &env.rec {
                         let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
                     }
                 }
+                ensure_staged_nofile_headroom();
+                let writer_lease = SemWriterLease::acquire(env.sem_dir);
                 let f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(&tmp)
                     .map_err(|e| format!("OSError: {e}"))?;
+                #[cfg(unix)]
+                let _ = try_flock_exclusive_nonblocking(env.sem_dir, &f);
+                #[cfg(test)]
+                record_confirm_event(
+                    env.sem_dir,
+                    ConfirmOrderEvent::LawTempCreated {
+                        law_path: path.clone(),
+                        marker_exists: has_unbound_table_marker(env.sem_dir, &id),
+                        law_exists: path.exists(),
+                    },
+                );
                 let mut f = std::io::BufWriter::new(f);
                 let meta_line = pyjson::line(&Value::Object(meta), env.style);
                 hasher.update(&meta_line);
@@ -2965,20 +3241,62 @@ fn work_inner_with_ctx(
                 let file = f.into_inner().map_err(|e| e.to_string())?;
                 // 비바인딩 표식과 파일 교체의 순서가 중요한 커스텀 용어표는 미루지 않는다.
                 if let (false, Some(slot)) = (has_custom_table, staged.as_deref_mut()) {
-                    drop(file);
+                    #[cfg(test)]
+                    record_confirm_event(
+                        env.sem_dir,
+                        ConfirmOrderEvent::LawDeferredStaged {
+                            law_path: path.clone(),
+                            marker_exists: has_unbound_table_marker(env.sem_dir, &id),
+                            law_exists: path.exists(),
+                        },
+                    );
                     *slot = Some(StagedSem {
                         tmp: PathBuf::from(&tmp),
                         path: path.clone(),
                         clear_marker: prev_was_unbound.then(|| unbound_marker.clone()),
+                        file: Some(file),
+                        _writer_lease: writer_lease,
                     });
                     return Ok(());
                 }
                 file.sync_all().map_err(|e| format!("OSError: {e}"))?;
+                #[cfg(test)]
+                record_confirm_event(
+                    env.sem_dir,
+                    ConfirmOrderEvent::LawImmediateSynced {
+                        law_path: path.clone(),
+                        marker_exists: has_unbound_table_marker(env.sem_dir, &id),
+                        law_exists: path.exists(),
+                    },
+                );
+                #[cfg(windows)]
+                drop(file);
                 std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                #[cfg(not(windows))]
+                drop(file);
+                #[cfg(test)]
+                record_confirm_event(
+                    env.sem_dir,
+                    ConfirmOrderEvent::LawImmediatePublished {
+                        law_path: path.clone(),
+                        marker_exists: has_unbound_table_marker(env.sem_dir, &id),
+                        law_exists: path.exists(),
+                    },
+                );
                 if !has_custom_table && prev_was_unbound {
                     std::fs::remove_file(&unbound_marker)
                         .map_err(|e| format!("OSError: unbound marker cleanup failed: {e}"))?;
+                    #[cfg(test)]
+                    record_confirm_event(
+                        env.sem_dir,
+                        ConfirmOrderEvent::MarkerCleared {
+                            marker_dst: unbound_marker.clone(),
+                            law_exists: path.exists(),
+                            marker_exists: has_unbound_table_marker(env.sem_dir, &id),
+                        },
+                    );
                 }
+                drop(writer_lease);
                 Ok(())
             })();
             if let Err(e) = write_res {
@@ -3060,9 +3378,18 @@ pub fn worker_with_ctx(law: &Value, env: &Env, ctx: Option<&SemExecCtx<'_>>) -> 
 
 /// [`worker`] 와 같되 새로 쓴 `sem/<법령>.jsonl` 의 동기화와 `rename` 을 미룬다.
 /// 돌려준 [`StagedSem`] 은 반드시 [`commit_staged`] 로 확정해야 한다.
+/// 단, 커스텀 용어표(`has_custom_table`) 법령은 비바인딩 마커 선행 확정을 위해 미루지 않고 즉시 확정하며 `(w, None)` 을 돌려준다.
 pub fn worker_staged(law: &Value, env: &Env) -> (WorkOut, Option<StagedSem>) {
+    worker_staged_with_ctx(law, env, None)
+}
+
+pub fn worker_staged_with_ctx(
+    law: &Value,
+    env: &Env,
+    ctx: Option<&SemExecCtx<'_>>,
+) -> (WorkOut, Option<StagedSem>) {
     let mut staged = None;
-    let w = worker_impl(law, env, None, Some(&mut staged));
+    let w = worker_impl(law, env, ctx, Some(&mut staged));
     if w.err.is_some() {
         staged = None;
     }
@@ -3113,12 +3440,58 @@ fn commit_staged_with(
     if batch.len() > 1 {
         batch.par_iter().for_each(|(_, s)| start_writeback(&s.tmp));
     }
-    batch.into_par_iter().for_each(|(w, s)| {
+    batch.into_par_iter().for_each(|(w, mut s)| {
         let res = (|| -> std::io::Result<()> {
+            let file_guard = s.file.take();
+            #[cfg(windows)]
+            drop(file_guard);
             sync_one(&s.tmp)?;
+            #[cfg(test)]
+            if let Some(sem_dir) = s.path.parent() {
+                let marker_exists = s
+                    .clear_marker
+                    .as_ref()
+                    .is_some_and(|m| std::fs::symlink_metadata(m).is_ok());
+                record_confirm_event(
+                    sem_dir,
+                    ConfirmOrderEvent::LawStagedSynced {
+                        law_path: s.path.clone(),
+                        marker_exists,
+                        law_exists: s.path.exists(),
+                    },
+                );
+            }
             std::fs::rename(&s.tmp, &s.path)?;
+            #[cfg(not(windows))]
+            drop(file_guard);
+            #[cfg(test)]
+            if let Some(sem_dir) = s.path.parent() {
+                let marker_exists = s
+                    .clear_marker
+                    .as_ref()
+                    .is_some_and(|m| std::fs::symlink_metadata(m).is_ok());
+                record_confirm_event(
+                    sem_dir,
+                    ConfirmOrderEvent::LawStagedPublished {
+                        law_path: s.path.clone(),
+                        marker_exists,
+                        law_exists: s.path.exists(),
+                    },
+                );
+            }
             if let Some(m) = &s.clear_marker {
                 std::fs::remove_file(m)?;
+                #[cfg(test)]
+                if let Some(sem_dir) = s.path.parent() {
+                    record_confirm_event(
+                        sem_dir,
+                        ConfirmOrderEvent::MarkerCleared {
+                            marker_dst: m.clone(),
+                            law_exists: s.path.exists(),
+                            marker_exists: std::fs::symlink_metadata(m).is_ok(),
+                        },
+                    );
+                }
             }
             Ok(())
         })();
@@ -3130,29 +3503,336 @@ fn commit_staged_with(
     CACHE_IO_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
-/// 강제 종료된 실행이 남긴 `<법령>.jsonl.tmp-<pid>-<seq>` 를 지운다 (`INV-07`).
-/// 같은 폴더를 함께 쓰는 다른 실행의 파일을 지우지 않도록 `min_age` 보다 오래된 것만 지운다.
+#[cfg(target_os = "linux")]
+fn collect_open_inodes_for_targets(
+    targets: &std::collections::HashSet<(u64, u64)>,
+) -> std::collections::HashSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut open_set = std::collections::HashSet::new();
+    if targets.is_empty() {
+        return open_set;
+    }
+    let Ok(proc_rd) = std::fs::read_dir("/proc") else {
+        // `/proc` 자체를 읽을 수 없는 비표준 환경에서는 열림 여부를 단정해 지우지 않는다.
+        return targets.clone();
+    };
+    for p_ent in proc_rd.flatten() {
+        let fname = p_ent.file_name();
+        let Some(pid_s) = fname.to_str() else {
+            continue;
+        };
+        if pid_s.is_empty() || !pid_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fd_rd) = std::fs::read_dir(p_ent.path().join("fd")) else {
+            continue;
+        };
+        for fd_ent in fd_rd.flatten() {
+            if let Ok(meta) = std::fs::metadata(fd_ent.path()) {
+                let key = (meta.dev(), meta.ino());
+                if targets.contains(&key) {
+                    open_set.insert(key);
+                    if open_set.len() == targets.len() {
+                        return open_set;
+                    }
+                }
+            }
+        }
+    }
+    open_set
+}
+
+#[cfg(target_os = "linux")]
+fn inode_open_elsewhere_in_proc(
+    want_dev: u64,
+    want_ino: u64,
+    ignore_self_fd: std::os::raw::c_int,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(proc_rd) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let self_pid_s = std::process::id().to_string();
+    let self_fd_s = ignore_self_fd.to_string();
+    for p_ent in proc_rd.flatten() {
+        let fname = p_ent.file_name();
+        let Some(pid_s) = fname.to_str() else {
+            continue;
+        };
+        if pid_s.is_empty() || !pid_s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(fd_rd) = std::fs::read_dir(p_ent.path().join("fd")) else {
+            continue;
+        };
+        for fd_ent in fd_rd.flatten() {
+            if pid_s == self_pid_s && fd_ent.file_name().to_str() == Some(self_fd_s.as_str()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(fd_ent.path()) {
+                if (meta.dev(), meta.ino()) == (want_dev, want_ino) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn pid_blocks_stale_cleanup_without_open_fd(pid_s: &str) -> bool {
+    use std::os::raw::c_int;
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+    const ESRCH: i32 = 3;
+    let Ok(pid) = pid_s.parse::<c_int>() else {
+        // `i32` 범위를 넘는 비정상 PID 문자열은 보수적으로 삭제하지 않는다.
+        return true;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `sig == 0` 은 시그널을 보내지 않고 커널 프로세스 테이블 존재·권한만 조회한다.
+    let rc = unsafe { kill(pid, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat_bytes) = std::fs::read(format!("/proc/{pid}/stat")) {
+            if let Some(rparen) = stat_bytes.iter().rposition(|&b| b == b')') {
+                if let Some(&state_b) = stat_bytes
+                    .get(rparen + 1..)
+                    .and_then(|s| s.iter().find(|&&b| b != b' '))
+                {
+                    if matches!(state_b, b'Z' | b'X' | b'x') {
+                        return false;
+                    }
+                }
+            }
+        }
+        // 커널 스레드(`kthreadd`/`kworker`, 예: PID 12)나 좀비(`Z`)는 `/proc/<pid>/cmdline` 이 0바이트이다.
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if cmdline.is_empty() {
+                return false;
+            }
+        }
+        // `/proc/<pid>/fd` 를 직접 읽을 수 있는 동일 사용자 프로세스라면, 열린 FD·flock·리스 잠금이 모두 없는
+        // 경우는 죽은 고아 임시 파일의 `<pid>` 가 무관한 새 프로세스에 재사용된 경우이므로 보존하지 않는다.
+        // 반대로 타 UID 권한 제한(`EACCES`) 등으로 `/proc/<pid>/fd` 를 볼 수 없으면 fail-closed 로 보존한다.
+        if std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn is_writer_lease_locked(sem_dir: &Path, pid_s: &str) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if pid_s == std::process::id().to_string()
+        && ACTIVE_WRITER_LEASES
+            .lock()
+            .ok()
+            .and_then(|m| m.get(sem_dir).and_then(|w| w.upgrade()))
+            .is_some()
+    {
+        return true;
+    }
+    let lock_path = sem_dir.join(format!("_sem_writer_{pid_s}.lock"));
+    let Ok(lmeta) = std::fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return false;
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    let Ok(fmeta) = f.metadata() else {
+        return true;
+    };
+    if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+        return true;
+    }
+    !matches!(try_flock_exclusive_nonblocking(sem_dir, &f), Ok(true))
+}
+
+#[cfg(unix)]
+fn remove_unlocked_same_inode(
+    sem_dir: &Path,
+    path: &Path,
+    want_dev: u64,
+    want_ino: u64,
+    want_mtime: Option<std::time::SystemTime>,
+    min_age: std::time::Duration,
+) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(fmeta) = f.metadata() else {
+        return false;
+    };
+    if !fmeta.is_file() || (fmeta.dev(), fmeta.ino()) != (want_dev, want_ino) {
+        return false;
+    }
+    if !matches!(try_flock_exclusive_nonblocking(sem_dir, &f), Ok(true)) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if inode_open_elsewhere_in_proc(want_dev, want_ino, f.as_raw_fd()) {
+            return false;
+        }
+    }
+    let Ok(cur) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let cur_mtime = cur.modified().ok();
+    let still_old = cur_mtime
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age >= min_age);
+    if cur.file_type().is_symlink()
+        || !cur.is_file()
+        || (cur.dev(), cur.ino()) != (want_dev, want_ino)
+        || (want_mtime.is_some() && cur_mtime != want_mtime)
+        || !still_old
+    {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+/// 강제 종료된 실행이 남긴 `<법령>.jsonl.tmp-<pid>-<seq>` 를 지운다 (`INV-07`, `#81` blk1).
+/// 같은 폴더를 함께 쓰는 살아 있는 프로세스(임시 파일 inode `flock` 연속 보유·열린 파일 디스크립터 보유·
+/// 배치 스테이징 리스 보유·FD 비가시 생존 프로세스)의 임시 파일은 `min_age` 가 지났더라도 절대 지우지 않는다.
 pub fn sweep_stale_tmp(sem_dir: &Path, min_age: std::time::Duration) -> usize {
     let Ok(rd) = std::fs::read_dir(sem_dir) else {
         return 0;
     };
-    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    rd.flatten()
-        .filter(|ent| {
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        type Cand = (PathBuf, String, (u64, u64), Option<std::time::SystemTime>);
+        let mut candidates: Vec<Cand> = Vec::new();
+        let mut stale_leases: Vec<Cand> = Vec::new();
+
+        for ent in rd.flatten() {
             let name = ent.file_name();
-            name.to_str()
-                .and_then(|n| n.rsplit_once(".jsonl.tmp-"))
-                .and_then(|(_, rest)| rest.split_once('-'))
-                .is_some_and(|(pid, seq)| is_num(pid) && is_num(seq))
-                && std::fs::symlink_metadata(ent.path())
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age >= min_age)
-        })
-        .filter(|ent| std::fs::remove_file(ent.path()).is_ok())
-        .count()
+            let Some(n) = name.to_str() else {
+                continue;
+            };
+            if let Some((_, rest)) = n.rsplit_once(".jsonl.tmp-") {
+                if let Some((pid, seq)) = rest.split_once('-') {
+                    if is_num(pid) && is_num(seq) {
+                        let p = ent.path();
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            let mtime = m.modified().ok();
+                            if !m.file_type().is_symlink()
+                                && m.is_file()
+                                && mtime
+                                    .and_then(|t| t.elapsed().ok())
+                                    .is_some_and(|age| age >= min_age)
+                            {
+                                candidates.push((p, pid.to_string(), (m.dev(), m.ino()), mtime));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(pid) = n
+                .strip_prefix("_sem_writer_")
+                .and_then(|r| r.strip_suffix(".lock"))
+            {
+                if is_num(pid) {
+                    let p = ent.path();
+                    if let Ok(m) = std::fs::symlink_metadata(&p) {
+                        let mtime = m.modified().ok();
+                        if !m.file_type().is_symlink()
+                            && m.is_file()
+                            && mtime
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|age| age >= min_age)
+                        {
+                            stale_leases.push((p, pid.to_string(), (m.dev(), m.ino()), mtime));
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() && stale_leases.is_empty() {
+            return 0;
+        }
+
+        #[cfg(target_os = "linux")]
+        let open_inodes = {
+            let mut targets = std::collections::HashSet::with_capacity(
+                candidates.len() + stale_leases.len(),
+            );
+            for (_, _, key, _) in &candidates {
+                targets.insert(*key);
+            }
+            for (_, _, key, _) in &stale_leases {
+                targets.insert(*key);
+            }
+            collect_open_inodes_for_targets(&targets)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let open_inodes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
+
+        let mut removed = 0usize;
+        let mut surviving_pids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (p, pid_s, (dev, ino), mtime) in candidates {
+            if open_inodes.contains(&(dev, ino))
+                || is_writer_lease_locked(sem_dir, &pid_s)
+                || pid_blocks_stale_cleanup_without_open_fd(&pid_s)
+            {
+                surviving_pids.insert(pid_s);
+                continue;
+            }
+            if remove_unlocked_same_inode(sem_dir, &p, dev, ino, mtime, min_age) {
+                removed += 1;
+            } else {
+                surviving_pids.insert(pid_s);
+            }
+        }
+
+        let self_pid = std::process::id().to_string();
+        for (lp, pid_s, (dev, ino), mtime) in stale_leases {
+            if pid_s == self_pid
+                || surviving_pids.contains(&pid_s)
+                || open_inodes.contains(&(dev, ino))
+                || pid_blocks_stale_cleanup_without_open_fd(&pid_s)
+            {
+                continue;
+            }
+            let _ = remove_unlocked_same_inode(sem_dir, &lp, dev, ino, mtime, min_age);
+        }
+        removed
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (rd, min_age);
+        // 비-Unix 환경에서는 임시 파일 소유자 생존 여부를 표준 라이브러리만으로 단정할 수 없으므로
+        // fail-closed 로 삭제하지 않는다.
+        0
+    }
 }
 
 fn worker_impl(
@@ -4461,6 +5141,678 @@ mod tests {
         for n in ["A1.jsonl", "_manifest.jsonl", "A2.jsonl.tmp-x-3"] {
             assert!(dir.join(n).exists(), "{n}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (`#81` blk1, 프로브 P1~P10): 24시간 이상 지난 임시 파일이더라도
+    /// - P1: 파일 `flock(LOCK_EX)` 보유 중(`remove_unlocked_same_inode` 단독 경계 포함),
+    /// - P2: 소유자 없는 죽은 고아 임시 파일 수거,
+    /// - P3a/P3b: 죽은 고아의 `<pid>` 가 무관한 살아 있는 자식 프로세스에 재사용되었거나(`P3a`) 미수거 좀비(`Z`, `P3b`)인 경우 고아 수거,
+    /// - P4: `age < min_age` 경계 미만 보존,
+    /// - P5: `.jsonl.tmp-<pid>-<seq>` 심볼릭 링크 및 원본 보존,
+    /// - P6/P6b: 배치 스테이징(`StagedSem` 이 `open` 부터 `rename` 직후까지 개별 inode `flock(LOCK_EX)` + 열린 FD 연속 보유 및 `_sem_writer_<pid>.lock` 보조 리스),
+    /// - P7: 잠금 직전 inode/mtime 교체(TOCTOU seam) 및 다중 스레드 동시 `sweep_stale_tmp` 정확히 1회 수거(`NotFound == 0`),
+    /// - P8: 부모 PID 사망 후 자식 프로세스가 `flock` 없이 열린 쓰기 FD만 보유한 채 지연 쓰기·`rename` 수행(`NotFound == 0`),
+    /// - P9: `rename` 직전 `flock(LOCK_UN)` 해제 상태에서도 열린 FD가 남아 있으면 post-lock `/proc/*/fd` 재검증으로 보존(`NotFound == 0`),
+    /// - P10: `flock` 미지원(`EOPNOTSUPP`/주입) 환경에서 `sweep_stale_tmp` fail-closed `no-op` (`removed == 0`) 및 작성자 `rename` 정상 성공.
+    #[test]
+    fn inv10_stale_tmp_sweep_preserves_flock_open_fd_staged_batch_and_reaps_reused_or_zombie_orphans() {
+        let dir = staged_dir("sweep-live-owner-p1-p10");
+
+        #[cfg(unix)]
+        {
+            use std::os::raw::c_int;
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+            use std::process::{Command, Stdio};
+
+            extern "C" {
+                fn flock(fd: c_int, operation: c_int) -> c_int;
+            }
+            const LOCK_UN: c_int = 8;
+
+            let day = std::time::Duration::from_secs(24 * 3600);
+            let past_25h = std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600),
+            );
+            let fresh_23h = std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(23 * 3600),
+            );
+            let set_ft = |p: &Path, ft: std::fs::FileTimes| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_times(ft)
+                    .unwrap();
+            };
+
+            // P1: 죽은 PID 이름이지만 다른 핸들이 flock(LOCK_EX) 를 잡고 있는 파일
+            let flock_held = dir.join("P1_FLOCK.jsonl.tmp-999990-0");
+            std::fs::write(&flock_held, b"flock-live").unwrap();
+            let flock_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&flock_held)
+                .unwrap();
+            assert!(try_flock_exclusive_nonblocking(&dir, &flock_guard).unwrap());
+            set_ft(&flock_held, past_25h);
+
+            // P2: 죽은 PID + 잠금 없음 + 열린 FD 없음
+            let dead_orphan = dir.join("P2_ORPHAN.jsonl.tmp-999992-0");
+            std::fs::write(&dead_orphan, b"crashed-orphan").unwrap();
+            set_ft(&dead_orphan, past_25h);
+
+            // P3a: 살아 있는 무관한 자식 프로세스가 `<pid>` 만 재사용하고(열린 FD·flock·리스 없음) 남아 있는 고아 파일 -> 수거 대상
+            let mut unrelated_proc = Command::new("sh")
+                .args(["-c", "echo READY; read _line || true"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn unrelated pid reuse process");
+            let mut rline = String::new();
+            std::io::BufReader::new(unrelated_proc.stdout.take().unwrap())
+                .read_line(&mut rline)
+                .unwrap();
+            assert_eq!(rline.trim(), "READY");
+            let reused_pid_orphan =
+                dir.join(format!("P3A_REUSED.jsonl.tmp-{}-0", unrelated_proc.id()));
+            std::fs::write(&reused_pid_orphan, b"dead-writer-reused-pid").unwrap();
+            set_ft(&reused_pid_orphan, past_25h);
+
+            // P3b: 종료되었으나 부모가 아직 wait() 하지 않은 좀비(Z) 프로세스 `<pid>` 고아 파일 -> 수거 대상
+            let mut zombie_proc = Command::new("sh")
+                .args(["-c", "echo ZREADY; exit 0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn zombie child");
+            rline.clear();
+            std::io::BufReader::new(zombie_proc.stdout.take().unwrap())
+                .read_line(&mut rline)
+                .unwrap();
+            assert_eq!(rline.trim(), "ZREADY");
+            // 좀비(`Z`) 상태 전환 대기(최대 200ms)
+            for _ in 0..40 {
+                let is_z = std::fs::read(format!("/proc/{}/stat", zombie_proc.id()))
+                    .ok()
+                    .and_then(|b| {
+                        let rp = b.iter().rposition(|&c| c == b')')?;
+                        b.get(rp + 1..)?.iter().find(|&&c| c != b' ').copied()
+                    })
+                    == Some(b'Z');
+                if is_z {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let zombie_orphan =
+                dir.join(format!("P3B_ZOMBIE.jsonl.tmp-{}-0", zombie_proc.id()));
+            std::fs::write(&zombie_orphan, b"zombie-orphan").unwrap();
+            set_ft(&zombie_orphan, past_25h);
+
+            // P4: 23시간 경과(<24h) 파일
+            let young_tmp = dir.join("P4_YOUNG.jsonl.tmp-999994-0");
+            std::fs::write(&young_tmp, b"young").unwrap();
+            set_ft(&young_tmp, fresh_23h);
+
+            // P5: 심볼릭 링크 임시 이름 + 25시간 된 원본 파일
+            let victim = dir.join("victim.dat");
+            std::fs::write(&victim, b"keep-victim").unwrap();
+            set_ft(&victim, past_25h);
+            let sym_tmp = dir.join("P5_SYM.jsonl.tmp-999995-0");
+            std::os::unix::fs::symlink(&victim, &sym_tmp).unwrap();
+
+            // P8: 부모 PID(999991)는 죽었으나 살아 있는 자식 프로세스가 flock 없이 쓰기 FD 3 만 열어 둔 채
+            // 여러 차례 sweep 을 견디고 추가 바이트 기록 후 최종 경로로 rename 하는 시나리오
+            let child_held = dir.join("P8_HELD_CHILD.jsonl.tmp-999991-0");
+            let child_final = dir.join("P8_HELD_CHILD.jsonl");
+            std::fs::write(&child_held, b"live-child-fd\n").unwrap();
+            set_ft(&child_held, past_25h);
+            let mut child_fd_holder = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"exec 3>>"$1"; echo READY; read _cmd || true; printf 'tail-ok\n' >&3; mv "$1" "$2"; exec 3>&-; echo RENAMED"#,
+                    "sh",
+                ])
+                .arg(&child_held)
+                .arg(&child_final)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn child fd writer");
+            let mut child_stdout = std::io::BufReader::new(child_fd_holder.stdout.take().unwrap());
+            rline.clear();
+            child_stdout.read_line(&mut rline).unwrap();
+            assert_eq!(rline.trim(), "READY");
+            set_ft(&child_held, past_25h);
+
+            // P6: 16건 배치 스테이징(`StagedSem` 이 각 `.tmp` 에 대해 열린 FD + per-inode `flock(LOCK_EX)` 를 rename 후까지 연속 보유)
+            let mut staged_outs: Vec<(WorkOut, Option<StagedSem>)> = (0..16)
+                .map(|i| {
+                    worker_staged(
+                        &staged_law(
+                            &format!("P6_STAGED_{i:02}"),
+                            "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                        ),
+                        &staged_env(&dir),
+                    )
+                })
+                .collect();
+            let mut staged_tmps = Vec::new();
+            for (w, st) in &staged_outs {
+                assert!(w.err.is_none() && st.is_some());
+                let st_ref = st.as_ref().unwrap();
+                assert!(
+                    st_ref.file.is_some(),
+                    "StagedSem 은 rename 직후까지 열린 파일 핸들을 연속 보유해야 함"
+                );
+                let tp = st_ref.tmp.clone();
+                // 외부 프로세스처럼 별도 디스크립터로 flock 시도 시 이미 LOCK_EX 가 잡혀 있어야 한다.
+                let probe_f = std::fs::OpenOptions::new().read(true).open(&tp).unwrap();
+                assert!(
+                    !try_flock_exclusive_nonblocking(&dir, &probe_f).unwrap(),
+                    "StagedSem 임시 inode 는 commit_staged 전까지 flock(LOCK_EX) 상태여야 함"
+                );
+                set_ft(&tp, past_25h);
+                staged_tmps.push(tp);
+            }
+
+            // P6b: 별도 PID 네임스페이스 동료 작성자(`_sem_writer_999997.lock` flock 보유, tmp 파일 FD는 닫힘)
+            let peer_lock = dir.join("_sem_writer_999997.lock");
+            std::fs::write(&peer_lock, b"").unwrap();
+            let peer_lock_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&peer_lock)
+                .unwrap();
+            assert!(try_flock_exclusive_nonblocking(&dir, &peer_lock_guard).unwrap());
+            set_ft(&peer_lock, past_25h);
+            let peer_staged_tmp = dir.join("P6B_PEER.jsonl.tmp-999997-0");
+            std::fs::write(&peer_staged_tmp, b"peer-staged-closed-fd").unwrap();
+            set_ft(&peer_staged_tmp, past_25h);
+
+            // P1b 단위 경계: `/proc/fd` 선행 스캔 없이 `remove_unlocked_same_inode` 직접 호출 시에도 flock 보유 파일을 거부해야 함
+            let fm1 = std::fs::symlink_metadata(&flock_held).unwrap();
+            assert!(
+                !remove_unlocked_same_inode(
+                    &dir,
+                    &flock_held,
+                    fm1.dev(),
+                    fm1.ino(),
+                    fm1.modified().ok(),
+                    day,
+                ),
+                "P1b: flock(LOCK_EX) 보유 파일은 remove_unlocked_same_inode 단계에서도 거부되어야 함"
+            );
+
+            // 1차 동시 sweep (P7 동시성 검증 겸용): 2개 스레드가 동시에 sweep_stale_tmp 를 호출해도
+            // 죽은 고아 3건(P2 + P3a 무관 PID 재사용 + P3b 좀비)만 합계 정확히 3건 수거되고 살아 있는 파일은 NotFound == 0 이어야 한다.
+            let removed_first: usize = std::thread::scope(|s| {
+                let h1 = s.spawn(|| sweep_stale_tmp(&dir, day));
+                let h2 = s.spawn(|| sweep_stale_tmp(&dir, day));
+                h1.join().unwrap() + h2.join().unwrap()
+            });
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(
+                    removed_first, 3,
+                    "P2 + P3a(무관 생존 PID 재사용) + P3b(좀비 PID) 정확히 3건만 중복 없이 수거되어야 함"
+                );
+                assert!(
+                    !reused_pid_orphan.exists(),
+                    "P3a 무관 프로세스 재사용 PID 고아 파일은 누수 없이 수거되어야 함"
+                );
+                assert!(
+                    !zombie_orphan.exists(),
+                    "P3b 미수거 좀비(Z) PID 고아 파일은 수거되어야 함"
+                );
+            }
+            assert!(!dead_orphan.exists(), "P2 고아 파일은 정리되어야 함");
+            assert!(
+                peer_staged_tmp.exists() && peer_lock.exists(),
+                "P6b 동료 리스 보유 파일 보존"
+            );
+            assert!(flock_held.exists(), "P1 flock 보유 파일이 삭제되면 안 됨");
+            assert!(young_tmp.exists(), "P4 min_age 미만 파일이 삭제되면 안 됨");
+            assert!(
+                std::fs::symlink_metadata(&sym_tmp).is_ok() && victim.exists(),
+                "P5 심볼릭 링크 및 대상 파일이 삭제되면 안 됨"
+            );
+            assert!(child_held.exists(), "P8 자식 열린 FD 보유 파일이 삭제되면 안 됨");
+            for tp in &staged_tmps {
+                assert!(tp.exists(), "P6 배치 스테이징 파일이 commit 전 삭제되면 안 됨");
+            }
+
+            // P6 배치 확정 성공 및 `NotFound == 0` 검증 (반복 sweep 중에도 전원 정상 확정)
+            assert_eq!(sweep_stale_tmp(&dir, day), 0);
+            let batch = staged_outs
+                .iter_mut()
+                .filter_map(|(w, st)| st.take().map(|s| (w, s)))
+                .collect();
+            commit_staged(batch);
+            for (i, (w, _)) in staged_outs.iter().enumerate() {
+                assert!(w.err.is_none(), "staged commit err: {:?}", w.err);
+                assert!(dir.join(format!("P6_STAGED_{i:02}.jsonl")).exists());
+            }
+
+            // P8: 부모 사망 상태 자식이 추가 쓰기 + rename 완수 (`NotFound == 0`)
+            {
+                let mut child_in = child_fd_holder.stdin.take().unwrap();
+                writeln!(child_in, "GO").unwrap();
+            }
+            rline.clear();
+            child_stdout.read_line(&mut rline).unwrap();
+            assert_eq!(rline.trim(), "RENAMED");
+            assert_eq!(child_fd_holder.wait().unwrap().code(), Some(0));
+            assert_eq!(
+                std::fs::read_to_string(&child_final).unwrap(),
+                "live-child-fd\ntail-ok\n"
+            );
+
+            // P9: `rename` 직전 `flock(LOCK_UN)` 으로 잠금이 풀려도 열린 FD가 살아 있으면
+            // `remove_unlocked_same_inode` 의 post-lock `/proc/*/fd` 재검증과 `sweep_stale_tmp` 모두 삭제를 거부하고 `rename` 이 성공해야 함
+            #[cfg(target_os = "linux")]
+            {
+                let p9_tmp = dir.join("P9_UNLOCK_PRE_RENAME.jsonl.tmp-999998-0");
+                let p9_dst = dir.join("P9_UNLOCK_PRE_RENAME.jsonl");
+                let mut p9_f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&p9_tmp)
+                    .unwrap();
+                assert!(try_flock_exclusive_nonblocking(&dir, &p9_f).unwrap());
+                p9_f.write_all(b"p9-open-unlocked\n").unwrap();
+                p9_f.sync_all().unwrap();
+                set_ft(&p9_tmp, past_25h);
+                // SAFETY: 유효한 열린 FD의 자문 잠금만 해제해 unlock-before-rename 경쟁 창을 재현한다.
+                assert_eq!(unsafe { flock(p9_f.as_raw_fd(), LOCK_UN) }, 0);
+                let p9_m = std::fs::symlink_metadata(&p9_tmp).unwrap();
+                assert!(
+                    !remove_unlocked_same_inode(
+                        &dir,
+                        &p9_tmp,
+                        p9_m.dev(),
+                        p9_m.ino(),
+                        p9_m.modified().ok(),
+                        day,
+                    ),
+                    "P9a: 잠금이 풀려도 다른 열린 FD가 존재하면 post-lock /proc 재검증에서 삭제를 거부해야 함"
+                );
+                assert_eq!(sweep_stale_tmp(&dir, day), 0);
+                std::fs::rename(&p9_tmp, &p9_dst).expect("P9 rename must not fail with NotFound");
+                drop(p9_f);
+                assert_eq!(
+                    std::fs::read_to_string(&p9_dst).unwrap(),
+                    "p9-open-unlocked\n"
+                );
+            }
+
+            // P7: remove_unlocked_same_inode 의 inode/mtime TOCTOU 재검증 단위 단언
+            let seam_file = dir.join("P7_SEAM.jsonl.tmp-999996-0");
+            std::fs::write(&seam_file, b"seam-v1").unwrap();
+            set_ft(&seam_file, past_25h);
+            let sm = std::fs::symlink_metadata(&seam_file).unwrap();
+            assert!(
+                !remove_unlocked_same_inode(
+                    &dir,
+                    &seam_file,
+                    sm.dev(),
+                    sm.ino().wrapping_add(1),
+                    sm.modified().ok(),
+                    day,
+                ),
+                "P7a: inode 불일치 시 삭제하면 안 됨"
+            );
+            assert!(seam_file.exists());
+            let old_mtime = sm.modified().ok();
+            let past_24h30m = std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600 + 1800),
+            );
+            set_ft(&seam_file, past_24h30m);
+            let sm_new = std::fs::symlink_metadata(&seam_file).unwrap();
+            assert!(
+                !remove_unlocked_same_inode(
+                    &dir,
+                    &seam_file,
+                    sm_new.dev(),
+                    sm_new.ino(),
+                    old_mtime,
+                    day,
+                ),
+                "P7b: 여전히 >=24h 이더라도 후보 스캔 이후 mtime 이 변동된 파일은 삭제하면 안 됨"
+            );
+            assert!(seam_file.exists());
+            let _ = std::fs::remove_file(&seam_file);
+
+            // P10: `flock` 미지원 파일시스템(오류 주입)에서는 `sweep_stale_tmp` 가 fail-closed `no-op` (`removed == 0`)이고
+            // 작성자(`worker_staged` + `commit_staged`)는 정상적으로 확정(`NotFound == 0`)되어야 한다.
+            let noflock_orphan = dir.join("P10_NOFLOCK.jsonl.tmp-999993-0");
+            std::fs::write(&noflock_orphan, b"noflock-orphan").unwrap();
+            set_ft(&noflock_orphan, past_25h);
+            FORCE_FLOCK_FAIL_DIRS.lock().unwrap().insert(dir.clone());
+            assert_eq!(
+                sweep_stale_tmp(&dir, day),
+                0,
+                "P10a: flock 미지원 환경에서는 fail-closed 로 삭제하지 않아야 함"
+            );
+            assert!(noflock_orphan.exists());
+            let (mut w_nf, st_nf) = worker_staged(
+                &staged_law("P10_WRITER", "제1조(목적) 시장은 계획을 수립하여야 한다."),
+                &staged_env(&dir),
+            );
+            assert!(w_nf.err.is_none() && st_nf.is_some());
+            set_ft(&st_nf.as_ref().unwrap().tmp, past_25h);
+            assert_eq!(sweep_stale_tmp(&dir, day), 0);
+            commit_staged(vec![(&mut w_nf, st_nf.unwrap())]);
+            FORCE_FLOCK_FAIL_DIRS.lock().unwrap().remove(&dir);
+            assert!(w_nf.err.is_none() && dir.join("P10_WRITER.jsonl").exists());
+
+            // P1/P6b/P10 소유자 해제 및 프로세스 정리 후 최종 sweep 수거 확인
+            drop(flock_guard);
+            drop(peer_lock_guard);
+            let _ = unrelated_proc.kill();
+            let _ = unrelated_proc.wait();
+            let _ = zombie_proc.wait();
+
+            let removed_final = sweep_stale_tmp(&dir, day);
+            assert_eq!(
+                removed_final, 3,
+                "소유 종료된 P1·P6b·P10 3건과 고아 리스가 모두 정리되어야 함"
+            );
+            assert!(!flock_held.exists());
+            assert!(!peer_staged_tmp.exists() && !peer_lock.exists());
+            assert!(!noflock_orphan.exists());
+            assert!(young_tmp.exists() && victim.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// INV-10 (`#81` validNB1, 프로브 T1~T5):
+    /// - T1: 커스텀 용어표 법령은 `worker_staged_with_ctx` 에서도 지연 없이
+    ///   `MarkerTempSynced -> MarkerPublished -> MarkerDirSynced -> LawTempCreated -> LawImmediateSynced -> LawImmediatePublished`
+    ///   런타임 순서를 엄격히 지킨다.
+    /// - T2: 마커 기록 직후 법령 교체 전 크래시 창(마커 + 이전 기본표 캐시 파일 공존)에서 다음 기본표 소비자는
+    ///   `has_unbound_table_marker` 로 캐시 히트를 거부(fail-closed `Miss`)하고 재분석한다.
+    /// - T3: 마커 기록 실패 시 법령 임시 파일 생성·동기화·게시가 0건이고 기존 산출물도 제거된다.
+    /// - T4: 기본표 복귀 배치에서 `sync` 실패 시 비바인딩 마커가 보존되고(`MarkerCleared` 미발생),
+    ///   `sync + rename` 성공 시에만 `LawStagedSynced -> LawStagedPublished -> MarkerCleared` 순서로 마커가 지워진다.
+    /// - T5 (Linux 커널 VFS 검증): `inotify`(`IN_MOVED_TO | IN_CREATE`) 커널 이벤트 스트림에서
+    ///   비바인딩 마커의 `IN_MOVED_TO` 가 법령 임시 파일 `IN_CREATE` 및 최종 `<ID>.jsonl` 의 `IN_MOVED_TO` 보다 항상 선행한다.
+    #[test]
+    fn inv10_custom_terms_runtime_confirmation_order_crash_window_and_fail_closed() {
+        let dir = staged_dir("custom-term-order-t1-t5");
+        CONFIRM_EVENT_LOG
+            .lock()
+            .unwrap()
+            .insert(dir.clone(), Vec::new());
+
+        let law = staged_law(
+            "CUST01",
+            "제1조(목적) 시장은 자본의 나누거나 또는 합병 계획을 수립하여야 한다.",
+        );
+        let custom_kb =
+            r#"{"version":1,"nouns":[],"substitutions":[{"find":"나누거나","to":"양도"}]}"#;
+        let custom_tbl = ksem_front::kterm::TermTable::from_json(custom_kb).unwrap();
+        let env = staged_env(&dir);
+        let ctx = SemExecCtx {
+            version: env.version,
+            term_table: Some(&custom_tbl),
+            delta_filter: None,
+            code_delta: None,
+            unit_cas: None,
+            stats: None,
+        };
+
+        // T1) 양성: 커스텀 용어표 법령은 스테이징 진입점에서도 즉시 확정되며 마커 확정 -> 법령 확정 순서를 지킨다.
+        let (w_custom, st_custom) = worker_staged_with_ctx(&law, &env, Some(&ctx));
+        assert!(w_custom.err.is_none(), "custom err: {:?}", w_custom.err);
+        assert!(
+            st_custom.is_none(),
+            "커스텀 용어표 법령은 배치로 미루면 안 됨"
+        );
+        let marker_p = unbound_table_marker_path(&dir, "CUST01");
+        let law_p = dir.join("CUST01.jsonl");
+        assert!(marker_p.exists() && law_p.exists());
+
+        let events_custom = std::mem::take(
+            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
+        );
+        assert_eq!(
+            events_custom,
+            vec![
+                ConfirmOrderEvent::MarkerTempSynced {
+                    marker_dst: marker_p.clone(),
+                    tmp_exists: true,
+                    dst_exists: false,
+                },
+                ConfirmOrderEvent::MarkerPublished {
+                    marker_dst: marker_p.clone(),
+                    dst_exists: true,
+                },
+                ConfirmOrderEvent::MarkerDirSynced {
+                    marker_dst: marker_p.clone(),
+                    dst_exists: true,
+                },
+                ConfirmOrderEvent::LawTempCreated {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: false,
+                },
+                ConfirmOrderEvent::LawImmediateSynced {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: false,
+                },
+                ConfirmOrderEvent::LawImmediatePublished {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: true,
+                },
+            ],
+            "T1 커스텀 용어표 마커 선확정 순서 위반: {events_custom:#?}"
+        );
+
+        // T5) Linux 커널 VFS `inotify` 독립 검증: 테스트 훅과 무관하게 실제 커널 디렉터리 이벤트 순서에서도
+        // 마커 `IN_MOVED_TO` -> 법령 `.jsonl.tmp-*` `IN_CREATE` -> 법령 `.jsonl` `IN_MOVED_TO` 순서여야 한다.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::raw::{c_char, c_int, c_void};
+            use std::os::unix::ffi::OsStrExt;
+            extern "C" {
+                fn inotify_init1(flags: c_int) -> c_int;
+                fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
+                fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+                fn close(fd: c_int) -> c_int;
+            }
+            const IN_MOVED_TO: u32 = 0x0000_0080;
+            const IN_CREATE: u32 = 0x0000_0100;
+            const IN_NONBLOCK_CLOEXEC: c_int = 0o4000 | 0o2000000;
+
+            let ino_law = staged_law(
+                "CUST_INO",
+                "제1조(목적) 시장은 자본의 나누거나 또는 합병 계획을 수립하여야 한다.",
+            );
+            // `_active_rules_ver` 스냅샷 초기화를 미리 끝내 커스텀 실행 구간의 디렉터리 이벤트만 깨끗이 수집한다.
+            persist_active_rules_snapshot(&dir, env.version);
+            let c_dir = CString::new(dir.as_os_str().as_bytes()).unwrap();
+            // SAFETY: 유효한 NUL 종료 경로에 읽기 전용 커널 디렉터리 워치를 등록하고 블록 끝에서 닫는다.
+            let ifd = unsafe { inotify_init1(IN_NONBLOCK_CLOEXEC) };
+            assert!(ifd >= 0, "inotify_init1 failed");
+            let wd = unsafe { inotify_add_watch(ifd, c_dir.as_ptr(), IN_MOVED_TO | IN_CREATE) };
+            assert!(wd >= 0, "inotify_add_watch failed");
+
+            let (w_ino, st_ino) = worker_staged_with_ctx(&ino_law, &env, Some(&ctx));
+            assert!(w_ino.err.is_none() && st_ino.is_none());
+
+            let mut raw = [0u8; 4096];
+            let n = unsafe { read(ifd, raw.as_mut_ptr().cast::<c_void>(), raw.len()) };
+            unsafe {
+                let _ = close(ifd);
+            }
+            assert!(n > 0, "expected inotify VFS events, got {n}");
+            let buf = &raw[..n as usize];
+            let mut off = 0usize;
+            let mut vfs_events: Vec<(u32, String)> = Vec::new();
+            while off + 16 <= buf.len() {
+                let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                let name_slice = &buf[off + 16..(off + 16 + len).min(buf.len())];
+                let nul = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                let name = String::from_utf8_lossy(&name_slice[..nul]).into_owned();
+                vfs_events.push((mask, name));
+                off += 16 + len;
+            }
+            let expected_marker_name = unbound_table_marker_path(&dir, "CUST_INO")
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let pos_marker_pub = vfs_events
+                .iter()
+                .position(|(m, n)| (*m & IN_MOVED_TO) != 0 && *n == expected_marker_name)
+                .unwrap_or_else(|| panic!("missing marker IN_MOVED_TO in {vfs_events:?}"));
+            let pos_law_tmp_create = vfs_events
+                .iter()
+                .position(|(m, n)| {
+                    (*m & IN_CREATE) != 0 && n.starts_with("CUST_INO.jsonl.tmp-")
+                })
+                .unwrap_or_else(|| panic!("missing law tmp IN_CREATE in {vfs_events:?}"));
+            let pos_law_pub = vfs_events
+                .iter()
+                .position(|(m, n)| (*m & IN_MOVED_TO) != 0 && n == "CUST_INO.jsonl")
+                .unwrap_or_else(|| panic!("missing law IN_MOVED_TO in {vfs_events:?}"));
+            assert!(
+                pos_marker_pub < pos_law_tmp_create && pos_law_tmp_create < pos_law_pub,
+                "T5 커널 VFS inotify 순서 위반 (marker={pos_marker_pub}, tmp={pos_law_tmp_create}, law={pos_law_pub}): {vfs_events:?}"
+            );
+            let _ = std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
+        }
+
+        // T2) 크래시 창 소비자 검증: 유효한 기본표 메타데이터를 가진 캐시 파일이 남아 있더라도
+        // 마커가 존재하면 기본표 소비자가 `cached == true` 히트로 오인하지 않고 재분석해야 한다.
+        let crash_law = staged_law("CUST_CRASH", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+        let w_seed = worker(&crash_law, &env);
+        assert!(w_seed.err.is_none() && !w_seed.cached);
+        let w_hit = worker(&crash_law, &env);
+        assert!(w_hit.err.is_none() && w_hit.cached, "마커가 없을 때는 정상 캐시 히트여야 함");
+        let crash_marker = unbound_table_marker_path(&dir, "CUST_CRASH");
+        std::fs::write(&crash_marker, b"1").unwrap();
+        let _ = std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
+        let (mut w_after_crash, st_after_crash) = worker_staged(&crash_law, &env);
+        assert!(
+            w_after_crash.err.is_none() && !w_after_crash.cached && st_after_crash.is_some(),
+            "T2 마커+구 캐시 공존 크래시 창에서 캐시 히트가 나면 안 됨"
+        );
+        commit_staged(vec![(&mut w_after_crash, st_after_crash.unwrap())]);
+        assert!(w_after_crash.err.is_none() && !crash_marker.exists());
+        let _ = std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
+
+        // T4a) 기본표 복귀 배치에서 `sync` 실패 시 비바인딩 마커가 그대로 남아야 하며 `MarkerCleared` 가 발생하면 안 된다.
+        let (mut w_bound_fail, st_bound_fail) = worker_staged(&law, &env);
+        assert!(w_bound_fail.err.is_none() && st_bound_fail.is_some());
+        assert!(marker_p.exists() && !law_p.exists());
+        commit_staged_with(vec![(&mut w_bound_fail, st_bound_fail.unwrap())], |_| {
+            Err(std::io::Error::other("injected sync failure"))
+        });
+        assert!(w_bound_fail.err.is_some() && !law_p.exists());
+        assert!(
+            marker_p.exists(),
+            "T4a: 법령 파일 sync/rename 실패 시 비바인딩 마커를 지우면 안 됨"
+        );
+        let events_sync_fail = std::mem::take(
+            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
+        );
+        assert!(
+            !events_sync_fail
+                .iter()
+                .any(|ev| matches!(ev, ConfirmOrderEvent::MarkerCleared { .. })),
+            "T4a: sync 실패 시 MarkerCleared 이벤트가 기록되면 안 됨: {events_sync_fail:#?}"
+        );
+
+        // T4b) 재시도 성공 시 `LawStagedSynced -> LawStagedPublished -> MarkerCleared` 순서로만 마커가 제거된다.
+        let (mut w_bound, st_bound) = worker_staged(&law, &env);
+        assert!(w_bound.err.is_none() && st_bound.is_some());
+        commit_staged(vec![(&mut w_bound, st_bound.unwrap())]);
+        assert!(w_bound.err.is_none() && law_p.exists() && !marker_p.exists());
+
+        let events_bound = std::mem::take(
+            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
+        );
+        assert_eq!(
+            events_bound,
+            vec![
+                ConfirmOrderEvent::LawTempCreated {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: false,
+                },
+                ConfirmOrderEvent::LawDeferredStaged {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: false,
+                },
+                ConfirmOrderEvent::LawStagedSynced {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: false,
+                },
+                ConfirmOrderEvent::LawStagedPublished {
+                    law_path: law_p.clone(),
+                    marker_exists: true,
+                    law_exists: true,
+                },
+                ConfirmOrderEvent::MarkerCleared {
+                    marker_dst: marker_p.clone(),
+                    law_exists: true,
+                    marker_exists: false,
+                },
+            ],
+            "T4b 기본 표 복귀 시 법령 확정 후 마커 제거 순서 위반: {events_bound:#?}"
+        );
+
+        // T3) 음성(마커 확정 실패 fail-closed): 마커 자리에 디렉터리가 있어 마커 게시가 실패하면
+        // 법령 임시 파일 생성·동기화·게시 이벤트가 단 한 건도 발생하지 않고 옛 산출물도 제거되어야 한다.
+        let fail_law = staged_law("CUST_FAIL", "제1조(목적) 시장은 계획을 수립하여야 한다.");
+        let fail_marker = unbound_table_marker_path(&dir, "CUST_FAIL");
+        let fail_law_p = dir.join("CUST_FAIL.jsonl");
+        std::fs::write(&fail_law_p, b"stale-bytes").unwrap();
+        std::fs::create_dir_all(&fail_marker).unwrap();
+
+        let (w_fail, st_fail) = worker_staged_with_ctx(&fail_law, &env, Some(&ctx));
+        assert!(
+            w_fail
+                .err
+                .as_deref()
+                .is_some_and(|e| e.contains("unbound marker write failed")),
+            "expected marker failure, got: {:?}",
+            w_fail.err
+        );
+        assert!(st_fail.is_none());
+        assert!(
+            !fail_law_p.exists(),
+            "T3 마커 기록 실패 시 옛 산출물이 남으면 안 됨"
+        );
+        let events_fail = CONFIRM_EVENT_LOG
+            .lock()
+            .unwrap()
+            .remove(&dir)
+            .unwrap();
+        assert!(
+            events_fail
+                .iter()
+                .all(|ev| matches!(ev, ConfirmOrderEvent::MarkerTempSynced { .. })),
+            "T3 마커 게시 실패 뒤 법령 파일 쓰기/동기화/게시가 일어나면 안 됨: {events_fail:#?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -896,6 +896,17 @@ pub(crate) fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String>
         f.flush().map_err(|e| e.to_string())?;
         f.sync_all()
             .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+        #[cfg(test)]
+        if let Some(parent) = dst.parent() {
+            crate::sem::record_confirm_event(
+                parent,
+                crate::sem::ConfirmOrderEvent::MarkerTempSynced {
+                    marker_dst: dst.to_path_buf(),
+                    tmp_exists: tmp.exists(),
+                    dst_exists: dst.exists(),
+                },
+            );
+        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -905,6 +916,16 @@ pub(crate) fn atomic_write_bytes(dst: &Path, bytes: &[u8]) -> Result<(), String>
     if let Err(e) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("rename {}: {e}", dst.display()));
+    }
+    #[cfg(test)]
+    if let Some(parent) = dst.parent() {
+        crate::sem::record_confirm_event(
+            parent,
+            crate::sem::ConfirmOrderEvent::MarkerPublished {
+                marker_dst: dst.to_path_buf(),
+                dst_exists: dst.exists(),
+            },
+        );
     }
     Ok(())
 }
