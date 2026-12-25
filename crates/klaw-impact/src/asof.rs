@@ -36,7 +36,11 @@
 //!   of `(corpus, 법령ID)` is shadowed once a strictly newer edition has either
 //!   taken effect at that exact logical coordinate (`from <= as_of`) or taken
 //!   full document effect (`doc.eff_date <= as_of` with at least one effective
-//!   unit) without deferring that coordinate past `as_of`.
+//!   unit) without deferring that coordinate past `as_of`. A coordinate where
+//!   the newer edition already had a unit start and expire (`from <= as_of`,
+//!   `to <= as_of`) is no longer deferred by a future unit there (e.g. a
+//!   sunset followed by a re-enactment): the deferral only holds before the
+//!   newer edition first takes effect at that coordinate (`INV-10`).
 //! - An active repeal tombstone (`Deleted`/`Expired` with `to = None`) shadows
 //!   every strictly lower coordinate beneath it in the same document from the
 //!   same or an older edition, whatever the child's `from`/`to` — a descendant
@@ -164,6 +168,11 @@ struct EditionActivity {
     has_effective_unit: bool,
     effective_coords: BTreeSet<SubCoordKey>,
     future_coords: BTreeSet<SubCoordKey>,
+    /// Coordinates where this edition already had a unit start on or before
+    /// `as_of` and expire (`from <= as_of`, `to <= as_of`). A future unit at
+    /// such a coordinate is a re-enactment, not a pre-first-effect deferral,
+    /// so it must not preserve the superseded older edition there.
+    past_coords: BTreeSet<SubCoordKey>,
 }
 
 /// Snapshot prefixes klaw-xml puts in front of `eflaw_current`/`eflaw_upcoming` ids.
@@ -355,6 +364,10 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             act.effective_coords.insert(sub);
         } else if unit.envelope.valid_window.from > as_of {
             act.future_coords.insert(sub);
+        } else {
+            // Started on or before `as_of` and already expired: the edition
+            // took effect at this coordinate and then sunset (BLK-1).
+            act.past_coords.insert(sub);
         }
     }
 
@@ -387,7 +400,8 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
                     act.effective_coords.contains(&sub)
                         || (*ed_eff <= as_of
                             && act.has_effective_unit
-                            && !act.future_coords.contains(&sub))
+                            && (!act.future_coords.contains(&sub)
+                                || act.past_coords.contains(&sub)))
                 })
         });
         if superseded_by_newer_edition {
@@ -2543,5 +2557,144 @@ mod tests {
         assert_eq!(p.shadowed_count, 1);
         assert_eq!(p.units[0].coord.0.raw_id, "EFLAW_CURRENT_123_M1");
         assert_eq!(p.units[0].text, "나 본문 제10조 제1항");
+    }
+
+    #[test]
+    fn inv10_sunset_gap_with_future_reenactment_does_not_resurrect_old_paragraph() {
+        // BLK-1 (INV-10 positive + negative control): the same newer edition
+        // carries a sunset unit [2026-01-01, 2027-01-01) AND a future
+        // re-enactment [2028-01-01, ∞) at 제10조 제2항. In the 2027~2028 gap
+        // the future unit must not be misread as a pre-first-effect addendum
+        // deferral: the coordinate already took effect in this edition and
+        // sunset, so the old edition's 제2항 stays superseded.
+        let old_p1 = sunset_unit(
+            "MST-1",
+            "2025-01-01",
+            Some(1),
+            "구 제10조 제1항",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let old_p2 = sunset_unit(
+            "MST-1",
+            "2025-01-01",
+            Some(2),
+            "구 제10조 제2항",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let new_p1 = sunset_unit(
+            "MST-2",
+            "2026-01-01",
+            Some(1),
+            "신 제10조 제1항",
+            Lifecycle::Live,
+            "2026-01-01",
+            None,
+        );
+        let new_p2_sunset = sunset_unit(
+            "MST-2",
+            "2026-01-01",
+            Some(2),
+            "신 제10조 제2항(일몰)",
+            Lifecycle::Live,
+            "2026-01-01",
+            Some("2027-01-01"),
+        );
+        let new_p2_reenact = sunset_unit(
+            "MST-2",
+            "2026-01-01",
+            Some(2),
+            "신 제10조 제2항(재시행)",
+            Lifecycle::Future,
+            "2028-01-01",
+            None,
+        );
+        let units = [
+            old_p1.clone(),
+            old_p2.clone(),
+            new_p1.clone(),
+            new_p2_sunset,
+            new_p2_reenact.clone(),
+        ];
+
+        // 1) during sunset window: both newer paragraphs are in force.
+        let during = project_both_orders(&units, "2026-06-01");
+        assert_eq!(
+            unit_texts(&during),
+            ["신 제10조 제1항", "신 제10조 제2항(일몰)"]
+        );
+        assert_eq!(during.shadowed_count, 2);
+        assert_eq!(during.not_yet_effective_count, 1);
+        assert_eq!(during.expired_count, 0);
+        assert_eq!(during.indeterminate_end_count, 0);
+
+        // 2) gap (boundary as_of == to and inside the gap): only the newer
+        // 제1항 remains; the old 제2항 must not resurrect.
+        for as_of in ["2027-01-01", "2027-06-01"] {
+            let gap = project_both_orders(&units, as_of);
+            assert_eq!(unit_texts(&gap), ["신 제10조 제1항"], "{as_of}: {gap:?}");
+            assert_eq!(gap.shadowed_count, 2, "{as_of}: {gap:?}");
+            assert_eq!(gap.not_yet_effective_count, 1, "{as_of}: {gap:?}");
+            assert_eq!(gap.expired_count, 1, "{as_of}: {gap:?}");
+            assert_eq!(gap.indeterminate_end_count, 0, "{as_of}: {gap:?}");
+            assert!(
+                gap.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                    .is_none(),
+                "{as_of}: old 제2항 must not resurrect in the gap: {gap:?}"
+            );
+        }
+
+        // 3) re-enactment (boundary as_of == from and after): the newer 제2항
+        // returns from the future unit.
+        for as_of in ["2028-01-01", "2028-06-01"] {
+            let after = project_both_orders(&units, as_of);
+            assert_eq!(
+                unit_texts(&after),
+                ["신 제10조 제1항", "신 제10조 제2항(재시행)"],
+                "{as_of}: {after:?}"
+            );
+            assert_eq!(after.shadowed_count, 2, "{as_of}: {after:?}");
+            assert_eq!(after.not_yet_effective_count, 0, "{as_of}: {after:?}");
+            assert_eq!(after.expired_count, 1, "{as_of}: {after:?}");
+            assert_eq!(after.indeterminate_end_count, 0, "{as_of}: {after:?}");
+        }
+
+        // Negative control: drop the sunset unit so the newer edition has no
+        // past/expired unit at 제2항 — a pure addendum deferral. The future
+        // unit still defers supersession and the old 제2항 is preserved until
+        // the deferred date arrives.
+        let deferred_units = [old_p1, old_p2, new_p1, new_p2_reenact];
+        let deferred = project_both_orders(&deferred_units, "2027-06-01");
+        assert_eq!(deferred.units.len(), 2, "{deferred:?}");
+        assert_eq!(
+            deferred
+                .get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(1), None, None)
+                .unwrap()
+                .text,
+            "신 제10조 제1항"
+        );
+        assert_eq!(
+            deferred
+                .get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                .unwrap()
+                .text,
+            "구 제10조 제2항"
+        );
+        assert_eq!(deferred.shadowed_count, 1);
+        assert_eq!(deferred.not_yet_effective_count, 1);
+        assert_eq!(deferred.expired_count, 0);
+        assert_eq!(deferred.indeterminate_end_count, 0);
+
+        let arrived = project_both_orders(&deferred_units, "2028-01-01");
+        assert_eq!(
+            unit_texts(&arrived),
+            ["신 제10조 제1항", "신 제10조 제2항(재시행)"]
+        );
+        assert_eq!(arrived.shadowed_count, 2);
+        assert_eq!(arrived.not_yet_effective_count, 0);
+        assert_eq!(arrived.expired_count, 0);
     }
 }
