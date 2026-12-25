@@ -1002,7 +1002,13 @@ pub fn propagate_reported_with_snapshot(
             o.insert("idx".into(), Value::from(serial));
             o.insert("junyong_from".into(), jf);
             let g = |k: &str| klaw_rec::text::py_str(o.get(k).unwrap_or(&Value::Null));
-            let sk = klaw_rec::shard_of(&format!("{}|{}|{}", g("fam"), g("subj"), g("act")));
+            let fam = g("fam");
+            let sk = klaw_rec::shard_of(&format!(
+                "{}|{}|{}",
+                klaw_rec::fam_shard_base(&fam),
+                g("subj"),
+                g("act")
+            ));
             shard_buf.entry(sk).or_default().extend(pyjson::line(&n, env.style));
             n_moved += 1;
         }

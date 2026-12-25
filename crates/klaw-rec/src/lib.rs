@@ -39,6 +39,16 @@ pub fn shard_of(key: &str) -> u32 {
     v % NSHARD
 }
 
+/// 규범·수치 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명` 접미를 첫 `@` 앞 base fam 으로
+/// 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1). 소비자 `klaw-norm` 의 `fam_group_key` 와
+/// 같은 기준이다. 정의·기한(Def·Dl)은 기존 원본 fam 격리를 유지한다.
+pub fn fam_shard_base(fam: &str) -> &str {
+    match fam.split_once('@') {
+        Some((base, _)) => base,
+        None => fam,
+    }
+}
+
 /// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
 pub fn dumps_line(v: &Value) -> Vec<u8> {
     let mut b = serde_json::to_vec(v).expect("json");
@@ -234,12 +244,14 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     let mut out = vec![];
     let g = |v: &Value, k: &str| -> R<String> { Ok(text::py_str(req(v, k)?)) };
     for n in &r.norms {
-        out.push(("norm", shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
+        let fam = g(n, "fam")?;
+        out.push(("norm", shard_of(&format!("{}|{}|{}", fam_shard_base(&fam), g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
     }
     // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
     for q in &r.qtys {
         if !flag_on(q.get("expired")) {
-            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
+            let fam = g(q, "fam")?;
+            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", fam_shard_base(&fam), g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
         }
     }
     for d in &r.defs {
@@ -591,6 +603,25 @@ mod tests {
         assert_eq!(shard_of("a|b|c"), 62);
         assert_eq!(shard_of("민법|채권자|이행|청구"), 56);
         assert_eq!(shard_of(""), 25);
+    }
+
+    #[test]
+    fn shard_lines_group_national_and_ordinance_by_base_fam_m1() {
+        let rec = |fam: &str| rec::Records {
+            norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
+            qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+            defs: vec![],
+            typing: vec![],
+            dls: vec![],
+            qty_dropped: 0,
+            local_reserve: Default::default(),
+        };
+        let national = shard_lines(&rec("임기시험법")).unwrap();
+        let seoul = shard_lines(&rec("임기시험법@서울특별시")).unwrap();
+        // 국가법령과 조례가 같은 fam base 로 같은 샤드 번호에 모인다.
+        assert_eq!(national[0].1, seoul[0].1, "norm 샤드 번호");
+        assert_eq!(national[1].1, seoul[1].1, "qty 샤드 번호");
+        assert_ne!(shard_of("임기시험법@서울특별시|장관|허가"), national[0].1);
     }
 
     #[test]

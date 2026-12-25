@@ -56,6 +56,7 @@ struct Q {
     full: String,
     fam: String,
     law: String,
+    level: i128,
     art_num: i128,
     para_num: i128,
     conds: String,
@@ -83,6 +84,7 @@ impl Q {
             fam: s(&v, "fam").to_string(),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
             law: s(&v, "law").to_string(),
+            level: i(&v, "level"),
             art_num: {
                 let a = i(&v, "art");
                 assert!(a >= 0, "art 가 음수다: {a}");
@@ -197,8 +199,9 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     continue;
                 }
                 // M1 (verify#3): fam 격리 해제로 모인 서로 다른 지자체 조례끼리는
-                // 서로를 구속하지 않으므로 수치 충돌 후보에서 뺀다.
-                if a.fam.contains('@') && b.fam.contains('@') && a.fam != b.fam {
+                // 서로를 구속하지 않으므로 수치 충돌 후보에서 뺀다. norm 의 cross_org_ordin 과
+                // 같이 레코드의 level 로 조례 여부를 가른다 (@ 없는 조례 fam 오탐 방지, validNB-4).
+                if a.level >= 5 && b.level >= 5 && a.fam != b.fam {
                     continue;
                 }
                 if a.conds != b.conds {
@@ -759,13 +762,14 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let row = |fam: &str, law: &str, years: i64| {
+        let row = |fam: &str, law: &str, level: i64, years: i64| {
             serde_json::json!({
                 "fam": fam,
                 "subj": "심의위원회 위원",
                 "act": "임기",
                 "kind": "년",
                 "law": law,
+                "level": level,
                 "art": 5000,
                 "para": 1,
                 "lo": [years, 1],
@@ -790,17 +794,23 @@ mod tests {
         };
         // 양성: 법률 2년 vs 서울 조례 3년 — 격리 해제 전에는 그룹이 갈려 못 찾던 충돌
         assert_eq!(
-            run("qty-pos.jsonl", &[row("임기시험법", "000001", 2), row("임기시험법@서울특별시", "000002", 3)]),
+            run("qty-pos.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 3)]),
             1
         );
         // 음성 1: 서울 조례 3년 vs 부산 조례 2년 — 지자체가 달라 구속 관계가 없다
         assert_eq!(
-            run("qty-neg1.jsonl", &[row("임기시험법@서울특별시", "000002", 3), row("임기시험법@부산광역시", "000003", 2)]),
+            run("qty-neg1.jsonl", &[row("임기시험법@서울특별시", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
             0
         );
         // 음성 2: 법률 2년 vs 서울 조례 2년 — 구간이 같아 충돌이 아니다
         assert_eq!(
-            run("qty-neg2.jsonl", &[row("임기시험법", "000001", 2), row("임기시험법@서울특별시", "000002", 2)]),
+            run("qty-neg2.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 2)]),
+            0
+        );
+        // 음성 3: org 누락으로 fam 에 '@' 가 없는 조례(level 5) vs 다른 지자체 조례 —
+        // level 로 조례를 판정하므로 norm 처럼 지자체 간 쌍을 건너뛴다 (validNB-4)
+        assert_eq!(
+            run("qty-neg3.jsonl", &[row("임기시험법", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -826,6 +836,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000001",
+                "level": 1,
                 "art": 2000,
                 "para": 1,
                 "lo": [3, 1],
@@ -848,6 +859,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000002",
+                "level": 2,
                 "art": 3000,
                 "para": 1,
                 "lo": [3, 1],
@@ -870,6 +882,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000001",
+                "level": 1,
                 "art": 5000,
                 "para": 1,
                 "lo": [2, 1],
