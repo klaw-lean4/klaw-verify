@@ -38,7 +38,7 @@ fn run_norm_sat_wgpu_chunk(
     prob_meta: &[u32],
     clause_masks: &[u32],
     count: usize,
-) -> Vec<u32> {
+) -> Result<Vec<u32>, String> {
     let param_buf = wctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -117,17 +117,19 @@ fn run_norm_sat_wgpu_chunk(
 
     let slice = stage_buf.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
+    // Poll/map failures propagate to the caller, which routes this chunk to
+    // the deterministic CPU fallback (same as CUDA/ROCm) instead of panic.
     wctx.device
         .poll(wgpu::PollType::wait_indefinitely())
-        .expect("wgpu device poll failed");
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
 
     let mapped = slice
         .get_mapped_range()
-        .expect("wgpu staging buffer map failed");
+        .map_err(|e| format!("wgpu staging buffer map failed: {e}"))?;
     let out_vec = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
     drop(mapped);
     stage_buf.unmap();
-    out_vec
+    Ok(out_vec)
 }
 
 fn dispatch_norm_sat_chunk(
@@ -173,13 +175,13 @@ fn dispatch_norm_sat_chunk(
         GpuEngine::Rocm(rocm) => {
             rocm.run_norm_sat(params_bytes, &prob_meta, &clause_masks, count as u32)
         }
-        GpuEngine::Wgpu(wctx) => Ok(run_norm_sat_wgpu_chunk(
+        GpuEngine::Wgpu(wctx) => run_norm_sat_wgpu_chunk(
             wctx,
             params_bytes,
             &prob_meta,
             &clause_masks,
             count,
-        )),
+        ),
     };
 
     let Ok(res_u32) = kernel_res else {

@@ -83,7 +83,7 @@ fn dispatch_cyk_derivable_bucket(
         let ok_res = match &ctx.engine {
             GpuEngine::Cuda(cuda) => cuda.run_cyk(params_bytes, &lens, &units, count as u32),
             GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
-            GpuEngine::Wgpu(wctx) => Ok(run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count)),
+            GpuEngine::Wgpu(wctx) => run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count),
         };
         let Ok(ok_flags) = ok_res else {
             for codes in chunk {
@@ -153,7 +153,7 @@ fn run_cyk_wgpu_chunk(
     lens: &[u32],
     units: &[u32],
     count: usize,
-) -> Vec<u32> {
+) -> Result<Vec<u32>, String> {
     let param_buf = wctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -242,16 +242,19 @@ fn run_cyk_wgpu_chunk(
 
     let slice = stage_ok.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
+    // Poll/map failures are transient runtime errors: propagate them so the
+    // caller routes this chunk to the deterministic CPU fallback (same as
+    // the CUDA/ROCm engines) instead of panicking the whole process.
     wctx.device
         .poll(wgpu::PollType::wait_indefinitely())
-        .expect("wgpu device poll failed");
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
     let mapped = slice
         .get_mapped_range()
-        .expect("wgpu staging buffer map failed");
+        .map_err(|e| format!("wgpu staging buffer map failed: {e}"))?;
     let ok_flags = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
     drop(mapped);
     stage_ok.unmap();
-    ok_flags
+    Ok(ok_flags)
 }
 
 fn dispatch_cyk_bucket(
@@ -285,7 +288,7 @@ fn dispatch_cyk_bucket(
         let ok_res = match &ctx.engine {
             GpuEngine::Cuda(cuda) => cuda.run_cyk(params_bytes, &lens, &units, count as u32),
             GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
-            GpuEngine::Wgpu(wctx) => Ok(run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count)),
+            GpuEngine::Wgpu(wctx) => run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count),
         };
 
         let Ok(ok_flags) = ok_res else {
