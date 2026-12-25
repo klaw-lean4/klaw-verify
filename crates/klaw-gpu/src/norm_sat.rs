@@ -6,11 +6,13 @@
 //! - GPU 미존재 또는 `KLAW_GPU_FORCE_CPU=1` 시: 동일 결정적 알고리즘의 CPU 폴백으로 100% 동일한 인증서를 반환한다.
 
 use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
+use crate::warn_gpu_fallback_once;
 use bytemuck::{Pod, Zeroable};
 use klaw_norm::cert::{
     solve_norm_sat_cpu, synthesize_unsat_res, BatchNormSatReq, BatchNormSatResp, CertError,
     NormSatCert, NormSatProblem,
 };
+use std::sync::Once;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -184,6 +186,10 @@ fn dispatch_norm_sat_chunk(
         ),
     };
 
+    static NORM_SAT_FALLBACK_WARN: Once = Once::new();
+    if let Err(err) = &kernel_res {
+        warn_gpu_fallback_once(&NORM_SAT_FALLBACK_WARN, "norm_sat", err);
+    }
     let Ok(res_u32) = kernel_res else {
         return chunk
             .iter()

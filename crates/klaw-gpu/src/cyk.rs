@@ -1,8 +1,10 @@
 //! 명사구(`klaw-knp`) 15-기호 비트-차트 CYK GPU 배치 커널 및 CPU `gram_only` 100% 동치 실행기.
 
 use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
+use crate::warn_gpu_fallback_once;
 use bytemuck::{Pod, Zeroable};
 use klaw_knp::np::{gram_only, K, Res};
+use std::sync::Once;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -62,6 +64,7 @@ fn dispatch_cyk_derivable_bucket(
     let cells_per_item = (bmax * (bmax + 1)) / 2;
     let max_sub_batch = (ctx.max_dispatch_bytes / (cells_per_item * 4).max(1)).clamp(1, 32_768);
     let mut out = Vec::with_capacity(batch.len());
+    static CYK_DERIVABLE_FALLBACK_WARN: Once = Once::new();
 
     for chunk in batch.chunks(max_sub_batch) {
         let count = chunk.len();
@@ -85,6 +88,9 @@ fn dispatch_cyk_derivable_bucket(
             GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
             GpuEngine::Wgpu(wctx) => run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count),
         };
+        if let Err(err) = &ok_res {
+            warn_gpu_fallback_once(&CYK_DERIVABLE_FALLBACK_WARN, "cyk_derivable", err);
+        }
         let Ok(ok_flags) = ok_res else {
             for codes in chunk {
                 out.push((cyk_derivable_cpu(codes), CykBackend::CpuFallback));
@@ -265,6 +271,7 @@ fn dispatch_cyk_bucket(
     let cells_per_item = (bmax * (bmax + 1)) / 2;
     let max_sub_batch = (ctx.max_dispatch_bytes / (cells_per_item * 4).max(1)).clamp(1, 32_768);
     let mut out = Vec::with_capacity(batch.len());
+    static CYK_FALLBACK_WARN: Once = Once::new();
 
     for chunk in batch.chunks(max_sub_batch) {
         let count = chunk.len();
@@ -290,6 +297,9 @@ fn dispatch_cyk_bucket(
             GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
             GpuEngine::Wgpu(wctx) => run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count),
         };
+        if let Err(err) = &ok_res {
+            warn_gpu_fallback_once(&CYK_FALLBACK_WARN, "cyk", err);
+        }
 
         let Ok(ok_flags) = ok_res else {
             for us in chunk {

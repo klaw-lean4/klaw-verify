@@ -2,11 +2,13 @@
 //! CPU `ksem-earley` 와 노드 번호까지 100% 일치하는 정규 순서(canonical replay) `Dag` 복원기.
 
 use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
+use crate::warn_gpu_fallback_once;
 use crate::wire::{grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp};
 use bytemuck::{Pod, Zeroable};
 use ksem_earley::{extract_dag, recognize_with, Child, Dag, Error, Grammar};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Once;
 use wgpu::util::DeviceExt;
 
 const WORDS_PER_CELL: usize = 18;
@@ -564,9 +566,11 @@ fn dispatch_gpu_bucket(
             ),
         };
 
+        static EARLEY_FALLBACK_WARN: Once = Once::new();
         let (meta_u32, chart_u32, comp_u32) = match kernel_out {
             Ok(triple) => triple,
-            Err(_) => {
+            Err(err) => {
+                warn_gpu_fallback_once(&EARLEY_FALLBACK_WARN, "earley", &err);
                 for lat in chunk {
                     all_out.push(cpu_parse_one(
                         g,
