@@ -19,24 +19,36 @@
 //!   `Deleted`/`Expired` unit with a bounded `[from, to)` window is still the
 //!   projected version inside its window. An active `Deleted`/`Expired` unit
 //!   with `to = None` (`from <= as_of`) acts as a repeal tombstone: it still
-//!   competes at its coordinate (and shadows older open-ended sub-units beneath
-//!   it) so an upcoming repeal hides the prior `Live` version, and is then
-//!   excluded from `units` into `indeterminate_end_count` (`INV-03`, `INV-05`).
-//! - Full-document edition supersession: MOLEG `eflaw_current` and
-//!   `eflaw_upcoming` snapshots carry open-ended (`to = None`) units per
-//!   edition `(eff_date, mst)` and omit sub-units/articles removed in a newer
-//!   rewrite. An open-ended (`to = None`) unit from an older edition of
-//!   `(corpus, raw_id)` is shadowed once a strictly newer edition has either
-//!   taken effect on that article (`from <= as_of`) or taken full document
-//!   effect (`doc.eff_date <= as_of` with at least one effective unit) without
-//!   deferring that article past `as_of`.
+//!   competes at its coordinate (and shadows every strictly lower sub-unit
+//!   beneath it) so an upcoming repeal hides the prior `Live` version, and is
+//!   then excluded from `units` into `indeterminate_end_count` (`INV-03`,
+//!   `INV-05`).
+//! - Document identity: klaw-xml emits `EFLAW_CURRENT_{법령ID}_{stem}` and
+//!   `EFLAW_UPCOMING_{법령ID}_{stem}` as `DocUid.raw_id` (`stem` is the file
+//!   stem, i.e. `mst`). Edition comparison therefore uses the canonical law
+//!   identity [`normalize_doc_id`] (snapshot prefix and `_{mst}` suffix
+//!   stripped) instead of the literal `raw_id`, so current and upcoming
+//!   editions of the same law share one `(corpus, 법령ID)` document.
+//! - Full-document edition supersession: each `eflaw_current`/`eflaw_upcoming`
+//!   document is a complete snapshot per edition `(eff_date, mst)` that omits
+//!   units/articles removed in a newer rewrite. A unit (open-ended or with a
+//!   bounded `valid_window.to`, e.g. a 부칙 expiry clause) from an older edition
+//!   of `(corpus, 법령ID)` is shadowed once a strictly newer edition has either
+//!   taken effect at that exact logical coordinate (`from <= as_of`) or taken
+//!   full document effect (`doc.eff_date <= as_of` with at least one effective
+//!   unit) without deferring that coordinate past `as_of`.
+//! - An active repeal tombstone (`Deleted`/`Expired` with `to = None`) shadows
+//!   every strictly lower coordinate beneath it in the same document, whatever
+//!   the child's `from`/`to` — a descendant cannot outlive a repealed ancestor.
+//!   When a `Live` and a `Deleted` candidate meet at the same coordinate with
+//!   the same `from`/edition, the deletion wins.
 //! - Tie-breaking across candidates sharing a logical coordinate uses a total,
 //!   input-order-independent key covering every `AstUnit` field (`INV-06`), and
 //!   projected units keep their original envelope untouched (`INV-04`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use klaw_spec::{AstUnit, CalendarDate, CorpusKind, DocRole, Lifecycle, UnitCoord};
+use klaw_spec::{AstUnit, CalendarDate, CorpusKind, DocRole, DocUid, Lifecycle, UnitCoord};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -72,6 +84,8 @@ pub struct AsOfProjection {
 impl AsOfProjection {
     /// Looks up a projected unit by all six logical coordinate parts
     /// `(corpus, raw_id, art, para, item, sub)`, independent of edition `mst`/`eff_date`.
+    /// `raw_id` may be either the literal `DocUid.raw_id` or the canonical
+    /// document identity (e.g. `123456` for `EFLAW_CURRENT_123456_111111`).
     pub fn get_unit(
         &self,
         corpus: CorpusKind,
@@ -84,7 +98,7 @@ impl AsOfProjection {
         self.units.iter().find(|u| {
             let UnitCoord(doc, u_art, u_para, u_item, u_sub) = &u.coord;
             doc.corpus == corpus
-                && doc.raw_id == raw_id
+                && raw_id_matches(doc, raw_id)
                 && u_art == art
                 && *u_para == para
                 && u_item.as_deref() == item
@@ -108,27 +122,32 @@ impl AsOfProjection {
 
     /// Convenience lookup for a unique root article unit (`para/item/sub == None`)
     /// matching `(raw_id, art)`. Returns `None` when the article is decomposed into
-    /// sub-units or when multiple corpora share `raw_id`.
+    /// sub-units (a root prose unit projected together with paragraph units) or
+    /// when multiple corpora share the document identity.
     pub fn get(&self, raw_id: &str, art: &str) -> Option<&AstUnit> {
-        let mut matches = self.units.iter().filter(|u| {
+        let mut root: Option<&AstUnit> = None;
+        for u in &self.units {
             let UnitCoord(doc, u_art, u_para, u_item, u_sub) = &u.coord;
-            doc.raw_id == raw_id
-                && u_art == art
-                && u_para.is_none()
-                && u_item.is_none()
-                && u_sub.is_none()
-        });
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            None
-        } else {
-            Some(first)
+            if !raw_id_matches(doc, raw_id) || u_art != art {
+                continue;
+            }
+            if u_para.is_none() && u_item.is_none() && u_sub.is_none() {
+                if root.is_some() {
+                    return None;
+                }
+                root = Some(u);
+            } else {
+                return None;
+            }
         }
+        root
     }
 }
 
 type DocKey = (u8, String);
 type EditionKey = (CalendarDate, String);
+/// `(art, para, item, sub)` — one logical coordinate inside a document.
+type SubCoordKey = (String, Option<u32>, Option<String>, Option<String>);
 type LogicalKey = (
     u8,
     String,
@@ -141,8 +160,54 @@ type LogicalKey = (
 #[derive(Default)]
 struct EditionActivity {
     has_effective_unit: bool,
-    effective_arts: BTreeSet<String>,
-    future_arts: BTreeSet<String>,
+    effective_coords: BTreeSet<SubCoordKey>,
+    future_coords: BTreeSet<SubCoordKey>,
+}
+
+/// Snapshot prefixes klaw-xml puts in front of `eflaw_current`/`eflaw_upcoming` ids.
+const EFLAW_SNAPSHOT_PREFIXES: [&str; 2] = ["EFLAW_CURRENT_", "EFLAW_UPCOMING_"];
+
+/// Canonical document identity shared by every edition of one law.
+///
+/// klaw-xml writes `EFLAW_CURRENT_{법령ID}_{stem}` and
+/// `EFLAW_UPCOMING_{법령ID}_{stem}` into `DocUid.raw_id`, with `stem` equal to
+/// the file stem (`DocUid.mst`). Comparing literal `raw_id` values would keep
+/// the current and upcoming editions of one law apart, so strip the snapshot
+/// prefix and the `_{mst}` suffix; every other `raw_id` is its own identity.
+fn normalize_doc_id(raw_id: &str, mst: &str) -> String {
+    for prefix in EFLAW_SNAPSHOT_PREFIXES {
+        if let Some(rest) = raw_id.strip_prefix(prefix) {
+            if !mst.is_empty() {
+                let suffix = format!("_{mst}");
+                if let Some(base) = rest.strip_suffix(&suffix) {
+                    if !base.is_empty() {
+                        return base.to_string();
+                    }
+                }
+            }
+            return rest.to_string();
+        }
+    }
+    raw_id.to_string()
+}
+
+/// Matches a lookup key against a document by its literal `raw_id`, by its
+/// canonical document identity, or by a snapshot-prefixed id of the same law
+/// (`EFLAW_CURRENT_{법령ID}_{stem}` / `EFLAW_UPCOMING_{법령ID}_{stem}`).
+fn raw_id_matches(doc: &DocUid, query: &str) -> bool {
+    if doc.raw_id == query {
+        return true;
+    }
+    let identity = normalize_doc_id(&doc.raw_id, &doc.mst);
+    if identity == query {
+        return true;
+    }
+    EFLAW_SNAPSHOT_PREFIXES.iter().any(|prefix| {
+        query.strip_prefix(prefix).is_some_and(|rest| {
+            rest.strip_prefix(&identity)
+                .is_some_and(|tail| tail.len() > 1 && tail.starts_with('_'))
+        })
+    })
 }
 
 fn corpus_rank(kind: CorpusKind) -> u8 {
@@ -160,7 +225,10 @@ fn corpus_rank(kind: CorpusKind) -> u8 {
 
 fn doc_key(unit: &AstUnit) -> DocKey {
     let doc = &unit.coord.0;
-    (corpus_rank(doc.corpus), doc.raw_id.clone())
+    (
+        corpus_rank(doc.corpus),
+        normalize_doc_id(&doc.raw_id, &doc.mst),
+    )
 }
 
 fn edition_key(unit: &AstUnit) -> EditionKey {
@@ -168,11 +236,16 @@ fn edition_key(unit: &AstUnit) -> EditionKey {
     (doc.eff_date, doc.mst.clone())
 }
 
+fn sub_coord_key(unit: &AstUnit) -> SubCoordKey {
+    let UnitCoord(_, art, para, item, sub) = &unit.coord;
+    (art.clone(), *para, item.clone(), sub.clone())
+}
+
 fn logical_key(unit: &AstUnit) -> LogicalKey {
     let UnitCoord(doc, art, para, item, sub) = &unit.coord;
     (
         corpus_rank(doc.corpus),
-        doc.raw_id.clone(),
+        normalize_doc_id(&doc.raw_id, &doc.mst),
         art.clone(),
         *para,
         item.clone(),
@@ -200,11 +273,13 @@ fn is_strict_subcoord_of(ancestor: &LogicalKey, child: &LogicalKey) -> bool {
     }
 }
 
+/// At a simultaneous same-coordinate tie the deletion marker outranks the
+/// live text: a repeal effective on the same date wins over the repealed text.
 fn lifecycle_rank(lifecycle: Lifecycle) -> u8 {
     match lifecycle {
-        Lifecycle::Live => 3,
-        Lifecycle::Future => 2,
-        Lifecycle::Deleted => 1,
+        Lifecycle::Deleted => 3,
+        Lifecycle::Live => 2,
+        Lifecycle::Future => 1,
         Lifecycle::Expired => 0,
     }
 }
@@ -265,11 +340,12 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             .or_default()
             .entry(edition_key(unit))
             .or_default();
+        let sub = sub_coord_key(unit);
         if unit.envelope.valid_window.from <= as_of {
             act.has_effective_unit = true;
-            act.effective_arts.insert(unit.coord.1.clone());
+            act.effective_coords.insert(sub);
         } else {
-            act.future_arts.insert(unit.coord.1.clone());
+            act.future_coords.insert(sub);
         }
     }
 
@@ -292,24 +368,22 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             }
         }
 
-        if window.to.is_none() {
-            let dk = doc_key(unit);
-            let ek = edition_key(unit);
-            let art = &unit.coord.1;
-            let superseded_by_newer_edition = editions_by_doc.get(&dk).is_some_and(|editions| {
-                editions
-                    .range((std::ops::Bound::Excluded(ek), std::ops::Bound::Unbounded))
-                    .any(|((ed_eff, _), act)| {
-                        act.effective_arts.contains(art)
-                            || (*ed_eff <= as_of
-                                && act.has_effective_unit
-                                && !act.future_arts.contains(art))
-                    })
-            });
-            if superseded_by_newer_edition {
-                shadowed_count += 1;
-                continue;
-            }
+        let dk = doc_key(unit);
+        let ek = edition_key(unit);
+        let sub = sub_coord_key(unit);
+        let superseded_by_newer_edition = editions_by_doc.get(&dk).is_some_and(|editions| {
+            editions
+                .range((std::ops::Bound::Excluded(ek), std::ops::Bound::Unbounded))
+                .any(|((ed_eff, _), act)| {
+                    act.effective_coords.contains(&sub)
+                        || (*ed_eff <= as_of
+                            && act.has_effective_unit
+                            && !act.future_coords.contains(&sub))
+                })
+        });
+        if superseded_by_newer_edition {
+            shadowed_count += 1;
+            continue;
         }
 
         let key = logical_key(unit);
@@ -326,10 +400,10 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
         }
     }
 
-    let tombstones: Vec<(LogicalKey, CalendarDate)> = winners
+    let tombstones: Vec<LogicalKey> = winners
         .iter()
         .filter(|(_, u)| is_indeterminate_tombstone(u))
-        .map(|(k, u)| (k.clone(), u.envelope.valid_window.from))
+        .map(|(k, _)| k.clone())
         .collect();
 
     let mut projected: Vec<AstUnit> = Vec::with_capacity(winners.len());
@@ -338,10 +412,10 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             indeterminate_end_count += 1;
             continue;
         }
-        let shadowed_by_ancestor_tombstone = winner.envelope.valid_window.to.is_none()
-            && tombstones.iter().any(|(tk, t_from)| {
-                winner.envelope.valid_window.from <= *t_from && is_strict_subcoord_of(tk, &key)
-            });
+        // An active repeal tombstone shadows every strict descendant, however
+        // its child is windowed and whenever that child starts.
+        let shadowed_by_ancestor_tombstone =
+            tombstones.iter().any(|tk| is_strict_subcoord_of(tk, &key));
         if shadowed_by_ancestor_tombstone {
             shadowed_count += 1;
             continue;
@@ -887,5 +961,642 @@ mod tests {
         assert_eq!(a, b);
         assert_partition(&a);
         assert_eq!(a.input_count, 3);
+    }
+
+    const EFLAW_CURRENT_XML: &str = r#"<법령><기본정보><법령ID>123456</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자></기본정보><조문><조문단위><조문번호>53</조문번호><조문가지번호>00</조문가지번호><조문제목>위임</조문제목><조문내용>제53조(위임)</조문내용><항><항번호>①</항번호><항내용>① 대통령령으로 정하는 사항은 다음 각 호와 같다.</항내용></항><항><항번호>③</항번호><항내용>③ 기존 시험조항은 이 법 시행 후에도 효력을 가진다.</항내용></항></조문단위></조문><부칙><부칙단위><부칙공포일자>20250101</부칙공포일자><부칙공포번호>1</부칙공포번호><부칙내용>부칙 &lt;제1호, 2025. 1. 1.&gt; 제1조(시행일) 이 법은 공포한 날부터 시행한다. 제2조(유효기간) 제53조제3항의 개정규정은 2027년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"#;
+
+    const EFLAW_UPCOMING_XML: &str = r#"<법령><기본정보><법령ID>123456</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>53</조문번호><조문가지번호>00</조문가지번호><조문제목>위임</조문제목><조문내용>제53조(위임)</조문내용><항><항번호>①</항번호><항내용>① 대통령령으로 정하는 사항은 개정되었습니다.</항내용></항></조문단위></조문></법령>"#;
+
+    const EFLAW_UPCOMING_DELETED_XML: &str = r#"<법령><기본정보><법령ID>123456</법령ID><법령명_한글>시험법</법령명_한글><법종구분>법률</법종구분><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>53</조문번호><조문가지번호>00</조문가지번호><조문시행일자>20270101</조문시행일자><조문내용>제53조 삭제 &lt;2026. 6. 1.&gt;</조문내용></조문단위></조문></법령>"#;
+
+    /// Runs the producer path `klaw_xml::parse_doc_xml` → `law_to_ast_v1` and
+    /// returns the produced document uid plus its AST units.
+    fn parse_eflaw(tag: &str, doc: &str, stem: &str, xml: &str) -> (DocUid, Vec<AstUnit>) {
+        let dir =
+            std::env::temp_dir().join(format!("klaw-impact-asof-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{stem}.xml"));
+        std::fs::write(&path, xml).unwrap();
+        let law = klaw_xml::parse_doc_xml(path.to_str().unwrap(), doc)
+            .unwrap()
+            .expect("eflaw XML must parse to a Law");
+        let ast = klaw_xml::ast_v1::law_to_ast_v1(&law, None).expect("Law must convert to AST v1");
+        let _ = std::fs::remove_dir_all(&dir);
+        (ast.doc_uid, ast.units)
+    }
+
+    fn project_both_orders(units: &[AstUnit], as_of: &str) -> AsOfProjection {
+        let mut reversed = units.to_vec();
+        reversed.reverse();
+        let forward = project_as_of(units, date(as_of)).unwrap();
+        let backward = project_as_of(&reversed, date(as_of)).unwrap();
+        assert_eq!(forward, backward, "INV-06: input order must not matter");
+        assert_partition(&forward);
+        forward
+    }
+
+    #[test]
+    fn inv10_klaw_xml_eflaw_current_and_upcoming_share_document_identity() {
+        // BLK-1 INV-10 positive + negative control on real klaw-xml output.
+        let (cur_uid, cur_units) = parse_eflaw("cur", "eflaw_current", "111111", EFLAW_CURRENT_XML);
+        let (up_uid, up_units) = parse_eflaw("up", "eflaw_upcoming", "222222", EFLAW_UPCOMING_XML);
+        assert_eq!(cur_uid.raw_id, "EFLAW_CURRENT_123456_111111");
+        assert_eq!(cur_uid.mst, "111111");
+        assert_eq!(up_uid.raw_id, "EFLAW_UPCOMING_123456_222222");
+        assert_eq!(up_uid.mst, "222222");
+        assert_eq!(cur_units.len(), 3, "제53조 제1항, 제53조 제3항, 부칙");
+        assert_eq!(up_units.len(), 1, "제53조 제1항");
+
+        let cur_p3 = cur_units
+            .iter()
+            .find(|u| u.coord.2 == Some(3))
+            .expect("current 제53조 제3항 unit");
+        assert_eq!(cur_p3.envelope.valid_window.to, Some(date("2027-12-31")));
+        assert_eq!(cur_p3.envelope.lifecycle, Lifecycle::Live);
+        assert_eq!(up_units[0].coord.2, Some(1));
+        assert_eq!(up_units[0].envelope.lifecycle, Lifecycle::Future);
+
+        let mut units = cur_units;
+        units.extend(up_units);
+
+        // Negative control: before the upcoming edition takes effect the current
+        // edition is projected as is, with the upcoming unit parked.
+        let before = project_both_orders(&units, "2026-12-31");
+        assert_eq!(before.units.len(), 3);
+        assert_eq!(before.not_yet_effective_count, 1);
+        assert_eq!(before.shadowed_count, 0);
+        assert_eq!(
+            before
+                .get_unit(CorpusKind::Law, "123456", "제53조", Some(1), None, None)
+                .unwrap()
+                .text,
+            "① 대통령령으로 정하는 사항은 다음 각 호와 같다."
+        );
+
+        // Positive: from the upcoming effective date only the upcoming version
+        // remains; the current open paragraph, the current boundary-window
+        // paragraph and the current 부칙 are all superseded.
+        let after = project_both_orders(&units, "2027-06-01");
+        assert_eq!(after.units.len(), 1);
+        assert_eq!(after.shadowed_count, 3);
+        assert_eq!(after.not_yet_effective_count, 0);
+        assert_eq!(after.expired_count, 0);
+        assert_eq!(after.indeterminate_end_count, 0);
+        let projected = &after.units[0];
+        assert_eq!(projected.coord.0.raw_id, "EFLAW_UPCOMING_123456_222222");
+        assert_eq!(projected.coord.2, Some(1));
+        assert_eq!(
+            projected.text,
+            "① 대통령령으로 정하는 사항은 개정되었습니다."
+        );
+
+        // Lookup reaches the projected unit by canonical 법령ID as well as by any
+        // edition's literal raw_id.
+        for key in [
+            "123456",
+            "EFLAW_CURRENT_123456_111111",
+            "EFLAW_UPCOMING_123456_222222",
+        ] {
+            let found = after
+                .get_unit(CorpusKind::Law, key, "제53조", Some(1), None, None)
+                .unwrap_or_else(|| panic!("lookup by {key} must reach the projected unit"));
+            assert_eq!(found.text, "① 대통령령으로 정하는 사항은 개정되었습니다.");
+        }
+        // 제53조 is decomposed into paragraphs, so the root-only `get` is None.
+        assert!(after.get("123456", "제53조").is_none());
+    }
+
+    #[test]
+    fn inv10_klaw_xml_upcoming_repeal_tombstone_hides_current_text() {
+        // BLK-1 deletion variant INV-10 positive + negative control.
+        let (_cur_uid, cur_units) =
+            parse_eflaw("cur-del", "eflaw_current", "111111", EFLAW_CURRENT_XML);
+        let (del_uid, del_units) = parse_eflaw(
+            "del",
+            "eflaw_upcoming",
+            "333333",
+            EFLAW_UPCOMING_DELETED_XML,
+        );
+        assert_eq!(del_uid.raw_id, "EFLAW_UPCOMING_123456_333333");
+        assert_eq!(del_units.len(), 1);
+        assert_eq!(del_units[0].envelope.lifecycle, Lifecycle::Deleted);
+        assert_eq!(del_units[0].coord.2, None);
+        assert_eq!(del_units[0].envelope.valid_window.to, None);
+
+        let mut units = cur_units;
+        units.extend(del_units);
+
+        let before = project_both_orders(&units, "2026-12-31");
+        assert_eq!(before.units.len(), 3);
+        assert_eq!(before.not_yet_effective_count, 1);
+        assert_eq!(before.indeterminate_end_count, 0);
+
+        let after = project_both_orders(&units, "2027-06-01");
+        assert!(
+            after.units.is_empty(),
+            "repealed article must not leak: {:?}",
+            after.units
+        );
+        assert_eq!(after.shadowed_count, 3);
+        assert_eq!(after.indeterminate_end_count, 1);
+        assert_eq!(after.expired_count, 0);
+    }
+
+    #[test]
+    fn inv10_partially_deferred_new_edition_preserves_deferred_old_paragraph() {
+        // BLK-2 INV-10 positive + negative control: the deferral guard is per
+        // coordinate, not per article.
+        let old_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let old_p2 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "구 제10조 제2항(유예 중)",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let new_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신 제10조 제1항",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let new_p2 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "신 제10조 제2항",
+            Lifecycle::Future,
+            "2027-07-01",
+            None,
+        );
+        let units = vec![old_p1, old_p2, new_p1, new_p2];
+
+        let mid = project_both_orders(&units, "2027-03-01");
+        assert_eq!(mid.units.len(), 2);
+        assert_eq!(mid.shadowed_count, 1);
+        assert_eq!(mid.not_yet_effective_count, 1);
+        assert_eq!(
+            mid.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(1), None, None)
+                .unwrap()
+                .text,
+            "신 제10조 제1항"
+        );
+        assert_eq!(
+            mid.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                .unwrap()
+                .text,
+            "구 제10조 제2항(유예 중)"
+        );
+
+        let after = project_both_orders(&units, "2027-07-01");
+        assert_eq!(after.units.len(), 2);
+        assert_eq!(after.shadowed_count, 2);
+        assert_eq!(after.not_yet_effective_count, 0);
+        assert_eq!(
+            after
+                .get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                .unwrap()
+                .text,
+            "신 제10조 제2항"
+        );
+    }
+
+    #[test]
+    fn inv10_bounded_window_old_edition_unit_is_superseded_by_newer_edition() {
+        // BLK-3 probe 1: a `to = Some(...)` old unit is not exempt from edition
+        // supersession (newer edition omits 제10조 제2항).
+        let old_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let old_p2 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "구 제10조 제2항(경계 창)",
+            Lifecycle::Live,
+            "2025-01-01",
+            Some("2030-01-01"),
+        );
+        let new_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신 제10조 제1항",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let units = vec![old_p1, old_p2, new_p1];
+
+        let before = project_both_orders(&units, "2026-12-31");
+        assert_eq!(before.units.len(), 2);
+        assert_eq!(before.not_yet_effective_count, 1);
+        assert_eq!(before.shadowed_count, 0);
+
+        let after = project_both_orders(&units, "2027-06-01");
+        assert_eq!(after.units.len(), 1);
+        assert_eq!(after.units[0].text, "신 제10조 제1항");
+        assert_eq!(after.shadowed_count, 2);
+        assert!(after
+            .get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+            .is_none());
+    }
+
+    #[test]
+    fn inv10_bounded_window_unit_hidden_by_newer_edition_repeal_tombstone() {
+        // BLK-3 probe 2.
+        let old_root = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "구 제10조",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let old_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항(2030까지 유효)",
+            Lifecycle::Live,
+            "2025-01-01",
+            Some("2030-01-01"),
+        );
+        let new_deleted = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조 삭제",
+            Lifecycle::Deleted,
+            "2027-01-01",
+            None,
+        );
+        let units = vec![old_root, old_p1, new_deleted];
+
+        let before = project_both_orders(&units, "2026-12-31");
+        assert_eq!(before.units.len(), 2);
+        assert_eq!(before.not_yet_effective_count, 1);
+
+        let after = project_both_orders(&units, "2027-06-01");
+        assert!(after.units.is_empty());
+        assert_eq!(after.shadowed_count, 2);
+        assert_eq!(after.indeterminate_end_count, 1);
+    }
+
+    #[test]
+    fn inv10_same_edition_tombstone_hides_bounded_window_descendant() {
+        // BLK-3 probe 3.
+        let root_deleted = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조 삭제",
+            Lifecycle::Deleted,
+            "2027-01-01",
+            None,
+        );
+        let child_bounded = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "제10조 제1항(2030까지 유효)",
+            Lifecycle::Live,
+            "2025-01-01",
+            Some("2030-01-01"),
+        );
+        let units = vec![root_deleted, child_bounded];
+
+        let before = project_both_orders(&units, "2026-12-31");
+        assert_eq!(before.units.len(), 1);
+        assert_eq!(before.units[0].text, "제10조 제1항(2030까지 유효)");
+        assert_eq!(before.not_yet_effective_count, 1);
+        assert_eq!(before.indeterminate_end_count, 0);
+
+        let after = project_both_orders(&units, "2027-06-01");
+        assert!(after.units.is_empty());
+        assert_eq!(after.shadowed_count, 1);
+        assert_eq!(after.indeterminate_end_count, 1);
+    }
+
+    #[test]
+    fn inv10_ancestor_tombstone_shadows_later_starting_descendant() {
+        // validNB-1(a): a child starting after the ancestor tombstone's `from`.
+        let root_deleted = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조 삭제",
+            Lifecycle::Deleted,
+            "2027-01-01",
+            None,
+        );
+        let child_late = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "삭제 뒤 신설 제10조 제1항",
+            Lifecycle::Live,
+            "2027-06-01",
+            None,
+        );
+        let units = vec![root_deleted, child_late];
+
+        // Before the child officially starts: tombstone active, child pending.
+        let mid = project_both_orders(&units, "2027-03-01");
+        assert!(mid.units.is_empty());
+        assert_eq!(mid.not_yet_effective_count, 1);
+        assert_eq!(mid.indeterminate_end_count, 1);
+        assert_eq!(mid.shadowed_count, 0);
+
+        // Once the child starts it is still shadowed by the repealed ancestor.
+        let after = project_both_orders(&units, "2027-06-01");
+        assert!(after.units.is_empty());
+        assert_eq!(after.shadowed_count, 1);
+        assert_eq!(after.indeterminate_end_count, 1);
+    }
+
+    #[test]
+    fn inv10_simultaneous_live_and_deleted_same_coordinate_deletion_wins() {
+        // validNB-1(b): same coord, same from, same edition -> deletion wins.
+        let live = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2027-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "현행 제10조",
+            Lifecycle::Live,
+            "2027-01-01",
+            None,
+        );
+        let deleted = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2027-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조 삭제",
+            Lifecycle::Deleted,
+            "2027-01-01",
+            None,
+        );
+        let simultaneous = project_both_orders(&[live.clone(), deleted.clone()], "2027-06-01");
+        assert!(simultaneous.units.is_empty());
+        assert_eq!(simultaneous.shadowed_count, 1);
+        assert_eq!(simultaneous.indeterminate_end_count, 1);
+
+        // Negative control: a deletion that starts later is not yet in force,
+        // so the live text is still projected.
+        let later_deleted = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2027-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조 삭제",
+            Lifecycle::Deleted,
+            "2027-07-01",
+            None,
+        );
+        let pending = project_both_orders(&[live, later_deleted], "2027-03-01");
+        assert_eq!(pending.units.len(), 1);
+        assert_eq!(pending.units[0].text, "현행 제10조");
+        assert_eq!(pending.not_yet_effective_count, 1);
+        assert_eq!(pending.indeterminate_end_count, 0);
+    }
+
+    #[test]
+    fn get_returns_none_for_article_decomposed_into_root_and_paragraphs() {
+        // validNB-2: klaw-xml emits a root prose unit together with paragraph
+        // units; the root-only `get` must report the decomposition as None.
+        let root = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            None,
+            None,
+            None,
+            "제10조(목적) 도입부",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "제10조 제1항",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let root_only = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제11조",
+            None,
+            None,
+            None,
+            "제11조(목적) 단일 조문",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let proj = project_both_orders(&[root, p1, root_only], "2026-01-01");
+        assert_eq!(proj.units.len(), 3);
+        assert!(proj.get("LAW-A", "제10조").is_none());
+        assert_eq!(
+            proj.get_unit(CorpusKind::Law, "LAW-A", "제10조", None, None, None)
+                .unwrap()
+                .text,
+            "제10조(목적) 도입부"
+        );
+        // Negative control: an undecomposed root article is still returned.
+        assert_eq!(
+            proj.get("LAW-A", "제11조").unwrap().text,
+            "제11조(목적) 단일 조문"
+        );
+    }
+
+    #[test]
+    fn inv10_early_effective_article_in_pending_edition_supersedes_old_deferred_paragraph() {
+        // The newer edition's document effective date is still ahead, but its
+        // 제10조 제1항 is already in force (조문시행일자). The old edition's
+        // 제10조 제1항 (deferred later) must be superseded by the coordinate-level
+        // effective check; the old 제10조 제2항 stays until the new edition
+        // takes full document effect.
+        let old_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항(2027-01-01 시행)",
+            Lifecycle::Live,
+            "2027-01-01",
+            None,
+        );
+        let old_p2 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "구 제10조 제2항(2027-01-01 시행)",
+            Lifecycle::Live,
+            "2027-01-01",
+            None,
+        );
+        let new_p1 = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-07-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신 제10조 제1항(조문 선시행)",
+            Lifecycle::Future,
+            "2026-12-01",
+            None,
+        );
+        let units = vec![old_p1, old_p2, new_p1];
+
+        let mid = project_both_orders(&units, "2027-03-01");
+        assert_eq!(mid.units.len(), 2);
+        assert_eq!(mid.shadowed_count, 1);
+        assert_eq!(
+            mid.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(1), None, None)
+                .unwrap()
+                .text,
+            "신 제10조 제1항(조문 선시행)"
+        );
+        assert_eq!(
+            mid.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                .unwrap()
+                .text,
+            "구 제10조 제2항(2027-01-01 시행)"
+        );
+
+        let after = project_both_orders(&units, "2027-08-01");
+        assert_eq!(after.units.len(), 1);
+        assert_eq!(after.units[0].text, "신 제10조 제1항(조문 선시행)");
+        assert_eq!(after.shadowed_count, 2);
     }
 }

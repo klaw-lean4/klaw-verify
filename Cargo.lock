@@ -716,6 +716,7 @@ name = "klaw-impact"
 version = "0.1.0"
 dependencies = [
  "klaw-spec",
+ "klaw-xml",
  "regex",
  "serde",
  "serde_json",
