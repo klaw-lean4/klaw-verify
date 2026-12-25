@@ -7,6 +7,7 @@
 //! deterministic replay (`INV-04`).
 
 pub mod apply;
+pub mod asof;
 pub mod impact;
 
 use std::cmp::Ordering;
@@ -16,6 +17,7 @@ use klaw_spec::{CorpusKind, DocUid, FindingGrade, FindingRecord, RecordId, UnitC
 use serde::{Deserialize, Serialize};
 
 pub use apply::{apply_legislative_patch, PatchApplyError, PatchedCorpus};
+pub use asof::{project_as_of, AsOfError, AsOfProjection};
 pub use impact::{
     analyze_impact, ImpactReport, RULE_DANGLING_CITATION, RULE_ORPHAN_DELEGATION,
     RULE_SPAN_MISMATCH, RULE_UNRESOLVED_NEW_REF,
