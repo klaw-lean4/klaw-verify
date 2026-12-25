@@ -6,7 +6,7 @@ use crate::re::rx;
 use regex::Regex;
 use serde::de::Error as _;
 use serde::de::{Deserializer, Visitor};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use unicode_normalization::UnicodeNormalization;
 
 /// `context`·`deleted`·`future` 같은 참거짓 칸. 파이썬 truthiness 대신 **JSON true/false 만** 받는다 (#765).
 /// 문자열 `"false"`·숫자·null 을 그대로 읽으면 판정이 조용히 뒤집혔다(문자열 `"false"` 는 참).
@@ -111,6 +112,21 @@ fn de_no_sem<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
 }
 fn de_old_version<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
     strict_flag(d, "old_version")
+}
+
+/// 판본 칸(`effective`·`doc_date`·`mst`). 누락·null은 빈 문자열, 문자열은 그대로,
+/// 정수는 십진 문자열로 접는다. 그 밖의 형은 손상 입력이라 읽기 오류로 낸다(#83 규약).
+fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Value::deserialize(d)?;
+    match v {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(i.to_string()),
+            None => Err(D::Error::custom(format!("판본 칸이 문자열도 정수도 아니다: {n}"))),
+        },
+        other => Err(D::Error::custom(format!("판본 칸이 문자열이 아니다: {other}"))),
+    }
 }
 
 /// 법령 `expired` 행: `[art, para, item, [y, m, d], passed]`. 모양·달력 오류는 읽기에서 오류로 낸다 (#840).
@@ -287,6 +303,11 @@ pub struct Law {
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
+    /// 판본 칸(`doc_date` 문서일·`mst` 법령일련번호). `record_id`에서 다중 판본을 가른다 (#2).
+    #[serde(default, deserialize_with = "de_edition")]
+    pub doc_date: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub mst: String,
     /// 개정문 (kamend_impact 만 읽는다)
     #[serde(default)]
     pub amendment: String,
@@ -301,7 +322,78 @@ pub struct Law {
     pub articles: Vec<Article>,
 }
 
+
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
+#[allow(dead_code)]
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
+/// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
+/// 판본 칸(`doc_date`·`effective`·`mst`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
+#[derive(Serialize)]
+#[allow(dead_code)] // bin 크레이트: record_id 소비는 #2 후속 조각
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+#[allow(dead_code)]
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// `Value` 판본·식별 칸 접기. null은 빈 문자열, 문자열은 그대로, 정수는 십진 문자열.
+/// 그 밖의 형은 손상 입력이라 멈춘다(klaw-num `edition_of`와 동일 규약, #83).
+#[allow(dead_code)]
+fn edition_value(v: &Value, what: &str) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => panic!("{what} 이(가) 문자열도 정수도 아니다: {n}"),
+        },
+        other => panic!("{what} 이(가) 문자열이 아니다: {other}"),
+    }
+}
+
 impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
+    ///
+    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst)을
+    /// NFC 정규화해 정규 JSON 해시한다. 같은 법령이 klaw-num·klaw-resolve·klaw-check에서
+    /// 같은 참조를 갖고, 다중 판본·연혁본·보조 문서·문맥 사본은 갈린다(INV-04·INV-06).
+    #[allow(dead_code)]
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context.0,
+            doc: nfc(&self.doc),
+            doc_date: nfc(&self.doc_date),
+            effective: nfc(&edition_value(&self.effective, "법령 effective")),
+            id: nfc(&edition_value(&self.id, "법령 id")),
+            kind: nfc(&self.kind),
+            mst: nfc(&self.mst),
+            name: nfc(&self.name),
+            old_version: self.old_version.0,
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌 법령인가 (#841).
     pub fn out_of_sem_scope(&self) -> bool {
         truthy(&self.old_version)
@@ -496,6 +588,14 @@ pub struct LawHead {
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub doc_date: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub mst: String,
+    #[serde(default)]
+    pub doc: String,
+    #[serde(default, deserialize_with = "de_old_version")]
+    pub old_version: Flag,
     /// `compact` 빠른 경로에서도 `articles`·`annexes` 누락·비배열·원소 스키마 위반을 놓치지 않는다 (#765).
     #[serde(rename = "articles", deserialize_with = "de_articles")]
     _articles: (),
@@ -747,9 +847,11 @@ impl Law {
                     annexes: Vec::new(),
                     context: h.context,
                     effective: h.effective,
+                    doc_date: h.doc_date,
+                    mst: h.mst,
                     amendment: String::new(),
-                    doc: String::new(),
-                    old_version: Flag(false),
+                    doc: h.doc,
+                    old_version: h.old_version,
                     expired: Vec::new(),
                     articles: Vec::new(),
                 };
@@ -1593,5 +1695,47 @@ mod tests {
             l["expired"] = bad.clone();
             assert!(serde_json::from_value::<Law>(l).is_err(), "{bad}");
         }
+    }
+
+    /// #2: record_id KAT(klaw-num #83과 동일 해시)와 INV-10 양성·음성 대조.
+    #[test]
+    fn record_id_matches_num_kat_and_edition_rules() {
+        let a = law_from(base_law_json());
+        assert_eq!(
+            a.record_id().0,
+            "b4e3642f5a31307ed3aa251647e316337d491d0b9e486f0ba5204322e0e348f7",
+            "klaw-num KAT와 같은 정체성 해시여야 한다"
+        );
+        for (key, val) in [
+            ("effective", json!("20260101")),
+            ("doc_date", json!("20251225")),
+            ("mst", json!("123456")),
+            ("old_version", json!(true)),
+            ("context", json!(true)),
+            ("doc", json!("thdCmp_cite")),
+        ] {
+            let mut v = base_law_json().clone();
+            v[key] = val;
+            assert_ne!(law_from(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
+        }
+        for key in ["effective", "doc_date", "mst"] {
+            for val in [serde_json::Value::Null, json!("")] {
+                let mut v = base_law_json().clone();
+                v[key] = val;
+                assert_eq!(law_from(v).record_id(), a.record_id(), "{key} null/빈값은 누락과 같다");
+            }
+        }
+        let mut eff_int = base_law_json().clone();
+        eff_int["effective"] = json!(20260101);
+        let mut eff_str = base_law_json().clone();
+        eff_str["effective"] = json!("20260101");
+        assert_eq!(law_from(eff_int).record_id(), law_from(eff_str).record_id(), "effective 정수=십진 문자열");
+        let mut nfd = base_law_json().clone();
+        nfd["name"] = json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(law_from(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        let mut body = base_law_json();
+        body["articles"][0]["text"] = json!("제1조(목적) 5일 이내");
+        assert_eq!(law_from(body).record_id(), a.record_id(), "본문 변경은 정체성을 바꾸지 않는다");
     }
 }
