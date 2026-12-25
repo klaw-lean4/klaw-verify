@@ -1,10 +1,10 @@
 # klaw-gpu
 
-Earley 파싱, 명사구 CYK, 규범 SAT의 GPU 배치 커널과 CPU 폴백을 제공한다.
+Earley 파싱의 GPU 배치 커널과 CPU 폴백을 제공한다.
 
 ## 패리티 시험
 
-`tests/parity.rs`와 `tests/norm_sat_parity.rs`는 GPU 결과와 CPU 참조 구현이
+`tests/parity.rs`는 GPU 결과와 CPU 참조 구현이
 100% 일치하는지 검증한다. GPU가 없거나 `KLAW_GPU_FORCE_CPU=1` 로 실행하면 CPU 폴백
 경로만 검증되며, `--nocapture` 출력에 실행 백엔드별 개수와 `SKIPPED (GPU 없음)`
 메시지를 남긴다. 이 경우 GPU 커널 자체는 검증되지 않는다.

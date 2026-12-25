@@ -2,8 +2,6 @@
 //!
 //! Enabled only when `KLAW_GPU_REMOTE_URL` is set (e.g. `http://127.0.0.1:18088`).
 //! Every remote result is checked locally before it is used:
-//! - `gpu_norm_sat_batch`: every certificate is verified (SAT witness satisfies the CNF,
-//!   UNSAT resolution chain derives the empty clause from the exact input clauses).
 //! - `gpu_earley_batch`: only lattices that round-trip losslessly through `u64` POS masks
 //!   (strictly ascending, tags `< 64`, length `6..=63`) are sent; one sampled sentence per
 //!   job is re-parsed on the CPU and must match bit-for-bit.
@@ -12,16 +10,12 @@
 
 use crate::earley::{cpu_parse_one_pub, is_canonical_mask_lattice, lattice_to_pos_masks, EarleyBackend};
 use crate::wire::{BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, EarleyJobPayload};
-use klaw_norm::cert::{BatchNormSatReq, BatchNormSatResp, NormSatCert, NormSatProblem};
 use ksem_earley::Grammar;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Raw `KNS1` bytes per remote job (base64 + JSON stays far below the 16 MiB job body cap,
-/// and the worker's 4 MiB claim-response read limit).
-const NORM_SAT_JOB_BYTES: usize = 1024 * 1024;
 /// Sentences per `gpu_earley_batch` job.
 const EARLEY_JOB_SENTENCES: usize = 1024;
 const JOB_TIMEOUT: Duration = Duration::from_secs(180);
@@ -247,62 +241,6 @@ fn run_jobs(base: &str, kind: &str, payloads: &[Vec<u8>]) -> Result<Vec<(Vec<u8>
         }
     }
     Ok(out)
-}
-
-// ----------------------------------------------------------------------------- norm SAT
-
-fn verify_cert(p: &NormSatProblem, c: &NormSatCert) -> bool {
-    match c {
-        NormSatCert::Sat(w) => p.verify_sat_witness(w),
-        NormSatCert::Unsat(res) => res.clauses == p.clauses && res.verify(),
-    }
-}
-
-/// Solves `probs` on the remote GPU worker. Returns `(certs, gpu_executed)`.
-pub fn norm_sat_remote(base: &str, probs: &[NormSatProblem]) -> Result<(Vec<NormSatCert>, usize), String> {
-    let mut payloads = Vec::new();
-    let mut ranges = Vec::new();
-    let mut start = 0usize;
-    while start < probs.len() {
-        let mut end = start;
-        let mut bytes = 72usize;
-        while end < probs.len() {
-            let sz: usize = 4 + probs[end].clauses.iter().map(|c| 4 + c.len() * 5).sum::<usize>();
-            if end > start && bytes + sz > NORM_SAT_JOB_BYTES {
-                break;
-            }
-            bytes += sz;
-            end += 1;
-        }
-        let req = BatchNormSatReq { problems: probs[start..end].iter().map(|p| p.clauses.clone()).collect() };
-        payloads.push(req.encode());
-        ranges.push(start..end);
-        start = end;
-    }
-    let results = run_jobs(base, "gpu_norm_sat_batch", &payloads).map_err(|e| {
-        note_transport_failure(&e);
-        e
-    })?;
-    let mut certs = Vec::with_capacity(probs.len());
-    let mut gpu = 0usize;
-    for ((bytes, on_gpu), range) in results.into_iter().zip(ranges) {
-        let resp = BatchNormSatResp::decode(&bytes).map_err(|e| format!("KNR1 decode: {e:?}"))?;
-        if resp.certs.len() != range.len() {
-            note_mismatch("norm_sat certificate count");
-            return Err("certificate count mismatch".into());
-        }
-        for (p, c) in probs[range.clone()].iter().zip(&resp.certs) {
-            if !verify_cert(p, c) {
-                note_mismatch("norm_sat certificate failed local verification");
-                return Err("certificate verification failed".into());
-            }
-        }
-        if on_gpu {
-            gpu += range.len();
-        }
-        certs.extend(resp.certs);
-    }
-    Ok((certs, gpu))
 }
 
 // ----------------------------------------------------------------------------- Earley

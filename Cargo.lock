@@ -699,8 +699,6 @@ name = "klaw-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "klaw-knp",
- "klaw-norm",
  "ksem-earley",
  "ksem-front",
  "libloading",

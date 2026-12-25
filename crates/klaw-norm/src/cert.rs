@@ -1,10 +1,10 @@
-//! 64-원자 비트벡터 규범 SAT · 결정적 선형 Resolution 반박 인증서 합성기 (`#456` Track `GPU-C`).
+//! 64-원자 비트벡터 규범 SAT · 결정적 선형 Resolution 반박 인증서 합성기 (결정적 CPU).
 //!
 //! 리터럴 극성 규약 (`KLawC.Deontic.lit` 과 100% 동일):
 //! - `(atom, false)`: 양의 리터럴 (`v(atom) == true` 일 때 참, `Norm.conds` 의 `(x, false)`).
 //! - `(atom, true)`: 음의 리터럴 (`v(atom) == false` 일 때 참, `Norm.conds` 의 `(x, true)` 및 `Norm.excs` 의 `x`).
 //!
-//! 출력 규약 (`#456` 4.3절 `GPU-C` ↔ `GPU-D` 고정 계약):
+//! 출력 규약:
 //! - 만족 가능(SAT): `SatWitness(Vec<u32>)` — 참으로 배정할 전역 원자 번호 오름차순 목록 (`Deontic.ofList` 호환).
 //!   원자 오름차순 진리값 벡터 `(v(a_0), ..., v(a_{k-1})) ∈ {false < true}^k` 기준 사전순 최소 해를 보장한다.
 //! - 불만족(UNSAT): `UnsatRes { clauses, steps }` — 초기 CNF 절 목록과 `(left_idx, right_idx, pivot_atom)`
@@ -498,7 +498,7 @@ pub fn solve_norm_sat_cpu(prob: &NormSatProblem) -> NormSatCert {
     }
 }
 
-/// GPU 가 이미 불만족(UNSAT)으로 판정한 문제에 대해 결정적 선형 Resolution 반박 인증서를 합성한다.
+/// 불만족(UNSAT) 문제에 대해 결정적 선형 Resolution 반박 인증서를 합성한다.
 pub fn synthesize_unsat_res(prob: &NormSatProblem) -> Option<UnsatRes> {
     match solve_norm_sat_cpu(prob) {
         NormSatCert::Unsat(res) => Some(res),
@@ -509,139 +509,6 @@ pub fn synthesize_unsat_res(prob: &NormSatProblem) -> Option<UnsatRes> {
 /// 64-원자 규범 SAT 배치를 결정적 CPU 폴백으로 일괄 실행한다.
 pub fn solve_norm_sat_batch_cpu(probs: &[NormSatProblem]) -> Vec<NormSatCert> {
     probs.iter().map(solve_norm_sat_cpu).collect()
-}
-
-fn norm_sat_gpu_active() -> bool {
-    let g = std::env::var("KLAW_GPU").unwrap_or_default().trim().to_ascii_lowercase();
-    let b = std::env::var("KLAW_GPU_BACKEND").unwrap_or_default().trim().to_ascii_lowercase();
-    let force_cpu = std::env::var("KLAW_GPU_FORCE_CPU").ok().as_deref() == Some("1");
-    if force_cpu {
-        return false;
-    }
-    let chosen = if !b.is_empty() { b.as_str() } else { g.as_str() };
-    !chosen.is_empty() && !matches!(chosen, "off" | "0" | "false" | "cpu")
-}
-
-fn find_klaw_gpu_bin() -> Option<std::path::PathBuf> {
-    if let Ok(ov) = std::env::var("KLAW_GPU_BIN") {
-        let p = std::path::PathBuf::from(ov.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sib = dir.join(&exe);
-            if sib.is_file() {
-                return Some(sib);
-            }
-        }
-        for anc in cur.ancestors().take(6) {
-            for prof in ["release", "debug"] {
-                let c1 = anc.join("klaw-gpu").join("target").join(prof).join(&exe);
-                if c1.is_file() {
-                    return Some(c1);
-                }
-                let c2 = anc.join("rust").join("klaw-gpu").join("target").join(prof).join(&exe);
-                if c2.is_file() {
-                    return Some(c2);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn backend_name(code: u8) -> &'static str {
-    match code {
-        1 => "cuda",
-        2 => "rocm",
-        3 => "wgpu",
-        _ => "cpu",
-    }
-}
-
-/// 64-원자 규범 SAT 배치를 `KLAW_GPU` 활성 시 `klaw-gpu worker` 로 일괄 실행하고,
-/// 미설치/비활성/오류 시 결정적 CPU 폴백(`solve_norm_sat_batch_cpu`)으로 100% 동일 인증서를 반환한다.
-pub fn solve_norm_sat_batch_auto(probs: &[NormSatProblem]) -> (Vec<NormSatCert>, usize, &'static str) {
-    if probs.is_empty() {
-        return (Vec::new(), 0, "off");
-    }
-    if !norm_sat_gpu_active() {
-        return (solve_norm_sat_batch_cpu(probs), 0, "off");
-    }
-    let Some(bin) = find_klaw_gpu_bin() else {
-        return (solve_norm_sat_batch_cpu(probs), 0, "cpu-fallback");
-    };
-    use std::io::{Read, Write};
-    use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new(&bin)
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return (solve_norm_sat_batch_cpu(probs), 0, "cpu-fallback");
-    };
-
-    let mut all_certs = Vec::with_capacity(probs.len());
-    let mut gpu_total = 0usize;
-    let mut be_name: &'static str = "cpu";
-    let mut ok = true;
-
-    if let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) {
-        for chunk in probs.chunks(32_768) {
-            let req = BatchNormSatReq {
-                problems: chunk.iter().map(|p| p.clauses.clone()).collect(),
-            };
-            let payload = req.encode();
-            let mut hdr = [0u8; 9];
-            hdr[0..4].copy_from_slice(b"KGW1");
-            hdr[4] = 3; // OP_NORM_SAT_BATCH
-            hdr[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            if stdin.write_all(&hdr).is_err()
-                || stdin.write_all(&payload).is_err()
-                || stdin.flush().is_err()
-            {
-                ok = false;
-                break;
-            }
-            let mut rhdr = [0u8; 9];
-            if stdout.read_exact(&mut rhdr).is_err() || &rhdr[0..4] != b"KGR1" || rhdr[4] != 0 {
-                ok = false;
-                break;
-            }
-            let rlen = u32::from_le_bytes([rhdr[5], rhdr[6], rhdr[7], rhdr[8]]) as usize;
-            let mut rbuf = vec![0u8; rlen];
-            if stdout.read_exact(&mut rbuf).is_err() || rbuf.len() < 5 {
-                ok = false;
-                break;
-            }
-            let gcnt = u32::from_le_bytes([rbuf[0], rbuf[1], rbuf[2], rbuf[3]]) as usize;
-            be_name = backend_name(rbuf[4]);
-            match BatchNormSatResp::decode(&rbuf[5..]) {
-                Ok(resp) if resp.certs.len() == chunk.len() => {
-                    gpu_total += gcnt;
-                    all_certs.extend(resp.certs);
-                }
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        drop(stdin);
-    } else {
-        ok = false;
-    }
-    let _ = child.wait();
-    if ok && all_certs.len() == probs.len() {
-        (all_certs, gpu_total, be_name)
-    } else {
-        (solve_norm_sat_batch_cpu(probs), 0, "cpu-fallback")
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -932,24 +799,5 @@ mod tests {
         assert_eq!(BatchNormSatResp::decode(&resp_bytes).unwrap(), resp);
         resp_bytes[10] ^= 1;
         assert!(BatchNormSatResp::decode(&resp_bytes).is_err());
-    }
-
-    #[test]
-    fn solve_norm_sat_batch_auto_matches_cpu_100_percent() {
-        let mut probs = Vec::new();
-        for n_atoms in [13u32, 24, 48, 64] {
-            let mut extra = Vec::new();
-            for i in 0..(n_atoms - 1) {
-                extra.push(vec![(200 + i, true), (200 + i + 1, false)]);
-            }
-            probs.push(
-                NormSatProblem::from_norm_pair(&[(200, false)], &[], &[], &[200 + n_atoms - 1], &extra)
-                    .unwrap(),
-            );
-            probs.push(NormSatProblem::from_cnf(vec![vec![(300, false), (301, false)]]).unwrap());
-        }
-        let cpu_certs = solve_norm_sat_batch_cpu(&probs);
-        let (auto_certs, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
-        assert_eq!(auto_certs, cpu_certs);
     }
 }

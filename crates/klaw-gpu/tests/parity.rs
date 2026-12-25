@@ -3,17 +3,15 @@
 //! 2. `tests/sentences.txt` 전수 + 모호·실패·길이 버킷(`6..16`, `17..32`, `33..63`, 패스트패스 `<=5`/`>63`)
 //!    CPU `ksem-earley` 대비 `parsed()`, `best_prefix()`, `extract_dag()` 노드 번호 100% 일치 검증.
 //!    GPU가 없으면 CPU 폴백만 검증하고 `SKIPPED`를 출력하며, GPU 실행 강제에는 `KLAW_ASSERT_BACKEND=<cuda|rocm|wgpu>`를 쓴다.
-//! 3. 명사구 CYK(`cyk_parse_batch`) `klaw_knp::np::gram_only` 100% 일치 검증
 //! 4. GPU 미존재 환경(`KLAW_GPU_FORCE_CPU=1`) 폴백 및 `release_global_gpu_context()` 명시 해제 검증
 //! 5. 10만 문장 이상 대량 배치 스트리밍 0-Diff 및 VRAM 상한 검증 (`cargo test --locked --release -p klaw-gpu -- --ignored`)
 
 use klaw_gpu::{
-    cyk_parse_batch, decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
+    decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
     earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256,
     lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
     EarleyJobPayload, EarleyPayloadError,
 };
-use klaw_knp::np::{gram_only, K};
 use ksem_earley::{extract_dag, recognize_with};
 use ksem_front::grammar::{compute_tags, TABLES};
 use ksem_front::lexer::{clean, clauses, lex_pred, lex_refs, sentences};
@@ -397,74 +395,6 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
     let small: Vec<Vec<Vec<usize>>> = pairs.iter().take(16).map(|(l, _)| l.clone()).collect();
     let outs2 = earley_parse_batch(g, &small, s_sym, true).expect("re-init after release");
     assert_eq!(outs2.len(), small.len());
-}
-
-#[test]
-fn cyk_batch_matches_klaw_knp_gram_only_100_percent() {
-    let samples: Vec<Vec<(K, String)>> = vec![
-        vec![(K::N, "시장".into())],
-        vec![
-            (K::Det, "해당".into()),
-            (K::N, "시설물".into()),
-            (K::Gen, "의".into()),
-            (K::N, "소유자".into()),
-            (K::Cj, "또는".into()),
-            (K::N, "관리자".into()),
-        ],
-        vec![
-            (K::N, "허가".into()),
-            (K::Case, "를".into()),
-            (K::Vetm, "받은".into()),
-            (K::N, "사업자".into()),
-            (K::Cj, "및".into()),
-            (K::N, "임원".into()),
-        ],
-        // 유도 불가능한 깨진 단위 열 (GPU CYK 가 0 반환해 트리 할당을 건너뛰는 경로)
-        vec![
-            (K::Gen, "의".into()),
-            (K::Cj, "및".into()),
-            (K::Case, "를".into()),
-            (K::Gen, "의".into()),
-            (K::Cj, "또는".into()),
-        ],
-        // 17..32 버킷 장문 명사구
-        vec![
-            (K::N, "국가".into()), (K::Cj, "및".into()), (K::N, "지방자치단체".into()), (K::Gen, "의".into()),
-            (K::N, "장".into()), (K::Case, "과".into()), (K::Cv, "협의하여".into()), (K::N, "지정".into()),
-            (K::Case, "을".into()), (K::Vetm, "받은".into()), (K::Det, "모든".into()), (K::N, "공공기관".into()),
-            (K::Gen, "의".into()), (K::N, "임직원".into()), (K::Cj, "또는".into()), (K::N, "대리인".into()),
-            (K::Cj, "및".into()), (K::N, "수탁자".into()),
-        ],
-    ];
-
-    let got = cyk_parse_batch(&samples);
-    assert_eq!(got.len(), samples.len());
-    let assert_backend = parse_assert_backend();
-    assert_requested_backend_kind(assert_backend.as_deref());
-    let (mut cyk_gpu, mut cyk_fast, mut cyk_fallback) = (0usize, 0usize, 0usize);
-    for (i, (us, (res, backend))) in samples.iter().zip(got.iter()).enumerate() {
-        match backend {
-            klaw_gpu::CykBackend::Gpu => cyk_gpu += 1,
-            klaw_gpu::CykBackend::CpuFastPath => cyk_fast += 1,
-            klaw_gpu::CykBackend::CpuFallback => cyk_fallback += 1,
-        }
-        let cpu = gram_only(us);
-        assert_eq!(res.ok, cpu.ok, "cyk ok mismatch at {i}");
-        assert_eq!(res.why, cpu.why, "cyk why mismatch at {i}");
-        assert_eq!(res.truncated, cpu.truncated, "cyk truncated mismatch at {i}");
-        assert_eq!(res.readings, cpu.readings, "cyk readings mismatch at {i}");
-        assert_eq!(res.heads, cpu.heads, "cyk heads mismatch at {i}");
-    }
-    match evaluate_three_way_backend(
-        "cyk_gpu_parity",
-        cyk_gpu,
-        cyk_fast,
-        cyk_fallback,
-        assert_backend.as_deref(),
-    ) {
-        Ok(msg) => eprintln!("{msg}"),
-        Err(err) => panic!("{err}"),
-    }
 }
 
 #[test]
