@@ -237,4 +237,29 @@ mod tests {
     fn m2s1_section_ksem_label_still_rejects_non_integer_para() {
         let _ = ksem_label(&json!({ "art": 1_800_000_000i64, "para": "1" }));
     }
+
+    #[test]
+    fn m2s1_cross_crate_ksem_label_parity_with_klaw_rec() {
+        for (k, _) in CANON_SECS {
+            let base = (k as i64) * 100_000_000;
+            for v in [
+                json!({ "art": base }),
+                json!({ "art": base, "para": 2, "item": serde_json::Value::Null }),
+                json!({ "art": base + 1 }),
+                json!({ "art": base + 1000 }),
+                json!({ "art": base + 1002, "para": 3 }),
+            ] {
+                assert_eq!(klaw_rec::text::ksem_label(&v).unwrap(), ksem_label(&v), "{v}");
+            }
+        }
+        for v in [
+            json!({ "art": 1_900_000_000i64, "para": 1 }),
+            json!({ "art": 9_900_000_000i64 }),
+            json!({ "art": 99_999_000i64 }),
+            json!({ "art": 1000 }),
+            json!({ "art": 1002, "para": 1, "item": 2003 }),
+        ] {
+            assert_eq!(klaw_rec::text::ksem_label(&v).unwrap(), ksem_label(&v), "{v}");
+        }
+    }
 }

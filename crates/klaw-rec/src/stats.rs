@@ -333,4 +333,19 @@ mod tests {
         let none = Records { norms: vec![], qtys: vec![], defs: vec![], typing: vec![], dls: vec![], qty_dropped: 0, local_reserve: indexmap::IndexMap::new() };
         assert_eq!(stats(&law(), &[row(json!(1))], 1, &none).unwrap()["expired"], json!([]));
     }
+
+    #[test]
+    fn section_labels_render_in_ambiguous_and_failure_examples() {
+        let mut amb = row(json!(2));
+        amb["art"] = json!(1_800_000_000i64);
+        amb["para"] = json!(2);
+        let fail = json!({
+            "ok": false, "unit": "para", "art": 600_001_002i64, "para": 3, "item": 0,
+            "sent": 0, "role": "main", "reason": "unknownPredicate",
+            "tail": "하더라도", "text": "별표 기준을 정한다."
+        });
+        let st = stats(&law(), &[amb, fail], 2, &recs()).unwrap();
+        assert_eq!(st["examples"]["ambiguous"][0]["art"], json!("판시사항 문단 2"));
+        assert_eq!(st["examples"]["unknownPredicate"][0]["art"], json!("별표 1의2 문단 3"));
+    }
 }
