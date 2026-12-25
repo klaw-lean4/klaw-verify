@@ -190,6 +190,27 @@ fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
     }
 }
 
+/// 규범·수치 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
+/// 그룹에 합류시킨다 (M1 국가↔조례 통합 검증, verify#3). 지자체가 다른 조례끼리의
+/// 쌍은 각 검사 루프가 fam 원본으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
+/// 침묵 통과시키지 않는다.
+fn fam_group_key(fields: &HashMap<String, Value>) -> String {
+    let fam = match fields.get("fam") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(x) => panic!("키 \"fam\" 가 문자열이 아니다: {x}"),
+        None => panic!("레코드에 키 \"fam\" 가 없다"),
+    };
+    let base = match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            base
+        }
+        None => fam,
+    };
+    assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+    crate::py::js(base)
+}
+
 /// 정의 레코드의 scope 와 scope_key 가 생산자 계약에 맞는지 검사한다 (#886).
 fn check_def_scope(fields: &HashMap<String, Value>, scope: &Option<String>, sk: &str) {
     let Some(sc) = scope.as_deref() else {
@@ -273,12 +294,12 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
     let mut parts: Vec<String> = Vec::new();
     match kind {
         Kind::Norm => {
-            parts.push(need_str(fields, "fam"));
+            parts.push(fam_group_key(fields));
             parts.push(need_str(fields, "subj"));
             parts.push(need_str(fields, "act"));
         }
         Kind::Qty => {
-            parts.push(need_str(fields, "fam"));
+            parts.push(fam_group_key(fields));
             parts.push(need_str(fields, "subj"));
             parts.push(need_str(fields, "act"));
             parts.push(need_str(fields, "kind"));

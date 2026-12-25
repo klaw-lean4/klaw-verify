@@ -408,6 +408,13 @@ fn is_pos(m: &str) -> bool {
     m == "OBL" || m == "PERM"
 }
 
+/// 서로 다른 지자체의 조례끼리인가 (M1, verify#3). fam 격리 해제로 한 그룹에
+/// 모인 조례 쌍 중 지자체가 다르면 서로를 구속하지 않으므로 충돌 후보에서 뺀다.
+/// 같은 지자체 조례끼리와 국가법령↔조례 쌍은 그대로 검사한다.
+fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
+    a.level >= 5 && b.level >= 5 && a.fam != b.fam
+}
+
 /// 알 수 없는 양상은 부정 쪽으로 접지 않고 드러낸다 (#758)
 fn check_modal(m: &str) {
     assert!(
@@ -1534,6 +1541,9 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     if a.law == b.law && a.idx == b.idx {
                         continue;
                     }
+                    if cross_org_ordin(a, b) {
+                        continue;
+                    }
                     if a.ext && b.ext {
                         continue;
                     }
@@ -1666,7 +1676,10 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     "권한 충돌"
                 };
                 let scope = doc_scope(a, b).unwrap_or_else(|| {
-                    if a.level != b.level {
+                    if (a.level >= 5) != (b.level >= 5) {
+                        // M1: 국가법령과 자치법규 사이의 충돌을 따로 표시한다 (verify#3)
+                        "국가-자치 충돌"
+                    } else if a.level != b.level {
                         "상위법 충돌"
                     } else {
                         "같은 위계"
@@ -1768,6 +1781,26 @@ mod tests {
             sig: String::new(),
             text: String::new(),
         }
+    }
+
+    #[test]
+    fn cross_org_ordin_only_skips_different_municipalities_m1() {
+        // INV-10 양성: 서로 다른 지자체 조례끼리는 충돌 후보에서 뺀다 (verify#3)
+        let mut seoul = mk_norm("OBL", &[], &[]);
+        seoul.fam = "\"임기시험법@서울특별시\"".into();
+        let mut busan = mk_norm("PROH", &[], &[]);
+        busan.fam = "\"임기시험법@부산광역시\"".into();
+        assert!(cross_org_ordin(&seoul, &busan));
+        // 음성 1: 같은 지자체 조례끼리는 검사한다
+        let mut seoul2 = mk_norm("PROH", &[], &[]);
+        seoul2.fam = "\"임기시험법@서울특별시\"".into();
+        assert!(!cross_org_ordin(&seoul, &seoul2));
+        // 음성 2: 국가법령(level<5)↔조례 쌍은 검사한다
+        let mut national = mk_norm("PROH", &[], &[]);
+        national.level = 1;
+        national.fam = "\"임기시험법\"".into();
+        assert!(!cross_org_ordin(&national, &seoul));
+        assert!(!cross_org_ordin(&seoul, &national));
     }
 
     #[test]

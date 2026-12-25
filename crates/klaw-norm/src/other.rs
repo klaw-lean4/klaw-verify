@@ -54,6 +54,7 @@ fn frac(v: &Value) -> Option<BigRational> {
 struct Q {
     v: Value,
     full: String,
+    fam: String,
     law: String,
     art_num: i128,
     para_num: i128,
@@ -79,6 +80,7 @@ impl Q {
         let _ = item_of(&v);
         Q {
             full: dumps(&v),
+            fam: s(&v, "fam").to_string(),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
             law: s(&v, "law").to_string(),
             art_num: {
@@ -192,6 +194,11 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     continue;
                 }
                 if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
+                    continue;
+                }
+                // M1 (verify#3): fam 격리 해제로 모인 서로 다른 지자체 조례끼리는
+                // 서로를 구속하지 않으므로 수치 충돌 후보에서 뺀다.
+                if a.fam.contains('@') && b.fam.contains('@') && a.fam != b.fam {
                     continue;
                 }
                 if a.conds != b.conds {
@@ -736,6 +743,66 @@ mod tests {
         let emitted: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(emitted["grade"], "M");
         assert_eq!(emitted["kind"], "정의 불일치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qty_national_vs_ordinance_conflict_and_cross_org_skip_m1() {
+        // INV-10 (verify#3): fam@지자체 격리를 풀어 국가법령↔조례 수치 충돌을 찾되,
+        // 서로 다른 지자체 조례끼리는 충돌로 내지 않는다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_qty_m1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |fam: &str, law: &str, years: i64| {
+            serde_json::json!({
+                "fam": fam,
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": law,
+                "art": 5000,
+                "para": 1,
+                "lo": [years, 1],
+                "hi": [years, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기를 정한다."
+            })
+        };
+        let run = |name: &str, rows: &[Value]| -> u64 {
+            let p = dir.join(name);
+            std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let mut buf = Vec::new();
+            check_qty_shard(&p.to_string_lossy(), &mut buf)
+        };
+        // 양성: 법률 2년 vs 서울 조례 3년 — 격리 해제 전에는 그룹이 갈려 못 찾던 충돌
+        assert_eq!(
+            run("qty-pos.jsonl", &[row("임기시험법", "000001", 2), row("임기시험법@서울특별시", "000002", 3)]),
+            1
+        );
+        // 음성 1: 서울 조례 3년 vs 부산 조례 2년 — 지자체가 달라 구속 관계가 없다
+        assert_eq!(
+            run("qty-neg1.jsonl", &[row("임기시험법@서울특별시", "000002", 3), row("임기시험법@부산광역시", "000003", 2)]),
+            0
+        );
+        // 음성 2: 법률 2년 vs 서울 조례 2년 — 구간이 같아 충돌이 아니다
+        assert_eq!(
+            run("qty-neg2.jsonl", &[row("임기시험법", "000001", 2), row("임기시험법@서울특별시", "000002", 2)]),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
