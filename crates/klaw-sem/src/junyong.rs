@@ -1681,4 +1681,71 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// 자치법규(`fam@지자체명`) 준용 규범도 모법 base fam 으로 샤드 번호를 계산해야 한다.
+    /// 원본 fam 을 쓰면 소비자 `fam_group_key` 가 모으는 base fam 샤드가 아닌 다른 샤드로 빠진다.
+    #[test]
+    fn propagate_ordinance_norm_shards_by_base_fam() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_junyong_ord_basefam_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!(
+                "{{\"_meta\":true}}\n{}\n",
+                json!({
+                    "ok": true, "law": "L2", "art": 3000, "para": 1, "item": 0, "mok": 0,
+                    "unit": "para", "role": "main", "sent": 1, "readings": 1, "refs": [],
+                    "text": "위원장은 서류를 제출하여야 한다",
+                    "ir": [{"mod": "OBL", "subj": "위원장", "obj": "서류", "verb": "제출하여야 한다", "conds": [], "args": [], "excs": []}]
+                })
+            ),
+        )
+        .unwrap();
+        // 모법이 서울특별시 조례다: fam 은 `시험조례@서울특별시`.
+        let src = json!({
+            "id": "L1", "name": "시험조례", "kind": "조례", "org": "서울특별시", "level": 5,
+            "articles": [{"code": 10000, "title": "", "text": "", "deleted": false,
+                "paras": [{"no": 1, "text": "준용한다", "items": [], "deleted": false}]}]
+        });
+        assert_eq!(
+            klaw_rec::rec::law_ctx(&src, None, None).unwrap().fam,
+            "시험조례@서울특별시",
+            "픽스처의 조례 fam"
+        );
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src)].into_iter().collect();
+        let e = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 0, "dst_mok": 0,
+            "subs": [["위원장", "시장"]]
+        });
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let moved = propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 1, "조례 준용 규범 1건이 전파되어야 한다");
+
+        let mut files: Vec<String> = std::fs::read_dir(dir.join("shards"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 1, "샤드 파일 1개: {files:?}");
+        let body = std::fs::read_to_string(dir.join("shards").join(&files[0])).unwrap();
+        let norm: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(norm["fam"], "시험조례@서울특별시", "전파 규범의 fam 은 원본 조례 fam 이다: {norm}");
+        let (subj, act) = (norm["subj"].as_str().unwrap(), norm["act"].as_str().unwrap());
+        let base_sk = klaw_rec::shard_of(&format!("시험조례|{subj}|{act}"));
+        let raw_sk = klaw_rec::shard_of(&format!("시험조례@서울특별시|{subj}|{act}"));
+        assert_ne!(base_sk, raw_sk, "픽스처가 base fam 샤드와 원본 fam 샤드를 구분해야 한다: {subj}/{act}");
+        assert_eq!(files[0], format!("norm-{base_sk:02}.jsonl"), "base fam 샤드에 기록되어야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -41,12 +41,18 @@ pub fn shard_of(key: &str) -> u32 {
 
 /// 규범·수치 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명` 접미를 첫 `@` 앞 base fam 으로
 /// 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1). 소비자 `klaw-norm` 의 `fam_group_key` 와
-/// 같은 기준이다. 정의·기한(Def·Dl)은 기존 원본 fam 격리를 유지한다.
+/// 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
+/// 정의·기한(Def·Dl)은 기존 원본 fam 격리를 유지한다.
 pub fn fam_shard_base(fam: &str) -> &str {
-    match fam.split_once('@') {
-        Some((base, _)) => base,
+    let base = match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            base
+        }
         None => fam,
-    }
+    };
+    assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+    base
 }
 
 /// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
@@ -622,6 +628,30 @@ mod tests {
         assert_eq!(national[0].1, seoul[0].1, "norm 샤드 번호");
         assert_eq!(national[1].1, seoul[1].1, "qty 샤드 번호");
         assert_ne!(shard_of("임기시험법@서울특별시|장관|허가"), national[0].1);
+    }
+
+    #[test]
+    fn fam_shard_base_folds_org_suffix_matching_consumer_contract() {
+        assert_eq!(fam_shard_base("임기시험법@서울특별시"), "임기시험법");
+        assert_eq!(fam_shard_base("임기시험법"), "임기시험법");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 지자체 접미가 비어 있다")]
+    fn fam_shard_base_rejects_empty_org_suffix() {
+        let _ = fam_shard_base("임기시험법@");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 이 비어 있다")]
+    fn fam_shard_base_rejects_empty_base_with_org() {
+        let _ = fam_shard_base("@서울특별시");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 이 비어 있다")]
+    fn fam_shard_base_rejects_empty_fam() {
+        let _ = fam_shard_base("");
     }
 
     #[test]

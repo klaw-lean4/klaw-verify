@@ -249,3 +249,45 @@ fn cross_org_ordinance_exclusive_conditions_are_not_resolved_or_certified() {
     assert_eq!(st2["certs"], 1, "{st2}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ext_context_pairs_do_not_emit_exclusive_results_in_mixed_signature_bucket() {
+    let root = tmpdir("extbucket");
+    let shards = root.join("shards");
+    let out = root.join("out");
+
+    // 같은 pos 서명 버킷에 서울 조례(ext=false)가 섞여 있으면 버킷 전체 건너뛰기가 풀린다.
+    // 지자체 간 쌍(서울×부산)은 걸러지고 외부 맥락 쌍(국가 ext=true × 부산 ext=true)만 남는데,
+    // 이 쌍은 후보 루프와 같이 대표 선택에서도 빠져 배타 해소·인증서를 만들지 않는다.
+    let mut national = norm_row(
+        "환경시험법", 1, "N0001", "환경시험법", 3000, "PERM", "장관", "허가", 1,
+        json!([["전원 동의", false]]), json!([]), json!([]), json!([]),
+    );
+    national["ext"] = json!(true);
+    let seoul = norm_row(
+        "환경시험법@서울특별시", 5, "O0001", "서울특별시 환경시험 조례", 3000, "PERM",
+        "장관", "허가", 2, json!([["전원 동의", false]]), json!([]), json!([]), json!([]),
+    );
+    let mut busan = norm_row(
+        "환경시험법@부산광역시", 5, "O0002", "부산광역시 환경시험 조례", 3000, "PROH",
+        "장관", "허가", 3, json!([]), json!(["전원 동의"]), json!([]), json!([]),
+    );
+    busan["ext"] = json!(true);
+
+    let lines = klaw_rec::shard_lines(&records(vec![national, seoul, busan], vec![])).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines.iter().all(|l| l.1 == lines[0].1),
+        "세 기록이 base fam 샤드 하나로 모여야 한다: {lines:?}"
+    );
+    write_lines(&shards, &lines);
+    run(&shards, &out, true);
+
+    let st = stats(&out);
+    assert_eq!(st["conflicts"], 0, "{st}");
+    assert_eq!(st["resolved"], 0, "외부 맥락(ext=true) 쌍은 배타 해소를 내지 않는다: {st}");
+    assert_eq!(st["certs"], 0, "{st}");
+    let res = fs::read_to_string(out.join("resolved.jsonl")).unwrap();
+    assert_eq!(res, "", "외부 맥락 쌍의 해소 결과가 나오면 안 된다: {res}");
+    let _ = fs::remove_dir_all(&root);
+}

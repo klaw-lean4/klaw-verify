@@ -84,6 +84,9 @@ impl Q {
             fam: s(&v, "fam").to_string(),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
             law: s(&v, "law").to_string(),
+            // 생산자 `klaw-rec/src/rec.rs:1745` 가 규범·수치 레코드에 `level` 을 항상 방출한다.
+            // 누락·비정수는 `Norm` 파싱(norm.rs)과 같은 엄격 타이핑 계약 위반으로 즉시 panic 한다.
+            // 0 으로 접으면 조례(level>=5)가 국가법령으로 오분류되어 지자체 간 가드가 풀린다.
             level: i(&v, "level"),
             art_num: {
                 let a = i(&v, "art");
@@ -814,6 +817,65 @@ mod tests {
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 수치 레코드의 `level` 은 생산자가 항상 방출하므로 누락·비정수는 엄격 타이핑 계약 위반이다.
+    /// 0 으로 방어하지 않고 즉시 panic 해야 조례가 국가법령으로 오분류되지 않는다 (norm.rs 와 같은 계약).
+    #[test]
+    #[should_panic(expected = "level")]
+    fn qty_record_without_level_panics_strict_typing() {
+        // 다른 필드는 모두 정상이고 level 만 빠진 레코드.
+        let row = serde_json::json!({
+            "fam": "임기시험법@서울특별시",
+            "subj": "심의위원회 위원",
+            "act": "임기",
+            "kind": "년",
+            "law": "000002",
+            "art": 5000,
+            "para": 1,
+            "lo": [3, 1],
+            "hi": [3, 1],
+            "lo_open": false,
+            "hi_open": false,
+            "mod": "OBL",
+            "conds": [],
+            "qqual": null,
+            "anaph": false,
+            "defin": false,
+            "ext": false,
+            "readings": 1,
+            "text": "심의위원회 위원의 임기를 정한다."
+        });
+        assert!(row.get("level").is_none());
+        let _ = Q::new(row);
+    }
+
+    #[test]
+    #[should_panic(expected = "level")]
+    fn qty_record_with_non_integer_level_panics_strict_typing() {
+        let row = serde_json::json!({
+            "fam": "임기시험법@서울특별시",
+            "subj": "심의위원회 위원",
+            "act": "임기",
+            "kind": "년",
+            "law": "000002",
+            "level": "5",
+            "art": 5000,
+            "para": 1,
+            "lo": [3, 1],
+            "hi": [3, 1],
+            "lo_open": false,
+            "hi_open": false,
+            "mod": "OBL",
+            "conds": [],
+            "qqual": null,
+            "anaph": false,
+            "defin": false,
+            "ext": false,
+            "readings": 1,
+            "text": "심의위원회 위원의 임기를 정한다."
+        });
+        let _ = Q::new(row);
     }
 
     #[test]

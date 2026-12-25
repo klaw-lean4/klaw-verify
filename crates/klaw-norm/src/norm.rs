@@ -1518,13 +1518,14 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                 continue;
             }
             // 지자체가 다른 조례끼리는 서명 버킷 대표·조기 해소 분기에서도 견주지 않는다 (M1, validNB-2).
+            // 외부 맥락(ext) 쌍도 아래 후보 루프와 같이 대표 선택에서 빼 배타 해소·인증서가 새지 않게 한다.
             // 국가법령·같은 지자체 쌍이 하나라도 있으면 그 쌍을 대표로 고른다.
             let mut pairs = 0u64;
             let mut rep: Option<(usize, usize, (bool, bool))> = None;
             for &ai in aa {
                 for &bi in bb {
                     let (a, b) = (&ns[ai], &ns[bi]);
-                    if cross_org_ordin(a, b) {
+                    if cross_org_ordin(a, b) || (a.ext && b.ext) {
                         continue;
                     }
                     pairs += 1;
@@ -1535,7 +1536,7 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                 }
             }
             let Some((ai0, bi0, _)) = rep else {
-                continue; // 모든 쌍이 서로 다른 지자체의 조례
+                continue; // 모든 쌍이 서로 다른 지자체의 조례 또는 외부 맥락(ext) 쌍
             };
             st.sig_pairs += 1;
             let a0 = &ns[ai0];
