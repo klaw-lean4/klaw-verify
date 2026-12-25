@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
 /// 빌드 시점의 `klaw-resolve` 소스 해시(캐시 버전 디렉터리 이름에 포함).
 pub const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
@@ -794,13 +795,28 @@ fn de_expired<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ExpRow>, D::Error> 
 pub struct Law {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    /// 정체성 칸은 `klaw.law_identity.v1` 규약대로 null·누락·빈값을 같게 접는다 (#85).
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
+    #[serde(default, deserialize_with = "de_null_bool")]
+    pub old_version: bool,
+    /// 판본 칸(`effective` 시행일·`doc_date` 문서일·`mst` 법령일련번호·`prom_date` 공포일·발령일).
+    /// `record_id`에서 같은 `id`의 다중 판본을 가른다 (#2).
+    #[serde(default, deserialize_with = "de_edition")]
+    pub effective: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub doc_date: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub mst: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub prom_date: String,
     #[serde(default)]
     pub own_name: Option<String>,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     #[serde(default)]
     pub annex_known: bool,
@@ -812,7 +828,100 @@ pub struct Law {
     pub articles: Vec<Art>,
 }
 
+
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
+/// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
+/// 판본 칸(`doc_date`·`effective`·`mst`·`prom_date`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    prom_date: String,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// 정체성 문자열 칸(`kind`·`doc`). null·누락은 빈 문자열로 접고(klaw-num·klaw-check와
+/// 동일 규약, #85), 문자열이 아닌 다른 형은 손상 입력이라 오류로 낸다.
+fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
+/// 정체성 참거짓 칸(`old_version`·`context`). null·누락은 거짓으로 접고(#85),
+/// 문자열 `"false"`·숫자 등 다른 형은 판정이 뒤집히지 않게 오류로 낸다.
+fn de_null_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::Bool(b) => Ok(b),
+        other => Err(D::Error::custom(format!("정체성 칸이 참거짓이 아니다: {other}"))),
+    }
+}
+
+/// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null은 빈 문자열, 문자열은 그대로,
+/// 정수는 십진 문자열로 접는다. 그 밖의 형은 손상 입력이라 읽기 오류로 낸다(#83 규약).
+fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(i.to_string()),
+            None => Err(D::Error::custom(format!("판본 칸이 문자열도 정수도 아니다: {n}"))),
+        },
+        other => Err(D::Error::custom(format!("판본 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
 impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
+    ///
+    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst·prom_date)을
+    /// NFC 정규화해 정규 JSON 해시한다. 같은 법령이 타 크레이트에서 같은 참조를 갖고,
+    /// 다중 판본·연혁본·보조 문서·문맥 사본은 갈린다(INV-04·INV-06).
+    /// `prom_date` 는 행정규칙처럼 `mst`·`doc_date`·`effective` 가 비어도 같은 행정규칙ID 의
+    /// 두 판본을 가르는 `klaw-xml` 공포일·발령일이다 (#2 BLK-1).
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context,
+            doc: nfc(&self.doc),
+            doc_date: nfc(&self.doc_date),
+            effective: nfc(&self.effective),
+            id: nfc(&self.id),
+            kind: nfc(&self.kind),
+            mst: nfc(&self.mst),
+            name: nfc(&self.name),
+            old_version: self.old_version,
+            prom_date: nfc(&self.prom_date),
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
     /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
     pub fn expired_at(&self, art: i64, para: i64, item: i64) -> bool {
         let mut covered = false;
@@ -846,12 +955,12 @@ pub struct ArtHead {
 #[derive(Clone, Deserialize)]
 pub struct LawHead {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
     pub name: String,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     /// 효력 기한이 지난 단위 행 (#840). 조 전체가 지난 경우 `live_labels` 에서 뺀다.
     #[serde(default, deserialize_with = "de_expired")]
@@ -6735,6 +6844,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt {
@@ -6820,6 +6935,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt { v: 100_000_001, big: None },
@@ -6885,6 +7006,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -6930,6 +7057,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -6975,6 +7108,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(600_000_001),
                 text: "[별표 1] 기준표(제8조 관련)".into(),
@@ -7056,6 +7195,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -7086,6 +7231,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -7123,6 +7274,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -7166,6 +7323,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(2000),
                 text: String::new(),
@@ -7234,6 +7397,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(10000),
@@ -7297,6 +7466,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(10000),
                 text: String::new(),
@@ -7320,6 +7495,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(13000),
                 text: String::new(),
@@ -7372,6 +7553,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(600_000_001),
                 text: "[별표 1] 기준표".into(),
@@ -7462,6 +7649,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -7516,6 +7709,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: "「건축법」(이하 “기준법”이라 한다) 제11조와 관련하여 문의한다.".into(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(500_000_000),
                 text: String::new(),
@@ -7576,6 +7775,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 // 1) 공백·전각·중첩 괄호 조문 머리말 제거 + 부칙 공포번호/병렬 억제
                 Art {
@@ -7753,6 +7958,12 @@ mod tests {
             context: false,
             annex_known: true,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(5000),
                 text: String::new(),
@@ -7816,6 +8027,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(3000),
                 text: String::new(),
@@ -7845,6 +8062,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(1000),
@@ -7873,6 +8096,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(1000),
@@ -8016,6 +8245,12 @@ mod tests {
             context: false,
             annex_known: true,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -8196,6 +8431,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles, expired: Vec::new(), }
     }
 
@@ -9008,5 +9249,157 @@ mod tests {
             b"regular target stays intact"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2: record_id KAT(klaw-num #83과 동일 해시)와 INV-10 양성·음성 대조.
+    #[test]
+    fn record_id_matches_num_kat_and_edition_rules() {
+        let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "articles": []});
+        let mk = |v: serde_json::Value| -> Law { serde_json::from_value(v).expect("law") };
+        let a = mk(base.clone());
+        assert_eq!(
+            a.record_id().0,
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            "klaw-num KAT와 같은 정체성 해시여야 한다"
+        );
+        for (key, val) in [
+            ("effective", serde_json::json!("20260101")),
+            ("doc_date", serde_json::json!("20251225")),
+            ("mst", serde_json::json!("123456")),
+            ("prom_date", serde_json::json!("20250101")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+            ("doc", serde_json::json!("thdCmp_cite")),
+        ] {
+            let mut v = base.clone();
+            v[key] = val;
+            assert_ne!(mk(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
+        }
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
+            for val in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut v = base.clone();
+                v[key] = val;
+                assert_eq!(mk(v).record_id(), a.record_id(), "{key} null/빈값은 누락과 같다");
+            }
+        }
+        let mut eff_int = base.clone();
+        eff_int["effective"] = serde_json::json!(20260101);
+        let mut eff_str = base.clone();
+        eff_str["effective"] = serde_json::json!("20260101");
+        assert_eq!(mk(eff_int).record_id(), mk(eff_str).record_id(), "effective 정수=십진 문자열");
+        let mut nfd = base.clone();
+        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(mk(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        full["prom_date"] = serde_json::json!("20250101");
+        assert_eq!(
+            mk(full).record_id().0,
+            "9c9f241284168d2e345e83f71cc07c94b223b1a0fdd18fc4d41a2de5486e8f3c",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 정체성 칸 null 접기 (#85 validNB1): kind/doc null = "", old_version/context null = false = 누락.
+        let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
+            "old_version": false, "context": false, "articles": []});
+        let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(mk(empty.clone()).record_id(), mk(missing).record_id(), "빈값·거짓은 누락과 같다");
+        for key in ["kind", "doc", "old_version", "context"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
+        }
+        // 음성 대조: null 접기가 다른 형까지 삼키면 안 된다.
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("doc", serde_json::json!(3)),
+            ("old_version", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut v = empty.clone();
+            v[key] = val;
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 비문자열·비참거짓은 오류다");
+        }
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::json!(1.5);
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 실수 판본 값은 오류다");
+        }
+        // 1차 패스 LawHead도 Law와 같은 kind/context null 접기 규약을 따른다 (#90 validNB-1).
+        let mut head_null = empty.clone();
+        head_null["kind"] = serde_json::Value::Null;
+        head_null["context"] = serde_json::Value::Null;
+        let parsed_head: LawHead =
+            serde_json::from_value(head_null).expect("LawHead kind/context null 접기");
+        assert_eq!(parsed_head.kind, "");
+        assert!(!parsed_head.context);
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("context", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut bad = empty.clone();
+            bad[key] = val;
+            assert!(
+                serde_json::from_value::<LawHead>(bad).is_err(),
+                "LawHead {key} 비문자열·비참거짓은 오류다"
+            );
+        }
+    }
+
+    /// #2 BLK-1: `klaw-xml` 실제 출력 모양 그대로인 행정규칙 두 판본의 충돌 방지(INV-10 양성/음성 대조).
+    /// 공포일자(`prom_date`)만 다른 두 판본이 다른 `record_id` 를 받고, 같은 판본은 파일 이름·
+    /// 조문 본문에 흔들리지 않는다. 4크레이트 정렬을 위해 해시를 `klaw-num` 과 같이 고정한다.
+    #[test]
+    fn record_id_admrul_prom_date_separates_editions_from_xml_shape() {
+        let mk = |s: &str| -> Law { serde_json::from_str(s).expect("law") };
+        let xml = |prom: &str, body: &str| {
+            format!(
+                r#"<AdmRulService>
+            <행정규칙기본정보>
+                <행정규칙ID>2100000200001</행정규칙ID>
+                <행정규칙명>시험 행정규칙</행정규칙명>
+                <행정규칙종류>훈령</행정규칙종류>
+                <공포일자>{prom}</공포일자>
+            </행정규칙기본정보>
+            <조문내용>{body}</조문내용>
+        </AdmRulService>"#
+            )
+        };
+        let out = |file: &str, prom: &str, body: &str| -> String {
+            let law = klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                .expect("klaw-xml parse");
+            serde_json::to_string(&law).expect("klaw-xml json")
+        };
+        let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
+        let a = out("2100000276532.xml", "20260326", body);
+        let b = out("2100000289876.xml", "20261217", body);
+        let ja: serde_json::Value = serde_json::from_str(&a).unwrap();
+        let jb: serde_json::Value = serde_json::from_str(&b).unwrap();
+        for j in [&ja, &jb] {
+            assert_eq!(j["effective"], "", "klaw-xml 행정규칙은 effective 가 빈다: {j}");
+            assert!(j.get("mst").is_none(), "klaw-xml 출력에는 mst 키가 없다: {j}");
+            assert!(j.get("doc_date").is_none(), "klaw-xml 출력에는 doc_date 키가 없다: {j}");
+        }
+        assert_eq!(ja["id"], jb["id"], "두 입력은 같은 행정규칙ID 다");
+        assert_ne!(ja["prom_date"], jb["prom_date"], "두 판본은 공포일만 다르다");
+        let ra = mk(&a).record_id();
+        let rb = mk(&b).record_id();
+        assert_ne!(ra, rb, "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다");
+        let a2 = out("renamed.xml", "20260326", "제1조(목적) 이 훈령은 다른 조문이다.");
+        assert_eq!(
+            mk(&a2).record_id(),
+            ra,
+            "같은 판본은 파일 이름·본문에 결합하지 않는다"
+        );
+        assert_eq!(
+            ra.0,
+            "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
+        );
     }
 }

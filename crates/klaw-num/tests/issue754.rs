@@ -138,21 +138,29 @@ fn issue754_law_from_value_rejects_wrong_types() {
 }
 
 /// 1.3 파이썬 truthiness: 숫자 0 은 거짓이다(`0e10`, `0.0e5`).
+/// 정체성 참거짓 칸(`context`·`old_version`)은 다른 세 크레이트처럼 JSON true/false 만 받도록
+/// 정렬해(#2 validNB-1) 숫자를 멈추고, 파이썬 truthiness 는 조문 참거짓 칸(`deleted`·`future`·
+/// `no_sem`)에 그대로 남는다.
 #[test]
 fn issue754_truthy_zero_numbers_are_false() {
     // arbitrary_precision 은 숫자 원문을 그대로 둔다: `0e10` 은 파이썬 float 0.0 이다.
     let raw = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0e10, "articles": [], "annexes": []}"#));
-    assert!(!l.context, "0e10 이 문맥 법령으로 뒤집힘");
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 0.0e5, "articles": [], "annexes": []}"#));
-    assert!(!l.context, "0.0e5 가 문맥 법령으로 뒤집힘");
     let l = Law::from_value(&raw(
-        r#"{"id": "L", "name": "법", "articles": [{"code": 1000, "deleted": 0.0e5, "paras": []}, {"code": 2000, "deleted": 1, "paras": []}], "annexes": []}"#,
+        r#"{"id": "L", "name": "법", "articles": [{"code": 1000, "deleted": 0.0e5, "paras": []}, {"code": 2000, "deleted": 1, "paras": []}, {"code": 3000, "deleted": false, "future": 0e10, "paras": []}, {"code": 4000, "deleted": false, "future": 1e10, "paras": []}], "annexes": []}"#,
     ));
     assert!(!l.articles[0].deleted, "deleted 0.0e5 가 삭제로 뒤집힘");
     assert!(l.articles[1].deleted);
-    let l = Law::from_value(&raw(r#"{"id": "L", "name": "법", "context": 1e10, "articles": [], "annexes": []}"#));
-    assert!(l.context, "0 이 아닌 수는 참이어야 함");
+    assert!(!l.articles[2].future, "future 0e10 이 시행 전으로 뒤집힘");
+    assert!(l.articles[3].future, "0 이 아닌 수는 참이어야 함");
+    for ctx in ["0e10", "0.0e5", "1e10"] {
+        let v = raw(&format!(
+            r#"{{"id": "L", "name": "법", "context": {ctx}, "articles": [], "annexes": []}}"#
+        ));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| Law::from_value(&v))).is_err(),
+            "정체성 칸 context {ctx} 가 참거짓으로 접힘"
+        );
+    }
 }
 
 /// 1.4 같은 `id` 의 법령이 두 벌 들어오면 조용히 두 벌 내지 않고 멈춘다.

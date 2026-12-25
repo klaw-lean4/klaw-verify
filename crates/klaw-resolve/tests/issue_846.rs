@@ -33,6 +33,12 @@ fn law(id: &str, name: &str, articles: Vec<Art>) -> Law {
         context: false,
         annex_known: true,
         alias_text: String::new(),
+        kind: String::new(),
+        old_version: false,
+        effective: String::new(),
+        doc_date: String::new(),
+        mst: String::new(),
+        prom_date: String::new(),
         articles, expired: Vec::new(), }
 }
 
