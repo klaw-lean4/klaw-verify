@@ -54,7 +54,9 @@ fn frac(v: &Value) -> Option<BigRational> {
 struct Q {
     v: Value,
     full: String,
+    fam: String,
     law: String,
+    level: i128,
     art_num: i128,
     para_num: i128,
     conds: String,
@@ -79,8 +81,13 @@ impl Q {
         let _ = item_of(&v);
         Q {
             full: dumps(&v),
+            fam: s(&v, "fam").to_string(),
             // 법령·조·항 타입을 레코드 생성 시점에 검증한다. 문자열·참거짓 혼동이 같은 위치 건너뜀을 우회하지 않게 한다 (#886).
             law: s(&v, "law").to_string(),
+            // 생산자 `klaw-rec/src/rec.rs:1745` 가 규범·수치 레코드에 `level` 을 항상 방출한다.
+            // 누락·비정수는 `Norm` 파싱(norm.rs)과 같은 엄격 타이핑 계약 위반으로 즉시 panic 한다.
+            // 0 으로 접으면 조례(level>=5)가 국가법령으로 오분류되어 지자체 간 가드가 풀린다.
+            level: i(&v, "level"),
             art_num: {
                 let a = i(&v, "art");
                 assert!(a >= 0, "art 가 음수다: {a}");
@@ -192,6 +199,12 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                     continue;
                 }
                 if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
+                    continue;
+                }
+                // M1 (verify#3): fam 격리 해제로 모인 서로 다른 지자체 조례끼리는
+                // 서로를 구속하지 않으므로 수치 충돌 후보에서 뺀다. norm 의 cross_org_ordin 과
+                // 같이 레코드의 level 로 조례 여부를 가른다 (@ 없는 조례 fam 오탐 방지, validNB-4).
+                if a.level >= 5 && b.level >= 5 && a.fam != b.fam {
                     continue;
                 }
                 if a.conds != b.conds {
@@ -740,6 +753,132 @@ mod tests {
     }
 
     #[test]
+    fn qty_national_vs_ordinance_conflict_and_cross_org_skip_m1() {
+        // INV-10 (verify#3): fam@지자체 격리를 풀어 국가법령↔조례 수치 충돌을 찾되,
+        // 서로 다른 지자체 조례끼리는 충돌로 내지 않는다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_qty_m1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |fam: &str, law: &str, level: i64, years: i64| {
+            serde_json::json!({
+                "fam": fam,
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": law,
+                "level": level,
+                "art": 5000,
+                "para": 1,
+                "lo": [years, 1],
+                "hi": [years, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기를 정한다."
+            })
+        };
+        let run = |name: &str, rows: &[Value]| -> u64 {
+            let p = dir.join(name);
+            std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let mut buf = Vec::new();
+            check_qty_shard(&p.to_string_lossy(), &mut buf)
+        };
+        // 양성: 법률 2년 vs 서울 조례 3년 — 격리 해제 전에는 그룹이 갈려 못 찾던 충돌
+        assert_eq!(
+            run("qty-pos.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 3)]),
+            1
+        );
+        // 음성 1: 서울 조례 3년 vs 부산 조례 2년 — 지자체가 달라 구속 관계가 없다
+        assert_eq!(
+            run("qty-neg1.jsonl", &[row("임기시험법@서울특별시", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
+            0
+        );
+        // 음성 2: 법률 2년 vs 서울 조례 2년 — 구간이 같아 충돌이 아니다
+        assert_eq!(
+            run("qty-neg2.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 2)]),
+            0
+        );
+        // 음성 3: org 누락으로 fam 에 '@' 가 없는 조례(level 5) vs 다른 지자체 조례 —
+        // level 로 조례를 판정하므로 norm 처럼 지자체 간 쌍을 건너뛴다 (validNB-4)
+        assert_eq!(
+            run("qty-neg3.jsonl", &[row("임기시험법", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 수치 레코드의 `level` 은 생산자가 항상 방출하므로 누락·비정수는 엄격 타이핑 계약 위반이다.
+    /// 0 으로 방어하지 않고 즉시 panic 해야 조례가 국가법령으로 오분류되지 않는다 (norm.rs 와 같은 계약).
+    #[test]
+    #[should_panic(expected = "level")]
+    fn qty_record_without_level_panics_strict_typing() {
+        // 다른 필드는 모두 정상이고 level 만 빠진 레코드.
+        let row = serde_json::json!({
+            "fam": "임기시험법@서울특별시",
+            "subj": "심의위원회 위원",
+            "act": "임기",
+            "kind": "년",
+            "law": "000002",
+            "art": 5000,
+            "para": 1,
+            "lo": [3, 1],
+            "hi": [3, 1],
+            "lo_open": false,
+            "hi_open": false,
+            "mod": "OBL",
+            "conds": [],
+            "qqual": null,
+            "anaph": false,
+            "defin": false,
+            "ext": false,
+            "readings": 1,
+            "text": "심의위원회 위원의 임기를 정한다."
+        });
+        assert!(row.get("level").is_none());
+        let _ = Q::new(row);
+    }
+
+    #[test]
+    #[should_panic(expected = "level")]
+    fn qty_record_with_non_integer_level_panics_strict_typing() {
+        let row = serde_json::json!({
+            "fam": "임기시험법@서울특별시",
+            "subj": "심의위원회 위원",
+            "act": "임기",
+            "kind": "년",
+            "law": "000002",
+            "level": "5",
+            "art": 5000,
+            "para": 1,
+            "lo": [3, 1],
+            "hi": [3, 1],
+            "lo_open": false,
+            "hi_open": false,
+            "mod": "OBL",
+            "conds": [],
+            "qqual": null,
+            "anaph": false,
+            "defin": false,
+            "ext": false,
+            "readings": 1,
+            "text": "심의위원회 위원의 임기를 정한다."
+        });
+        let _ = Q::new(row);
+    }
+
+    #[test]
     fn qty_dedup_does_not_drop_unconditional_child_sharing_parent_interval() {
         let dir = std::env::temp_dir().join(format!(
             "klaw_norm_qty_dedup_{}_{}",
@@ -759,6 +898,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000001",
+                "level": 1,
                 "art": 2000,
                 "para": 1,
                 "lo": [3, 1],
@@ -781,6 +921,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000002",
+                "level": 2,
                 "art": 3000,
                 "para": 1,
                 "lo": [3, 1],
@@ -803,6 +944,7 @@ mod tests {
                 "act": "임기",
                 "kind": "년",
                 "law": "000001",
+                "level": 1,
                 "art": 5000,
                 "para": 1,
                 "lo": [2, 1],

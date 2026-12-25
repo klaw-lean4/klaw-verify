@@ -351,6 +351,9 @@ pub struct Norm {
     law_name: String,
     level: i128,
     fam: String,
+    /// fam 에서 첫 `@` 앞 base (지자체 접미 제거). 위임 해소가 국가법령→조례 쌍을
+    /// 같은 fam 으로 보도록 한다 (M1, verify#3).
+    fam_base: String,
     pub art: i128,
     para: String,
     para_num: i128,
@@ -406,6 +409,13 @@ fn doc_scope(a: &Norm, b: &Norm) -> Option<&'static str> {
 
 fn is_pos(m: &str) -> bool {
     m == "OBL" || m == "PERM"
+}
+
+/// 서로 다른 지자체의 조례끼리인가 (M1, verify#3). fam 격리 해제로 한 그룹에
+/// 모인 조례 쌍 중 지자체가 다르면 서로를 구속하지 않으므로 충돌 후보에서 뺀다.
+/// 같은 지자체 조례끼리와 국가법령↔조례 쌍은 그대로 검사한다.
+fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
+    a.level >= 5 && b.level >= 5 && a.fam != b.fam
 }
 
 /// 알 수 없는 양상은 부정 쪽으로 접지 않고 드러낸다 (#758)
@@ -605,6 +615,11 @@ impl Norm {
             law_name,
             level,
             fam: dumps(field(&v, "fam")),
+            fam_base: s(&v, "fam")
+                .split_once('@')
+                .map(|(base, _)| base)
+                .unwrap_or(s(&v, "fam"))
+                .to_string(),
             art: art_n,
             para: para_json,
             para_num: para,
@@ -1110,7 +1125,7 @@ fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
     }
     // 복수 위임(deleg) 전수 순회 (#533)
     for (pos_is_a, x, y) in [(true, a, b), (false, b, a)] {
-        if is_pos(&x.modal) && !is_pos(&y.modal) && x.fam == y.fam && x.level < y.level {
+        if is_pos(&x.modal) && !is_pos(&y.modal) && x.fam_base == y.fam_base && x.level < y.level {
             for d in &x.deleg {
                 let k = d
                     .split_once(':')
@@ -1502,23 +1517,36 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
             if aa.iter().chain(bb.iter()).all(|&k| ns[k].ext) {
                 continue;
             }
+            // 지자체가 다른 조례끼리는 서명 버킷 대표·조기 해소 분기에서도 견주지 않는다 (M1, validNB-2).
+            // 외부 맥락(ext) 쌍도 아래 후보 루프와 같이 대표 선택에서 빼 배타 해소·인증서가 새지 않게 한다.
+            // 국가법령·같은 지자체 쌍이 하나라도 있으면 그 쌍을 대표로 고른다.
+            let mut pairs = 0u64;
+            let mut rep: Option<(usize, usize, (bool, bool))> = None;
+            for &ai in aa {
+                for &bi in bb {
+                    let (a, b) = (&ns[ai], &ns[bi]);
+                    if cross_org_ordin(a, b) || (a.ext && b.ext) {
+                        continue;
+                    }
+                    pairs += 1;
+                    let rank = (a.ext, b.ext);
+                    if rep.is_none_or(|(_, _, best)| rank < best) {
+                        rep = Some((ai, bi, rank));
+                    }
+                }
+            }
+            let Some((ai0, bi0, _)) = rep else {
+                continue; // 모든 쌍이 서로 다른 지자체의 조례 또는 외부 맥락(ext) 쌍
+            };
             st.sig_pairs += 1;
-            let a0 = aa
-                .iter()
-                .map(|&k| &ns[k])
-                .find(|x| !x.ext)
-                .unwrap_or(&ns[aa[0]]);
-            let b0 = bb
-                .iter()
-                .map(|&k| &ns[k])
-                .find(|x| !x.ext)
-                .unwrap_or(&ns[bb[0]]);
+            let a0 = &ns[ai0];
+            let b0 = &ns[bi0];
             if !compatible_sig(a0, b0) {
                 let d = Dual::new()
                     .both("a", &a0.brief)
                     .both("b", &b0.brief)
                     .both("why", &js("조건이 서로 배타"))
-                    .both("pairs", &(aa.len() * bb.len()).to_string());
+                    .both("pairs", &pairs.to_string());
                 out.res(d, st);
                 if let Some(c) = out.certs.as_mut() {
                     st.certs += 1;
@@ -1532,6 +1560,9 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                 for &bi in bb {
                     let (a, b) = (&ns[ai], &ns[bi]);
                     if a.law == b.law && a.idx == b.idx {
+                        continue;
+                    }
+                    if cross_org_ordin(a, b) {
                         continue;
                     }
                     if a.ext && b.ext {
@@ -1666,7 +1697,10 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     "권한 충돌"
                 };
                 let scope = doc_scope(a, b).unwrap_or_else(|| {
-                    if a.level != b.level {
+                    if (a.level >= 5) != (b.level >= 5) {
+                        // M1: 국가법령과 자치법규 사이의 충돌을 따로 표시한다 (verify#3)
+                        "국가-자치 충돌"
+                    } else if a.level != b.level {
                         "상위법 충돌"
                     } else {
                         "같은 위계"
@@ -1736,6 +1770,7 @@ mod tests {
             law_name: "테스트 조례".into(),
             level: 5,
             fam: "테스트".into(),
+            fam_base: "테스트".into(),
             art: 5000,
             para: "1".into(),
             para_num: 1,
@@ -1768,6 +1803,31 @@ mod tests {
             sig: String::new(),
             text: String::new(),
         }
+    }
+
+    fn set_fam(n: &mut Norm, fam: &str) {
+        n.fam = js(fam);
+        n.fam_base = fam.split_once('@').map(|(b, _)| b).unwrap_or(fam).to_string();
+    }
+
+    #[test]
+    fn cross_org_ordin_only_skips_different_municipalities_m1() {
+        // INV-10 양성: 서로 다른 지자체 조례끼리는 충돌 후보에서 뺀다 (verify#3)
+        let mut seoul = mk_norm("OBL", &[], &[]);
+        set_fam(&mut seoul, "임기시험법@서울특별시");
+        let mut busan = mk_norm("PROH", &[], &[]);
+        set_fam(&mut busan, "임기시험법@부산광역시");
+        assert!(cross_org_ordin(&seoul, &busan));
+        // 음성 1: 같은 지자체 조례끼리는 검사한다
+        let mut seoul2 = mk_norm("PROH", &[], &[]);
+        set_fam(&mut seoul2, "임기시험법@서울특별시");
+        assert!(!cross_org_ordin(&seoul, &seoul2));
+        // 음성 2: 국가법령(level<5)↔조례 쌍은 검사한다
+        let mut national = mk_norm("PROH", &[], &[]);
+        national.level = 1;
+        set_fam(&mut national, "임기시험법");
+        assert!(!cross_org_ordin(&national, &seoul));
+        assert!(!cross_org_ordin(&seoul, &national));
     }
 
     #[test]
@@ -1831,7 +1891,7 @@ mod tests {
             upper.law = "\"L1\"".into();
             upper.law_name = "환경시험법".into();
             upper.level = 1;
-            upper.fam = "환경시험법".into();
+            set_fam(&mut upper, "환경시험법");
             upper.art = 5000;
             upper.deleg = vec![tag.into()];
 
@@ -1839,7 +1899,7 @@ mod tests {
             lower.law = "\"A1\"".into();
             lower.law_name = "환경시험법 세부기준 고시".into();
             lower.level = lv;
-            lower.fam = "환경시험법".into();
+            set_fam(&mut lower, "환경시험법");
             lower.art = 3000;
             lower.art_refs = vec!["법 제5조".into()];
             lower.refs = vec!["법 제5조".into()];

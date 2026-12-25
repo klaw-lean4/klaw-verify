@@ -2631,11 +2631,12 @@ pub fn shard_lines(
     ];
     let mut out = Vec::with_capacity(r.norms.len() + r.qtys.len() + r.defs.len() + r.dls.len());
     for n in &r.norms {
+        let fam = g(n, "fam")?;
         out.push((
             "norm",
             klaw_rec::shard_of(&format!(
                 "{}|{}|{}",
-                g(n, "fam")?,
+                klaw_rec::fam_shard_base(&fam),
                 g(n, "subj")?,
                 g(n, "act")?
             )),
@@ -2644,11 +2645,12 @@ pub fn shard_lines(
     }
     for q in &r.qtys {
         if !is_exp(q) {
+            let fam = g(q, "fam")?;
             out.push((
                 "qty",
                 klaw_rec::shard_of(&format!(
                     "{}|{}|{}|{}",
-                    g(q, "fam")?,
+                    klaw_rec::fam_shard_base(&fam),
                     g(q, "subj")?,
                     g(q, "act")?,
                     g(q, "kind")?
@@ -4277,6 +4279,26 @@ mod tests {
             items.is_empty(),
             "삭제된 호의 목이 분석되면 안 됨: {rows:?}"
         );
+    }
+
+    /// verify#3 M1: 생산자 샤드 열쇠가 자치법규의 `@지자체` 접미를 떼어 국가법령과
+    /// 같은 샤드 번호로 모은다.
+    #[test]
+    fn m1_shard_lines_group_national_and_ordinance_by_base_fam() {
+        let rec = |fam: &str| klaw_rec::rec::Records {
+            norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
+            qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+            defs: vec![],
+            typing: vec![],
+            dls: vec![],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        };
+        let a = shard_lines(&rec("임기시험법"), Style::Std).unwrap().0;
+        let b = shard_lines(&rec("임기시험법@서울특별시"), Style::Std).unwrap().0;
+        assert_eq!(a.len(), 2, "norm+qty");
+        assert_eq!(a[0].1, b[0].1, "norm 샤드 번호가 같아야 한다");
+        assert_eq!(a[1].1, b[1].1, "qty 샤드 번호가 같아야 한다");
     }
 
     /// #760: 샤드 단계는 `expired` 키의 존재만으로 만료를 판정해 `expired: false` 행을 뺐다.

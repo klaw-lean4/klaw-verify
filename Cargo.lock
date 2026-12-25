@@ -736,6 +736,7 @@ dependencies = [
 name = "klaw-norm"
 version = "0.1.0"
 dependencies = [
+ "klaw-rec",
  "klaw-xml",
  "num-bigint 0.5.1",
  "num-integer",
