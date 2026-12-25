@@ -190,9 +190,9 @@ fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
     }
 }
 
-/// 규범·수치 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
+/// 규범·수치·정의·기한 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
 /// 그룹에 합류시킨다 (M1 국가↔조례 통합 검증, verify#3). 지자체가 다른 조례끼리의
-/// 쌍은 각 검사 루프가 fam 원본으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
+/// 쌍·군집·순환은 각 검사 루프가 fam 원본(관할권 슬라이스)으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
 /// 침묵 통과시키지 않는다.
 fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     let fam = match fields.get("fam") {
@@ -305,7 +305,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             parts.push(need_str(fields, "kind"));
         }
         Kind::Def => {
-            parts.push(need_str(fields, "fam"));
+            parts.push(fam_group_key(fields));
             parts.push(need_str(fields, "term"));
             let scope = match fields.get("scope") {
                 None | Some(Value::Null) => None,
@@ -314,8 +314,8 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             };
             // scope·scope_key 누락과 null 은 전역 범위와 같은 빈 키로 본다(기존 생산자
             // 계약: 범위 없는 정의는 위계 간 비교 그룹에 합류한다). 있으면 문자열이어야 한다.
-            // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (fam, term) 그룹에서 위계 간
-            // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886).
+            // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (base_fam, term) 그룹에서 위계·국가↔자치 간
+            // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886, verify#3).
             let sk = match fields.get("scope_key") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -324,7 +324,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             check_def_scope(fields, &scope, &sk);
             parts.push(crate::py::js(&sk));
         }
-        Kind::Dl => parts.push(need_str(fields, "fam")),
+        Kind::Dl => parts.push(fam_group_key(fields)),
     }
     // 각 조각이 JSON 문자열이라 이어 붙여도 경계가 모호하지 않다
     parts.join("\u{0}")

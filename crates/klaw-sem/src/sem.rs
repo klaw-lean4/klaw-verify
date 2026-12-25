@@ -2661,18 +2661,20 @@ pub fn shard_lines(
     }
     for d in &r.defs {
         if !is_exp(d) {
+            let fam = g(d, "fam")?;
             out.push((
                 "def",
-                klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)),
+                klaw_rec::shard_of(&format!("{}|{}", klaw_rec::fam_shard_base(&fam), g(d, "term")?)),
                 pyjson::line(d, style),
             ));
         }
     }
     for d in &r.dls {
         if !is_exp(d) {
+            let fam = g(d, "fam")?;
             out.push((
                 "dl",
-                klaw_rec::shard_of(&g(d, "fam")?),
+                klaw_rec::shard_of(klaw_rec::fam_shard_base(&fam)),
                 pyjson::line(d, style),
             ));
         }
@@ -4288,17 +4290,19 @@ mod tests {
         let rec = |fam: &str| klaw_rec::rec::Records {
             norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
             qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
-            defs: vec![],
+            defs: vec![json!({"fam": fam, "term": "공직자"})],
             typing: vec![],
-            dls: vec![],
+            dls: vec![json!({"fam": fam})],
             qty_dropped: 0,
             local_reserve: indexmap::IndexMap::new(),
         };
         let a = shard_lines(&rec("임기시험법"), Style::Std).unwrap().0;
         let b = shard_lines(&rec("임기시험법@서울특별시"), Style::Std).unwrap().0;
-        assert_eq!(a.len(), 2, "norm+qty");
+        assert_eq!(a.len(), 4, "norm+qty+def+dl");
         assert_eq!(a[0].1, b[0].1, "norm 샤드 번호가 같아야 한다");
         assert_eq!(a[1].1, b[1].1, "qty 샤드 번호가 같아야 한다");
+        assert_eq!(a[2].1, b[2].1, "def 샤드 번호가 같아야 한다");
+        assert_eq!(a[3].1, b[3].1, "dl 샤드 번호가 같아야 한다");
     }
 
     /// #760: 샤드 단계는 `expired` 키의 존재만으로 만료를 판정해 `expired: false` 행을 뺐다.

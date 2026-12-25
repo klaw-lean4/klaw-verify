@@ -39,10 +39,9 @@ pub fn shard_of(key: &str) -> u32 {
     v % NSHARD
 }
 
-/// 규범·수치 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명` 접미를 첫 `@` 앞 base fam 으로
-/// 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1). 소비자 `klaw-norm` 의 `fam_group_key` 와
-/// 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
-/// 정의·기한(Def·Dl)은 기존 원본 fam 격리를 유지한다.
+/// 규범·수치·정의·기한(Norm·Qty·Def·Dl) 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명`
+/// 접미를 첫 `@` 앞 base fam 으로 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1).
+/// 소비자 `klaw-norm` 의 `fam_group_key` 와 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
 pub fn fam_shard_base(fam: &str) -> &str {
     let base = match fam.split_once('@') {
         Some((base, org)) => {
@@ -262,12 +261,14 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     }
     for d in &r.defs {
         if !flag_on(d.get("expired")) {
-            out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            out.push(("def", shard_of(&format!("{}|{}", fam_shard_base(&fam), g(d, "term")?)), dumps_line(d)));
         }
     }
     for d in &r.dls {
         if !flag_on(d.get("expired")) {
-            out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            out.push(("dl", shard_of(fam_shard_base(&fam)), dumps_line(d)));
         }
     }
     Ok(out)
@@ -616,18 +617,23 @@ mod tests {
         let rec = |fam: &str| rec::Records {
             norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
             qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
-            defs: vec![],
+            defs: vec![json!({"fam": fam, "term": "공직자"})],
             typing: vec![],
-            dls: vec![],
+            dls: vec![json!({"fam": fam})],
             qty_dropped: 0,
             local_reserve: Default::default(),
         };
         let national = shard_lines(&rec("임기시험법")).unwrap();
         let seoul = shard_lines(&rec("임기시험법@서울특별시")).unwrap();
-        // 국가법령과 조례가 같은 fam base 로 같은 샤드 번호에 모인다.
+        // 국가법령과 조례가 4종 샤드 모두 같은 fam base 로 같은 샤드 번호에 모인다.
+        assert_eq!(national.len(), 4);
         assert_eq!(national[0].1, seoul[0].1, "norm 샤드 번호");
         assert_eq!(national[1].1, seoul[1].1, "qty 샤드 번호");
+        assert_eq!(national[2].1, seoul[2].1, "def 샤드 번호");
+        assert_eq!(national[3].1, seoul[3].1, "dl 샤드 번호");
         assert_ne!(shard_of("임기시험법@서울특별시|장관|허가"), national[0].1);
+        assert_ne!(shard_of("임기시험법@서울특별시|공직자"), national[2].1);
+        assert_ne!(shard_of("임기시험법@서울특별시"), national[3].1);
     }
 
     #[test]
