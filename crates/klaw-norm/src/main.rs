@@ -1446,10 +1446,14 @@ fn probe_die<W: Write>(w: &mut BufWriter<W>, msg: &str) -> ! {
 }
 
 /// 대조용: 표준 입력의 JSON 문자열 한 줄마다 [qual_template, quantities_ex, qual_window] 를 낸다
+fn fmt_ratio_parts(x: &num_rational::Ratio<num_bigint::BigInt>) -> String {
+    format!("[{}, {}]", x.numer(), x.denom())
+}
+
 fn probe_qty() {
     let stdin = std::io::stdin();
     let mut w = BufWriter::new(std::io::stdout().lock());
-    let fr = |x: &num_rational::BigRational| format!("[{}, {}]", x.numer(), x.denom());
+    let fr = |x: &num_rational::Ratio<num_bigint::BigInt>| fmt_ratio_parts(x);
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
@@ -2000,4 +2004,10 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn probe_qty_ratio_field_order_is_numerator_then_denominator() {
+        let r = num_rational::Ratio::new(num_bigint::BigInt::from(2), num_bigint::BigInt::from(3));
+        assert_eq!(fmt_ratio_parts(&r), "[2, 3]");
+    }
+
 }
