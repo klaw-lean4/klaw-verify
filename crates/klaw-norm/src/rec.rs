@@ -61,6 +61,44 @@ pub fn get_truthy(v: &Value, k: &str) -> bool {
     truthy(v.get(k))
 }
 
+fn sec_name_of(k: i128) -> &'static str {
+    match k {
+        1 => "주문",
+        2 => "판결요지",
+        3 => "결정요지",
+        4 => "재결요지",
+        5 => "회답",
+        6 => "별표",
+        7 => "서식",
+        8 => "부록",
+        9 => "구조문",
+        10 => "신조문",
+        11 => "삼단비교",
+        12 => "위임정보",
+        13 => "관련법령",
+        14 => "체계도",
+        15 => "용어정의",
+        16 => "용어연계",
+        17 => "목록",
+        18 => "판시사항",
+        _ => "",
+    }
+}
+
+fn format_sec_label(sec: &str, n: i128) -> String {
+    if n == 0 {
+        return sec.to_string();
+    }
+    let (q, r) = n.div_mod_floor(&1000);
+    if q == 0 {
+        format!("{sec} {r}")
+    } else if r != 0 {
+        format!("{sec} {q}의{r}")
+    } else {
+        format!("{sec} {q}")
+    }
+}
+
 /// ksem_label(r): r['art'], r.get('para'), r.get('item')
 pub fn ksem_label(v: &Value) -> String {
     let art = i(v, "art");
@@ -70,30 +108,9 @@ pub fn ksem_label(v: &Value) -> String {
     assert!(para >= 0, "para 가 음수다: {para}");
     let item = item_of(v);
     if art >= 100_000_000 {
-        let k = art / 100_000_000;
-        let sec = match k {
-            1 => "주문",
-            2 => "판결요지",
-            3 => "결정요지",
-            4 => "재결요지",
-            5 => "회답",
-            6 => "별표",
-            7 => "서식",
-            8 => "부록",
-            _ => "",
-        };
+        let sec = sec_name_of(art / 100_000_000);
         if !sec.is_empty() {
-            let n = art % 100_000_000;
-            let mut out = if n != 0 {
-                let (q, r) = n.div_mod_floor(&1000);
-                if r != 0 {
-                    format!("{sec} {q}의{r}")
-                } else {
-                    format!("{sec} {q}")
-                }
-            } else {
-                sec.to_string()
-            };
+            let mut out = format_sec_label(sec, art % 100_000_000);
             if para > 0 {
                 out.push_str(&format!(" 문단 {para}"));
             }
@@ -121,30 +138,11 @@ pub fn ksem_label(v: &Value) -> String {
 
 pub fn label_art(art: i128) -> String {
     assert!(art >= 0, "art 가 음수다: {art}");
-    // 별표·서식 등 큰 조 코드는 ksem_label 과 같은 표기를 쓴다 (#758)
+    // 별표·서식·판시사항 등 큰 조 코드는 ksem_label 과 같은 표기를 쓴다 (#758, #4).
     if art >= 100_000_000 {
-        let sec = match art / 100_000_000 {
-            1 => "주문",
-            2 => "판결요지",
-            3 => "결정요지",
-            4 => "재결요지",
-            5 => "회답",
-            6 => "별표",
-            7 => "서식",
-            8 => "부록",
-            _ => "",
-        };
+        let sec = sec_name_of(art / 100_000_000);
         if !sec.is_empty() {
-            let n = art % 100_000_000;
-            if n == 0 {
-                return sec.to_string();
-            }
-            let (q, r) = n.div_mod_floor(&1000);
-            return if r != 0 {
-                format!("{sec} {q}의{r}")
-            } else {
-                format!("{sec} {q}")
-            };
+            return format_sec_label(sec, art % 100_000_000);
         }
     }
     let (q, r) = art.div_mod_floor(&1000);
@@ -169,5 +167,74 @@ pub fn head_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((b, _)) => &s[..b],
         None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ksem_label, label_art};
+    use serde_json::json;
+
+    const CANON_SECS: [(i128, &str); 18] = [
+        (1, "주문"),
+        (2, "판결요지"),
+        (3, "결정요지"),
+        (4, "재결요지"),
+        (5, "회답"),
+        (6, "별표"),
+        (7, "서식"),
+        (8, "부록"),
+        (9, "구조문"),
+        (10, "신조문"),
+        (11, "삼단비교"),
+        (12, "위임정보"),
+        (13, "관련법령"),
+        (14, "체계도"),
+        (15, "용어정의"),
+        (16, "용어연계"),
+        (17, "목록"),
+        (18, "판시사항"),
+    ];
+
+    #[test]
+    fn m2s1_section_labels_sync_1_to_18_and_subnumber_variants() {
+        for (k, expected) in CANON_SECS {
+            let base = k * 100_000_000;
+            assert_eq!(label_art(base), expected);
+            assert_eq!(ksem_label(&json!({ "art": base })), expected);
+            assert_eq!(
+                ksem_label(&json!({ "art": base, "para": 2 })),
+                format!("{expected} 문단 2")
+            );
+            // 관계·용어 섹션 순번(num = 1, q = 0, r = 1) 및 별표·서식 조번호(num = 1000, 1002)
+            assert_eq!(label_art(base + 1), format!("{expected} 1"));
+            assert_eq!(ksem_label(&json!({ "art": base + 1 })), format!("{expected} 1"));
+            assert_eq!(label_art(base + 1000), format!("{expected} 1"));
+            assert_eq!(label_art(base + 1002), format!("{expected} 1의2"));
+            assert_eq!(
+                ksem_label(&json!({ "art": base + 1002, "para": 3 })),
+                format!("{expected} 1의2 문단 3")
+            );
+        }
+
+        // 음성 대조(INV-10): 아직 매핑되지 않은 섹션(19·99)과 일반 조문 코드는 기존 조문 표기로 폴백한다.
+        assert_eq!(label_art(1_900_000_000), "제1900000조");
+        assert_eq!(
+            ksem_label(&json!({ "art": 1_900_000_000i64, "para": 1 })),
+            "제1900000조 제1항"
+        );
+        assert_eq!(label_art(9_900_000_000), "제9900000조");
+        assert_eq!(label_art(1000), "제1조");
+        assert_eq!(label_art(1002), "제1조의2");
+        assert_eq!(
+            ksem_label(&json!({ "art": 1002, "para": 1, "item": 2003 })),
+            "제1조의2 제1항 제2호의3"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "para 가 정수가 아니다")]
+    fn m2s1_section_ksem_label_still_rejects_non_integer_para() {
+        let _ = ksem_label(&json!({ "art": 1_800_000_000i64, "para": "1" }));
     }
 }
