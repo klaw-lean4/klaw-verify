@@ -377,8 +377,6 @@ pub struct RocmEngine {
     ordinal: c_int,
     module: *mut c_void,
     fn_earley: *mut c_void,
-    fn_cyk: *mut c_void,
-    fn_norm_sat: *mut c_void,
     pub device_name: String,
     pub total_mem_bytes: usize,
     pub max_dispatch_bytes: usize,
@@ -492,25 +490,13 @@ impl RocmEngine {
                 }
 
                 let mut fn_earley: *mut c_void = ptr::null_mut();
-                let mut fn_cyk: *mut c_void = ptr::null_mut();
-                let mut fn_norm_sat: *mut c_void = ptr::null_mut();
                 let ok_fns = (api.hip_module_get_function)(
                     &mut fn_earley,
                     module,
                     b"earley_main\0".as_ptr().cast(),
-                ) == 0
-                    && (api.hip_module_get_function)(
-                        &mut fn_cyk,
-                        module,
-                        b"cyk_main\0".as_ptr().cast(),
-                    ) == 0
-                    && (api.hip_module_get_function)(
-                        &mut fn_norm_sat,
-                        module,
-                        b"norm_sat_main\0".as_ptr().cast(),
-                    ) == 0;
+                ) == 0;
 
-                if !ok_fns || fn_earley.is_null() || fn_cyk.is_null() || fn_norm_sat.is_null() {
+                if !ok_fns || fn_earley.is_null() {
                     let _ = (api.hip_module_unload)(module);
                     return None;
                 }
@@ -532,8 +518,6 @@ impl RocmEngine {
                     ordinal,
                     module,
                     fn_earley,
-                    fn_cyk,
-                    fn_norm_sat,
                     device_name,
                     total_mem_bytes: total_mem,
                     max_dispatch_bytes,
@@ -619,110 +603,6 @@ impl RocmEngine {
         Ok((meta, chart, comp))
     }
 
-    pub fn run_cyk(
-        &self,
-        params_bytes: &[u8],
-        lens: &[u32],
-        units: &[u32],
-        count: u32,
-    ) -> Result<Vec<u32>, String> {
-        self.bind_thread()?;
-        let d_params = HipBuf::alloc_upload(&self.api, params_bytes)?;
-        let d_lens = HipBuf::alloc_upload(&self.api, bytemuck::cast_slice(lens))?;
-        let d_units = HipBuf::alloc_upload(&self.api, bytemuck::cast_slice(units))?;
-        let d_ok = HipBuf::alloc(&self.api, (count as usize) * 4)?;
-        let d_dummy_chart = HipBuf::alloc(&self.api, 16)?;
-
-        let mut p0 = d_params.dptr;
-        let mut p1 = d_lens.dptr;
-        let mut p2 = d_units.dptr;
-        let mut p3 = d_ok.dptr;
-        let mut p4 = d_dummy_chart.dptr;
-        let mut kargs: [*mut c_void; 5] = [
-            (&mut p0 as *mut *mut c_void).cast(),
-            (&mut p1 as *mut *mut c_void).cast(),
-            (&mut p2 as *mut *mut c_void).cast(),
-            (&mut p3 as *mut *mut c_void).cast(),
-            (&mut p4 as *mut *mut c_void).cast(),
-        ];
-
-        let rc = unsafe {
-            (self.api.hip_module_launch_kernel)(
-                self.fn_cyk,
-                count,
-                1,
-                1,
-                64,
-                1,
-                1,
-                0,
-                ptr::null_mut(),
-                kargs.as_mut_ptr(),
-                ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!("hipModuleLaunchKernel(cyk_main) failed: rc={rc}"));
-        }
-        let sync_rc = unsafe { (self.api.hip_device_synchronize)() };
-        if sync_rc != 0 {
-            return Err(format!("hipDeviceSynchronize(cyk_main) failed: rc={sync_rc}"));
-        }
-        d_ok.download_u32(count as usize)
-    }
-
-    pub fn run_norm_sat(
-        &self,
-        params_bytes: &[u8],
-        prob_meta: &[u32],
-        clause_masks: &[u32],
-        count: u32,
-    ) -> Result<Vec<u32>, String> {
-        self.bind_thread()?;
-        let d_params = HipBuf::alloc_upload(&self.api, params_bytes)?;
-        let d_meta = HipBuf::alloc_upload(&self.api, bytemuck::cast_slice(prob_meta))?;
-        let d_clauses = HipBuf::alloc_upload(&self.api, bytemuck::cast_slice(clause_masks))?;
-        let d_out = HipBuf::alloc(&self.api, (count as usize) * 16)?;
-
-        let mut p0 = d_params.dptr;
-        let mut p1 = d_meta.dptr;
-        let mut p2 = d_clauses.dptr;
-        let mut p3 = d_out.dptr;
-        let mut kargs: [*mut c_void; 4] = [
-            (&mut p0 as *mut *mut c_void).cast(),
-            (&mut p1 as *mut *mut c_void).cast(),
-            (&mut p2 as *mut *mut c_void).cast(),
-            (&mut p3 as *mut *mut c_void).cast(),
-        ];
-
-        let rc = unsafe {
-            (self.api.hip_module_launch_kernel)(
-                self.fn_norm_sat,
-                count,
-                1,
-                1,
-                64,
-                1,
-                1,
-                0,
-                ptr::null_mut(),
-                kargs.as_mut_ptr(),
-                ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "hipModuleLaunchKernel(norm_sat_main) failed: rc={rc}"
-            ));
-        }
-        let sync_rc = unsafe { (self.api.hip_device_synchronize)() };
-        if sync_rc != 0 {
-            return Err(format!(
-                "hipDeviceSynchronize(norm_sat_main) failed: rc={sync_rc}"
-            ));
-        }
-        d_out.download_u32((count as usize) * 4)
-    }
 }
 
 impl Drop for RocmEngine {

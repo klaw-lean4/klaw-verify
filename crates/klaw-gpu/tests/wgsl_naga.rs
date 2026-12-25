@@ -1,4 +1,4 @@
-//! Offline Naga parse+validate guard for the three WGSL compute shaders.
+//! Offline Naga parse+validate guard for the WGSL compute shader.
 //!
 //! The CPU-only CI `check` job never creates a wgpu device, so a WGSL
 //! syntax/semantic regression introduced by a wgpu/naga upgrade would
@@ -9,19 +9,11 @@
 
 use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 
-const SHADERS: [(&str, &str, &str); 3] = [
-    (
-        "earley.wgsl",
-        include_str!("../shaders/earley.wgsl"),
-        "earley_main",
-    ),
-    ("cyk.wgsl", include_str!("../shaders/cyk.wgsl"), "cyk_main"),
-    (
-        "norm_sat.wgsl",
-        include_str!("../shaders/norm_sat.wgsl"),
-        "norm_sat_main",
-    ),
-];
+const SHADERS: [(&str, &str, &str); 1] = [(
+    "earley.wgsl",
+    include_str!("../shaders/earley.wgsl"),
+    "earley_main",
+)];
 
 fn parse_and_validate(source: &str) -> Result<wgpu::naga::Module, String> {
     let module = wgpu::naga::front::wgsl::parse_str(source).map_err(|e| format!("parse: {e}"))?;
