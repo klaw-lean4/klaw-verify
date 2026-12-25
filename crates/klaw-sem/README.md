@@ -52,7 +52,8 @@
   이름을 바꿔 쓰므로 중간 오류 시 옛 산출물이 절단되지 않습니다. `ok` 는 리터럴 `true`, `제2조제0항` 같은 0 인용과
   가운데를 채울 수 없는 범위(역방향·100개 초과)는 범위 밖으로 셉니다. `⟦Rk⟧` 가 refs 밖이면 `ref_out_of_range` 로,
   대상 행의 `ir` 이 배열이 아니면 오류로, `ir` 이 없으면 `held_failed` 로 셉니다.
-- **합계·coverage**: Counter 쌍은 원소 2개·음수 없음, `absorb` 의 집계값·`local_reserve` 값은 음수 없는 정수,
+- **합계·coverage**: Counter 쌍은 원소 2개·음수 없음, unit/level 키는 정확히 원소 2개(`[이름, "ok"|"fail"]`)여야 하며
+  여분·부족 원소가 있으면 오류이고, `absorb` 의 집계값·`local_reserve` 값은 음수 없는 정수,
   `local_reserve`·`examples` 는 객체이며, 오류 시 부분 반영 없이 통째로 거부합니다.
   (examples 는 확장한 뒤 40건으로 자름)여야 합니다. `by_mod`·`by_rule` 처럼 열쇠를 글로 바꾸는 자리에서 글이 같아지는
   열쇠는 덮어쓰지 않고 합산하고, 단위가 0이면 `coverage` 는 `null` 에 `coverage_defined: false` 입니다.
