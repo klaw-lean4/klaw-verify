@@ -27,7 +27,7 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
         ))
     };
     let mut out: Vec<laws::Law> = Vec::new();
-    let mut seen_id: HashMap<String, usize> = HashMap::new();
+    let mut seen_id: HashMap<String, (usize, String)> = HashMap::new();
     let mut seen_name: HashMap<String, (String, usize)> = HashMap::new();
     for (n, line) in rd.lines().enumerate() {
         let line = line.unwrap();
@@ -74,8 +74,12 @@ pub fn read_laws(path: &str) -> Vec<laws::Law> {
             continue;
         }
         let law = laws::Law::from_value(law_v);
-        if let Some(prev) = seen_id.insert(law.id.clone(), n + 1) {
-            panic!("{}: 법령 id 가 중복된다: {} ({}번째 줄과 같음)", at, law.id, prev);
+        let record_id = law.record_id().0;
+        if let Some((prev_line, prev_record_id)) = seen_id.insert(law.id.clone(), (n + 1, record_id.clone())) {
+            panic!(
+                "{}: 법령 id 가 중복된다: {} record_id={} (앞선 {}번째 줄 record_id={} 와 같은 id)",
+                at, law.id, record_id, prev_line, prev_record_id
+            );
         }
         // 같은 이름의 법령이 둘이면 이름으로 찾는 쪽(`kfine::Ctx`, `kcap::scan`)이 마지막 것을 쓴다.
         // 문맥 전용 법령이 원본을 가리는 것은 의도된 예외(#576)이므로 그 경우는 알리지 않는다.

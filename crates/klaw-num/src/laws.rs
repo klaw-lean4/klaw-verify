@@ -3,8 +3,10 @@
 
 use crate::pyre::Re;
 use crate::re;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Default)]
 pub struct Sub {
@@ -139,6 +141,11 @@ pub struct Law {
     /// `doc`·`old_version`: 보조 문서·연혁 문서는 현행 국가법령 본문이 아니므로 단위 스캔에서 뺀다 (#841).
     pub doc: String,
     pub old_version: bool,
+    /// 판본 칸(`effective` 시행일·`doc_date` 문서일·`mst` 법령일련번호). 같은 `id` 의 다중 판본을
+    /// `record_id` 에서 가르며, 없거나 null 이면 빈 문자열로 접는다 (#83 validNB).
+    pub effective: String,
+    pub doc_date: String,
+    pub mst: String,
     /// 효력 기한이 지난 단위 행 (#840).
     pub expired: Vec<ExpRow>,
     pub articles: Vec<Article>,
@@ -159,6 +166,21 @@ fn s_of(v: Option<&Value>, what: &str) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
+        Some(other) => panic!("{} 이(가) 문자열이 아니다: {}", what, other),
+    }
+}
+
+/// 판본 칸. 없거나 null 이면 빈 문자열, 문자열은 그대로, 정수는 십진 문자열로 접는다.
+/// 날짜·일련번호가 원천마다 `"20260101"` 과 `20260101` 로 갈려 와도 같은 정체성이어야 한다.
+/// 그 밖의 형(참거짓·실수·배열·객체)은 손상 입력이라 멈춘다(#754).
+fn edition_of(v: Option<&Value>, what: &str) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => panic!("{} 이(가) 문자열도 정수도 아니다: {}", what, n),
+        },
         Some(other) => panic!("{} 이(가) 문자열이 아니다: {}", what, other),
     }
 }
@@ -216,7 +238,68 @@ fn para_array_has_text(ps: &[Value]) -> bool {
     })
 }
 
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `serde_json/preserve_order`(`IndexMap`) 활성 여부와 무관하게 `BTreeMap` 정규 JSON 과
+/// 바이트 단위로 일치하도록 키를 ASCII 사전순(`context`..`type`)으로 고정한 정적 직렬화 구조체.
+///
+/// `kind` 는 `klaw.law_identity.v1` 크로스 크레이트 정규화 규약에 따라 null·누락·`""` 를 모두
+/// `""` 로 접어 해시한다. `klaw-tables::law::Law.kind` 는 `#[serde(default)] String` 으로 누락을
+/// `""` 로 두고, 이 크레이트의 `level_of` 도 `kind.unwrap_or("")` 로 `None` 과 `""` 를 같게 본다.
+/// 판본 칸(`doc_date`·`effective`·`mst`)도 누락·null·`""` 를 `""` 로, 정수는 십진 문자열로 접는다.
+/// 문자열 칸은 전부 NFC 정규화해 NFD 로 들어온 같은 이름이 다른 참조가 되지 않게 한다.
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+/// 정체성 문자열 칸의 NFC 정규화. 이미 NFC 면 바이트가 그대로라 기존 KAT 입력은 변하지 않는다.
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
 impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2 첫 조각).
+    ///
+    /// 법령 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst),
+    /// 크레이트 중립 스키마 태그를 ASCII 사전순 정적 구조체로 정규 JSON 해시한다. 조 본문·별표·
+    /// 만료 행이 바뀌어도 같은 법령 참조는 유지되고, 연혁본(old_version)·보조 문서(doc)·문맥
+    /// 사본(context)과 다중 판본(effective·doc_date·mst)은 현행본과 갈린다. 줄 번호나 입력
+    /// 순서·맵 백엔드(`preserve_order` vs `BTreeMap`)에 결합하지 않는다(INV-06).
+    /// `kind` 의 `None`(null/누락)과 `Some("")` 는 같은 `""` 로, 판본 칸의 누락·null·정수는
+    /// `""`·십진 문자열로 정규화하고 문자열 칸은 NFC 로 접어, 같은 법령이 다른 크레이트·다른
+    /// 유니코드 정규형으로 들어와도 같은 참조를 갖게 한다.
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context,
+            doc: nfc(&self.doc),
+            doc_date: nfc(&self.doc_date),
+            effective: nfc(&self.effective),
+            id: nfc(&self.id),
+            kind: nfc(self.kind.as_deref().unwrap_or("")),
+            mst: nfc(&self.mst),
+            name: nfc(&self.name),
+            old_version: self.old_version,
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
     pub fn out_of_sem_scope(&self) -> bool {
         out_of_sem_scope(&self.doc, self.old_version)
@@ -541,6 +624,9 @@ impl Law {
             context,
             doc,
             old_version,
+            effective: edition_of(v.get("effective"), "법령 effective"),
+            doc_date: edition_of(v.get("doc_date"), "법령 doc_date"),
+            mst: edition_of(v.get("mst"), "법령 mst"),
             expired,
             articles,
             annexes,
@@ -771,5 +857,163 @@ mod level_tests {
         assert!(Law::from_value(&v).codes_sorted.is_empty(), "범위 전개 코드도 비운다");
         let l = Law::from_value(&unit_json());
         assert!(!units(&l).is_empty());
+    }
+
+    /// #2: RecordId 참조는 정체성 칸에만 결합한다. 양성: 같은 정체성·다른 본문/별표/만료·다른 입력 키 순서는
+    /// 같은 참조이며 `BTreeMap` 사전순 정규 JSON KAT 와 일치. 음성: id·name·kind·doc·old_version·context 가
+    /// 갈리면 참조도 갈린다.
+    #[test]
+    fn issue_2_law_record_id_binds_identity_not_body_or_line() {
+        let a = Law::from_value(&unit_json());
+        assert_eq!(a.record_id().0.len(), 64);
+        assert!(
+            a.record_id()
+                .0
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+
+        // KAT 및 `BTreeMap` 사전순 정규 JSON 바이트 동치 검증(`preserve_order` on/off 무관, validNB-1/2).
+        assert_eq!(
+            a.record_id().0,
+            "b4e3642f5a31307ed3aa251647e316337d491d0b9e486f0ba5204322e0e348f7",
+            "정규 JSON KAT 해시 불일치"
+        );
+        let mut btree = std::collections::BTreeMap::new();
+        btree.insert("type", serde_json::json!("Law"));
+        btree.insert("schema", serde_json::json!(super::LAW_IDENTITY_SCHEMA_V1));
+        btree.insert("old_version", serde_json::json!(false));
+        btree.insert("name", serde_json::json!("시험법"));
+        btree.insert("mst", serde_json::json!(""));
+        btree.insert("effective", serde_json::json!(""));
+        btree.insert("doc_date", serde_json::json!(""));
+        btree.insert("kind", serde_json::json!("법률"));
+        btree.insert("id", serde_json::json!("L1"));
+        btree.insert("doc", serde_json::json!(""));
+        btree.insert("context", serde_json::json!(false));
+        assert_eq!(
+            a.record_id(),
+            klaw_spec::RecordId::from_canonical_json(&btree).unwrap(),
+            "정적 구조체 직렬화는 BTreeMap 사전순 정규 JSON 과 바이트 단위로 같아야 한다"
+        );
+
+        let mut body_changed = unit_json();
+        body_changed["articles"][0]["text"] =
+            serde_json::json!("제1조(목적) 200만원으로 개정");
+        body_changed["annexes"] =
+            serde_json::json!([{"kind": 1, "code": 1000, "title": "별표", "text": "100원"}]);
+        body_changed["expired"] = serde_json::json!([]);
+        body_changed["doc"] = serde_json::Value::Null;
+        let b = Law::from_value(&body_changed);
+        assert_eq!(
+            a.record_id(),
+            b.record_id(),
+            "본문·별표·만료 변경 및 null 기본값은 법령 참조를 바꾸지 않는다"
+        );
+
+        for (key, val) in [
+            ("id", serde_json::json!("L2")),
+            ("name", serde_json::json!("다른시험법")),
+            ("kind", serde_json::json!("대통령령")),
+            ("kind", serde_json::Value::Null),
+            ("kind", serde_json::json!("")),
+            ("doc", serde_json::json!("thdCmp_cite")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+            ("effective", serde_json::json!("20260101")),
+            ("doc_date", serde_json::json!("20251225")),
+            ("mst", serde_json::json!("123456")),
+        ] {
+            let mut v = unit_json();
+            v[key] = val.clone();
+            assert_ne!(
+                a.record_id(),
+                Law::from_value(&v).record_id(),
+                "{key}={val} 가 갈리면 참조도 갈린다"
+            );
+        }
+
+        // `kind` 정규화 규약: null·누락·`""` 는 모두 `""` 로 접혀 같은 참조다
+        // (`klaw-tables::law::Law.kind` 의 `#[serde(default)] String`, `level_of` 의 `unwrap_or("")` 와 일치).
+        let mut kind_null = unit_json();
+        kind_null["kind"] = serde_json::Value::Null;
+        let mut kind_empty = unit_json();
+        kind_empty["kind"] = serde_json::json!("");
+        let mut kind_missing = unit_json();
+        kind_missing.as_object_mut().unwrap().remove("kind");
+        assert_eq!(
+            Law::from_value(&kind_null).record_id(),
+            Law::from_value(&kind_empty).record_id(),
+            "kind: null 은 kind: \"\" 와 같은 정체성이다"
+        );
+        assert_eq!(
+            Law::from_value(&kind_missing).record_id(),
+            Law::from_value(&kind_empty).record_id(),
+            "kind 누락은 kind: \"\" 와 같은 정체성이다"
+        );
+
+        // 판본 칸 정규화 규약: 누락·null·"" 는 같은 "" 이고, 정수 날짜·일련번호는 십진 문자열과 같다.
+        for key in ["effective", "doc_date", "mst"] {
+            let mut null_v = unit_json();
+            null_v[key] = serde_json::Value::Null;
+            let mut empty_v = unit_json();
+            empty_v[key] = serde_json::json!("");
+            assert_eq!(
+                Law::from_value(&null_v).record_id(),
+                Law::from_value(&empty_v).record_id(),
+                "{key}: null 은 {key}: \"\" 와 같은 정체성이다"
+            );
+            assert_eq!(
+                Law::from_value(&empty_v).record_id(),
+                a.record_id(),
+                "{key}: \"\" 는 누락과 같은 정체성이다"
+            );
+        }
+        let mut eff_int = unit_json();
+        eff_int["effective"] = serde_json::json!(20260101);
+        let mut eff_str = unit_json();
+        eff_str["effective"] = serde_json::json!("20260101");
+        assert_eq!(
+            Law::from_value(&eff_int).record_id(),
+            Law::from_value(&eff_str).record_id(),
+            "effective 정수와 십진 문자열은 같은 판본이다"
+        );
+
+        // 비-8자리 정수 effective 도 십진 문자열과 같은 판본이다(정수는 `to_string()` 그대로 접고
+        // 0 으로 채우지 않는다 — `{:08}` 패딩 뮤턴트 사살).
+        for (int_val, str_val) in [(42_i64, "42"), (0_i64, "0"), (-5_i64, "-5")] {
+            let mut int_v = unit_json();
+            int_v["effective"] = serde_json::json!(int_val);
+            let mut str_v = unit_json();
+            str_v["effective"] = serde_json::json!(str_val);
+            assert_eq!(
+                Law::from_value(&int_v).record_id(),
+                Law::from_value(&str_v).record_id(),
+                "effective 정수 {int_val} 와 문자열 {str_val:?} 은 같은 판본이다"
+            );
+        }
+
+        // 음성 대조: 정수 42 는 선행 0·후행 공백·0 패딩 문자열과 다른 판본이다(문자열 판본 칸은 그대로 접힌다).
+        let mut eff_42 = unit_json();
+        eff_42["effective"] = serde_json::json!(42);
+        for s in ["042", "42 ", "00000042"] {
+            let mut other = unit_json();
+            other["effective"] = serde_json::json!(s);
+            assert_ne!(
+                Law::from_value(&eff_42).record_id(),
+                Law::from_value(&other).record_id(),
+                "effective 정수 42 와 문자열 {s:?} 는 다른 판본이다"
+            );
+        }
+
+        // NFC 정규화: NFD 로 분해된 이름·종류는 NFC 원본과 같은 참조다.
+        let mut nfd = unit_json();
+        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(
+            Law::from_value(&nfd).record_id(),
+            a.record_id(),
+            "NFD 이름·종류는 NFC 원본과 같은 정체성이다"
+        );
     }
 }

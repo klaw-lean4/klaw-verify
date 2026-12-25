@@ -756,13 +756,16 @@ name = "klaw-num"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
+ "klaw-spec",
  "klaw-xml",
  "num-bigint",
  "num-integer",
  "num-traits",
  "rayon",
  "regex",
+ "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

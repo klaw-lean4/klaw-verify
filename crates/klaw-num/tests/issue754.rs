@@ -164,9 +164,67 @@ fn issue754_read_laws_rejects_duplicate_ids() {
         "{\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n\
          {\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n",
     );
+    let expected_rid = Law::from_value(&json!({
+        "id": "L754",
+        "name": "시험법",
+        "kind": "법률",
+        "context": false,
+        "articles": [],
+        "annexes": []
+    }))
+    .record_id()
+    .0;
     let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
     assert_ne!(o.code, Some(0), "같은 id 의 법령 두 벌이 그대로 나감");
     assert!(o.stderr.contains("중복"), "중복 id 를 알리지 않음: {:?}", o.stderr);
+    assert!(
+        o.stderr.contains(&format!("record_id={expected_rid}")),
+        "중복 id 진단에 정확한 record_id 가 빠짐: {:?}",
+        o.stderr
+    );
+    assert!(
+        o.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        "중복 id 진단에 선행 줄의 record_id 가 빠짐: {:?}",
+        o.stderr
+    );
+
+    // 연혁본(`old_version: true`)과 현행본이 같은 `id` 로 충돌할 때도 중복 줄의 실제 `record_id` 를 찍는다.
+    let hist_path = d.join("laws_hist_dup.jsonl");
+    write(
+        &hist_path,
+        "{\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n\
+         {\"id\": \"L754\", \"name\": \"시험법\", \"kind\": \"법률\", \"old_version\": true, \"context\": false, \"articles\": [], \"annexes\": []}\n",
+    );
+    let expected_hist_rid = Law::from_value(&json!({
+        "id": "L754",
+        "name": "시험법",
+        "kind": "법률",
+        "old_version": true,
+        "context": false,
+        "articles": [],
+        "annexes": []
+    }))
+    .record_id()
+    .0;
+    assert_ne!(expected_rid, expected_hist_rid);
+    let o2 = run(&["fines", "--laws", hist_path.to_str().unwrap()], "");
+    assert_ne!(o2.code, Some(0));
+    assert!(
+        o2.stderr.contains(&format!("record_id={expected_hist_rid}")),
+        "연혁 중복 줄의 record_id 진단 불일치: {:?}",
+        o2.stderr
+    );
+    // 이질 중복(현행 vs 연혁)에서 양쪽 참조를 한 줄에서 비교할 수 있도록 선행 줄의 record_id 도 찍는다.
+    assert!(
+        o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        "연혁 중복 진단에 선행 줄(현행본)의 record_id 가 빠짐: {:?}",
+        o2.stderr
+    );
+    assert!(
+        !o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_hist_rid}")),
+        "연혁 중복 진단의 선행 줄 record_id 가 중복 줄의 값으로 잘못 찍힘: {:?}",
+        o2.stderr
+    );
 }
 
 // ---------------------------------------------------------------- 2. 금액
