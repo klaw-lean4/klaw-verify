@@ -165,12 +165,16 @@ fn ok_fail_map(it: Vec<(String, i64, i64)>) -> Value {
     Value::Object(o)
 }
 
-fn split_key(k: &Value) -> R<(&Value, bool)> {
-    let a = k.as_array().ok_or("unit key is not a pair")?;
+fn split_key<'a>(kind: &str, k: &'a Value) -> R<(&'a Value, bool)> {
+    let a = k.as_array().ok_or_else(|| format!("{kind} key is not a pair"))?;
+    // 여분 원소를 무시하면 모양이 깨진 unit/level 키가 정상 집계로 접힌다 (#19).
+    if a.len() != 2 {
+        return Err(format!("{kind} key is not a pair: {k}"));
+    }
     let ok = match a.get(1).and_then(|x| x.as_str()) {
         Some("ok") => true,
         Some("fail") => false,
-        _ => return Err("unit key: ok/fail".into()),
+        _ => return Err(format!("{kind} key: ok/fail")),
     };
     Ok((&a[0], ok))
 }
@@ -202,13 +206,13 @@ fn mc_list(c: &Counter, n: usize) -> Value {
 pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_layer: bool) -> R<Value> {
     let mut unit = vec![];
     for (k, n) in t.ci("unit").m.values() {
-        let (u, ok) = split_key(k)?;
+        let (u, ok) = split_key("unit", k)?;
         let u = u.as_str().ok_or("unit is not a str")?.to_string();
         unit.push(if ok { (u, *n, 0) } else { (u, 0, *n) });
     }
     let mut level = vec![];
     for (k, n) in t.ci("level").m.values() {
-        let (lv, ok) = split_key(k)?;
+        let (lv, ok) = split_key("level", k)?;
         let lv = klaw_rec::text::py_str(lv);
         level.push(if ok { (lv, *n, 0) } else { (lv, 0, *n) });
     }
@@ -376,6 +380,68 @@ mod tests {
             assert!(t.absorb(&bad).is_err(), "{key} 가 없는 st 는 오류여야 함");
         }
         assert_eq!(t.qty_drop, 2, "오류 시 이전 값이 바뀌면 안 됨");
+    }
+
+    /// #19: split_key 는 원소가 3개 이상인 unit/level 키의 여분 원소를 침묵으로 무시했다.
+    #[test]
+    fn issue_19_split_key_rejects_extra_elements() {
+        // Positive: 원소 2개짜리 unit/level 키는 정상 집계된다.
+        let mut t = Total::default();
+        t.c[0].update(&json!([[["article", "ok"], 2], [["article", "fail"], 1]])).unwrap();
+        t.c[1].update(&json!([[["law", "ok"], 3]])).unwrap();
+        let c = coverage(&t, &IndexMap::new(), "v", false).unwrap();
+        assert_eq!(c["by_unit"]["article"], json!({"ok": 2, "fail": 1, "rate": 0.6667}));
+        assert_eq!(c["by_level"]["law"], json!({"ok": 3, "fail": 0, "rate": 1.0}));
+        // Negative: 여분 원소가 붙은 unit 키는 오류여야 한다. 문구에는 키 종류와 키 echo(`: {k}`)가 들어간다.
+        let mut bad_unit = Total::default();
+        bad_unit.c[0].update(&json!([[["article", "ok", "extra"], 2]])).unwrap();
+        let e = coverage(&bad_unit, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "unit key is not a pair: [\"article\",\"ok\",\"extra\"]", "unit 키 오류 문구와 키 echo 여야 함: {e}");
+        // Negative: 여분 원소가 붙은 level 키도 오류여야 한다. 문구에는 키 종류와 키 echo(`: {k}`)가 들어간다.
+        let mut bad_level = Total::default();
+        bad_level.c[1].update(&json!([[["law", "fail", 0], 1]])).unwrap();
+        let e = coverage(&bad_level, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "level key is not a pair: [\"law\",\"fail\",0]", "level 키 오류 문구와 키 echo 여야 함: {e}");
+    }
+
+    /// #19: split_key 는 원소 0·1개 키, 배열이 아닌 unit/level 키, 잘못된 ok/fail 태그를
+    /// 키 종류(unit/level)를 밝힌 오류로 낸다.
+    #[test]
+    fn issue_19_split_key_rejects_short_nonarray_and_bad_tag_with_kind() {
+        // Negative: 원소 0·1개인 unit/level 키도 쌍 모양 오류여야 한다(없는 원소를 ok/fail 오류로 접지 않는다).
+        // 오류 문구는 키 종류와 키 echo(`: {k}`)까지 정확히 일치해야 한다.
+        for (i, kind, key) in [
+            (0, "unit", json!([])),
+            (0, "unit", json!(["article"])),
+            (1, "level", json!([])),
+            (1, "level", json!(["law"])),
+        ] {
+            let expect = format!("{kind} key is not a pair: {key}");
+            let mut t = Total::default();
+            t.c[i].update(&json!([[key, 1]])).unwrap();
+            let e = coverage(&t, &IndexMap::new(), "v", false).unwrap_err();
+            assert_eq!(e, expect, "{kind} 0/1원소 키 오류 문구여야 함: {e}");
+        }
+        // Negative: 배열이 아닌 unit 키의 오류 문구는 unit 을 밝혀야 한다.
+        let mut bad_unit = Total::default();
+        bad_unit.c[0].update(&json!([["article", 1]])).unwrap();
+        let e = coverage(&bad_unit, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "unit key is not a pair");
+        // Negative: 배열이 아닌 level 키의 오류 문구는 level 을 밝혀야 한다(unit 으로 오표기 금지).
+        let mut bad_level = Total::default();
+        bad_level.c[1].update(&json!([["law", 1]])).unwrap();
+        let e = coverage(&bad_level, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "level key is not a pair");
+        // Negative: unit 키의 잘못된 ok/fail 태그 오류 문구는 unit 을 밝혀야 한다.
+        let mut bad_unit_tag = Total::default();
+        bad_unit_tag.c[0].update(&json!([[["article", "OK"], 1]])).unwrap();
+        let e = coverage(&bad_unit_tag, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "unit key: ok/fail");
+        // Negative: level 키의 잘못된 ok/fail 태그 오류 문구도 level 을 밝혀야 한다.
+        let mut bad_tag = Total::default();
+        bad_tag.c[1].update(&json!([[["law", "OK"], 1]])).unwrap();
+        let e = coverage(&bad_tag, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "level key: ok/fail");
     }
 
     #[test]
