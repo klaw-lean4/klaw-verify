@@ -94,7 +94,7 @@ pub fn rx() -> &'static Rx {
         fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
         // 병렬·선택 위임, 별표/별지 위임, 행정규칙 위임, 조례 위임(자치규칙 병렬 체인 보존 포함)을 함께 본다 (#579, #587, #93, #95).
         deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로|로써|로|이|가|에서|에[ \t]*의하여|에)[ \t]*(?:따로[ \t]*)?정하는"),
-        deleg_tok: PyRe::new(r"(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙)(?=\z|[ \t,ㆍ·]|(?:또는|및|이나|나|와|과)(?:\z|[ \t]))"),
+        deleg_tok: PyRe::anchored(r"((?:대통령령|총리령|고시|훈령|예규|지침|[가-힣]*?(?:부령|조례|규칙)))(?:\z|[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*)"),
         deleg_notice: PyRe::new(r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장|교육감|(?:지방자치단체|중앙행정기관|관계[ \t]*행정기관|행정기관)의?[ \t]*장)(?:이|가)?[ \t]*정하여[ \t]*고시하는"),
         ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
         qty: PyRe::new(concat!(
@@ -379,9 +379,10 @@ pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
                 if ord_deleg_prohibited(&after) {
                     continue;
                 }
-                let chain = m.get(1).unwrap().as_str();
-                for tm in rx().deleg_tok.captures_all(chain) {
-                    let g = tm.get(0).unwrap().as_str();
+                let mut rem = m.get(1).unwrap().as_str();
+                while let Some(tm) = rx().deleg_tok.captures(rem) {
+                    let g = tm.get(1).unwrap().as_str();
+                    rem = &rem[tm.get(0).unwrap().end()..];
                     if g.ends_with("규칙") {
                         continue; // 자치규칙·기타 규칙(level 6) 위임 원자는 범위 외이므로 건너뛴다 (#93)
                     }
