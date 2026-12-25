@@ -16,16 +16,22 @@
 //!   `#[cfg(...)]` attribute on the arm, no duplicate `Err(err)` arm);
 //! - the name `warn_gpu_fallback_once` appears only as the `use` import and
 //!   the wired call (no local `fn`/`let`/closure/macro shadowing it);
-//! - after the call, no `continue`/`break`/`return` precedes the CPU fallback
-//!   `cpu_parse_one(` call at any nesting depth, the fallback call sits
-//!   directly inside the `for` fallback loop (not inside `if ... { ... }` or
-//!   another block), and the arm ends with that loop followed by a single
-//!   `continue;`.
+//! - after the call, the `Err(err)` arm body is exactly the CPU fallback loop
+//!   `for lat in chunk { all_out.push(cpu_parse_one(g, lat, start, prune,
+//!   EarleyBackend::CpuFallback)?); } continue;` — no early
+//!   `continue`/`break`/`return`, no dead-branch wrapper, no truncated loop
+//!   header (`take(0)` etc.), and no dropped result (`let _ =`, bare call
+//!   statement);
+//! - `cpu_parse_one` is the real `fn` definition (no local closure/fn/use
+//!   shadowing it), and `match kernel_out { ... }` contains exactly the
+//!   `Ok(triple) => triple,` arm followed by the `Err(err)` arm (an earlier
+//!   `Err(_)`/`_` arm would make the warning + fallback arm unreachable, and
+//!   `scripts/check.sh` does not deny warnings).
 //!
 //! Matching is token-based and accepts format-only variants (whitespace,
-//! line breaks, and an optional trailing comma in the call). Negative
-//! controls (INV-10) mutate the call through token spans, so they hold for
-//! any such formatting.
+//! line breaks, and optional trailing commas before a closing `)`). Negative
+//! controls (INV-10) mutate the call and fallback tail through token spans,
+//! so they hold for any such formatting.
 
 const EARLEY_SRC: &str = include_str!("../src/earley.rs");
 
@@ -393,123 +399,207 @@ fn warn_name_errors(toks: &[Tok], call_at: Option<usize>) -> Vec<String> {
     errs
 }
 
-/// After the warning call, every path must reach the deterministic CPU
-/// fallback (`cpu_parse_one(` inside the `for` loop) before the arm's single
-/// trailing `continue;`:
-///
-/// - no `continue` / `break` / `return` token may appear before the fallback
-///   call (any nesting depth), so an early escape cannot bypass it;
-/// - `break` / `return` may not appear anywhere in the arm body, and the only
-///   `continue` must be the arm's final statement;
-/// - the fallback call must sit directly inside the `for` loop block: an
-///   enclosing `if`, `else`, `while`, `loop`, `match`, or extra block marks it
-///   as conditional/dead;
-/// - the `for` loop must close right before that trailing `continue;`.
+/// Drops format-only trailing commas that sit directly before a closing
+/// `)`, so `f(a, b,)` and `f(a, b)` compare equal.
+fn without_trailing_commas(toks: &[Tok]) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(toks.len());
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_punct(',') && toks.get(i + 1).is_some_and(|n| n.is_punct(')')) {
+            continue;
+        }
+        out.push(t.clone());
+    }
+    out
+}
+
+/// The exact token sequence the `Err(err)` arm must have after the warning
+/// call: loop over the whole chunk, push every CPU-parsed outcome into
+/// `all_out`, then a single `continue;`.
+fn expected_fallback_tail() -> Vec<Tok> {
+    use Tok::{Ident as I, Punct as P};
+    let id = |s: &str| I(s.to_string());
+    vec![
+        id("for"),
+        id("lat"),
+        id("in"),
+        id("chunk"),
+        P('{'),
+        id("all_out"),
+        P('.'),
+        id("push"),
+        P('('),
+        id("cpu_parse_one"),
+        P('('),
+        id("g"),
+        P(','),
+        id("lat"),
+        P(','),
+        id("start"),
+        P(','),
+        id("prune"),
+        P(','),
+        id("EarleyBackend"),
+        P(':'),
+        P(':'),
+        id("CpuFallback"),
+        P(')'),
+        P('?'),
+        P(')'),
+        P(';'),
+        P('}'),
+        id("continue"),
+        P(';'),
+    ]
+}
+
+/// After the warning call, the `Err(err)` arm body must be exactly the CPU
+/// fallback loop followed by a single `continue;`. Pinning the whole token
+/// sequence rejects both reachability gaps (early `continue`/`break`/`return`,
+/// `if false { for ... }`, dead branches) and loop-body gaps: an empty or
+/// truncated loop header (`take(0)`, `take(1)`, slice), a discarded result
+/// (`let _ = cpu_parse_one(...)`, a bare call statement), or a different
+/// parser/backend argument.
 fn cpu_fallback_errors(rest: &[Tok]) -> Vec<String> {
+    let norm = without_trailing_commas(rest);
+    let expected = expected_fallback_tail();
+    if norm == expected {
+        return Vec::new();
+    }
+    let mut errs = Vec::new();
+    let header_ok = norm.get(0).is_some_and(|t| t.is_ident("for"))
+        && norm.get(1).is_some_and(|t| t.is_ident("lat"))
+        && norm.get(2).is_some_and(|t| t.is_ident("in"))
+        && norm.get(3).is_some_and(|t| t.is_ident("chunk"))
+        && norm.get(4).is_some_and(|t| t.is_punct('{'));
+    if !header_ok {
+        errs.push(
+            "the `Err(err)` arm's CPU fallback loop must iterate the whole chunk (`for lat in chunk { ... }`; no `take(0)`/filter/slice truncation)"
+                .to_string(),
+        );
+    }
+    let push_ok = norm.get(5).is_some_and(|t| t.is_ident("all_out"))
+        && norm.get(6).is_some_and(|t| t.is_punct('.'))
+        && norm.get(7).is_some_and(|t| t.is_ident("push"))
+        && norm.get(8).is_some_and(|t| t.is_punct('('))
+        && norm.get(9).is_some_and(|t| t.is_ident("cpu_parse_one"))
+        && norm.get(10).is_some_and(|t| t.is_punct('('));
+    if !push_ok {
+        errs.push(
+            "the fallback loop must push each CPU parse result into `all_out` (`all_out.push(cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback)?);`; no discarded result)"
+                .to_string(),
+        );
+    }
+    errs.push(format!(
+        "after the warning call the `Err(err)` arm must be exactly `for lat in chunk {{ all_out.push(cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback)?); }} continue;` (found {} token(s) after ignoring optional trailing commas)",
+        norm.len()
+    ));
+    errs
+}
+
+/// `cpu_parse_one` must resolve to the real `fn cpu_parse_one` definition: it
+/// may appear only as that single definition and as direct calls. A local
+/// `let cpu_parse_one = |...|` closure, nested `fn`, `use`, or macro named
+/// `cpu_parse_one` would let the fallback loop run a no-op while leaving its
+/// text unchanged (and, unlike shadowing the warning helper, would not even
+/// trip `-D warnings`).
+fn cpu_name_errors(toks: &[Tok]) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut defs = 0usize;
+    let mut shadows = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if !t.is_ident("cpu_parse_one") {
+            continue;
+        }
+        let prev_fn = i > 0 && toks[i - 1].is_ident("fn");
+        let next_paren = toks.get(i + 1).is_some_and(|x| x.is_punct('('));
+        if prev_fn && next_paren {
+            defs += 1;
+        } else if next_paren {
+            // Direct call such as `cpu_parse_one(g, lat, ...)`.
+        } else {
+            shadows += 1;
+        }
+    }
+    if defs != 1 {
+        errs.push(format!(
+            "earley.rs must define `fn cpu_parse_one(` exactly once (found {defs})"
+        ));
+    }
+    if shadows > 0 {
+        errs.push(format!(
+            "`cpu_parse_one` must not be bound or shadowed outside its single `fn` definition and direct calls (found {shadows} other occurrence(s))"
+        ));
+    }
+    errs
+}
+
+/// The `Err(err)` arm must be the first error arm of `match kernel_out { ... }`:
+/// an earlier `Err(_)`/`Err(e)`/`_` arm captures every GPU error before the
+/// warning + fallback arm can run, making it unreachable. rustc only emits an
+/// `unreachable pattern` warning for that and `scripts/check.sh` does not deny
+/// warnings, so the guard pins the whole match to exactly
+/// `match kernel_out { Ok(triple) => triple, <Err(err) arm> }`.
+fn arm_order_errors(toks: &[Tok], arm: usize) -> Vec<String> {
     let mut errs = Vec::new();
 
-    let Some(cpu_at) = rest
-        .windows(2)
-        .position(|w| w[0].is_ident("cpu_parse_one") && w[1].is_punct('('))
-    else {
+    // Locate the `{` that opens the match block containing `arm`.
+    let mut depth = 0usize;
+    let mut open = None;
+    for i in (0..arm).rev() {
+        if toks[i].is_punct('}') {
+            depth += 1;
+        } else if toks[i].is_punct('{') {
+            if depth == 0 {
+                open = Some(i);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let Some(open) = open else {
         errs.push(
-            "`Err(err)` arm must call the CPU fallback (`cpu_parse_one(`) after the warning"
+            "could not locate the `match kernel_out { ... }` block around the `Err(err)` arm"
                 .to_string(),
         );
         return errs;
     };
-
-    let is_escape = |t: &Tok| t.is_ident("continue") || t.is_ident("break") || t.is_ident("return");
-    if let Some(before) = rest[..cpu_at].iter().position(is_escape) {
-        let name = match &rest[before] {
-            Tok::Ident(x) => x.as_str(),
-            _ => "?",
-        };
-        errs.push(format!(
-            "early `{name}` before the CPU fallback (`cpu_parse_one(`): the fallback must be reached on every failure path"
-        ));
+    if !(open >= 2 && toks[open - 1].is_ident("kernel_out") && toks[open - 2].is_ident("match")) {
+        errs.push("the `Err(err)` arm must belong to `match kernel_out { ... }`".to_string());
+        return errs;
     }
 
-    // Walk the block structure of the arm body: which braces are still open
-    // at the fallback call, and what introduced each of them.
-    let mut stack: Vec<&'static str> = Vec::new();
-    let mut pending: Option<&'static str> = None;
-    let mut stack_at_cpu: Option<Vec<&'static str>> = None;
-    let mut loop_close_at: Option<usize> = None;
-    let mut continuations = 0usize;
-    let mut breaks = 0usize;
-    let mut returns = 0usize;
-    for (i, t) in rest.iter().enumerate() {
-        if i == cpu_at {
-            stack_at_cpu = Some(stack.clone());
-        }
-        if t.is_ident("continue") {
-            continuations += 1;
-        } else if t.is_ident("break") {
-            breaks += 1;
-        } else if t.is_ident("return") {
-            returns += 1;
-        } else if t.is_ident("for") {
-            pending = Some("for");
-        } else if t.is_ident("if") {
-            pending = Some("if");
-        } else if t.is_ident("else") {
-            pending = Some("else");
-        } else if t.is_ident("while") {
-            pending = Some("while");
-        } else if t.is_ident("loop") {
-            pending = Some("loop");
-        } else if t.is_ident("match") {
-            pending = Some("match");
-        }
-
-        if t.is_punct('{') {
-            stack.push(pending.take().unwrap_or("block"));
-        } else if t.is_punct('}') {
-            if stack.pop().is_none() {
-                errs.push("unbalanced `}` in the `Err(err)` arm body".to_string());
-                return errs;
-            }
-            if stack.is_empty() && stack_at_cpu.is_some() && loop_close_at.is_none() {
-                loop_close_at = Some(i);
-            }
-            pending = None;
-        } else if t.is_punct(';') {
-            pending = None;
-        }
-    }
-
-    match stack_at_cpu {
-        Some(frames) if frames == ["for"] => {}
-        Some(frames) => errs.push(format!(
-            "the CPU fallback call must sit directly inside the `for` fallback loop, not inside a conditional/dead branch or nested block (enclosing blocks at the call: {frames:?})"
-        )),
-        None => {}
-    }
-
-    if breaks > 0 {
-        errs.push(format!(
-            "`break` inside the `Err(err)` arm leaves the chunk's CPU fallback (found {breaks})"
-        ));
-    }
-    if returns > 0 {
-        errs.push(format!(
-            "`return` inside the `Err(err)` arm skips the CPU fallback (found {returns})"
-        ));
-    }
-    let Some(close) = loop_close_at else {
+    use Tok::{Ident as I, Punct as P};
+    let id = |s: &str| I(s.to_string());
+    let expected_before: Vec<Tok> = vec![
+        id("Ok"),
+        P('('),
+        id("triple"),
+        P(')'),
+        P('='),
+        P('>'),
+        id("triple"),
+        P(','),
+    ];
+    if toks[open + 1..arm] != expected_before {
         errs.push(
-            "the `for` fallback loop must close before the arm's trailing `continue;`".to_string(),
+            "the `Err(err)` arm must be preceded only by `Ok(triple) => triple,` inside `match kernel_out { ... }`; an earlier `Err(_)`/`_` arm would make the warning + CPU fallback arm unreachable"
+                .to_string(),
         );
+    }
+
+    let Some((_, body_end)) = matching_body(toks, arm + 6) else {
         return errs;
     };
-    let tail_is_continue = rest.len() == close + 3
-        && rest[close + 1].is_ident("continue")
-        && rest[close + 2].is_punct(';');
-    if !tail_is_continue || continuations != 1 {
-        errs.push(format!(
-            "the `Err(err)` arm must end with the fallback loop followed by a single `continue;` (found {continuations} `continue` token(s))"
-        ));
+    let mut after = body_end + 1;
+    if toks.get(after).is_some_and(|t| t.is_punct(',')) {
+        after += 1;
+    }
+    let ends_match = toks.get(after).is_some_and(|t| t.is_punct('}'))
+        && toks.get(after + 1).is_some_and(|t| t.is_punct(';'));
+    if !ends_match {
+        errs.push(
+            "the `Err(err)` arm must be the final arm of `match kernel_out { ... }`".to_string(),
+        );
     }
     errs
 }
@@ -545,6 +635,7 @@ fn wiring_violations(source: &str) -> Vec<String> {
         );
         return errs;
     }
+    errs.extend(arm_order_errors(&toks, arm));
     let Some((body_start, body_end)) = matching_body(&toks, arm + 6) else {
         errs.push("unbalanced braces in the `Err(err)` arm body".to_string());
         return errs;
@@ -570,6 +661,7 @@ fn wiring_violations(source: &str) -> Vec<String> {
     }
 
     errs.extend(warn_name_errors(&toks, first_warn_call_at(&toks)));
+    errs.extend(cpu_name_errors(&toks));
 
     let rest = &body[call_len.unwrap_or(0)..];
     errs.extend(cpu_fallback_errors(rest));
@@ -597,6 +689,29 @@ fn replace_warn_call(src: &str, f: impl FnOnce(&str) -> String) -> Option<String
     let mut out = String::with_capacity(src.len() + 64);
     out.push_str(&src[..start]);
     out.push_str(&f(&call));
+    out.push_str(&src[end..]);
+    Some(out)
+}
+
+/// Replaces the `Err(err)` arm body after the wired warning call (from the
+/// `for` token through the trailing `continue;`) with the text returned by
+/// `f`. Token-anchored, so it does not depend on the tail's formatting.
+fn replace_fallback_tail(src: &str, f: impl FnOnce(&str) -> String) -> Option<String> {
+    let spans = tokenize_spans(src);
+    let toks: Vec<Tok> = spans.iter().map(|s| s.tok.clone()).collect();
+    let k = first_warn_call_at(&toks)?;
+    let len = warn_call_len_at(&toks, k)?;
+    let arm = err_arm_candidates(&toks).first().copied()?;
+    let (body_start, body_end) = matching_body(&toks, arm + 6)?;
+    let tail_first = k + len;
+    if tail_first < body_start || tail_first >= body_end {
+        return None;
+    }
+    let start = spans[tail_first].start;
+    let end = spans[body_end - 1].end;
+    let mut out = String::with_capacity(src.len() + 64);
+    out.push_str(&src[..start]);
+    out.push_str(&f(&src[start..end]));
     out.push_str(&src[end..]);
     Some(out)
 }
@@ -854,4 +969,138 @@ fn shadowed_fallback_warning_helper_is_rejected() {
         !wiring_violations(&mutated).is_empty(),
         "a local closure shadowing `warn_gpu_fallback_once` must be rejected"
     );
+}
+
+#[test]
+fn format_only_fallback_loop_reformatting_still_passes() {
+    // The fallback tail is pinned on tokens, not layout: reformatting the
+    // loop/call (line breaks, optional trailing commas) must still pass.
+    let variants: [(&str, &str); 3] = [
+        (
+            "multiline without trailing comma",
+            "for lat in chunk {\n                    all_out.push(cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback)?);\n                }\n                continue;",
+        ),
+        (
+            "one line with trailing commas",
+            "for lat in chunk { all_out.push(cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback,)?,); } continue;",
+        ),
+        (
+            "whitespace between tokens",
+            "for lat in chunk { all_out . push ( cpu_parse_one ( g , lat , start , prune , EarleyBackend :: CpuFallback ) ? ) ; } continue ;",
+        ),
+    ];
+    for (label, replacement) in variants {
+        let mutated = replace_fallback_tail(EARLEY_SRC, |_| replacement.to_string())
+            .expect("fallback tail anchor must exist");
+        assert_eq!(
+            wiring_violations(&mutated),
+            Vec::<String>::new(),
+            "{label}: format-only fallback loop change must still pass the guard"
+        );
+    }
+}
+
+#[test]
+fn truncated_fallback_loop_or_discarded_result_is_rejected() {
+    // validNB-1: the warning call can stay the first statement while the CPU
+    // fallback is emptied (`take(0)`), truncated (`take(1)`), or turned into a
+    // statement that drops its result. The guard must pin the loop header and
+    // the `all_out.push(...)` result handling too, not just the call's presence.
+    let controls: [(&str, fn(&str) -> String); 4] = [
+        ("take(0) empty loop", |tail| {
+            tail.replacen("in chunk", "in chunk.iter().take(0)", 1)
+        }),
+        ("take(1) truncated loop", |tail| {
+            tail.replacen("in chunk", "in chunk.iter().take(1)", 1)
+        }),
+        ("let _ = discards result", |tail| {
+            tail.replacen("all_out.push(cpu_parse_one(", "let _ = cpu_parse_one(", 1)
+                .replacen(")?);", ")?;", 1)
+        }),
+        ("bare call statement drops result", |tail| {
+            tail.replacen("all_out.push(cpu_parse_one(", "cpu_parse_one(", 1)
+                .replacen(")?);", ")?;", 1)
+        }),
+    ];
+    for (label, mutate) in controls {
+        let mutated = replace_fallback_tail(EARLEY_SRC, |tail| mutate(tail))
+            .expect("fallback tail anchor must exist");
+        assert_ne!(
+            mutated, EARLEY_SRC,
+            "{label}: mutation must change the fallback loop"
+        );
+        assert!(
+            !wiring_violations(&mutated).is_empty(),
+            "{label}: emptied/truncated fallback loop or discarded result must be rejected"
+        );
+    }
+}
+
+#[test]
+fn shadowed_cpu_parser_helper_is_rejected() {
+    // A local closure/fn named `cpu_parse_one` turns the fallback parse into a
+    // no-op (or a stub) while leaving the loop's source text unchanged.
+    let spans = tokenize_spans(EARLEY_SRC);
+    let toks: Vec<Tok> = spans.iter().map(|s| s.tok.clone()).collect();
+    let site_end = site_once_end(&toks).expect("per-site `Once` guard must exist");
+    let pos = spans[site_end].end;
+    let shadows: [(&str, &str); 2] = [
+        (
+            "let closure",
+            "\n        let cpu_parse_one = |_g: &Grammar, _l: &[Vec<usize>], _s: usize, _p: bool, backend: EarleyBackend| -> Result<EarleyOutcome, Error> { Ok(EarleyOutcome { parsed: false, best_prefix: 0, dag: Dag::default(), backend }) };",
+        ),
+        (
+            "nested fn",
+            "\n        fn cpu_parse_one(_g: &Grammar, _l: &[Vec<usize>], _s: usize, _p: bool, _b: EarleyBackend) -> Result<EarleyOutcome, Error> { unimplemented!() }",
+        ),
+    ];
+    for (label, shadow) in shadows {
+        let mut mutated = String::new();
+        mutated.push_str(&EARLEY_SRC[..pos]);
+        mutated.push_str(shadow);
+        mutated.push_str(&EARLEY_SRC[pos..]);
+        assert_ne!(
+            mutated, EARLEY_SRC,
+            "{label}: mutation must add the shadowing binding"
+        );
+        assert!(
+            !wiring_violations(&mutated).is_empty(),
+            "{label}: a local binding shadowing `cpu_parse_one` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn earlier_err_or_wildcard_arm_before_warning_arm_is_rejected() {
+    // validNB-2: a leading arm that matches every `Err(_)`/`_` captures the
+    // GPU error before `Err(err)` can run the warning + CPU fallback. rustc
+    // only warns (`unreachable pattern`) and `scripts/check.sh` does not deny
+    // warnings, so the guard itself must reject any extra arm before `Err(err)`.
+    let spans = tokenize_spans(EARLEY_SRC);
+    let toks: Vec<Tok> = spans.iter().map(|s| s.tok.clone()).collect();
+    let arm = err_arm_candidates(&toks)[0];
+    let arm_start = spans[arm].start;
+    let controls: [(&str, &str); 4] = [
+        ("Err(_) block arm", "Err(_) => { continue; }\n            "),
+        ("Err(_) comma arm", "Err(_) => continue,\n            "),
+        (
+            "Err(e) block arm",
+            "Err(e) => { let _ = e; continue; }\n            ",
+        ),
+        ("wildcard arm", "_ => continue,\n            "),
+    ];
+    for (label, prefix) in controls {
+        let mut mutated = String::new();
+        mutated.push_str(&EARLEY_SRC[..arm_start]);
+        mutated.push_str(prefix);
+        mutated.push_str(&EARLEY_SRC[arm_start..]);
+        assert_ne!(
+            mutated, EARLEY_SRC,
+            "{label}: mutation must add a leading arm"
+        );
+        assert!(
+            !wiring_violations(&mutated).is_empty(),
+            "{label}: an earlier arm capturing the Err before `Err(err)` must be rejected"
+        );
+    }
 }
