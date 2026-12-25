@@ -167,6 +167,10 @@ fn ok_fail_map(it: Vec<(String, i64, i64)>) -> Value {
 
 fn split_key(k: &Value) -> R<(&Value, bool)> {
     let a = k.as_array().ok_or("unit key is not a pair")?;
+    // 여분 원소를 무시하면 모양이 깨진 unit/level 키가 정상 집계로 접힌다 (#19).
+    if a.len() != 2 {
+        return Err(format!("unit key is not a pair: {k}"));
+    }
     let ok = match a.get(1).and_then(|x| x.as_str()) {
         Some("ok") => true,
         Some("fail") => false,
@@ -376,6 +380,26 @@ mod tests {
             assert!(t.absorb(&bad).is_err(), "{key} 가 없는 st 는 오류여야 함");
         }
         assert_eq!(t.qty_drop, 2, "오류 시 이전 값이 바뀌면 안 됨");
+    }
+
+    /// #19: split_key 는 원소가 3개 이상인 unit/level 키의 여분 원소를 침묵으로 무시했다.
+    #[test]
+    fn issue_19_split_key_rejects_extra_elements() {
+        // Positive: 원소 2개짜리 unit/level 키는 정상 집계된다.
+        let mut t = Total::default();
+        t.c[0].update(&json!([[["article", "ok"], 2], [["article", "fail"], 1]])).unwrap();
+        t.c[1].update(&json!([[["law", "ok"], 3]])).unwrap();
+        let c = coverage(&t, &IndexMap::new(), "v", false).unwrap();
+        assert_eq!(c["by_unit"]["article"], json!({"ok": 2, "fail": 1, "rate": 0.6667}));
+        assert_eq!(c["by_level"]["law"], json!({"ok": 3, "fail": 0, "rate": 1.0}));
+        // Negative: 여분 원소가 붙은 unit 키는 오류여야 한다.
+        let mut bad_unit = Total::default();
+        bad_unit.c[0].update(&json!([[["article", "ok", "extra"], 2]])).unwrap();
+        assert!(coverage(&bad_unit, &IndexMap::new(), "v", false).is_err(), "여분 원소가 있는 unit 키는 오류여야 함");
+        // Negative: 여분 원소가 붙은 level 키도 오류여야 한다.
+        let mut bad_level = Total::default();
+        bad_level.c[1].update(&json!([[["law", "fail", 0], 1]])).unwrap();
+        assert!(coverage(&bad_level, &IndexMap::new(), "v", false).is_err(), "여분 원소가 있는 level 키는 오류여야 함");
     }
 
     #[test]
