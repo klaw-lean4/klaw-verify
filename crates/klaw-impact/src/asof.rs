@@ -364,9 +364,19 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             act.effective_coords.insert(sub);
         } else if unit.envelope.valid_window.from > as_of {
             act.future_coords.insert(sub);
-        } else {
-            // Started on or before `as_of` and already expired: the edition
-            // took effect at this coordinate and then sunset (BLK-1).
+        } else if unit
+            .envelope
+            .valid_window
+            .to
+            .is_some_and(|to| unit.envelope.valid_window.from < to)
+        {
+            // Started on or before `as_of` and already expired with a
+            // non-empty window (`from < to`): the edition took effect at this
+            // coordinate and then sunset (BLK-1). A zero-length (`from == to`)
+            // or inverted (`from > to`) window was never in force on any date,
+            // so it must not count as having taken effect here: with a future
+            // unit at the same coordinate it stays a pure deferral and does
+            // not shadow the old edition's unit (validNB-1).
             act.past_coords.insert(sub);
         }
     }
@@ -2696,5 +2706,151 @@ mod tests {
         assert_eq!(arrived.shadowed_count, 2);
         assert_eq!(arrived.not_yet_effective_count, 0);
         assert_eq!(arrived.expired_count, 0);
+    }
+
+    /// Fixture for the never-effective-window family (validNB-1): a newer
+    /// edition (MST-2) is in force at 제10조 제1항 and carries, at 제10조 제2항,
+    /// a window `[2027-01-01, never_to)` that was never in force on any date
+    /// plus a future re-enactment `[2028-01-01, ∞)`.
+    fn never_effective_window_fixture(never_to: &str) -> Vec<AstUnit> {
+        vec![
+            sunset_unit(
+                "MST-1",
+                "2025-01-01",
+                Some(1),
+                "구 제10조 제1항",
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            ),
+            sunset_unit(
+                "MST-1",
+                "2025-01-01",
+                Some(2),
+                "구 제10조 제2항",
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            ),
+            sunset_unit(
+                "MST-2",
+                "2026-01-01",
+                Some(1),
+                "신 제10조 제1항",
+                Lifecycle::Live,
+                "2026-01-01",
+                None,
+            ),
+            sunset_unit(
+                "MST-2",
+                "2026-01-01",
+                Some(2),
+                "신 제10조 제2항(무효 창)",
+                Lifecycle::Live,
+                "2027-01-01",
+                Some(never_to),
+            ),
+            sunset_unit(
+                "MST-2",
+                "2026-01-01",
+                Some(2),
+                "신 제10조 제2항(재시행)",
+                Lifecycle::Future,
+                "2028-01-01",
+                None,
+            ),
+        ]
+    }
+
+    /// A window that was never in force must not count as "the edition took
+    /// effect at this coordinate and then sunset": with a future unit at the
+    /// same coordinate it is a pure addendum deferral, so the old edition's
+    /// 제2항 stays visible until the deferred date arrives. A normal sunset
+    /// (`from < to`) at the same coordinate is the positive control and does
+    /// supersede the old 제2항 in the gap.
+    fn assert_never_effective_window_does_not_supersede(never_to: &str) {
+        let units = never_effective_window_fixture(never_to);
+
+        // 1) During the newer 제1항's force: the future 제2항 defers only, so
+        // the old 제2항 is still shown.
+        let during = project_both_orders(&units, "2026-06-01");
+        assert_eq!(
+            unit_texts(&during),
+            ["구 제10조 제2항", "신 제10조 제1항"],
+            "{during:?}"
+        );
+        assert_eq!(during.shadowed_count, 1, "{during:?}");
+        assert_eq!(during.not_yet_effective_count, 2, "{during:?}");
+        assert_eq!(during.expired_count, 0, "{during:?}");
+        assert_eq!(during.indeterminate_end_count, 0, "{during:?}");
+
+        // 2) Gap at/after the never-effective window's `to`: the old 제2항
+        // must be preserved, exactly like a pure addendum deferral.
+        for as_of in ["2027-01-01", "2027-06-01"] {
+            let gap = project_both_orders(&units, as_of);
+            assert_eq!(
+                unit_texts(&gap),
+                ["구 제10조 제2항", "신 제10조 제1항"],
+                "{as_of}: {gap:?}"
+            );
+            assert_eq!(gap.shadowed_count, 1, "{as_of}: {gap:?}");
+            assert_eq!(gap.not_yet_effective_count, 1, "{as_of}: {gap:?}");
+            assert_eq!(gap.expired_count, 1, "{as_of}: {gap:?}");
+            assert_eq!(gap.indeterminate_end_count, 0, "{as_of}: {gap:?}");
+            assert_eq!(
+                gap.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                    .unwrap()
+                    .text,
+                "구 제10조 제2항",
+                "{as_of}: {gap:?}"
+            );
+        }
+
+        // 3) Re-enactment: the future unit takes over and the old 제2항 is
+        // superseded again.
+        for as_of in ["2028-01-01", "2028-06-01"] {
+            let after = project_both_orders(&units, as_of);
+            assert_eq!(
+                unit_texts(&after),
+                ["신 제10조 제1항", "신 제10조 제2항(재시행)"],
+                "{as_of}: {after:?}"
+            );
+            assert_eq!(after.shadowed_count, 2, "{as_of}: {after:?}");
+            assert_eq!(after.not_yet_effective_count, 0, "{as_of}: {after:?}");
+            assert_eq!(after.expired_count, 1, "{as_of}: {after:?}");
+            assert_eq!(after.indeterminate_end_count, 0, "{as_of}: {after:?}");
+        }
+
+        // 4) Positive control: a normal sunset `[2027-01-01, 2027-04-01)` at
+        // the same coordinate did take effect and sunset, so the old 제2항
+        // stays superseded in the gap.
+        let positive = never_effective_window_fixture("2027-04-01");
+        let gap = project_both_orders(&positive, "2027-06-01");
+        assert_eq!(unit_texts(&gap), ["신 제10조 제1항"], "{gap:?}");
+        assert_eq!(gap.shadowed_count, 2, "{gap:?}");
+        assert_eq!(gap.not_yet_effective_count, 1, "{gap:?}");
+        assert_eq!(gap.expired_count, 1, "{gap:?}");
+        assert_eq!(gap.indeterminate_end_count, 0, "{gap:?}");
+        assert!(
+            gap.get_unit(CorpusKind::Law, "LAW-A", "제10조", Some(2), None, None)
+                .is_none(),
+            "normal sunset must keep the old 제2항 superseded in the gap: {gap:?}"
+        );
+    }
+
+    #[test]
+    fn inv10_zero_length_newer_unit_with_future_unit_preserves_old_paragraph_in_gap() {
+        // validNB-1 (from == to): a zero-length unit [2027-01-01, 2027-01-01)
+        // was never in force on any date, so it must not cancel the future
+        // unit's deferral and shadow the old paragraph in the gap.
+        assert_never_effective_window_does_not_supersede("2027-01-01");
+    }
+
+    #[test]
+    fn inv10_inverted_window_newer_unit_with_future_unit_preserves_old_paragraph_in_gap() {
+        // validNB-1 (from > to): an inverted window [2027-01-01, 2026-01-01)
+        // was never in force on any date, so it must not cancel the future
+        // unit's deferral and shadow the old paragraph in the gap.
+        assert_never_effective_window_does_not_supersede("2026-01-01");
     }
 }
