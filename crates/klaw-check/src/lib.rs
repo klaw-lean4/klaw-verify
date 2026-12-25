@@ -5509,6 +5509,24 @@ mod tests {
             v[key] = serde_json::Value::Null;
             assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
         }
+        // 음성 대조: null 접기가 비문자열·비참거짓·실수 판본 형을 삼키면 안 된다 (#90 validNB-2).
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("doc", serde_json::json!(3)),
+            ("old_version", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+            ("effective", serde_json::json!(1.5)),
+            ("doc_date", serde_json::json!(true)),
+            ("mst", serde_json::json!([1])),
+        ] {
+            let mut bad = empty.clone();
+            bad[key] = val;
+            let l: LawIn = serde_json::from_value(bad).expect("law in");
+            assert!(
+                compact_law(l, "20260101", false).is_err(),
+                "{key} 손상 형은 compact_law가 오류로 거부해야 한다"
+            );
+        }
     }
 }
 

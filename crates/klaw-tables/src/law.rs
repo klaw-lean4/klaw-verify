@@ -1773,6 +1773,26 @@ mod tests {
             bad[key] = json!(3);
             assert!(serde_json::from_value::<Law>(bad).is_err(), "{key} 비문자열은 오류다");
         }
+        for key in ["context", "old_version"] {
+            let mut bad_null = empty.clone();
+            bad_null[key] = serde_json::Value::Null;
+            let err = match Law::read_line(&serde_json::to_string(&bad_null).unwrap(), false) {
+                Err(e) => e,
+                Ok(_) => panic!("{key}: null 은 #765 규약대로 거부되어야 한다"),
+            };
+            assert!(err.contains("true/false 만 받습니다"), "{key} null 오류 문구: {err}");
+        }
+        for key in ["doc_date", "mst"] {
+            let mut bad_float = empty.clone();
+            bad_float[key] = json!(1.5);
+            assert!(serde_json::from_value::<Law>(bad_float).is_err(), "{key} 실수 판본 값은 오류다");
+        }
+        let mut bad_eff = empty.clone();
+        bad_eff["effective"] = json!(1.5);
+        assert!(
+            std::panic::catch_unwind(|| law_from(bad_eff).record_id()).is_err(),
+            "effective 실수 판본 값은 edition_value가 거부해야 한다"
+        );
         // 골격(compact) 빠른 경로 보존 (#85 validNB2): context 골격이
         // doc/old_version/doc_date/mst/effective를 떨어뜨리면 정체성과
         // out_of_sem_scope 판정이 함께 갈린다.

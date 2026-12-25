@@ -949,12 +949,12 @@ pub struct ArtHead {
 #[derive(Clone, Deserialize)]
 pub struct LawHead {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
     pub name: String,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     /// 효력 기한이 지난 단위 행 (#840). 조 전체가 지난 경우 `live_labels` 에서 뺀다.
     #[serde(default, deserialize_with = "de_expired")]
@@ -9293,6 +9293,31 @@ mod tests {
             let mut v = empty.clone();
             v[key] = val;
             assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 비문자열·비참거짓은 오류다");
+        }
+        for key in ["effective", "doc_date", "mst"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::json!(1.5);
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 실수 판본 값은 오류다");
+        }
+        // 1차 패스 LawHead도 Law와 같은 kind/context null 접기 규약을 따른다 (#90 validNB-1).
+        let mut head_null = empty.clone();
+        head_null["kind"] = serde_json::Value::Null;
+        head_null["context"] = serde_json::Value::Null;
+        let parsed_head: LawHead =
+            serde_json::from_value(head_null).expect("LawHead kind/context null 접기");
+        assert_eq!(parsed_head.kind, "");
+        assert!(!parsed_head.context);
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("context", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut bad = empty.clone();
+            bad[key] = val;
+            assert!(
+                serde_json::from_value::<LawHead>(bad).is_err(),
+                "LawHead {key} 비문자열·비참거짓은 오류다"
+            );
         }
     }
 }
