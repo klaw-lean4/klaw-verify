@@ -159,63 +159,6 @@ fn ord_deleg_rx() -> &'static fancy_regex::Regex {
     })
 }
 
-/// 위임 표현 뒤가 그 위임 자체를 금지하는 문장인가 (`조례로 정하는 것을 금지한다`) (#821).
-/// 뒤 절의 금지 대상 언급(`정하는 사항은 금지행위와 구분한다`·`정하는 바에 따라 금지한다`)과
-/// 이중부정(`정하는 것을 금지하지 아니한다`)은 위임 금지가 아니다 (#22 리뷰).
-fn ord_deleg_prohibited(after: &str) -> bool {
-    let a = after.trim_start();
-    let Some(rest) = ["것을", "것은", "것이", "것도", "바를", "바는"]
-        .iter()
-        .find_map(|p| a.strip_prefix(p))
-    else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    if let Some(pos) = rest.find("금지") {
-        let tail = &rest[pos..];
-        // 금지행위·금지사항 같은 명사 합성과 이중부정은 위임 금지가 아니다.
-        if [
-            "금지행위",
-            "금지사항",
-            "금지대상",
-            "금지규정",
-            "금지하지 아니",
-            "금지하지 않",
-            "금지되지 아니",
-            "금지되지 않",
-        ]
-        .iter()
-        .any(|w| tail.starts_with(w))
-        {
-            return false;
-        }
-        // `것을` 과 `금지` 사이에 다른 절의 주어·목적어가 끼면 뒤 절의 금지다.
-        let between = &rest[..pos];
-        return !between.contains(['을', '를', '은', '는', '이', '가']);
-    }
-    [
-        "아니 된다",
-        "아니된다",
-        "못한다",
-        "하지 못한다",
-        "하지못한다",
-        "수 없다",
-        "수없다",
-        "할 수 없다",
-        "할 수없다",
-        "할수 없다",
-        "할수없다",
-        "허용하지 아니",
-        "허용하지 않",
-        "허용되지 아니",
-        "허용되지 않",
-        "않는다",
-        "불가",
-    ]
-    .iter()
-    .any(|w| rest.starts_with(w))
-}
-
 /// 정규식 적중 가운데 위임 자체를 금지하는 문장을 뺀 첫 적중의 시작 위치 (#821).
 /// 정규식 오류(백트래킹 한도 등)는 조용히 건너뛰지 않고 오류로 낸다.
 fn ord_deleg_match(rx: &fancy_regex::Regex, t: &str) -> R<Option<usize>> {
