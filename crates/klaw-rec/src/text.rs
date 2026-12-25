@@ -341,6 +341,10 @@ fn strip_prohib_head(a: &str) -> Option<&str> {
     None
 }
 
+/// 불허 용언 집합: 명사화 금지구 서술어(`금지하는 것은 용납될 수 없다`)와 직접 불허
+/// (`조례로 정하는 것을 용납할 수 없다`) 양쪽에 같은 집합을 대칭 적용한다 (#93 validNB r6).
+const DISALLOWANCE_VERBS: [&str; 6] = ["허용", "인정", "용납", "묵인", "용인", "정당화"];
+
 fn starts_with_neg_an(s: &str) -> bool {
     s.starts_with("아니")
         || s.starts_with("안 ")
@@ -348,6 +352,22 @@ fn starts_with_neg_an(s: &str) -> bool {
         || s.starts_with("안된")
         || s.starts_with("안되")
         || s.starts_with("안됨")
+}
+
+fn is_eop_neg2(after_eop: &str) -> bool {
+    // 불가능형(`…수 없`) 뒤 2차 부정(삼중부정): `없는 것은 아니다`, `없어서는 아니 된다`,
+    // `없지는/없지도/없지 아니하다·않다` 등 불가능 자체를 부정하면 극성이 뒤집힌다 (#93 validNB r6).
+    [
+        "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
+        "어서는", "어서도", "으면", "고는", "지는", "지도", "지",
+    ]
+    .iter()
+    .any(|k| {
+        after_eop.strip_prefix(k).is_some_and(|r| {
+            let r = r.trim_start();
+            starts_with_neg_an(r) || r.starts_with('않')
+        })
+    })
 }
 
 fn is_neg2_after_stem(s: &str) -> bool {
@@ -413,17 +433,7 @@ fn is_double_neg_prohib(tail: &str) -> bool {
         "금지시킬 수 없", "금지시킬수 없", "금지시킬 수는 없", "금지시킬수는 없", "금지시킬 수도 없", "금지시킬수도 없",
     ] {
         if let Some(after_eop) = tail.strip_prefix(p) {
-            let neg2 = [
-                "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
-                "어서는", "어서도", "으면", "고는",
-            ]
-            .iter()
-            .any(|k| {
-                after_eop
-                    .strip_prefix(k)
-                    .is_some_and(|r| starts_with_neg_an(r.trim_start()))
-            });
-            return !neg2;
+            return !is_eop_neg2(after_eop);
         }
     }
     // 4) 당위적 금지 부정(`금지해서는/하여서는/되어서는/돼서는/시켜서는 아니/안 된다`), 단 `아니 되는 것은 아니다` 제외.
@@ -573,17 +583,7 @@ fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
         "될 수 없", "될수 없", "될 수는 없", "될수는 없", "될 수도 없", "될수도 없",
     ] {
         if let Some(after_eop) = pred.strip_prefix(mstem) {
-            let neg2 = [
-                "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
-                "어서는", "어서도", "으면", "고는",
-            ]
-            .iter()
-            .any(|k| {
-                after_eop
-                    .strip_prefix(k)
-                    .is_some_and(|r| starts_with_neg_an(r.trim_start()))
-            });
-            return !neg2;
+            return !is_eop_neg2(after_eop);
         }
     }
     for dstem in ["하여서는", "해서는", "되어서는", "돼서는", "두어서는", "있어서는"] {
@@ -600,11 +600,12 @@ fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
             }
         }
     }
-    // 7) 명사형 불허 용언(`허용`·`인정`·`용납`·`묵인`) 뒤 당위·불가능·어간 부정 종결 (#93 validNB-1 r5):
-    //    `허용되어서는/허용해서는/인정되어서는/용납되어서는 아니(안) 된다`, `용납될/용납할 수 없다`,
-    //    `용납되지/묵인되지 아니한다`, `묵인될 수 없다` 등 금지 자체를 불허하는 서술어는 위임 금지가 아니다.
-    //    삼중부정(`허용되지 아니할 수 없다`, `용납될 수 없는 것은 아니다`)은 위임 금지로 억제한다.
-    for nstem in ["허용", "인정", "용납", "묵인"] {
+    // 7) 명사형 불허 용언(`DISALLOWANCE_VERBS` 전 집합) 뒤 당위·불가능·어간 부정 종결 (#93 validNB-1 r5/r6):
+    //    `허용되어서는/인정되어서는/용납되어서는/정당화되어서는 아니(안) 된다`, `용납될/용인될 수 없다`,
+    //    `용납되지/묵인되지/용인되지 아니한다` 등 금지 자체를 불허하는 서술어는 위임 금지가 아니다.
+    //    삼중부정(`허용되지 아니할 수 없다`, `용납될 수 없는 것은 아니다`, `용납될 수 없지는 아니하다`)은
+    //    위임 금지로 억제한다.
+    for nstem in DISALLOWANCE_VERBS {
         let Some(after_ns) = pred.strip_prefix(nstem) else {
             continue;
         };
@@ -629,17 +630,7 @@ fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
             "될 수 없", "될수 없", "될 수는 없", "될수는 없", "될 수도 없", "될수도 없",
         ] {
             if let Some(after_eop) = after_ns.strip_prefix(mstem) {
-                let neg2 = [
-                    "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
-                    "어서는", "어서도", "으면", "고는",
-                ]
-                .iter()
-                .any(|k| {
-                    after_eop
-                        .strip_prefix(k)
-                        .is_some_and(|r| starts_with_neg_an(r.trim_start()))
-                });
-                return !neg2;
+                return !is_eop_neg2(after_eop);
             }
         }
         for vstem in ["되지", "하지"] {
@@ -748,7 +739,7 @@ fn between_breaks_prohib_target(between: &str) -> bool {
     {
         return true;
     }
-    for stem in ["허용", "인정", "유효", "가능", "존중", "보장"] {
+    for stem in ["허용", "인정", "용납", "묵인", "용인", "정당화", "유효", "가능", "존중", "보장"] {
         let mut search_from = 0;
         while let Some(rel) = b[search_from..].find(stem) {
             let after_stem = &b[search_from + rel + stem.len()..];
@@ -802,17 +793,61 @@ pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
         }
         return true;
     }
-    for stem in ["허용하지", "허용되지"] {
-        if let Some(pos) = rest.find(stem) {
-            let after_ji = &rest[pos + stem.len()..];
-            let after_aux = after_ji
-                .strip_prefix('는')
-                .or_else(|| after_ji.strip_prefix('도'))
-                .unwrap_or(after_ji)
-                .trim_start();
-            for neg1 in ["아니", "않", "못"] {
-                if let Some(after_neg1) = after_aux.strip_prefix(neg1) {
-                    if is_neg2_after_stem(after_neg1) {
+    // 직접 불허(`조례로 정하는 것을 용납할 수 없다`·`묵인되어서는 아니 된다`·`용납하지 아니한다`):
+    // 명사형과 같은 `DISALLOWANCE_VERBS` 전 집합에 어간 부정·불가능·당위 부정을 대칭 적용한다
+    // (#93 validNB r6). 삼중부정(`용납하지 아니할 수 없다`·`허용할 수 없지는 아니하다`·
+    // `용납되어서는 아니 되는 것은 아니다`)은 위임 허용이므로 억제하지 않는다.
+    for verb in DISALLOWANCE_VERBS {
+        for vstem in ["하지", "되지"] {
+            let stem = format!("{verb}{vstem}");
+            if let Some(pos) = rest.find(&stem) {
+                let after_ji = &rest[pos + stem.len()..];
+                let after_aux = after_ji
+                    .strip_prefix('는')
+                    .or_else(|| after_ji.strip_prefix('도'))
+                    .unwrap_or(after_ji)
+                    .trim_start();
+                for neg1 in ["아니", "않", "못"] {
+                    if let Some(after_neg1) = after_aux.strip_prefix(neg1) {
+                        if is_neg2_after_stem(after_neg1) {
+                            return false;
+                        }
+                        return !between_breaks_prohib_target(&rest[..pos]);
+                    }
+                }
+            }
+        }
+    }
+    for verb in DISALLOWANCE_VERBS {
+        for mstem in [
+            "할 수 없", "할수 없", "할 수는 없", "할수는 없", "할 수도 없", "할수도 없",
+            "될 수 없", "될수 없", "될 수는 없", "될수는 없", "될 수도 없", "될수도 없",
+        ] {
+            let stem = format!("{verb}{mstem}");
+            if let Some(pos) = rest.find(&stem) {
+                let after_eop = &rest[pos + stem.len()..];
+                if is_eop_neg2(after_eop) {
+                    return false;
+                }
+                return !between_breaks_prohib_target(&rest[..pos]);
+            }
+        }
+    }
+    for verb in DISALLOWANCE_VERBS {
+        for dstem in [
+            "하여서는", "하여서도", "해서는", "해서도", "되어서는", "되어서도", "돼서는", "돼서도",
+        ] {
+            let stem = format!("{verb}{dstem}");
+            if let Some(pos) = rest.find(&stem) {
+                let r = rest[pos + stem.len()..].trim_start();
+                if starts_with_neg_an(r) {
+                    let neg2 = ["되는 것은", "되는 것도", "되는 것이", "된 것은"]
+                        .iter()
+                        .any(|k| {
+                            r.find(k)
+                                .is_some_and(|i| starts_with_neg_an(r[i + k.len()..].trim_start()))
+                        });
+                    if neg2 {
                         return false;
                     }
                     return !between_breaks_prohib_target(&rest[..pos]);
@@ -820,54 +855,11 @@ pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
             }
         }
     }
-    for mstem in [
-        "허용할 수 없", "허용할수 없", "허용할 수는 없", "허용할수는 없",
-        "허용될 수 없", "허용될수 없", "허용될 수는 없", "허용될수는 없",
-    ] {
-        if let Some(pos) = rest.find(mstem) {
-            let after_eop = &rest[pos + mstem.len()..];
-            let neg2 = ["는 것은", "는 것도", "는 것이", "어서는", "으면"]
-                .iter()
-                .any(|k| {
-                    after_eop
-                        .strip_prefix(k)
-                        .is_some_and(|r| starts_with_neg_an(r.trim_start()))
-                });
-            if neg2 {
-                return false;
-            }
-            return !between_breaks_prohib_target(&rest[..pos]);
-        }
-    }
-    for dstem in ["허용하여서는", "허용해서는", "허용되어서는", "허용돼서는"] {
-        if let Some(pos) = rest.find(dstem) {
-            let r = rest[pos + dstem.len()..].trim_start();
-            if starts_with_neg_an(r) {
-                let neg2 = ["되는 것은", "되는 것도", "되는 것이", "된 것은"]
-                    .iter()
-                    .any(|k| {
-                        r.find(k)
-                            .is_some_and(|i| starts_with_neg_an(r[i + k.len()..].trim_start()))
-                    });
-                if neg2 {
-                    return false;
-                }
-                return !between_breaks_prohib_target(&rest[..pos]);
-            }
-        }
-    }
     for p in [
         "할 수 없", "할 수없", "할수 없", "할수없", "할 수는 없", "할수는 없", "수 없", "수없",
     ] {
         if let Some(after_eop) = rest.strip_prefix(p) {
-            let neg2 = ["는 것은", "는 것도", "는 것이", "어서는", "으면"]
-                .iter()
-                .any(|k| {
-                    after_eop
-                        .strip_prefix(k)
-                        .is_some_and(|r| starts_with_neg_an(r.trim_start()))
-                });
-            return !neg2;
+            return !is_eop_neg2(after_eop);
         }
     }
     for p in ["하지 못", "하지못", "못"] {
