@@ -375,35 +375,38 @@ fn emit_def_conflict_for_slice<W: Write>(
         None => !slice.iter().all(|d| bool_field(d, "ext")),
         // 지자체 관할 슬라이스(국가법령 ∪ 해당 지자체 자치법규): 서로 다른 지자체는 슬라이스가 분리돼 절대 섞이지 않는다.
         // 해당 지자체 레코드가 속한 군집 ka 와 다른 군집 kb != ka 사이에 비외부 쌍(!(ext_a && ext_b))이 존재해야 하며,
-        // 국가법령끼리 이미 불일치가 방출된 경우(nat_emitted) 해당 지자체가 전부 외부 맥락(ext=true)으로 기존 국가 군집에
-        // 얹히기만 한 중복은 건너뛴다 (verify#3 M1).
+        // 국가법령끼리 이미 불일치가 방출된 경우(nat_emitted) 지자체 레코드가 새 군집을 만들지 않고 기존 국가 군집에
+        // 얹히기만 한 재진술(ext=true 이거나 이미 비외부 국가 정의가 있는 군집에 합류)은 중복이라 건너뛴다 (verify#3 M1).
         Some((org, nat_emitted, nat_clusters)) => {
-            let org_all_ext = slice
-                .iter()
-                .filter(|d| split_fam_org(s(d, "fam")).1 == Some(org))
-                .all(|d| bool_field(d, "ext"));
-            if nat_emitted && org_all_ext && n_clusters <= nat_clusters {
-                false
-            } else {
-                let mut has_non_ext = vec![false; n_clusters];
-                let mut has_org = vec![false; n_clusters];
-                let mut has_org_non_ext = vec![false; n_clusters];
-                for (ki, (_, _, members)) in keys.iter().enumerate() {
-                    for &di in members {
-                        let d = slice[di];
-                        let is_ext = bool_field(d, "ext");
-                        let is_org = split_fam_org(s(d, "fam")).1 == Some(org);
+            let mut has_non_ext = vec![false; n_clusters];
+            let mut has_org = vec![false; n_clusters];
+            let mut has_org_non_ext = vec![false; n_clusters];
+            let mut has_nat_non_ext = vec![false; n_clusters];
+            for (ki, (_, _, members)) in keys.iter().enumerate() {
+                for &di in members {
+                    let d = slice[di];
+                    let is_ext = bool_field(d, "ext");
+                    let is_org = split_fam_org(s(d, "fam")).1 == Some(org);
+                    if !is_ext {
+                        has_non_ext[ki] = true;
+                    }
+                    if is_org {
+                        has_org[ki] = true;
                         if !is_ext {
-                            has_non_ext[ki] = true;
+                            has_org_non_ext[ki] = true;
                         }
-                        if is_org {
-                            has_org[ki] = true;
-                            if !is_ext {
-                                has_org_non_ext[ki] = true;
-                            }
-                        }
+                    } else if !is_ext {
+                        has_nat_non_ext[ki] = true;
                     }
                 }
+            }
+            // 지자체 레코드가 만든 새 군집이 없고(n_clusters <= nat_clusters), 모든 비외부 지자체 레코드가
+            // 이미 비외부 국가 정의가 있는 국가 군집에 합류했다면 국가 단독 방출과 같은 충돌의 재진술이다.
+            let org_restates_only = n_clusters <= nat_clusters
+                && (0..n_clusters).all(|ki| !has_org_non_ext[ki] || has_nat_non_ext[ki]);
+            if nat_emitted && org_restates_only {
+                false
+            } else {
                 (0..n_clusters).any(|ka| {
                     has_org[ka]
                         && (0..n_clusters)
@@ -736,11 +739,15 @@ fn check_dl_slice<W: Write>(
             if !cyc.iter().any(|&k| edge_has_org[k]) {
                 continue;
             }
-            // 국가법령만으로 이미 비외부 순환이 완성되는데 해당 지자체 출처는 전부 외부 맥락(ext=true)으로만
-            // 얹힌 경우도 중복 방출하지 않는다.
-            let already_pure_nat_non_ext = cyc.iter().all(|&k| edge_nat_exists[k])
-                && cyc.iter().any(|&k| edge_nat_non_ext[k]);
-            if already_pure_nat_non_ext && !cyc.iter().any(|&k| edge_org_non_ext[k]) {
+            // 국가법령만으로 이미 비외부 순환이 완성되는데(모든 간선이 국가법령에도 있고 그중 비외부 국가 간선이 있다)
+            // 해당 지자체 출처가 외부 맥락(ext=true)으로만 얹히거나, 이미 비외부 국가 출처가 있는 기존 간선을
+            // 재진술(비외부 조례가 같은 간선에 출처만 보탬)할 뿐이면 중복 방출하지 않는다 (verify#3 M1).
+            let all_nat_edges = cyc.iter().all(|&k| edge_nat_exists[k]);
+            let any_nat_non_ext = cyc.iter().any(|&k| edge_nat_non_ext[k]);
+            let org_restates_only = cyc
+                .iter()
+                .all(|&k| !edge_org_non_ext[k] || edge_nat_non_ext[k]);
+            if all_nat_edges && any_nat_non_ext && org_restates_only {
                 continue;
             }
         }

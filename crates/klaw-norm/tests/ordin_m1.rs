@@ -510,3 +510,221 @@ fn cross_org_ordinance_def_and_dl_pairs_and_three_way_cycles_are_skipped_m1() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn def_national_conflict_with_matching_ext_ordinance_is_not_duplicated_m1() {
+    let root = tmpdir("def_nat_conflict_ext");
+
+    // INV-10 양성: 국가법령 두 정의가 이미 불일치(A vs B, definition_conflicts=1)이고
+    // 서울 조례 정의가 A와 같되 외부 맥락(ext=true)으로만 기존 국가 군집에 얹히면
+    // 국가 단독 카드 1건 외에 관할 카드(임기시험법@서울특별시)를 중복 방출하지 않는다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", true,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["definition_conflicts"], 1, "국가 카드 1건만(서울 중복 없음): {st1}");
+    let dconf1 = fs::read_to_string(out1.join("definition_conflicts.jsonl")).unwrap();
+    let drow1: Value = serde_json::from_str(dconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(drow1["family"], "임기시험법", "{dconf1}");
+    assert!(!dconf1.contains("서울특별시"), "중복 관할 카드가 나오면 안 된다: {dconf1}");
+
+    // INV-10 음성 대조: 같은 국가 불일치에 서울 조례가 기존 국가 군집에 없는 새 변형(ext=true)을
+    // 보태면 그 변형은 국가 단독 검사가 보지 못한 것이므로 관할 카드가 방출돼야 한다(2건).
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", true,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 4000,
+                "임기제 공무원 및 무기계약직 근로자 전원", true,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["definition_conflicts"], 2, "새 변형이면 관할 카드도 방출: {st2}");
+    let dconf2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    let fams: BTreeSet<String> = dconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["family"].as_str().unwrap().to_string())
+        .collect();
+    assert!(fams.contains("임기시험법") && fams.contains("임기시험법@서울특별시"), "{fams:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_national_conflict_restated_by_non_ext_ordinance_is_not_duplicated_m1() {
+    let root = tmpdir("def_nat_conflict_restate");
+
+    // INV-10 양성: 국가법령 A vs B 불일치에 서울 조례가 A와 같은 비외부(ext=false) 정의를 가져도
+    // 새 변형을 보태지 않는 재진술이므로 국가 단독 카드 1건만 방출한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["definition_conflicts"], 1, "국가 카드 1건만(서울 재진술 중복 없음): {st1}");
+    let dconf1 = fs::read_to_string(out1.join("definition_conflicts.jsonl")).unwrap();
+    let drow1: Value = serde_json::from_str(dconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(drow1["family"], "임기시험법", "{dconf1}");
+    assert_eq!(drow1["variants"].as_array().unwrap().len(), 2, "{dconf1}");
+    assert!(!dconf1.contains("서울특별시"), "재진술 관할 카드가 나오면 안 된다: {dconf1}");
+
+    // INV-10 음성 대조: 서울 조례가 A를 재진술하면서 새 변형 C도 함께 가지면(3군집 > 국가 2군집)
+    // 국가 카드 + 관할 카드(서울 변형 포함) 2건이 돼야 한다.
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false,
+            ),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 4000,
+                "임기제 공무원 및 무기계약직 근로자 전원", false,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["definition_conflicts"], 2, "새 변형이면 관할 카드도 방출: {st2}");
+    let dconf2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    let seoul_card: Value = dconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["family"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {dconf2}"));
+    assert_eq!(seoul_card["variants"].as_array().unwrap().len(), 3, "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_national_cycle_restated_by_non_ext_ordinance_edge_is_not_duplicated_m1() {
+    let root = tmpdir("dl_nat_cycle_restate");
+
+    // INV-10 양성: 국가법령 순환(신청→통보 -10, 통보→신청 +5)이 이미 방출되는데 서울 조례가
+    // 같은 간선(통보→신청 +5)을 비외부(ext=false)로 재진술하면 국가 카드 1건만 방출한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 4000, "통보", "신청", 5, false),
+            dl_row(
+                "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 5, false,
+            ),
+        ],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["farkas_conflicts"], 1, "국가 순환 카드 1건만(서울 재진술 중복 없음): {st1}");
+    let fconf1 = fs::read_to_string(out1.join("farkas_conflicts.jsonl")).unwrap();
+    let frow1: Value = serde_json::from_str(fconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(frow1["fam"], "임기시험법", "{fconf1}");
+    assert!(!fconf1.contains("서울특별시"), "재진술 관할 카드가 나오면 안 된다: {fconf1}");
+
+    // INV-10 음성 대조: 서울 조례가 국가 간선과 다른 가중치(+3)의 새 간선을 보태면
+    // 국가 순환 1건 + 서울 관할 새 순환 1건(간선 -10 +3 = -7 < 0)으로 2건이 돼야 한다.
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 4000, "통보", "신청", 5, false),
+            dl_row(
+                "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 3, false,
+            ),
+        ],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["farkas_conflicts"], 2, "국가 순환 + 서울 새 간선 순환: {st2}");
+    let fconf2 = fs::read_to_string(out2.join("farkas_conflicts.jsonl")).unwrap();
+    assert!(fconf2.contains("임기시험법@서울특별시"), "서울 관할 카드가 있어야 한다: {fconf2}");
+    let seoul_card: Value = fconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["fam"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {fconf2}"));
+    assert!(seoul_card.to_string().contains("서울특별시 임기시험 조례"), "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
