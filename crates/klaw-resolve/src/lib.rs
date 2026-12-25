@@ -795,11 +795,12 @@ fn de_expired<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ExpRow>, D::Error> 
 pub struct Law {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    /// 정체성 칸은 `klaw.law_identity.v1` 규약대로 null·누락·빈값을 같게 접는다 (#85).
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub old_version: bool,
     /// 판본 칸(`effective` 시행일·`doc_date` 문서일·`mst` 법령일련번호).
     /// `record_id`에서 같은 `id`의 다중 판본을 가른다 (#2).
@@ -813,7 +814,7 @@ pub struct Law {
     pub own_name: Option<String>,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     #[serde(default)]
     pub annex_known: bool,
@@ -852,6 +853,28 @@ struct CanonicalLawIdentityPayload {
 
 fn nfc(s: &str) -> String {
     s.nfc().collect()
+}
+
+/// 정체성 문자열 칸(`kind`·`doc`). null·누락은 빈 문자열로 접고(klaw-num·klaw-check와
+/// 동일 규약, #85), 문자열이 아닌 다른 형은 손상 입력이라 오류로 낸다.
+fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
+/// 정체성 참거짓 칸(`old_version`·`context`). null·누락은 거짓으로 접고(#85),
+/// 문자열 `"false"`·숫자 등 다른 형은 판정이 뒤집히지 않게 오류로 낸다.
+fn de_null_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::Bool(b) => Ok(b),
+        other => Err(D::Error::custom(format!("정체성 칸이 참거짓이 아니다: {other}"))),
+    }
 }
 
 /// 판본 칸(`effective`·`doc_date`·`mst`). 누락·null은 빈 문자열, 문자열은 그대로,
@@ -9239,5 +9262,37 @@ mod tests {
         nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
         nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
         assert_eq!(mk(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        assert_eq!(
+            mk(full).record_id().0,
+            "c416d1f05cbeb0dcbb8ea6553f2cca583bb5387dcd70450f32a50e7c434b90c7",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 정체성 칸 null 접기 (#85 validNB1): kind/doc null = "", old_version/context null = false = 누락.
+        let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
+            "old_version": false, "context": false, "articles": []});
+        let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(mk(empty.clone()).record_id(), mk(missing).record_id(), "빈값·거짓은 누락과 같다");
+        for key in ["kind", "doc", "old_version", "context"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
+        }
+        // 음성 대조: null 접기가 다른 형까지 삼키면 안 된다.
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("doc", serde_json::json!(3)),
+            ("old_version", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut v = empty.clone();
+            v[key] = val;
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 비문자열·비참거짓은 오류다");
+        }
     }
 }

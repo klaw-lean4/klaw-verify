@@ -129,6 +129,18 @@ fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     }
 }
 
+/// 정체성 문자열 칸(`kind`·`doc`). null·누락은 빈 문자열로 접고(klaw-num·klaw-check와
+/// 동일 규약, #85), 문자열이 아닌 다른 형은 손상 입력이라 오류로 낸다.
+/// 참거짓 칸(`context`·`old_version`)의 null 거부는 #765 규약대로 유지한다.
+fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Value::deserialize(d)?;
+    match v {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s),
+        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
 /// 법령 `expired` 행: `[art, para, item, [y, m, d], passed]`. 모양·달력 오류는 읽기에서 오류로 낸다 (#840).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpRow {
@@ -291,7 +303,7 @@ pub struct Annex {
 pub struct Law {
     pub id: Value,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
     #[serde(default)]
     pub file: String,
@@ -312,7 +324,7 @@ pub struct Law {
     #[serde(default)]
     pub amendment: String,
     /// `doc` (보조 문서 종류), `old_version` (연혁 문서). 현행 국가법령 본문이 아니면 단위 스캔을 하지 않는다 (#841).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
     #[serde(default, deserialize_with = "de_old_version")]
     pub old_version: Flag,
@@ -578,7 +590,7 @@ where
 pub struct LawHead {
     pub id: Value,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
     #[serde(default)]
     pub file: String,
@@ -592,7 +604,7 @@ pub struct LawHead {
     pub doc_date: String,
     #[serde(default, deserialize_with = "de_edition")]
     pub mst: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
     #[serde(default, deserialize_with = "de_old_version")]
     pub old_version: Flag,
@@ -1737,5 +1749,52 @@ mod tests {
         let mut body = base_law_json();
         body["articles"][0]["text"] = json!("제1조(목적) 5일 이내");
         assert_eq!(law_from(body).record_id(), a.record_id(), "본문 변경은 정체성을 바꾸지 않는다");
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base_law_json();
+        full["effective"] = json!("20260101");
+        full["doc_date"] = json!("20251225");
+        full["mst"] = json!("123456");
+        assert_eq!(
+            law_from(full).record_id().0,
+            "c416d1f05cbeb0dcbb8ea6553f2cca583bb5387dcd70450f32a50e7c434b90c7",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 정체성 문자열 칸 null 접기 (#85 validNB1): kind/doc null = "" = 누락.
+        // 참거짓 칸(context·old_version) null 거부는 #765 규약이라 여기서 접지 않는다.
+        let empty = json!({"id": "L1", "name": "시험법", "kind": "", "doc": "", "articles": []});
+        let missing = json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(law_from(empty.clone()).record_id(), law_from(missing).record_id(), "빈값은 누락과 같다");
+        for key in ["kind", "doc"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(law_from(v).record_id(), law_from(empty.clone()).record_id(), "{key} null은 빈값과 같다");
+            let mut bad = empty.clone();
+            bad[key] = json!(3);
+            assert!(serde_json::from_value::<Law>(bad).is_err(), "{key} 비문자열은 오류다");
+        }
+        // 골격(compact) 빠른 경로 보존 (#85 validNB2): context 골격이
+        // doc/old_version/doc_date/mst/effective를 떨어뜨리면 정체성과
+        // out_of_sem_scope 판정이 함께 갈린다.
+        let skel = json!({"id": "L1", "name": "시험법", "kind": "법률", "context": true,
+            "doc": "oldAndNew", "old_version": true,
+            "effective": "20260101", "doc_date": "20251225", "mst": "123456",
+            "articles": [{"code": 1000, "text": "", "deleted": false, "paras": []}],
+            "annexes": []});
+        let line = serde_json::to_string(&skel).unwrap();
+        let got = match Law::read_line(&line, true).expect("skeleton line") {
+            Line::Law(l) => *l,
+            Line::ErrLine { .. } => panic!("골격 줄이 오류 줄로 읽혔다"),
+        };
+        assert_eq!(got.doc, "oldAndNew", "골격 경로는 doc를 보존한다");
+        assert!(got.old_version.0, "골격 경로는 old_version을 보존한다");
+        assert_eq!(got.doc_date, "20251225", "골격 경로는 doc_date를 보존한다");
+        assert_eq!(got.mst, "123456", "골격 경로는 mst를 보존한다");
+        assert!(got.out_of_sem_scope(), "보존된 doc/old_version이 범위 판정에 닿는다");
+        assert_eq!(
+            got.record_id(),
+            law_from(skel).record_id(),
+            "골격 경로 정체성은 전체 파싱과 같다"
+        );
     }
 }

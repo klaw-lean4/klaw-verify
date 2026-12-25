@@ -897,6 +897,18 @@ mod level_tests {
             "정적 구조체 직렬화는 BTreeMap 사전순 정규 JSON 과 바이트 단위로 같아야 한다"
         );
 
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // klaw-tables·klaw-resolve·klaw-check와 같은 해시를 고정해 칸 순열 뮤턴트를 잡는다.
+        let mut full = unit_json();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        assert_eq!(
+            Law::from_value(&full).record_id().0,
+            "c416d1f05cbeb0dcbb8ea6553f2cca583bb5387dcd70450f32a50e7c434b90c7",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+
         let mut body_changed = unit_json();
         body_changed["articles"][0]["text"] =
             serde_json::json!("제1조(목적) 200만원으로 개정");

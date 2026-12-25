@@ -5478,6 +5478,37 @@ mod tests {
         assert_eq!(mk(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
         let round = Law::from_cached(a.to_cached());
         assert_eq!(round.record_id(), a.record_id(), "캐시 왕복은 정체성을 바꾸지 않는다");
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // effective/doc_date 교환 뮤턴트는 빈 칸 기준 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        let f = mk(full);
+        assert_eq!(
+            f.record_id().0,
+            "c416d1f05cbeb0dcbb8ea6553f2cca583bb5387dcd70450f32a50e7c434b90c7",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 비어 있지 않은 정체성 칸의 캐시 왕복 (#85 validNB2): to_cached가
+        // mst/effective_raw/doc_date_raw를 떨어뜨리면 해시가 갈린다.
+        let cached = f.to_cached();
+        assert_eq!(cached.kind, "법률");
+        assert_eq!(cached.mst, "123456");
+        assert_eq!(cached.effective_raw, "20260101");
+        assert_eq!(cached.doc_date_raw, "20251225");
+        let f_round = Law::from_cached(cached);
+        assert_eq!(f_round.record_id(), f.record_id(), "판본 만재 캐시 왕복은 정체성을 바꾸지 않는다");
+        // 정체성 칸 null 접기 (#85 validNB1): kind/doc null = "", old_version/context null = false = 누락.
+        let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
+            "old_version": false, "context": false, "articles": []});
+        let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(mk(empty.clone()).record_id(), mk(missing).record_id(), "빈값·거짓은 누락과 같다");
+        for key in ["kind", "doc", "old_version", "context"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
+        }
     }
 }
 
