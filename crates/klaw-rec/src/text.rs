@@ -93,7 +93,7 @@ pub fn rx() -> &'static Rx {
         fault: PyRe::new(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*"),
         fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
         // 병렬·선택 위임, 별표/별지 위임, 행정규칙 위임, 조례 위임(자치규칙 병렬 체인 보존 포함)을 함께 본다 (#579, #587, #93, #95).
-        deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로만|으로|로써|로만|로|이|가|에서는|에서만|에서|에[ \t]*의하여|에)[ \t]*(?:(?:따로|별도로|직접)[ \t]*)?(?:정하는|정한(?!다)|정할[ \t]*수[ \t]*있는|정하도록[ \t]*한(?!다))"),
+        deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로써만|으로써|으로만|으로|로써만|로써|로만|로|이|가|에서는|에서만|에서|에[ \t]*의하여서만|에[ \t]*의하여만|에[ \t]*의하여서|에[ \t]*의하여|에)[ \t]*(?:(?:따로|별도로|직접)[ \t]*)?(?:정하는|정한(?!다)|정할[ \t]*수[ \t]*있는|정하도록[ \t]*한(?!다))"),
         deleg_tok: PyRe::anchored(r"((?:대통령령|총리령|고시|훈령|예규|지침|[가-힣]*?(?:부령|조례|규칙)))(?:\z|[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*)"),
         deleg_notice: PyRe::new(r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장|교육감|(?:지방자치단체|중앙행정기관|관계[ \t]*행정기관|행정기관)의?[ \t]*장)(?:이|가)?[ \t]*정하여[ \t]*고시하는"),
         ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
@@ -341,14 +341,257 @@ fn strip_prohib_head(a: &str) -> Option<&str> {
     None
 }
 
+fn starts_with_neg_an(s: &str) -> bool {
+    s.starts_with("아니")
+        || s.starts_with("안 ")
+        || s.starts_with("안\t")
+        || s.starts_with("안된")
+        || s.starts_with("안되")
+        || s.starts_with("안됨")
+}
+
+fn is_neg2_after_stem(s: &str) -> bool {
+    // 1차 부정 어간(`아니`/`않`/`못`) 직후에 결합하는 2차 부정(삼중부정 = 금지 의무/허용):
+    // `금지하지/되지 아니할 수 없다`, `금지하지 아니하여서는 아니 된다`, `금지하지 않으면 아니 된다`,
+    // `금지하지 못하는 것은 아니다` 등 (#93 validNB-1/2).
+    let s = s.trim_start();
+    if [
+        "할 수 없", "할수 없", "할 수는 없", "할수는 없", "할 수도 없", "할수도 없",
+        "할 수밖에 없", "할수밖에 없", "을 수 없", "을수 없", "을 수는 없", "을수는 없",
+        "을 수도 없", "을수도 없", "을 수밖에 없", "을수밖에 없",
+        "하는 것은 허용되지", "하는 것은 허용하지", "는 것은 허용되지", "는 것은 허용하지",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+    {
+        return true;
+    }
+    for prefix in [
+        "하여서는", "하여서도", "해서는", "해서도", "아서는", "아서도", "어서는", "어서도",
+        "하면", "으면", "하고는", "하고서는", "고는", "고서는",
+        "하는 것은", "하는 것도", "하는 것이", "하는 바는", "하는 바가",
+        "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
+        "한 것은", "한 것도", "한 것이", "은 것은", "은 것도", "은 것이",
+    ] {
+        if let Some(r) = s.strip_prefix(prefix) {
+            let r = r.trim_start();
+            if starts_with_neg_an(r) || r.starts_with('못') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_double_neg_prohib(tail: &str) -> bool {
+    // 1) 금지행위·금지사항 등 명사 합성어는 위임 금지 서술어가 아니다.
+    if ["금지행위", "금지사항", "금지대상", "금지규정"]
+        .iter()
+        .any(|w| tail.starts_with(w))
+    {
+        return true;
+    }
+    // 2) 어간 부정(`금지하지/금지되지/금지시키지/금지치` + 보조사 `는/도` + `아니/않/못`), 단 2차 부정(삼중부정) 결합 시 제외.
+    for stem in ["금지하지", "금지되지", "금지시키지", "금지치"] {
+        if let Some(after_ji) = tail.strip_prefix(stem) {
+            let after_aux = after_ji
+                .strip_prefix('는')
+                .or_else(|| after_ji.strip_prefix('도'))
+                .unwrap_or(after_ji)
+                .trim_start();
+            for neg1 in ["아니", "않", "못"] {
+                if let Some(after_neg1) = after_aux.strip_prefix(neg1) {
+                    return !is_neg2_after_stem(after_neg1);
+                }
+            }
+        }
+    }
+    // 3) 불가능형(`금지할/금지될/금지시킬 수(는/도) 없다`), 단 `밖에 없다` 필연형 및 뒤이은 2차 부정(`없는 것은 아니다` 등) 제외.
+    for p in [
+        "금지할 수 없", "금지할수 없", "금지할 수는 없", "금지할수는 없", "금지할 수도 없", "금지할수도 없",
+        "금지될 수 없", "금지될수 없", "금지될 수는 없", "금지될수는 없", "금지될 수도 없", "금지될수도 없",
+        "금지시킬 수 없", "금지시킬수 없", "금지시킬 수는 없", "금지시킬수는 없", "금지시킬 수도 없", "금지시킬수도 없",
+    ] {
+        if let Some(after_eop) = tail.strip_prefix(p) {
+            let neg2 = [
+                "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
+                "어서는", "어서도", "으면", "고는",
+            ]
+            .iter()
+            .any(|k| {
+                after_eop
+                    .strip_prefix(k)
+                    .is_some_and(|r| starts_with_neg_an(r.trim_start()))
+            });
+            return !neg2;
+        }
+    }
+    // 4) 당위적 금지 부정(`금지해서는/하여서는/되어서는/돼서는/시켜서는 아니/안 된다`), 단 `아니 되는 것은 아니다` 제외.
+    for p in [
+        "금지해서는", "금지해서도", "금지하여서는", "금지하여서도",
+        "금지되어서는", "금지되어서도", "금지돼서는", "금지돼서도",
+        "금지시켜서는", "금지시켜서도",
+    ] {
+        if let Some(r) = tail.strip_prefix(p) {
+            let r = r.trim_start();
+            if starts_with_neg_an(r) {
+                let neg2 = ["되는 것은", "되는 것도", "되는 것이", "된 것은"]
+                    .iter()
+                    .any(|k| {
+                        r.find(k)
+                            .is_some_and(|i| starts_with_neg_an(r[i + k.len()..].trim_start()))
+                    });
+                return !neg2;
+            }
+        }
+    }
+    // 5) 분열문 부정(`금지하는/되는/한/된 것은 아니다`).
+    for p in [
+        "금지하는 것은", "금지하는 것도", "금지하는 것이", "금지하는 바는", "금지하는 바가",
+        "금지되는 것은", "금지되는 것도", "금지되는 것이", "금지되는 바는", "금지되는 바가",
+        "금지한 것은", "금지한 것도", "금지한 것이", "금지된 것은", "금지된 것도", "금지된 것이",
+    ] {
+        if let Some(r) = tail.strip_prefix(p) {
+            if starts_with_neg_an(r.trim_start()) {
+                return true;
+            }
+        }
+    }
+    // 6) `금지하는 규정(조항)은/을 두지 아니한다·둘 수 없다`: 금지 규정을 두지 않는 이중부정(삼중부정 제외).
+    if (tail.starts_with("금지하는 규정") || tail.starts_with("금지하는 조항"))
+        && !tail.contains("것은 아니")
+        && !tail.contains("것도 아니")
+        && !tail.contains("것이 아니")
+        && [
+            "두지 아니", "두지 않", "두지는 아니", "두지는 않", "두지도 아니", "두지도 않",
+            "둘 수 없", "둘수 없", "둘 수는 없", "둘수는 없", "둘 수도 없",
+            "두지 못", "두지는 못", "두어서는 아니", "두어서는 안 ", "두어서는 안된",
+        ]
+        .iter()
+        .any(|w| tail.contains(w))
+        && !["두지 아니할 수 없", "두지 않을 수 없", "두지 아니하여서는", "두지 않으면"]
+            .iter()
+            .any(|w| tail.contains(w))
+    {
+        return true;
+    }
+    false
+}
+
+fn obj_segment_consumed(seg: &str) -> bool {
+    let s = seg.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if [
+        "막론하", "불문하", "불구하", "제외하", "포함하", "비롯하", "위하", "통하",
+        "대신하", "고려하", "감안하", "참작하", "방지하", "해치", "해칠", "침해하",
+        "이유로", "사유로", "원인으로", "근거로", "목적으로", "조건으로", "전제로",
+        "대상으로", "기준으로", "원칙으로", "예외로", "두지", "둠이 없", "함이 없",
+        "거쳐", "거치", "넘어", "들어", "삼아", "삼고",
+    ]
+    .iter()
+    .any(|w| s.contains(w))
+    {
+        return true;
+    }
+    s.split_whitespace().any(|tok| {
+        let t = tok.trim_end_matches(',');
+        [
+            "하고", "하고는", "하고도", "하고서", "하고서는", "하며", "하면서",
+            "하여", "해서", "하되", "하면", "하더라도", "하거나", "하기", "하므로",
+            "않고", "않고는", "않으며", "아니하고", "아니하고는", "아니하며", "못하고",
+        ]
+        .iter()
+        .any(|suf| t.ends_with(suf))
+    })
+}
+
+fn has_unconsumed_object_particle(between: &str) -> bool {
+    // 공백 단위 어절 중 목적격 조사(`…을`·`…를`)로 끝나는 어절을 찾되,
+    // `어떠한 경우를 막론하고`·`이유 여하를 불문하고`·`공익을 위하여`처럼 뒤따르는 부사절 용언이
+    // 그 목적어를 소비하면 `금지`의 별개 목적어로 보지 않는다 (#93 validNB-2).
+    let mut obj_ends = Vec::new();
+    let mut idx = 0;
+    for raw in between.split_whitespace() {
+        let pos = between[idx..].find(raw).unwrap() + idx;
+        let end = pos + raw.len();
+        idx = end;
+        let tok = raw.trim_end_matches(',');
+        if tok.chars().count() >= 2
+            && !matches!(tok, "마을" | "가을" | "고을" | "노을")
+            && (tok.ends_with('을') || tok.ends_with('를'))
+        {
+            obj_ends.push((pos, end));
+        }
+    }
+    for (i, &(_, end)) in obj_ends.iter().enumerate() {
+        let next_pos = obj_ends.get(i + 1).map_or(between.len(), |&(p, _)| p);
+        let seg = between[end..next_pos].trim().trim_start_matches(',').trim();
+        if i + 1 < obj_ends.len() && matches!(seg, "" | "또는" | "및" | "이나" | "거나") {
+            continue;
+        }
+        if !obj_segment_consumed(seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn between_breaks_prohib_target(between: &str) -> bool {
+    let b = between.trim_start();
+    if b.is_empty() {
+        return false;
+    }
+    // 1) `것을 위반하여 … 금지한다`·`것을 어기면 … 금지한다`: 앞 절이 `것을`을 이미 목적어로 소비함.
+    if ["위반", "어기", "어겨", "어긴"].iter().any(|p| b.starts_with(p)) {
+        return true;
+    }
+    // 2) 단서 전환(`다만,`)이나 긍정 서술 종결 연결(`허용하되`·`인정하며`·`따르되` 등).
+    //    `허용하지 아니하고 금지한다`·`허용하는 것이 아니라 금지한다` 같은 부정 연결은 제외한다 (#93 validNB-2).
+    if ["다만,", "다만 ", "따르되", "따르고", "따르며", "따르나"]
+        .iter()
+        .any(|w| b.contains(w))
+    {
+        return true;
+    }
+    for stem in ["허용", "인정", "유효", "가능", "존중", "보장"] {
+        let mut search_from = 0;
+        while let Some(rel) = b[search_from..].find(stem) {
+            let after_stem = &b[search_from + rel + stem.len()..];
+            search_from += rel + stem.len();
+            for end in [
+                "하되", "하며", "하나", "하지만", "되되", "되며", "되나", "되지만",
+                "하는 한편", "하는 반면", "되는 한편", "되는 반면",
+            ] {
+                if after_stem.starts_with(end) {
+                    return true;
+                }
+            }
+            for end in ["하고", "되고"] {
+                if let Some(after_go) = after_stem.strip_prefix(end) {
+                    let ag = after_go.trim_start();
+                    if !ag.starts_with("있지 아니")
+                        && !ag.starts_with("있지 않")
+                        && !ag.starts_with("있는 것은 아니")
+                        && !ag.starts_with("있는 것이 아니")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // 3) 부사절에 소비되지 않은 별개 목적어(`…을`·`…를`)가 `금지` 앞에 놓인 경우.
+    has_unconsumed_object_particle(b)
+}
+
 /// 위임 표현 뒤가 그 위임 자체를 금지하는 문장인가 (`조례로 정하는 것을 금지한다`) (#821, #93).
 /// 뒤 절의 금지 대상 언급(`정하는 사항은 금지행위와 구분한다`·`정하는 바에 따라 금지한다`)과
-/// 이중부정(`정하는 것을 금지하지 아니한다`·`금지하지는 아니한다`·`금지하지 못한다`·`금지하는 것은 아니다`·
-/// `금지할 수 없다`·`금지할 수는 없다`·`금지해서는 아니 된다`·`금지하는 규정은 두지 아니한다`)은
-/// 위임 금지가 아니다 (#22 리뷰, #93 validNB-1/2).
-/// 의존명사 `것`/`바` 뒤 보조사 결합(`것만을`·`것까지는`·`것조차`·`바까지는` 등)과 긴 부사구 개재도
-/// 단일 문장·절 경계(최대 120자) 안에서 함께 억제하되, 다른 목적어(`…을`·`…를`)나 앞 절 종결 연결이 끼면
-/// 뒤 절의 금지로 본다 (#93 validNB-1).
+/// 능동·피동 이중부정(`금지하지/되지 아니한다`·`금지할/될 수 없다`·`금지해서는/되어서는 아니 된다` 등)은
+/// 위임 금지가 아니며, 삼중부정 의무형(`금지하지 아니하여서는 아니 된다`·`금지되지 아니할 수 없다`·
+/// `금지하지 않으면 아니 된다`)과 부사절 개재(`어떠한 경우를 막론하고 금지한다`·`허용하지 아니하고 금지한다`)는
+/// 위임 금지로 억제한다 (#22 리뷰, #93 validNB-1~3).
 pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
     let clause = after.split(['.', ';', '\n']).next().unwrap_or("");
     let bounded: String = clause.trim_start().chars().take(120).collect();
@@ -358,134 +601,59 @@ pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
     let rest = rest.trim_start();
     if let Some(pos) = rest.find("금지") {
         let tail = &rest[pos..];
-        // 삼중부정(`금지하지 아니할 수 없다`·`금지하지 못하는 것은 아니다` = 금지 의무/허용)은 이중부정 예외에서 제외한다.
-        let triple_neg = [
-            "금지하지 아니할 수 없",
-            "금지하지 않을 수 없",
-            "금지하지 아니할 수는 없",
-            "금지하지 않을 수는 없",
-            "금지하지 못하는 것은 아니",
-            "금지하지 못하는 것도 아니",
-            "금지하지는 못하는 것은 아니",
-            "금지하지는 못하는 것도 아니",
-            "금지할 수 없는 것은 아니",
-            "금지할 수 없는 것도 아니",
-            "금지할 수는 없는 것은 아니",
-            "금지할 수는 없는 것도 아니",
-            "금지할수 없는 것은 아니",
-            "금지할수는 없는 것은 아니",
-            "금지하지 아니하는 것은 아니",
-            "금지하지 않는 것은 아니",
-            "금지하지는 아니하는 것은 아니",
-            "금지하지는 않는 것은 아니",
-            "금지되지 아니하는 것은 아니",
-            "금지되지 않는 것은 아니",
-            "금지되지는 아니하는 것은 아니",
-            "금지되지는 않는 것은 아니",
-        ]
-        .iter()
-        .any(|w| tail.starts_with(w));
-        // 금지행위·금지사항 같은 명사 합성과 이중부정은 위임 금지가 아니다.
-        if !triple_neg
-            && [
-                "금지행위",
-                "금지사항",
-                "금지대상",
-                "금지규정",
-                "금지하지 아니",
-                "금지하지 않",
-                "금지하지는 아니",
-                "금지하지는 않",
-                "금지하지도 아니",
-                "금지하지도 않",
-                "금지하지 못",
-                "금지하지는 못",
-                "금지되지 아니",
-                "금지되지 않",
-                "금지되지는 아니",
-                "금지되지는 않",
-                "금지되지도 아니",
-                "금지되지도 않",
-                "금지하는 것은 아니",
-                "금지하는 것도 아니",
-                "금지할 수 없",
-                "금지할수 없",
-                "금지할 수는 없",
-                "금지할수는 없",
-                "금지할 수도 없",
-                "금지할수도 없",
-                "금지해서는 아니",
-                "금지해서는 안",
-                "금지하여서는 아니",
-                "금지하여서는 안",
-            ]
-            .iter()
-            .any(|w| tail.starts_with(w))
-        {
+        if is_double_neg_prohib(tail) {
             return false;
         }
-        // `금지하는 규정(조항)은/을 두지 아니한다·않는다`: 금지 규정 자체를 두지 않는 이중부정.
-        if (tail.starts_with("금지하는 규정") || tail.starts_with("금지하는 조항"))
-            && !tail.contains("것은 아니")
-            && !tail.contains("것도 아니")
-            && [
-                "두지 아니",
-                "두지 않",
-                "두지는 아니",
-                "두지는 않",
-                "둘 수 없",
-                "둘 수는 없",
-                "두지 못",
-            ]
-            .iter()
-            .any(|w| tail.contains(w))
-        {
-            return false;
-        }
-        // `것을` 과 `금지` 사이에 다른 목적어(`…을`·`…를`)나 앞 절 긍정 서술 종결이 끼면 뒤 절의 금지다.
-        let between = &rest[..pos];
-        if between.contains(['을', '를'])
-            || [
-                "허용하",
-                "인정하",
-                "유효하",
-                "가능하",
-                "존중하",
-                "보장하",
-                "따르되",
-                "따르고",
-                "따르며",
-                "다만,",
-                "다만 ",
-            ]
-            .iter()
-            .any(|w| between.contains(w))
-        {
+        if between_breaks_prohib_target(&rest[..pos]) {
             return false;
         }
         return true;
     }
-    [
-        "아니 된다",
-        "아니된다",
-        "못한다",
-        "하지 못한다",
-        "하지못한다",
-        "수 없다",
-        "수없다",
-        "할 수 없다",
-        "할 수없다",
-        "할수 없다",
-        "할수없다",
-        "허용하지 아니",
-        "허용하지 않",
-        "허용되지 아니",
-        "허용되지 않",
-        "않는다",
-        "불가",
-    ]
-    .iter()
-    .any(|w| rest.starts_with(w))
+    for stem in ["허용하지", "허용되지"] {
+        if let Some(pos) = rest.find(stem) {
+            let after_ji = &rest[pos + stem.len()..];
+            let after_aux = after_ji
+                .strip_prefix('는')
+                .or_else(|| after_ji.strip_prefix('도'))
+                .unwrap_or(after_ji)
+                .trim_start();
+            for neg1 in ["아니", "않", "못"] {
+                if let Some(after_neg1) = after_aux.strip_prefix(neg1) {
+                    if is_neg2_after_stem(after_neg1) {
+                        return false;
+                    }
+                    return !between_breaks_prohib_target(&rest[..pos]);
+                }
+            }
+        }
+    }
+    for p in [
+        "할 수 없", "할 수없", "할수 없", "할수없", "할 수는 없", "할수는 없", "수 없", "수없",
+    ] {
+        if let Some(after_eop) = rest.strip_prefix(p) {
+            let neg2 = ["는 것은", "는 것도", "는 것이", "어서는", "으면"]
+                .iter()
+                .any(|k| {
+                    after_eop
+                        .strip_prefix(k)
+                        .is_some_and(|r| starts_with_neg_an(r.trim_start()))
+                });
+            return !neg2;
+        }
+    }
+    for p in ["하지 못", "하지못", "못"] {
+        if let Some(after_mot) = rest.strip_prefix(p) {
+            if is_neg2_after_stem(after_mot) {
+                return false;
+            }
+            if after_mot.starts_with("한다") || after_mot.starts_with("함") || after_mot.starts_with("하는") {
+                return true;
+            }
+        }
+    }
+    ["아니 된다", "아니된다", "안 된다", "안된다", "않는다", "불가"]
+        .iter()
+        .any(|w| rest.starts_with(w))
 }
 
 pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
