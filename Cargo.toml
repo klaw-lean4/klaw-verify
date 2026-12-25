@@ -9,7 +9,6 @@ fancy-regex = "0.14"
 indexmap = "2"
 klaw-check = { path = "crates/klaw-check" }
 klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
-klaw-norm = { path = "crates/klaw-norm" }
 klaw-rec = { path = "crates/klaw-rec" }
 klaw-resolve = { path = "crates/klaw-resolve" }
 klaw-sem = { path = "crates/klaw-sem" }

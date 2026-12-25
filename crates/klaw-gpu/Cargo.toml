@@ -3,7 +3,7 @@ name = "klaw-gpu"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100"
-description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with canonical SPPF DAG reconstruction and CPU fallback (#456)"
+description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley kernels with canonical SPPF DAG reconstruction and CPU fallback (#456)"
 license = "Apache-2.0"
 publish = false
 autobins = false
@@ -18,8 +18,6 @@ path = "src/main.rs"
 
 [dependencies]
 bytemuck.workspace = true
-klaw-knp.workspace = true
-klaw-norm.workspace = true
 ksem-earley.workspace = true
 ksem-front.workspace = true
 libloading.workspace = true
