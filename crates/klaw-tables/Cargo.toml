@@ -13,6 +13,7 @@ name = "klaw-tables"
 path = "src/main.rs"
 
 [dependencies]
+klaw-spec.workspace = true
 klaw-xml.workspace = true
 num-bigint.workspace = true
 num-integer.workspace = true

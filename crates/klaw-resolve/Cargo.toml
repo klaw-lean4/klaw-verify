@@ -17,6 +17,7 @@ name = "klaw-resolve"
 path = "src/main.rs"
 
 [dependencies]
+klaw-spec.workspace = true
 klaw-xml.workspace = true
 libc.workspace = true
 rayon.workspace = true
@@ -24,3 +25,4 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+unicode-normalization.workspace = true

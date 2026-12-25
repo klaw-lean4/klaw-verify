@@ -670,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "fancy-regex",
  "indexmap",
+ "klaw-spec",
  "klaw-xml",
  "libc",
  "rayon",
@@ -678,6 +679,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -792,6 +794,7 @@ dependencies = [
 name = "klaw-resolve"
 version = "0.1.0"
 dependencies = [
+ "klaw-spec",
  "klaw-xml",
  "libc",
  "rayon",
@@ -799,6 +802,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -833,6 +837,7 @@ dependencies = [
 name = "klaw-tables"
 version = "0.1.0"
 dependencies = [
+ "klaw-spec",
  "klaw-xml",
  "num-bigint",
  "num-integer",
