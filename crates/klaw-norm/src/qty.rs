@@ -637,4 +637,21 @@ mod tests {
         assert_eq!(masked, "  10일 이내");
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "mask_nonbounds too slow: {:?}", t.elapsed());
     }
+    #[test]
+    fn non_unit_fraction_ratio_is_numerator_over_denominator() {
+        // "3분의 2" -> ratio 2/3: numerator=2, denominator=3 (swap mutant [3, 2] must fail).
+        let qs = quantities_ex("3분의 2");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].0, "ratio");
+        assert_eq!((qs[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!(
+            (qs[0].1).1,
+            Some(BigRational::new(BigInt::from(2), BigInt::from(3)))
+        );
+        let qs2 = quantities_ex("3분의 2 이상");
+        assert_eq!(qs2.len(), 1);
+        assert_eq!((qs2[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!((qs2[0].1).1, None);
+    }
+
 }
