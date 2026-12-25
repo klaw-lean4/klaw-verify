@@ -4,7 +4,7 @@ use crate::py::{arr, dumps, pyre, Obj};
 use crate::rec::{bool_field, dumps_get, field, i, int_of, item_of, ksem_label, s};
 use crate::shard::{Grouped, Kind};
 use num_bigint::BigInt;
-use num_rational::BigRational;
+type BigRational = num_rational::Ratio<BigInt>;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

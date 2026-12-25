@@ -1449,7 +1449,7 @@ fn probe_die<W: Write>(w: &mut BufWriter<W>, msg: &str) -> ! {
 fn probe_qty() {
     let stdin = std::io::stdin();
     let mut w = BufWriter::new(std::io::stdout().lock());
-    let fr = |x: &num_rational::BigRational| format!("[{}, {}]", x.numer(), x.denom());
+    let fr = |x: &num_rational::Ratio<num_bigint::BigInt>| format!("[{}, {}]", x.numer(), x.denom());
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,

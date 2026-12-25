@@ -4,7 +4,7 @@ use crate::text::rx;
 use crate::util::*;
 use indexmap::IndexMap;
 use num_bigint::BigInt;
-use num_rational::BigRational;
+type BigRational = num_rational::Ratio<BigInt>;
 use num_traits::{One, Zero};
 
 pub type Q = BigRational;

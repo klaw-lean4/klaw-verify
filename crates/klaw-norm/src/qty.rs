@@ -1,7 +1,7 @@
 //! ksemcheck.quantities_ex / quantities / mask_nonbounds / qual_template / qual_window 포팅.
 use crate::py::{py_int, pyre, strip_all_ws};
 use num_bigint::BigInt;
-use num_rational::BigRational;
+type BigRational = num_rational::Ratio<BigInt>;
 use num_traits::{One, Signed, Zero};
 use regex::Regex;
 use std::sync::OnceLock;
