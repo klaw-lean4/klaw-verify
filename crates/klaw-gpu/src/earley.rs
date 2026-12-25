@@ -433,11 +433,19 @@ fn run_earley_wgpu_chunk(
     s_meta.map_async(wgpu::MapMode::Read, |_| {});
     s_chart.map_async(wgpu::MapMode::Read, |_| {});
     s_comp.map_async(wgpu::MapMode::Read, |_| {});
-    wctx.device.poll(wgpu::Maintain::Wait);
+    wctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("wgpu device poll failed");
 
-    let meta_bytes = s_meta.get_mapped_range();
-    let chart_bytes = s_chart.get_mapped_range();
-    let comp_bytes = s_comp.get_mapped_range();
+    let meta_bytes = s_meta
+        .get_mapped_range()
+        .expect("wgpu meta staging buffer map failed");
+    let chart_bytes = s_chart
+        .get_mapped_range()
+        .expect("wgpu chart staging buffer map failed");
+    let comp_bytes = s_comp
+        .get_mapped_range()
+        .expect("wgpu comp staging buffer map failed");
     let meta_vec = bytemuck::cast_slice::<u8, u32>(&meta_bytes).to_vec();
     let chart_vec = bytemuck::cast_slice::<u8, u32>(&chart_bytes).to_vec();
     let comp_vec = bytemuck::cast_slice::<u8, u32>(&comp_bytes).to_vec();

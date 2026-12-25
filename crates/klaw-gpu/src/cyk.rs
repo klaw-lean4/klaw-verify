@@ -242,8 +242,12 @@ fn run_cyk_wgpu_chunk(
 
     let slice = stage_ok.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    wctx.device.poll(wgpu::Maintain::Wait);
-    let mapped = slice.get_mapped_range();
+    wctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("wgpu device poll failed");
+    let mapped = slice
+        .get_mapped_range()
+        .expect("wgpu staging buffer map failed");
     let ok_flags = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
     drop(mapped);
     stage_ok.unmap();

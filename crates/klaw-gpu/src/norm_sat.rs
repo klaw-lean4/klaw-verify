@@ -117,9 +117,13 @@ fn run_norm_sat_wgpu_chunk(
 
     let slice = stage_buf.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    wctx.device.poll(wgpu::Maintain::Wait);
+    wctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("wgpu device poll failed");
 
-    let mapped = slice.get_mapped_range();
+    let mapped = slice
+        .get_mapped_range()
+        .expect("wgpu staging buffer map failed");
     let out_vec = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
     drop(mapped);
     stage_buf.unmap();
