@@ -404,6 +404,34 @@ mod tests {
         assert!(e.contains("level key is not a pair"), "level 키 오류 문구여야 함: {e}");
     }
 
+    /// #19: split_key 는 원소 0·1개 키, 배열이 아닌 level 키, 잘못된 ok/fail 태그를
+    /// 키 종류(unit/level)를 밝힌 오류로 낸다.
+    #[test]
+    fn issue_19_split_key_rejects_short_nonarray_and_bad_tag_with_kind() {
+        // Negative: 원소 0·1개인 unit/level 키도 쌍 모양 오류여야 한다(없는 원소를 ok/fail 오류로 접지 않는다).
+        for (i, kind, key) in [
+            (0, "unit", json!([])),
+            (0, "unit", json!(["article"])),
+            (1, "level", json!([])),
+            (1, "level", json!(["law"])),
+        ] {
+            let mut t = Total::default();
+            t.c[i].update(&json!([[key, 1]])).unwrap();
+            let e = coverage(&t, &IndexMap::new(), "v", false).unwrap_err();
+            assert!(e.starts_with(&format!("{kind} key is not a pair")), "{kind} 0/1원소 키 오류 문구여야 함: {e}");
+        }
+        // Negative: 배열이 아닌 level 키의 오류 문구는 level 을 밝혀야 한다(unit 으로 오표기 금지).
+        let mut bad_level = Total::default();
+        bad_level.c[1].update(&json!([["law", 1]])).unwrap();
+        let e = coverage(&bad_level, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "level key is not a pair");
+        // Negative: level 키의 잘못된 ok/fail 태그 오류 문구도 level 을 밝혀야 한다.
+        let mut bad_tag = Total::default();
+        bad_tag.c[1].update(&json!([[["law", "OK"], 1]])).unwrap();
+        let e = coverage(&bad_tag, &IndexMap::new(), "v", false).unwrap_err();
+        assert_eq!(e, "level key: ok/fail");
+    }
+
     #[test]
     fn round_like_python() {
         // round(1/32, 4) == 0.0312 (같은 거리는 짝수), round(2/3, 4) == 0.6667, round(1.0, 4) == 1.0
