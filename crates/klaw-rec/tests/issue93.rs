@@ -20,6 +20,9 @@ fn deleg_atoms_emit_ordinance_atom_positive_and_negative() {
             "대통령령 또는 조례로 정하는 기준",
             vec!["위임:대통령령", "위임:조례"],
         ),
+        ("조례 별표 1에서 정하는 기준", vec!["위임:조례"]),
+        ("조례로 정하는 것은 허용된다", vec!["위임:조례"]),
+        ("조례로 정하는 것은 막을 수 없다", vec!["위임:조례"]),
     ] {
         assert_eq!(deleg_atoms(&[txt], &[]), want, "양성: {txt}");
     }
@@ -32,6 +35,8 @@ fn deleg_atoms_emit_ordinance_atom_positive_and_negative() {
         "조례로 정하여서는 아니 된다",
         "조례로 정할 수 없다",
         "조례로 정하지 못한다",
+        "조례안으로 정하는 기준",
+        "조례등으로 정하는 기준",
     ] {
         assert!(
             deleg_atoms(&[txt], &[]).is_empty(),
@@ -48,6 +53,14 @@ fn deleg_atoms_emit_ordinance_atom_positive_and_negative() {
     assert_eq!(
         deleg_atoms(&["환경부령으로 정하는 서식"], &[]),
         vec!["위임:부령"]
+    );
+    // 금지 문장 뒤 별도 문장의 다른 위임은 그대로 방출한다.
+    assert_eq!(
+        deleg_atoms(
+            &["조례로 정하는 것을 금지한다. 세부 사항은 대통령령으로 정하는 바에 따른다."],
+            &[]
+        ),
+        vec!["위임:대통령령"]
     );
 }
 
@@ -190,6 +203,88 @@ fn deleg_atoms_nospace_coordinate_chains_preserve_all_in_scope_atoms() {
         assert!(
             deleg_atoms(&[txt], &[]).is_empty(),
             "무공백 복합/금지 음성: {txt} => {:?}",
+            deleg_atoms(&[txt], &[])
+        );
+    }
+}
+
+#[test]
+fn deleg_atoms_prohibition_polarity_residuals_positive_and_negative() {
+    // validNB-1 이중부정 양성: 금지 자체를 부정하는 문형은 위임을 그대로 방출한다.
+    for txt in [
+        "조례로 정하는 것을 금지하는 것은 아니다",
+        "조례로 정하는 것을 금지할 수 없다",
+        "조례로 정하는 것을 금지해서는 아니 된다",
+        "조례로 정하는 것을 금지하는 규정은 두지 아니한다",
+    ] {
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            vec!["위임:조례"],
+            "이중부정 양성: {txt}"
+        );
+    }
+
+    // validNB-1 음성: `것을` 과 `금지` 사이에 주어·부사가 끼어도 금지 대상은 그 위임이다.
+    for txt in [
+        "조례로 정하는 것을 지방자치단체는 금지한다",
+        "조례로 정하는 것을 원칙적으로는 금지한다",
+        "조례로 정하는 것을 금지하는 것은 맞다",
+        "조례로 정하는 것을 금지할 수 있다",
+        "조례로 정하는 것을 금지하는 규정을 둔다",
+    ] {
+        assert!(
+            deleg_atoms(&[txt], &[]).is_empty(),
+            "주어·부사 개재/단일 금지 음성: {txt} => {:?}",
+            deleg_atoms(&[txt], &[])
+        );
+    }
+
+    // 대조: `것을` 과 `금지` 사이에 다른 목적어(`…을`·`…를`)가 끼면 뒤 절의 금지이므로 위임을 방출한다.
+    for (txt, want) in [
+        (
+            "조례로 정하는 것을 위반하여 영업을 금지한다",
+            vec!["위임:조례"],
+        ),
+        (
+            "조례로 정하는 것을 어기면 해당 행위를 금지한다",
+            vec!["위임:조례"],
+        ),
+    ] {
+        assert_eq!(deleg_atoms(&[txt], &[]), want, "다른 목적어 양성 대조: {txt}");
+    }
+}
+
+#[test]
+fn deleg_atoms_extended_delegation_forms_positive_and_negative() {
+    // validNB-2 양성: `에서는` 연결, 부사 `별도로`·`직접`, `정한`·`정할 수 있는`·`정하도록 한` 문형을 포함한다.
+    for (txt, want) in [
+        ("조례에서는 정하는 바에 따라", vec!["위임:조례"]),
+        ("조례가 정한 기준", vec!["위임:조례"]),
+        ("조례로 정할 수 있는 사항", vec!["위임:조례"]),
+        ("조례에서 정하도록 한 사항", vec!["위임:조례"]),
+        ("조례로 별도로 정하는 사항", vec!["위임:조례"]),
+        ("조례로 직접 정하는 사항", vec!["위임:조례"]),
+        ("조례에서 별도로 정한 기준", vec!["위임:조례"]),
+        (
+            "대통령령 또는 조례가 정한 기준",
+            vec!["위임:대통령령", "위임:조례"],
+        ),
+    ] {
+        assert_eq!(deleg_atoms(&[txt], &[]), want, "확대 문형 양성: {txt}");
+    }
+
+    // validNB-2 음성: 연결 어미가 다르거나 금지·비정형 술어인 문형은 방출하지 않는다.
+    for txt in [
+        "조례에 따라 정한 기준",
+        "조례를 정한 사항",
+        "조례로 정한다",
+        "조례로 정할 수 없다",
+        "조례에서 정하도록 한다",
+        "조례가 정하지 아니한 사항",
+    ] {
+        assert!(
+            deleg_atoms(&[txt], &[]).is_empty(),
+            "확대 문형 음성: {txt} => {:?}",
             deleg_atoms(&[txt], &[])
         );
     }
