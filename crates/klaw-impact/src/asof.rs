@@ -38,10 +38,12 @@
 //!   full document effect (`doc.eff_date <= as_of` with at least one effective
 //!   unit) without deferring that coordinate past `as_of`.
 //! - An active repeal tombstone (`Deleted`/`Expired` with `to = None`) shadows
-//!   every strictly lower coordinate beneath it in the same document, whatever
-//!   the child's `from`/`to` — a descendant cannot outlive a repealed ancestor.
-//!   When a `Live` and a `Deleted` candidate meet at the same coordinate with
-//!   the same `from`/edition, the deletion wins.
+//!   every strictly lower coordinate beneath it in the same document from the
+//!   same or an older edition, whatever the child's `from`/`to` — a descendant
+//!   cannot outlive a repealed ancestor. A child of a strictly newer edition is
+//!   not outliving the older repeal and is kept. When a `Live` and a `Deleted`
+//!   candidate meet at the same coordinate with the same `from`/edition, the
+//!   deletion wins.
 //! - Tie-breaking across candidates sharing a logical coordinate uses a total,
 //!   input-order-independent key covering every `AstUnit` field (`INV-06`), and
 //!   projected units keep their original envelope untouched (`INV-04`).
@@ -341,7 +343,8 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             .entry(edition_key(unit))
             .or_default();
         let sub = sub_coord_key(unit);
-        if unit.envelope.valid_window.from <= as_of {
+        let expired = unit.envelope.valid_window.to.is_some_and(|to| as_of >= to);
+        if unit.envelope.valid_window.from <= as_of && !expired {
             act.has_effective_unit = true;
             act.effective_coords.insert(sub);
         } else {
@@ -400,10 +403,10 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
         }
     }
 
-    let tombstones: Vec<LogicalKey> = winners
+    let tombstones: Vec<(LogicalKey, EditionKey)> = winners
         .iter()
         .filter(|(_, u)| is_indeterminate_tombstone(u))
-        .map(|(k, _)| k.clone())
+        .map(|(k, u)| (k.clone(), edition_key(u)))
         .collect();
 
     let mut projected: Vec<AstUnit> = Vec::with_capacity(winners.len());
@@ -413,9 +416,13 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             continue;
         }
         // An active repeal tombstone shadows every strict descendant, however
-        // its child is windowed and whenever that child starts.
-        let shadowed_by_ancestor_tombstone =
-            tombstones.iter().any(|tk| is_strict_subcoord_of(tk, &key));
+        // its child is windowed and whenever that child starts — except a child
+        // that belongs to a strictly newer edition than the tombstone: that
+        // newer edition's in-force unit is not outliving the older repeal.
+        let winner_edition = edition_key(&winner);
+        let shadowed_by_ancestor_tombstone = tombstones.iter().any(|(tk, tombstone_edition)| {
+            is_strict_subcoord_of(tk, &key) && winner_edition <= *tombstone_edition
+        });
         if shadowed_by_ancestor_tombstone {
             shadowed_count += 1;
             continue;
@@ -1598,5 +1605,257 @@ mod tests {
         assert_eq!(after.units.len(), 1);
         assert_eq!(after.units[0].text, "신 제10조 제1항(조문 선시행)");
         assert_eq!(after.shadowed_count, 2);
+    }
+
+    #[test]
+    fn inv10_expired_newer_edition_unit_does_not_ghost_supersede_old_edition() {
+        // CX1a: newer edition has only an expired unit at the same coordinate
+        // (제10조 제1항). The live old edition unit must survive.
+        let old = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2020-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항",
+            Lifecycle::Live,
+            "2020-01-01",
+            None,
+        );
+        let expired_same = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2020-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "만료된 신 제10조 제1항",
+            Lifecycle::Live,
+            "2020-01-01",
+            Some("2024-01-01"),
+        );
+        let p = project_both_orders(&[old.clone(), expired_same.clone()], "2026-06-01");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "구 제10조 제1항");
+        assert_eq!(p.expired_count, 1);
+        assert_eq!(p.shadowed_count, 0);
+
+        // Boundary: on the exact expiry date (as_of == to) the newer unit is
+        // already expired (same boundary as the main loop), so it must not
+        // supersede the old live unit.
+        let p = project_both_orders(&[old.clone(), expired_same.clone()], "2024-01-01");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "구 제10조 제1항");
+        assert_eq!(p.expired_count, 1);
+        assert_eq!(p.shadowed_count, 0);
+
+        // Negative control: one day before expiry the newer unit is still in
+        // force and supersedes the old edition unit as before.
+        let p = project_both_orders(&[old.clone(), expired_same], "2023-12-31");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "만료된 신 제10조 제1항");
+        assert_eq!(p.expired_count, 0);
+        assert_eq!(p.shadowed_count, 1);
+
+        // CX1b: newer edition has only an expired 제10조 제2항 (different coordinate).
+        let expired_other = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2020-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "만료된 신 제10조 제2항",
+            Lifecycle::Live,
+            "2020-01-01",
+            Some("2024-01-01"),
+        );
+        let p = project_both_orders(&[old.clone(), expired_other], "2026-06-01");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "구 제10조 제1항");
+        assert_eq!(p.expired_count, 1);
+        assert_eq!(p.shadowed_count, 0);
+
+        // Positive control: a newer edition with a live unit still supersedes.
+        let live_new = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2022-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신 제10조 제1항",
+            Lifecycle::Live,
+            "2022-01-01",
+            None,
+        );
+        let p = project_both_orders(&[old, live_new], "2026-06-01");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "신 제10조 제1항");
+        assert_eq!(p.shadowed_count, 1);
+    }
+
+    #[test]
+    fn inv10_pending_newer_edition_with_only_future_unit_does_not_shadow_old_edition() {
+        // M20: the newer edition's document effective date is already reached
+        // (eff_date 2025-01-01 <= as_of) but its only unit (제10조 제2항) starts
+        // in 2027. The old edition's 제10조 제1항 must not be ghost-superseded.
+        let old = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2020-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "구 제10조 제1항",
+            Lifecycle::Live,
+            "2020-01-01",
+            None,
+        );
+        let future_new = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2025-01-01",
+            "제10조",
+            Some(2),
+            None,
+            None,
+            "신 제10조 제2항(2027-01-01 시행)",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let p = project_both_orders(&[old, future_new], "2026-06-01");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "구 제10조 제1항");
+        assert_eq!(p.shadowed_count, 0);
+        assert_eq!(p.not_yet_effective_count, 1);
+        assert_eq!(p.expired_count, 0);
+    }
+
+    #[test]
+    fn inv10_newer_edition_descendant_is_not_shadowed_by_older_edition_repeal_tombstone() {
+        // Old edition MST-1 repeals 제10조 from 2027-01-01. A descendant that
+        // belongs to a strictly newer edition (MST-2) is not outliving that
+        // repeal, while a same-edition descendant still is.
+        let tomb = || {
+            unit_at(
+                CorpusKind::Law,
+                "LAW-A",
+                "MST-1",
+                "2025-01-01",
+                "제10조",
+                None,
+                None,
+                None,
+                "제10조 삭제",
+                Lifecycle::Deleted,
+                "2027-01-01",
+                None,
+            )
+        };
+
+        // B: MST-2 is still upcoming (doc eff 2027-07-01) but its 제10조 제1항
+        // starts early on 2027-01-01 (조문 선시행).
+        let b_child = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-07-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신판 제10조 제1항(조문 선시행)",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let units = [tomb(), b_child];
+        for as_of in ["2027-03-01", "2027-06-01"] {
+            let p = project_both_orders(&units, as_of);
+            assert_eq!(p.units.len(), 1, "{as_of}: {p:?}");
+            assert_eq!(p.units[0].text, "신판 제10조 제1항(조문 선시행)");
+            assert_eq!(p.shadowed_count, 0, "{as_of}: {p:?}");
+            assert_eq!(p.not_yet_effective_count, 0, "{as_of}: {p:?}");
+            assert_eq!(p.expired_count, 0, "{as_of}: {p:?}");
+            assert_eq!(p.indeterminate_end_count, 1, "{as_of}: {p:?}");
+        }
+        // Once the newer edition takes full document effect, the older-edition
+        // repeal tombstone is itself superseded by the newer edition.
+        let after = project_both_orders(&units, "2027-08-01");
+        assert_eq!(after.units.len(), 1, "{after:?}");
+        assert_eq!(after.units[0].text, "신판 제10조 제1항(조문 선시행)");
+        assert_eq!(after.shadowed_count, 1);
+        assert_eq!(after.indeterminate_end_count, 0);
+
+        // F: same upcoming edition, child starting 2027-06-01 (from later than
+        // the tombstone's 2027-01-01).
+        let f_child = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-2",
+            "2027-07-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "신판 제10조 제1항(2027-06-01 선시행)",
+            Lifecycle::Future,
+            "2027-06-01",
+            None,
+        );
+        let f_units = [tomb(), f_child];
+        let p = project_both_orders(&f_units, "2027-06-15");
+        assert_eq!(p.units.len(), 1, "{p:?}");
+        assert_eq!(p.units[0].text, "신판 제10조 제1항(2027-06-01 선시행)");
+        assert_eq!(p.shadowed_count, 0);
+        assert_eq!(p.not_yet_effective_count, 0);
+        assert_eq!(p.expired_count, 0);
+        assert_eq!(p.indeterminate_end_count, 1);
+        let after = project_both_orders(&f_units, "2027-08-01");
+        assert_eq!(after.units.len(), 1, "{after:?}");
+        assert_eq!(after.units[0].text, "신판 제10조 제1항(2027-06-01 선시행)");
+        assert_eq!(after.shadowed_count, 1);
+        assert_eq!(after.indeterminate_end_count, 0);
+
+        // D control: a descendant of the same edition (MST-1) starting later
+        // is still shadowed by the ancestor repeal tombstone.
+        let d_child = unit_at(
+            CorpusKind::Law,
+            "LAW-A",
+            "MST-1",
+            "2025-01-01",
+            "제10조",
+            Some(1),
+            None,
+            None,
+            "같은 판본 늦은 자식",
+            Lifecycle::Live,
+            "2027-06-01",
+            None,
+        );
+        let d_units = [tomb(), d_child];
+        let before = project_both_orders(&d_units, "2027-03-01");
+        assert!(before.units.is_empty(), "{before:?}");
+        assert_eq!(before.shadowed_count, 0);
+        assert_eq!(before.not_yet_effective_count, 1);
+        assert_eq!(before.indeterminate_end_count, 1);
+        let after = project_both_orders(&d_units, "2027-06-01");
+        assert!(after.units.is_empty(), "{after:?}");
+        assert_eq!(after.shadowed_count, 1);
+        assert_eq!(after.indeterminate_end_count, 1);
     }
 }
