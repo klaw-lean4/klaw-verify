@@ -600,6 +600,63 @@ fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
             }
         }
     }
+    // 7) 명사형 불허 용언(`허용`·`인정`·`용납`·`묵인`) 뒤 당위·불가능·어간 부정 종결 (#93 validNB-1 r5):
+    //    `허용되어서는/허용해서는/인정되어서는/용납되어서는 아니(안) 된다`, `용납될/용납할 수 없다`,
+    //    `용납되지/묵인되지 아니한다`, `묵인될 수 없다` 등 금지 자체를 불허하는 서술어는 위임 금지가 아니다.
+    //    삼중부정(`허용되지 아니할 수 없다`, `용납될 수 없는 것은 아니다`)은 위임 금지로 억제한다.
+    for nstem in ["허용", "인정", "용납", "묵인"] {
+        let Some(after_ns) = pred.strip_prefix(nstem) else {
+            continue;
+        };
+        for dstem in [
+            "하여서는", "하여서도", "해서는", "해서도", "되어서는", "되어서도", "돼서는", "돼서도",
+        ] {
+            if let Some(r0) = after_ns.strip_prefix(dstem) {
+                let r = r0.trim_start();
+                if starts_with_neg_an(r) {
+                    let neg2 = ["되는 것은", "되는 것도", "되는 것이", "된 것은"]
+                        .iter()
+                        .any(|k| {
+                            r.find(k)
+                                .is_some_and(|i| starts_with_neg_an(r[i + k.len()..].trim_start()))
+                        });
+                    return !neg2;
+                }
+            }
+        }
+        for mstem in [
+            "할 수 없", "할수 없", "할 수는 없", "할수는 없", "할 수도 없", "할수도 없",
+            "될 수 없", "될수 없", "될 수는 없", "될수는 없", "될 수도 없", "될수도 없",
+        ] {
+            if let Some(after_eop) = after_ns.strip_prefix(mstem) {
+                let neg2 = [
+                    "는 것은", "는 것도", "는 것이", "는 바는", "는 바가",
+                    "어서는", "어서도", "으면", "고는",
+                ]
+                .iter()
+                .any(|k| {
+                    after_eop
+                        .strip_prefix(k)
+                        .is_some_and(|r| starts_with_neg_an(r.trim_start()))
+                });
+                return !neg2;
+            }
+        }
+        for vstem in ["되지", "하지"] {
+            if let Some(after_ji) = after_ns.strip_prefix(vstem) {
+                let after_aux = after_ji
+                    .strip_prefix('는')
+                    .or_else(|| after_ji.strip_prefix('도'))
+                    .unwrap_or(after_ji)
+                    .trim_start();
+                for neg1 in ["아니", "않", "못"] {
+                    if let Some(after_neg1) = after_aux.strip_prefix(neg1) {
+                        return !is_neg2_after_stem(after_neg1);
+                    }
+                }
+            }
+        }
+    }
     false
 }
 
