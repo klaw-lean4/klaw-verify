@@ -27,3 +27,38 @@ pub use wire::{
     BatchEarleyResp, BucketLen, EarleyItemResp, EarleyJobPayload, EarleyPayloadError, WireError,
     KEB1_MAGIC, KEB2_MAGIC, KER1_MAGIC, KGR1_MAGIC,
 };
+
+use std::sync::Once;
+
+/// Logs the first GPU chunk error for one call site before the affected chunk is
+/// routed to the deterministic CPU fallback. Returns `true` only for the first
+/// error at that site so batch loops do not flood stderr.
+pub(crate) fn warn_gpu_fallback_once(once: &'static Once, site: &str, err: &str) -> bool {
+    let mut logged = false;
+    once.call_once(|| {
+        eprintln!(
+            "klaw-gpu warning: {site} GPU chunk failed ({err}); falling back to deterministic CPU for this chunk (further {site} warnings suppressed)"
+        );
+        logged = true;
+    });
+    logged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warn_gpu_fallback_once;
+    use std::sync::Once;
+
+    #[test]
+    fn gpu_fallback_warning_is_logged_once_per_site() {
+        static ONCE: Once = Once::new();
+        assert!(
+            warn_gpu_fallback_once(&ONCE, "test_site", "simulated poll failure"),
+            "first error at a site must be logged"
+        );
+        assert!(
+            !warn_gpu_fallback_once(&ONCE, "test_site", "simulated poll failure"),
+            "repeated errors at the same site must be suppressed"
+        );
+    }
+}

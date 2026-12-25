@@ -79,16 +79,18 @@ pub struct WgpuEngine {
 impl WgpuEngine {
     pub fn try_new() -> Option<Self> {
         let allow_sw = std::env::var("KLAW_GPU_ALLOW_SOFTWARE").ok().as_deref() == Some("1");
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
-            ..Default::default()
-        });
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends =
+            wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(instance_desc);
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
-        }))?;
+            ..Default::default()
+        }))
+        .ok()?;
 
         let info = adapter.get_info();
         if !allow_sw && matches!(info.device_type, wgpu::DeviceType::Cpu) {
@@ -122,8 +124,8 @@ impl WgpuEngine {
                 required_features: wgpu::Features::empty(),
                 required_limits: req_limits.clone(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
             },
-            None,
         ))
         .ok()?;
 
@@ -145,8 +147,8 @@ impl WgpuEngine {
         });
         let earley_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("klaw-earley-pl"),
-            bind_group_layouts: &[&earley_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&earley_bgl)],
+            immediate_size: 0,
         });
         let earley_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("klaw-earley-pipeline"),
@@ -198,15 +200,14 @@ impl GpuContext {
             GpuBackendKind::Cuda => {
                 let cuda = CudaEngine::try_new()?;
                 let max_dispatch_bytes = cuda.max_dispatch_bytes;
-                let adapter_info = wgpu::AdapterInfo {
-                    name: format!("{} [CUDA]", cuda.device_name),
-                    vendor: 0x10de,
-                    device: 0,
-                    device_type: wgpu::DeviceType::DiscreteGpu,
-                    driver: "NVIDIA CUDA Driver API".into(),
-                    driver_info: cuda.arch_label.clone(),
-                    backend: wgpu::Backend::Empty,
-                };
+                let mut adapter_info = wgpu::AdapterInfo::new(
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Noop,
+                );
+                adapter_info.name = format!("{} [CUDA]", cuda.device_name);
+                adapter_info.vendor = 0x10de;
+                adapter_info.driver = "NVIDIA CUDA Driver API".into();
+                adapter_info.driver_info = cuda.arch_label.clone();
                 Some(Arc::new(Self {
                     backend: GpuBackendKind::Cuda,
                     adapter_info,
@@ -217,15 +218,15 @@ impl GpuContext {
             GpuBackendKind::Rocm => {
                 let rocm = RocmEngine::try_new()?;
                 let max_dispatch_bytes = rocm.max_dispatch_bytes;
-                let adapter_info = wgpu::AdapterInfo {
-                    name: format!("{} [ROCm/HIP]", rocm.device_name),
-                    vendor: 0x1002,
-                    device: 0,
-                    device_type: wgpu::DeviceType::DiscreteGpu,
-                    driver: "AMD ROCm HIP + HIPRTC".into(),
-                    driver_info: format!("VRAM {} MiB", rocm.total_mem_bytes / (1024 * 1024)),
-                    backend: wgpu::Backend::Empty,
-                };
+                let mut adapter_info = wgpu::AdapterInfo::new(
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Noop,
+                );
+                adapter_info.name = format!("{} [ROCm/HIP]", rocm.device_name);
+                adapter_info.vendor = 0x1002;
+                adapter_info.driver = "AMD ROCm HIP + HIPRTC".into();
+                adapter_info.driver_info =
+                    format!("VRAM {} MiB", rocm.total_mem_bytes / (1024 * 1024));
                 Some(Arc::new(Self {
                     backend: GpuBackendKind::Rocm,
                     adapter_info,

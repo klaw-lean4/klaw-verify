@@ -34,4 +34,10 @@ jobs:
             vulkaninfo --summary | head -n 40
           fi
       - name: Run klaw-gpu parity tests
+        env:
+          # Force the wgpu/Vulkan backend and assert it actually initialized:
+          # without these, an adapter-init failure would let the parity tests
+          # pass vacuously on the CPU fallback (SKIPPED) despite nvidia-smi.
+          KLAW_GPU_BACKEND: wgpu
+          KLAW_ASSERT_BACKEND: wgpu
         run: cargo test --locked -p klaw-gpu -- --nocapture

@@ -2,11 +2,13 @@
 //! CPU `ksem-earley` 와 노드 번호까지 100% 일치하는 정규 순서(canonical replay) `Dag` 복원기.
 
 use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
+use crate::warn_gpu_fallback_once;
 use crate::wire::{grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp};
 use bytemuck::{Pod, Zeroable};
 use ksem_earley::{extract_dag, recognize_with, Child, Dag, Error, Grammar};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Once;
 use wgpu::util::DeviceExt;
 
 const WORDS_PER_CELL: usize = 18;
@@ -308,7 +310,7 @@ fn run_earley_wgpu_chunk(
     count: usize,
     chart_words: usize,
     comp_words: usize,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+) -> Result<(Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let param_buf = wctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -433,11 +435,21 @@ fn run_earley_wgpu_chunk(
     s_meta.map_async(wgpu::MapMode::Read, |_| {});
     s_chart.map_async(wgpu::MapMode::Read, |_| {});
     s_comp.map_async(wgpu::MapMode::Read, |_| {});
-    wctx.device.poll(wgpu::Maintain::Wait);
+    // Poll/map failures propagate to the caller, which routes this chunk to
+    // the deterministic CPU fallback (same as CUDA/ROCm) instead of panic.
+    wctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("wgpu device poll failed: {e}"))?;
 
-    let meta_bytes = s_meta.get_mapped_range();
-    let chart_bytes = s_chart.get_mapped_range();
-    let comp_bytes = s_comp.get_mapped_range();
+    let meta_bytes = s_meta
+        .get_mapped_range()
+        .map_err(|e| format!("wgpu meta staging buffer map failed: {e}"))?;
+    let chart_bytes = s_chart
+        .get_mapped_range()
+        .map_err(|e| format!("wgpu chart staging buffer map failed: {e}"))?;
+    let comp_bytes = s_comp
+        .get_mapped_range()
+        .map_err(|e| format!("wgpu comp staging buffer map failed: {e}"))?;
     let meta_vec = bytemuck::cast_slice::<u8, u32>(&meta_bytes).to_vec();
     let chart_vec = bytemuck::cast_slice::<u8, u32>(&chart_bytes).to_vec();
     let comp_vec = bytemuck::cast_slice::<u8, u32>(&comp_bytes).to_vec();
@@ -447,7 +459,7 @@ fn run_earley_wgpu_chunk(
     stage_meta.unmap();
     stage_chart.unmap();
     stage_comp.unmap();
-    (meta_vec, chart_vec, comp_vec)
+    Ok((meta_vec, chart_vec, comp_vec))
 }
 
 fn dispatch_gpu_bucket(
@@ -542,7 +554,7 @@ fn dispatch_gpu_bucket(
                 chart_words,
                 comp_words,
             ),
-            GpuEngine::Wgpu(wctx) => Ok(run_earley_wgpu_chunk(
+            GpuEngine::Wgpu(wctx) => run_earley_wgpu_chunk(
                 wctx,
                 wgpu_gram_buffer.as_ref().unwrap(),
                 params_bytes,
@@ -551,12 +563,14 @@ fn dispatch_gpu_bucket(
                 count,
                 chart_words,
                 comp_words,
-            )),
+            ),
         };
 
+        static EARLEY_FALLBACK_WARN: Once = Once::new();
         let (meta_u32, chart_u32, comp_u32) = match kernel_out {
             Ok(triple) => triple,
-            Err(_) => {
+            Err(err) => {
+                warn_gpu_fallback_once(&EARLEY_FALLBACK_WARN, "earley", &err);
                 for lat in chunk {
                     all_out.push(cpu_parse_one(
                         g,
