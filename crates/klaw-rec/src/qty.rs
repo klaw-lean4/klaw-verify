@@ -409,3 +409,41 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
     let dropped = n_all - kept.len() as i64;
     Ok((kept, dropped))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_frac_of_and_quantities_preserve_exact_power_of_ten_scale() {
+        // frac_of("12.34") = 1234/100 = 617/50; scaling by 10^(digits +/- 1) must fail.
+        assert_eq!(
+            frac_of("12.34"),
+            Q::new(BigInt::from(617), BigInt::from(50))
+        );
+        assert_eq!(frac_of("0.125"), Q::new(BigInt::from(1), BigInt::from(8)));
+
+        // "연 2.5퍼센트 이상" -> ratio 2.5/100 = 1/40 exactly, 이상 so lower bound only.
+        let (pct, dropped) = quantities_ex("연 2.5퍼센트 이상").expect("quantities_ex");
+        assert_eq!(dropped, 0);
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].0, "ratio");
+        assert_eq!(pct[0].1.lo, Q::new(BigInt::from(1), BigInt::from(40)));
+        assert_eq!(pct[0].1.hi, None);
+        assert!(!pct[0].1.lo_o);
+        assert!(!pct[0].1.hi_o);
+
+        // "1.5억원 이하" -> won interval [0, 150,000,000].
+        let (won, dropped) = quantities_ex("1.5억원 이하").expect("quantities_ex");
+        assert_eq!(dropped, 0);
+        assert_eq!(won.len(), 1);
+        assert_eq!(won[0].0, "won");
+        assert_eq!(won[0].1.lo, Q::zero());
+        assert_eq!(
+            won[0].1.hi,
+            Some(Q::from_integer(BigInt::from(150_000_000)))
+        );
+        assert!(!won[0].1.lo_o);
+        assert!(!won[0].1.hi_o);
+    }
+}
