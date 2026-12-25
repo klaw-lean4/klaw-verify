@@ -114,7 +114,7 @@ fn de_old_version<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
     strict_flag(d, "old_version")
 }
 
-/// 판본 칸(`effective`·`doc_date`·`mst`). 누락·null은 빈 문자열, 문자열은 그대로,
+/// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null은 빈 문자열, 문자열은 그대로,
 /// 정수는 십진 문자열로 접는다. 그 밖의 형은 손상 입력이라 읽기 오류로 낸다(#83 규약).
 fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let v = Value::deserialize(d)?;
@@ -315,11 +315,13 @@ pub struct Law {
     pub context: Flag,
     #[serde(default)]
     pub effective: Value,
-    /// 판본 칸(`doc_date` 문서일·`mst` 법령일련번호). `record_id`에서 다중 판본을 가른다 (#2).
+    /// 판본 칸(`doc_date` 문서일·`mst` 법령일련번호·`prom_date` 공포일·발령일). `record_id`에서 다중 판본을 가른다 (#2).
     #[serde(default, deserialize_with = "de_edition")]
     pub doc_date: String,
     #[serde(default, deserialize_with = "de_edition")]
     pub mst: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub prom_date: String,
     /// 개정문 (kamend_impact 만 읽는다)
     #[serde(default)]
     pub amendment: String,
@@ -342,7 +344,7 @@ const LAW_RECORD_TYPE: &str = "Law";
 
 /// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
 /// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
-/// 판본 칸(`doc_date`·`effective`·`mst`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 판본 칸(`doc_date`·`effective`·`mst`·`prom_date`)은 누락·null·`""`를 `""`로, 정수는 십진
 /// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
 #[derive(Serialize)]
 #[allow(dead_code)] // bin 크레이트: record_id 소비는 #2 후속 조각
@@ -356,6 +358,7 @@ struct CanonicalLawIdentityPayload {
     mst: String,
     name: String,
     old_version: bool,
+    prom_date: String,
     schema: &'static str,
     #[serde(rename = "type")]
     record_type: &'static str,
@@ -384,9 +387,11 @@ fn edition_value(v: &Value, what: &str) -> String {
 impl Law {
     /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
     ///
-    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst)을
+    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst·prom_date)을
     /// NFC 정규화해 정규 JSON 해시한다. 같은 법령이 klaw-num·klaw-resolve·klaw-check에서
     /// 같은 참조를 갖고, 다중 판본·연혁본·보조 문서·문맥 사본은 갈린다(INV-04·INV-06).
+    /// `prom_date` 는 행정규칙처럼 `mst`·`doc_date`·`effective` 가 비어도 같은 행정규칙ID 의
+    /// 두 판본을 가르는 `klaw-xml` 공포일·발령일이다 (#2 BLK-1).
     #[allow(dead_code)]
     pub fn record_id(&self) -> klaw_spec::RecordId {
         let payload = CanonicalLawIdentityPayload {
@@ -399,6 +404,7 @@ impl Law {
             mst: nfc(&self.mst),
             name: nfc(&self.name),
             old_version: self.old_version.0,
+            prom_date: nfc(&self.prom_date),
             schema: LAW_IDENTITY_SCHEMA_V1,
             record_type: LAW_RECORD_TYPE,
         };
@@ -604,6 +610,8 @@ pub struct LawHead {
     pub doc_date: String,
     #[serde(default, deserialize_with = "de_edition")]
     pub mst: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub prom_date: String,
     #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
     #[serde(default, deserialize_with = "de_old_version")]
@@ -861,6 +869,7 @@ impl Law {
                     effective: h.effective,
                     doc_date: h.doc_date,
                     mst: h.mst,
+                    prom_date: h.prom_date,
                     amendment: String::new(),
                     doc: h.doc,
                     old_version: h.old_version,
@@ -1715,13 +1724,14 @@ mod tests {
         let a = law_from(base_law_json());
         assert_eq!(
             a.record_id().0,
-            "b4e3642f5a31307ed3aa251647e316337d491d0b9e486f0ba5204322e0e348f7",
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
             "klaw-num KAT와 같은 정체성 해시여야 한다"
         );
         for (key, val) in [
             ("effective", json!("20260101")),
             ("doc_date", json!("20251225")),
             ("mst", json!("123456")),
+            ("prom_date", json!("20250101")),
             ("old_version", json!(true)),
             ("context", json!(true)),
             ("doc", json!("thdCmp_cite")),
@@ -1730,7 +1740,7 @@ mod tests {
             v[key] = val;
             assert_ne!(law_from(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
         }
-        for key in ["effective", "doc_date", "mst"] {
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
             for val in [serde_json::Value::Null, json!("")] {
                 let mut v = base_law_json().clone();
                 v[key] = val;
@@ -1755,9 +1765,10 @@ mod tests {
         full["effective"] = json!("20260101");
         full["doc_date"] = json!("20251225");
         full["mst"] = json!("123456");
+        full["prom_date"] = json!("20250101");
         assert_eq!(
             law_from(full).record_id().0,
-            "c416d1f05cbeb0dcbb8ea6553f2cca583bb5387dcd70450f32a50e7c434b90c7",
+            "9c9f241284168d2e345e83f71cc07c94b223b1a0fdd18fc4d41a2de5486e8f3c",
             "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
         );
         // 정체성 문자열 칸 null 접기 (#85 validNB1): kind/doc null = "" = 누락.
@@ -1782,7 +1793,7 @@ mod tests {
             };
             assert!(err.contains("true/false 만 받습니다"), "{key} null 오류 문구: {err}");
         }
-        for key in ["doc_date", "mst"] {
+        for key in ["doc_date", "mst", "prom_date"] {
             let mut bad_float = empty.clone();
             bad_float[key] = json!(1.5);
             assert!(serde_json::from_value::<Law>(bad_float).is_err(), "{key} 실수 판본 값은 오류다");
@@ -1794,11 +1805,11 @@ mod tests {
             "effective 실수 판본 값은 edition_value가 거부해야 한다"
         );
         // 골격(compact) 빠른 경로 보존 (#85 validNB2): context 골격이
-        // doc/old_version/doc_date/mst/effective를 떨어뜨리면 정체성과
+        // doc/old_version/doc_date/mst/prom_date/effective를 떨어뜨리면 정체성과
         // out_of_sem_scope 판정이 함께 갈린다.
         let skel = json!({"id": "L1", "name": "시험법", "kind": "법률", "context": true,
             "doc": "oldAndNew", "old_version": true,
-            "effective": "20260101", "doc_date": "20251225", "mst": "123456",
+            "effective": "20260101", "doc_date": "20251225", "mst": "123456", "prom_date": "20250101",
             "articles": [{"code": 1000, "text": "", "deleted": false, "paras": []}],
             "annexes": []});
         let line = serde_json::to_string(&skel).unwrap();
@@ -1810,10 +1821,82 @@ mod tests {
         assert!(got.old_version.0, "골격 경로는 old_version을 보존한다");
         assert_eq!(got.doc_date, "20251225", "골격 경로는 doc_date를 보존한다");
         assert_eq!(got.mst, "123456", "골격 경로는 mst를 보존한다");
+        assert_eq!(got.prom_date, "20250101", "골격 경로는 prom_date를 보존한다");
         assert!(got.out_of_sem_scope(), "보존된 doc/old_version이 범위 판정에 닿는다");
         assert_eq!(
             got.record_id(),
             law_from(skel).record_id(),
+            "골격 경로 정체성은 전체 파싱과 같다"
+        );
+    }
+
+    /// #2 BLK-1: `klaw-xml` 실제 출력 모양 그대로인 행정규칙 두 판본의 충돌 방지(INV-10 양성/음성 대조).
+    /// 공포일자(`prom_date`)만 다른 두 판본이 다른 `record_id` 를 받고, 같은 판본은 파일 이름·
+    /// 조문 본문에 흔들리지 않는다. 4크레이트 정렬을 위해 해시를 `klaw-num` 과 같이 고정한다.
+    #[test]
+    fn record_id_admrul_prom_date_separates_editions_from_xml_shape() {
+        let xml = |prom: &str, body: &str| {
+            format!(
+                r#"<AdmRulService>
+            <행정규칙기본정보>
+                <행정규칙ID>2100000200001</행정규칙ID>
+                <행정규칙명>시험 행정규칙</행정규칙명>
+                <행정규칙종류>훈령</행정규칙종류>
+                <공포일자>{prom}</공포일자>
+            </행정규칙기본정보>
+            <조문내용>{body}</조문내용>
+        </AdmRulService>"#
+            )
+        };
+        let out = |file: &str, prom: &str, body: &str| -> serde_json::Value {
+            let law = klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                .expect("klaw-xml parse");
+            serde_json::to_value(&law).expect("klaw-xml json")
+        };
+        let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
+        let a = out("2100000276532.xml", "20260326", body);
+        let b = out("2100000289876.xml", "20261217", body);
+        for j in [&a, &b] {
+            assert_eq!(j["effective"], "", "klaw-xml 행정규칙은 effective 가 빈다: {j}");
+            assert!(j.get("mst").is_none(), "klaw-xml 출력에는 mst 키가 없다: {j}");
+            assert!(j.get("doc_date").is_none(), "klaw-xml 출력에는 doc_date 키가 없다: {j}");
+        }
+        assert_eq!(a["id"], b["id"], "두 입력은 같은 행정규칙ID 다");
+        assert_ne!(a["prom_date"], b["prom_date"], "두 판본은 공포일만 다르다");
+        let ra = law_from(a.clone()).record_id();
+        let rb = law_from(b.clone()).record_id();
+        assert_ne!(ra, rb, "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다");
+        let a2 = out("renamed.xml", "20260326", "제1조(목적) 이 훈령은 다른 조문이다.");
+        assert_eq!(
+            law_from(a2).record_id(),
+            ra,
+            "같은 판본은 파일 이름·본문에 결합하지 않는다"
+        );
+        assert_eq!(
+            ra.0,
+            "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
+        );
+        // 골격 빠른 경로(`context:true`, 본문 없음)도 prom_date 판본 칸을 보존해 같은 참조를 낸다.
+        let ctx_law = klaw_xml::parse_law_bytes(
+            "2100000276532.xml",
+            xml("20260326", body).as_bytes(),
+            true,
+            None,
+            false,
+        )
+        .expect("klaw-xml ctx parse");
+        let ctx_json = serde_json::to_string(&ctx_law).expect("klaw-xml ctx json");
+        let ctx_val: serde_json::Value = serde_json::from_str(&ctx_json).unwrap();
+        assert_eq!(ctx_val["context"], json!(true));
+        let got = match Law::read_line(&ctx_json, true).expect("skeleton line") {
+            Line::Law(l) => *l,
+            Line::ErrLine { .. } => panic!("골격 줄이 오류 줄로 읽혔다"),
+        };
+        assert_eq!(got.prom_date, "20260326", "골격 빠른 경로는 prom_date를 보존한다");
+        assert_eq!(
+            got.record_id(),
+            law_from(ctx_val).record_id(),
             "골격 경로 정체성은 전체 파싱과 같다"
         );
     }

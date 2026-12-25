@@ -41,6 +41,7 @@ fn law(id: &str, name: &str, paras: &[&str]) -> Law {
         effective: String::new(),
         doc_date: String::new(),
         mst: String::new(),
+        prom_date: String::new(),
         articles: vec![Art {
             code: p(1000),
             text: "제1조(목적) 이 법은 시험을 목적으로 한다.".to_string(),
