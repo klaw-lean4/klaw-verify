@@ -4055,12 +4055,12 @@ re_static!(
 );
 re_static!(
     prec_basis_after_rx,
-    r"^\s*(?:의\s*(?:위임|취지|규정|목적|한계|범위|정신)|에\s*(?:위반|위배|저촉|반하|어긋나|근거|(?:의하여|의해|의하|따라)\s*위임)|(?:에서|이|가)\s*(?:위임한|위임하고|수권한|수권하고|정한|정하고|규정한|규정하고|예정한|허용한)|(?:으로|로)부터\s*위임)"
+    r"^\s*(?:의\s*(?:위임|취지|규정|목적|한계|범위|정신)|에\s*(?:위반|위배|저촉|반하|어긋나|근거|(?:의하여|의해서|의한|의해|의하|따라)\s*위임)|(?:에서|이|가)\s*(?:위임한|위임하고|위임된|수권한|수권하고|정한|정하고|규정한|규정하고|예정한|허용한)|(?:으로|로)부터\s*위임)"
 );
 
 re_static!(
     prec_target_subject_rel_rx,
-    r"^\s*(?:에서|이|가)\s*(?:위임한|위임하고|수권한|수권하고|정한|정하고|규정한|규정하고|예정한|허용한)(?:\s+있는)?\s+(?:[가-힣]{1,10}\s+)?[가-힣]{1,10}?(?:은|는|이|가)(?:\s|[^가-힣]|$)"
+    r"^\s*(?:에서|이|가)\s*(?:위임한|위임하고|수권한|수권하고|정한|정하고|규정한|규정하고|예정한|허용한)(?:\s+있는)?\s+(?:(?:[가-힣]{1,10}\s+)?[가-힣]{1,10}?(?:은|는|이|가)(?:\s|[^가-힣]|$)|[가-힣]{1,10}(?:을|를)\s+[가-힣]{1,10}\s+(?:[가-힣]{1,10}\s+)?[가-힣]{1,10}?(?:은|는|이|가)(?:\s|[^가-힣]|$)|[가-힣]{1,10}\s+중\s+(?:제\s*\d+\s*호|[가-힣]{1,10}?)(?:은|는|이|가)(?:\s|[^가-힣]|$))"
 );
 
 fn prec_is_basis_after(tail: &str) -> bool {
@@ -4120,10 +4120,64 @@ fn prec_split_sents(text: &str) -> Vec<String> {
     out
 }
 
+/// 다수의견 주어 표지('다수의견은/이', '다수 의견은/이').
+const PREC_MAJORITY_SUBJECTS: [&str; 4] =
+    ["다수의견은", "다수의견이", "다수 의견은", "다수 의견이"];
+
+/// 소수의견 언급보다 앞선 절(문장 첫머리 또는 구두점 뒤)이 다수의견 주어로 시작하는지 본다.
+/// '다수의견은 반대의견의 주장과 달리 …'는 다수의견 판시이고,
+/// '다수의견과 달리 반대의견은 …'는 소수의견 판시다.
+/// (#98 validNB-1)
+fn prec_majority_subject_before(before: &str) -> bool {
+    let mut heads = vec![before.trim_start()];
+    for (i, c) in before.char_indices() {
+        if matches!(c, ',' | ';' | '.') {
+            heads.push(before[i + c.len_utf8()..].trim_start());
+        }
+    }
+    heads.into_iter().any(|h| {
+        let h = ["그러나 ", "다만 ", "한편 ", "그런데 ", "반면 "]
+            .iter()
+            .find_map(|p| h.strip_prefix(p))
+            .unwrap_or(h);
+        PREC_MAJORITY_SUBJECTS.iter().any(|p| h.starts_with(p))
+    })
+}
+
+/// 소수의견 언급 뒤에 나온 다수의견 주어가 별도 절의 주어인지 본다.
+/// '반대의견은 있지만 다수의견은 …', '… 보는 반면, 다수의견은 …'처럼
+/// 절 경계(구두점·양보/전환 표지) 뒤에 다수의견 주어가 오면 다수의견 판시로 보고,
+/// '반대의견은 다수의견이 …본 것과 달리 …'처럼 소수의견절 안에 인용된 언급은 아니다.
+/// (#98 validNB-1)
+fn prec_majority_subject_after_break(rest: &str) -> bool {
+    let Some(pos) = PREC_MAJORITY_SUBJECTS
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    else {
+        return false;
+    };
+    let head = &rest[..pos];
+    [
+        ",",
+        ";",
+        "지만",
+        "으나",
+        "하나",
+        "어도",
+        "반면",
+        "한편",
+        "그러나",
+        "다만",
+    ]
+    .iter()
+    .any(|b| head.contains(b))
+}
+
 fn prec_is_minority_sent(sent: &str) -> bool {
     prec_minority_rx().find_iter(sent).any(|m| {
         let rest = sent[m.end()..].trim_start();
-        // #98 validNB-1: 반대의견 언급이 다수의견 판시의 대조·부기로 쓰인
+        // #98 validNB-1: 반대의견 언급이 다수의견 판시의 대조·부기·양보로 쓰인
         // 문장은 소수의견 문장으로 버리지 않는다 (INV-05 역방향 가림 방지).
         let contrast_or_appendix = [
             "있음",
@@ -4132,6 +4186,18 @@ fn prec_is_minority_sent(sent: &str) -> bool {
             "이 있으나",
             "있지만",
             "이 있지만",
+            "은 있지만",
+            "는 있지만",
+            "은 있으나",
+            "는 있으나",
+            "은 있기는 하나",
+            "는 있기는 하나",
+            "은 있기는하나",
+            "는 있기는하나",
+            "은 있더라도",
+            "는 있더라도",
+            "은 있어도",
+            "는 있어도",
             "과 달리",
             "와 달리",
             "과 다르게",
@@ -4142,8 +4208,13 @@ fn prec_is_minority_sent(sent: &str) -> bool {
         if contrast_or_appendix {
             return false;
         }
-        // 소수의견이 주어가 아니고 뒤에 다수의견 주어가 명시되면
-        // 다수의견 판시로 본다 ('반대의견은 다수의견과 달리 …'는 격리 유지).
+        // #98 validNB-1: 소수의견이 주어여도 다수의견 주어가 앞선 절이나 별도 절에
+        // 놓이면 다수의견 판시로 본다 ('다수의견은 반대의견의 주장과 달리 …',
+        // '반대의견은 있지만 다수의견은 …', '반대의견은 … 보는 반면, 다수의견은 …').
+        // 소수의견절 안에 인용된 '다수의견이 …본 것과 달리 …'는 격리 유지.
+        if prec_majority_subject_before(&sent[..m.start()]) {
+            return false;
+        }
         let minority_subject = [
             "은",
             "는",
@@ -4158,13 +4229,12 @@ fn prec_is_minority_sent(sent: &str) -> bool {
         .any(|p| rest.starts_with(p));
         if !minority_subject {
             let after = &sent[m.end()..];
-            if after.contains("다수의견은")
-                || after.contains("다수의견이")
-                || after.contains("다수 의견은")
-                || after.contains("다수 의견이")
-            {
+            if PREC_MAJORITY_SUBJECTS.iter().any(|p| after.contains(p)) {
                 return false;
             }
+        }
+        if minority_subject && prec_majority_subject_after_break(rest) {
+            return false;
         }
         true
     })
@@ -6837,6 +6907,10 @@ mod tests {
                 "대법관 김모의 반대의견이 있으나 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
             ),
             (
+                "pos2f_dissent_i_issingineun_hana_majority",
+                "대법관 김모의 반대의견이 있기는 하나 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
                 "pos2f_item_number_reset",
                 "[대법관 김모의 반대의견] 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다. 2. 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
             ),
@@ -7121,6 +7195,183 @@ mod tests {
             !w1.is_valid(&mk_full_set("대통령령", "20240101", Some("trty"))),
             "동일 법령 집합에서 doc 만 변경 시 PrecWitness 가 반드시 무효화되어야 함"
         );
+    }
+
+    #[test]
+    fn m2s3_prec_ultra_vires_dissent_majority_and_basis_bounds_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                        {"code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                            {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
+                        ]},
+                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2026. 1. 10.>", "paras": []}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "004000", "name": "서울특별시 시험조례", "kind": "조례", "doc": "ordin",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 7000, "text": "제7조(제한)", "paras": [
+                        {"no": 2, "text": "② 법령의 위임 없이 영업시간을 제한한다.", "items": []}
+                    ]}]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20020</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+
+        // 양성 (#98 validNB-1): 소수의견이 주어여도 다수의견 주어가 앞선 절이나 별도 절에
+        // 있으면 다수의견 판시로 검출 (INV-05/INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_dissent_eun_but_majority",
+                "대법관 김모의 반대의견은 있지만 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_eun_unna_majority",
+                "대법관 김모의 반대의견은 있으나 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_birok_dissent_eun_but_majority",
+                "비록 반대의견은 있지만 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_majority_before_dissent",
+                "다수의견은 반대의견의 주장과 달리 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_banmyeon_majority",
+                "반대의견은 이 사건 조항이 무효라고 보는 반면, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_eun_but_no_majority_word",
+                "대법관 김모의 반대의견은 있지만 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            // 양성 (#98 validNB-3): 목적격+관형절 뒤 주제 명사도 대상 주어로 인식 (INV-10)
+            (
+                "pos_target_obj_chogwa_part",
+                "가시험법 시행령 제5조가 정한 한도를 초과한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_target_obj_neomeoseon_part",
+                "가시험법 시행령 제5조 제1항이 정한 기준을 넘어선 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_target_jung_je2ho",
+                "가시험법 시행령 제5조가 정한 사항 중 제2호는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+        }
+
+        // 음성 대조 (#98 validNB-1): 소수의견이 주어인 문장과 소수의견절 안의 다수의견 언급은
+        // 계속 격리 (INV-05/INV-10)
+        for (tag, yoji) in [
+            (
+                "neg_dissent_subject_alone",
+                "대법관 김모의 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_concurring",
+                "별개의견에 따르면 가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_majority_contrast_dissent_subj",
+                "다수의견과 달리 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_is_mention",
+                "반대의견은 다수의견이 가시험법 시행령 제5조를 유효하다고 본 것과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_mention",
+                "반대의견은 다수의견과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_mention_short",
+                "반대의견은 다수의견이 유효하다고 본 것과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_yoji_block",
+                "반대의견의 요지는 다음과 같다. 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_dissent_block",
+                "[대법관 김모의 반대의견] 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert!(faults.is_empty(), "{tag}: {faults:?}");
+        }
+
+        // 양성 · 음성 대조 (#98 validNB-3·4): 목적격+관형절 확장과 '에서 위임된'·'에 의한 위임'·
+        // '에 의해서 위임된' 변형 배제 후에도 근거 조문(시행령 제3조)은 계속 배제되고
+        // 시행규칙 제4조 1건만 검출 (INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_basis_ga_wiimhan_chogwa",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임한 범위를 초과하여 무효이다.",
+            ),
+            (
+                "pos_basis_ga_jeonghan_beomwi",
+                "가시험법 시행규칙 제4조는 모법의 위임범위 내에서 가시험법 시행령 제3조가 정한 한계를 일탈하여 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_wiimdoen_sahang",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임된 사항을 정하면서 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_wiimdoen_beomwi",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_uihan_wiimbeomwi",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의한 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_uihaeseo_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의해서 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_ttara_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 위임된 범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "003000", "{tag}");
+            assert_eq!(faults[0]["art"], 4000, "{tag}");
+        }
     }
 }
 
