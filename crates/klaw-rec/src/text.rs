@@ -341,9 +341,14 @@ fn strip_prohib_head(a: &str) -> Option<&str> {
     None
 }
 
-/// 불허 용언 집합: 명사화 금지구 서술어(`금지하는 것은 용납될 수 없다`)와 직접 불허
-/// (`조례로 정하는 것을 용납할 수 없다`) 양쪽에 같은 집합을 대칭 적용한다 (#93 validNB r6).
-const DISALLOWANCE_VERBS: [&str; 6] = ["허용", "인정", "용납", "묵인", "용인", "정당화"];
+/// 닫힌 10종 정규 불허 용언 집합(INV-03/INV-10): 명사화 금지구 서술어(`금지하는 것은 승인될 수 없다`),
+/// 직접 불허(`조례로 정하는 것을 승인할 수 없다`), 긍정 연결 개재 가드(`승인하되`)에 같은 집합을 대칭 적용한다 (#93 validNB r6/r7).
+/// - 포함(10종): 양방향 극성 대칭이 성립하는 법령·판례 위임 가부 용언(`허용`·`인정`·`용납`·`묵인`·`용인`·`정당화`·`승인`·`허가`·`묵과`·`수용`).
+/// - 명시적 범위 제외(scoped out): `간과`·`방치`(직접형 `간과/방치할 수 없다`가 무시·방임 금지 = 참작·집행 의무로 극성 역전),
+///   `동의`(여격 `~에 동의하다`·절차 요건·피동 비문), `용서`(비법령 수사 어휘) 및 그 밖의 비대칭 동사.
+const DISALLOWANCE_VERBS: [&str; 10] = [
+    "허용", "인정", "용납", "묵인", "용인", "정당화", "승인", "허가", "묵과", "수용",
+];
 
 fn starts_with_neg_an(s: &str) -> bool {
     s.starts_with("아니")
@@ -739,7 +744,11 @@ fn between_breaks_prohib_target(between: &str) -> bool {
     {
         return true;
     }
-    for stem in ["허용", "인정", "용납", "묵인", "용인", "정당화", "유효", "가능", "존중", "보장"] {
+    for stem in DISALLOWANCE_VERBS
+        .iter()
+        .copied()
+        .chain(["유효", "가능", "존중", "보장"])
+    {
         let mut search_from = 0;
         while let Some(rel) = b[search_from..].find(stem) {
             let after_stem = &b[search_from + rel + stem.len()..];
