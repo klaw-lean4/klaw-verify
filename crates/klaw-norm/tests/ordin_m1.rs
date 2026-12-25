@@ -177,9 +177,16 @@ fn delegation_resolves_national_to_ordinance_by_base_fam() {
     let out = root.join("out");
 
     // 상위 국가법령 OBL 이 조례에 위임 → 서울 조례 PROH. fam 원본은 다르지만 base fam 이 같다.
+    // 위임 원자는 손으로 넣지 않고 생산자 `klaw_rec::text::deleg_atoms` 출력을 그대로 쓴다 (#93).
+    let producer_deleg = klaw_rec::text::deleg_atoms(&["조례로 정하는 바에 따라"], &[]);
+    assert_eq!(
+        producer_deleg,
+        vec!["위임:조례".to_string()],
+        "생산자가 위임:조례 원자를 방출해야 한다"
+    );
     let national = norm_row(
         "환경시험법", 1, "N0001", "환경시험법", 5000, "OBL", "장관", "허가", 1,
-        json!([]), json!([]), json!(["위임:조례"]), json!([]),
+        json!([]), json!([]), json!(producer_deleg), json!([]),
     );
     let seoul = norm_row(
         "환경시험법@서울특별시", 5, "O0001", "서울특별시 환경시험 조례", 3000, "PROH",
