@@ -24,16 +24,23 @@
 //!   it can never be claimed in force and is counted separately instead of
 //!   silently included or dropped (`INV-03`, `INV-05`).
 //! - When several candidates share a logical coordinate (the current and
-//!   upcoming versions of the same article), the one with the latest
-//!   `valid_window.from` wins; ties break by document effective date, then
-//!   by `mst`, so input order never affects the result. Losers are counted
-//!   as `shadowed`, not silently discarded.
+//!   upcoming versions of the same article), the winner is the maximum
+//!   under a total, input-order-independent key: latest
+//!   `valid_window.from`, then document effective date, then `mst`, then
+//!   `valid_window.to` (open-ended last, i.e. greatest), lifecycle rank
+//!   (`Live` > `Future` > `Deleted` > `Expired`), heading, text, document
+//!   role rank (`PrimaryNorm` greatest), hierarchy level, and the envelope
+//!   flags (`norm_semantic_enabled`, then non-skeleton). The key covers
+//!   every field that can differ between candidates sharing a logical
+//!   coordinate, so two candidates tie only if they are identical and
+//!   input order never affects the result. Losers are counted as
+//!   `shadowed`, not silently discarded.
 //! - Projected units keep their original envelope untouched (`INV-04`);
 //!   projection is a selection, not a rewrite.
 
 use std::collections::BTreeMap;
 
-use klaw_spec::{AstUnit, CalendarDate, CorpusKind, Lifecycle};
+use klaw_spec::{AstUnit, CalendarDate, CorpusKind, DocRole, Lifecycle};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -109,6 +116,63 @@ fn logical_key(unit: &AstUnit) -> LogicalKey {
     )
 }
 
+fn lifecycle_rank(lifecycle: Lifecycle) -> u8 {
+    match lifecycle {
+        Lifecycle::Live => 3,
+        Lifecycle::Future => 2,
+        Lifecycle::Deleted => 1,
+        Lifecycle::Expired => 0,
+    }
+}
+
+fn doc_role_rank(role: DocRole) -> u8 {
+    match role {
+        DocRole::PrimaryNorm => 4,
+        DocRole::CaseRuling => 3,
+        DocRole::AuxComparison => 2,
+        DocRole::HistoricalEdition => 1,
+        DocRole::EnglishTranslation => 0,
+    }
+}
+
+/// Total winner key for candidates sharing a logical coordinate.
+///
+/// Every `AstUnit` field not already fixed by the logical key appears
+/// here, so equal keys imply identical units; a strict `>` comparison
+/// therefore never lets input order decide between distinct candidates
+/// (`INV-06`). `valid_window.to = None` (open-ended) ranks above any
+/// recorded end date.
+fn winner_rank(
+    unit: &AstUnit,
+) -> (
+    CalendarDate,
+    CalendarDate,
+    &str,
+    (bool, Option<CalendarDate>),
+    u8,
+    Option<&str>,
+    &str,
+    u8,
+    u8,
+    bool,
+    bool,
+) {
+    let envelope = &unit.envelope;
+    (
+        envelope.valid_window.from,
+        unit.coord.0.eff_date,
+        unit.coord.0.mst.as_str(),
+        (envelope.valid_window.to.is_none(), envelope.valid_window.to),
+        lifecycle_rank(envelope.lifecycle),
+        unit.heading.as_deref(),
+        unit.text.as_str(),
+        doc_role_rank(envelope.doc_role),
+        envelope.hierarchy_level,
+        envelope.norm_semantic_enabled,
+        !envelope.is_context_skeleton,
+    )
+}
+
 /// Projects `units` (current and upcoming versions mixed) onto `as_of`.
 pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProjection, AsOfError> {
     if units.is_empty() {
@@ -150,17 +214,7 @@ pub fn project_as_of(units: &[AstUnit], as_of: CalendarDate) -> Result<AsOfProje
             }
             Some(existing) => {
                 shadowed_count += 1;
-                let challenger_rank = (
-                    unit.envelope.valid_window.from,
-                    unit.coord.0.eff_date,
-                    unit.coord.0.mst.as_str(),
-                );
-                let existing_rank = (
-                    existing.envelope.valid_window.from,
-                    existing.coord.0.eff_date,
-                    existing.coord.0.mst.as_str(),
-                );
-                if challenger_rank > existing_rank {
+                if winner_rank(unit) > winner_rank(existing) {
                     winners.insert(key, unit.clone());
                 }
             }
@@ -316,6 +370,42 @@ mod tests {
             project_as_of(&[], date("2027-01-01")),
             Err(AsOfError::EmptyInput(date("2027-01-01")))
         );
+    }
+
+    #[test]
+    fn negative_same_rank_tie_does_not_depend_on_input_order() {
+        // INV-10 negative control for the glimmer counterexample: both
+        // units share valid_window.from, eff_date and mst (the helper
+        // derives mst/eff_date from raw_id/from) and differ only in text,
+        // so a (from, eff_date, mst)-only strict-> comparison would keep
+        // whichever came first. The extended key must pick the same
+        // winner in both orders.
+        let a = unit(
+            "LAW-A",
+            "제10조",
+            "가 본문",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let b = unit(
+            "LAW-A",
+            "제10조",
+            "나 본문",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        assert_eq!(a.coord.0.mst, b.coord.0.mst);
+        assert_eq!(a.coord.0.eff_date, b.coord.0.eff_date);
+        assert_eq!(a.envelope.valid_window.from, b.envelope.valid_window.from);
+        let forward = project_as_of(&[a.clone(), b.clone()], date("2026-01-01")).unwrap();
+        let reversed = project_as_of(&[b, a], date("2026-01-01")).unwrap();
+        assert_eq!(forward, reversed);
+        assert_eq!(forward.units.len(), 1);
+        assert_eq!(forward.units[0].text, "나 본문");
+        assert_eq!(forward.shadowed_count, 1);
+        assert_eq!(reversed.shadowed_count, 1);
     }
 
     #[test]
