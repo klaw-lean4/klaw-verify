@@ -368,14 +368,14 @@ expc_re_static!(
 fn expc_conflict_conclusion_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| {
-        frx(r"(?:무효(?:입니다|이다|다|라\s*할\s*것(?:입니다|이다)|라고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|로\s*보아야\s*(?:합니다|한다)|임을\s*면할\s*수\s*없(?:습니다|다)|이고|이며|이므로|이어서)|(?:그\s*|법규명령으로서의\s*|대외적(?:인)?\s*구속력(?:이|\s*있는)?\s*)?효력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|다고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|고|으며|으므로|어서)|대외적(?:인)?\s*구속력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|어서)|(?:적용|제한|거부|불허|부과|강제|배제|축소|침해|박탈)할\s*수(?:는|도)?\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|다고\s*할\s*것)|적용되지\s*(?:아니합|않습|아니한|않는)(?:니다|다)|따를\s*수(?:는|도)?\s*없(?:습니다|다|다고\s*할\s*것)|(?:위반|위배|저촉|배치|상충)(?:됩니다|된다|된다고\s*할\s*것입니다|된다고\s*할\s*것이다|된다고\s*보아야\s*합니다|된다고\s*보아야\s*한다))(?!\s*(?:고|라고|며|면서|는지|인지|여부|는\s*(?:취지|주장|의견|견해|전제)))")
+        frx(r"(?:무효(?:입니다|이다|다|라\s*할\s*것(?:입니다|이다)|라고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|로\s*보아야\s*(?:합니다|한다)|임을\s*면할\s*수\s*없(?:습니다|다)|이고|이며|이므로|이어서)|(?:그\s*|법규명령으로서의\s*|대외적(?:인)?\s*구속력(?:이|\s*있는)?\s*)?효력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|다고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|고|으며|으므로|어서|으나|지만)|대외적(?:인)?\s*구속력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|어서|으나|지만)|(?:적용|제한|거부|불허|부과|강제|배제|축소|침해|박탈)할\s*수(?:는|도)?\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|다고\s*할\s*것|으나|지만)|적용되지\s*(?:아니합|않습|아니한|않는)(?:니다|다)|따를\s*수(?:는|도)?\s*없(?:습니다|다|다고\s*할\s*것)|(?:위반|위배|저촉|배치|상충)(?:됩니다|된다|된다고\s*할\s*것입니다|된다고\s*할\s*것이다|된다고\s*보아야\s*합니다|된다고\s*보아야\s*한다))(?!\s*(?:고|라고|며|면서|는지|인지|여부|는\s*(?:취지|주장|의견|견해|전제)))")
     })
 }
 
 fn expc_strict_restrict_or_void_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| {
-        frx(r"(?:무효(?:입니다|이다|다|라\s*할\s*것(?:입니다|이다)|라고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|이고|이며|이므로)|효력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|다고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|고|으며|으므로)|(?:적용|제한|거부|불허|부과|강제|배제|축소)할\s*수(?:는|도)?\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|다고\s*할\s*것)|적용되지\s*(?:아니합|않습|아니한|않는)(?:니다|다))(?!\s*(?:고|라고|며|면서|는지|인지|여부|는\s*(?:취지|주장|의견|견해|전제)))")
+        frx(r"(?:무효(?:입니다|이다|다|라\s*할\s*것(?:입니다|이다)|라고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|이고|이며|이므로)|효력이\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|다고\s*(?:봅니다|본다|할\s*것입니다|할\s*것이다|보아야\s*합니다|보아야\s*한다)|고|으며|으므로|으나|지만)|(?:적용|제한|거부|불허|부과|강제|배제|축소)할\s*수(?:는|도)?\s*없(?:습니다|다|다\s*할\s*것(?:입니다|이다)|고|으며|으므로|다고\s*할\s*것|으나|지만)|적용되지\s*(?:아니합|않습|아니한|않는)(?:니다|다))(?!\s*(?:고|라고|며|면서|는지|인지|여부|는\s*(?:취지|주장|의견|견해|전제)))")
     })
 }
 
@@ -387,8 +387,100 @@ enum ExpcSec {
 
 fn expc_ruling_of(sent: &str, sec: ExpcSec) -> Option<&'static str> {
     if expc_neg_conflict_rx().is_match(sent) {
+        return expc_ruling_after_adversative(sent, sec);
+    }
+    expc_ruling_positive(sent, sec)
+}
+
+/// 부정 결론 뒤 역접(`아니하나`·`않으나`·`볼 수 없으나` 등)으로 이어지는 독립 긍정 판정만
+/// 분리해 평가한다 (`INV-05` 과잉 억제 방지). 질의자 주장·가정·한정해석 함정 마커가 있는
+/// 문장은 종전대로 문장 전체를 억제하고, 역접 뒤 꼬리 자체가 부정 결론이면 방출하지 않는다.
+fn expc_ruling_after_adversative(sent: &str, sec: ExpcSec) -> Option<&'static str> {
+    const TRAP_MARKERS: &[&str] = &[
+        "주장",
+        "의견",
+        "견해",
+        "만일",
+        "만약",
+        "해석한다면",
+        "해석하게 되면",
+        "본다면",
+        "보게 되면",
+        "소극",
+        "원칙이나",
+        "전제로",
+        "소지",
+        "우려",
+        "염려",
+    ];
+    if TRAP_MARKERS.iter().any(|m| sent.contains(m)) {
         return None;
     }
+    for m in expc_neg_conflict_rx().find_iter(sent) {
+        let Some(tail) = expc_adversative_tail(&sent[m.end()..]) else {
+            continue;
+        };
+        // 꼬리 안의 후행 부정 결론 앞부분까지만 긍정 판정으로 평가한다.
+        let seg_end = expc_neg_conflict_rx()
+            .find(tail)
+            .map(|n| n.start())
+            .unwrap_or(tail.len());
+        if let Some(r) = expc_ruling_positive(&tail[..seg_end], sec) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// 부정 가드 매치 직후의 역접 연결을 건너뛴 꼬리를 반환한다. 연결이 없으면 `None`.
+fn expc_adversative_tail(rest: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        "함에도 불구하고",
+        "음에도 불구하고",
+        "에도 불구하고",
+        "하면서도",
+        "습니다만",
+        "합니다만",
+        "하면서",
+        "하지만",
+        "더라도",
+        "하나",
+        "하고",
+        "하며",
+        "으나",
+        "지만",
+        "우나",
+        "면서",
+        "나",
+        "고",
+        "며",
+    ];
+    for suf in SUFFIXES {
+        if let Some(tail) = rest.strip_prefix(suf) {
+            if tail.is_empty() || tail.starts_with([' ', ',', '·', '\n']) {
+                return Some(tail.trim_start_matches([' ', ',', '·']));
+            }
+        }
+    }
+    // 종결어미 뒤 역접 부사(`위반되지 아니합니다, 그러나 ...`) 형태.
+    let mut tail = rest.trim_start_matches([' ', ',', '·']);
+    for ending in ["합니다", "습니다", "이다", "다", "음", "임"] {
+        if let Some(t) = tail.strip_prefix(ending) {
+            tail = t.trim_start_matches([' ', ',', '·']);
+            break;
+        }
+    }
+    for adv in ["반면", "그러나", "한편", "다만"] {
+        if let Some(t) = tail.strip_prefix(adv) {
+            if t.is_empty() || t.starts_with([' ', ',', '·', '\n']) {
+                return Some(t.trim_start_matches([' ', ',', '·']));
+            }
+        }
+    }
+    None
+}
+
+fn expc_ruling_positive(sent: &str, sec: ExpcSec) -> Option<&'static str> {
     let has_deleg = expc_deleg_exceed_cue_rx().is_match(sent);
     let has_sup = expc_superior_violation_cue_rx().is_match(sent);
     let has_nobind = expc_no_binding_cue_rx().is_match(sent);
@@ -1331,9 +1423,20 @@ fn expc_bytes_inner(
 
     let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, Obj)> = Vec::new();
+    // 전체 조문(항·호 없음)을 부분보다 먼저 처리해, 전체와 부분이 함께 언급되면
+    // 등장 순서와 무관하게 전체 1건으로 흡수한다 (`INV-10` 순서 대조). 전체가
+    // 필터(삭제·문구 부재 등)로 탈락하면 부분은 종전대로 방출되며, 출력 순서는
+    // 원래 등장 순서로 복원한다.
+    let mut flat: Vec<(usize, &'static str, ExpcTarget)> = Vec::new();
     for (ruling, targets) in all_groups {
         for t in targets {
+            flat.push((flat.len(), ruling, t));
+        }
+    }
+    flat.sort_by_key(|(_, _, t)| !(t.para == 0 && t.item == Code::S(0)));
+    for (seq, ruling, t) in flat {
+        {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
             let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
@@ -1435,42 +1538,46 @@ fn expc_bytes_inner(
 
             emitted.insert(key);
             let present_val = Value::Array(present.into_iter().map(Value::String).collect());
-            out.push(obj(vec![
-                ("grade", s("M")),
-                (
-                    "kind",
-                    // 해석일자를 모르면 현행 잔존을 기계 판독 필드로 단정하지 않는다.
-                    s(if clen(&decided) != 8 {
-                        "expcConflictDateUnknown"
-                    } else if after {
-                        "expcConflictAmendedAfter"
-                    } else {
-                        "expcConflictInForce"
-                    }),
-                ),
-                ("law", s(&l.id)),
-                ("law_name", s(&l.name)),
-                ("art", t.code.to_value()),
-                ("para", Value::Number(t.para.into())),
-                ("item", t.item.to_value()),
-                ("case", s(&case)),
-                ("org", s(&org)),
-                ("ruling", s(ruling)),
-                ("decided", s(&decided)),
-                ("amended", s(&amended)),
-                ("old_version", Value::Bool(t.old)),
-                ("partial", Value::Bool(t.partial)),
-                ("phrases_present", present_val),
-                ("unit", s(&t.unit)),
-                ("msg", s(&msg)),
-            ]));
+            out.push((
+                seq,
+                obj(vec![
+                    ("grade", s("M")),
+                    (
+                        "kind",
+                        // 해석일자를 모르면 현행 잔존을 기계 판독 필드로 단정하지 않는다.
+                        s(if clen(&decided) != 8 {
+                            "expcConflictDateUnknown"
+                        } else if after {
+                            "expcConflictAmendedAfter"
+                        } else {
+                            "expcConflictInForce"
+                        }),
+                    ),
+                    ("law", s(&l.id)),
+                    ("law_name", s(&l.name)),
+                    ("art", t.code.to_value()),
+                    ("para", Value::Number(t.para.into())),
+                    ("item", t.item.to_value()),
+                    ("case", s(&case)),
+                    ("org", s(&org)),
+                    ("ruling", s(ruling)),
+                    ("decided", s(&decided)),
+                    ("amended", s(&amended)),
+                    ("old_version", Value::Bool(t.old)),
+                    ("partial", Value::Bool(t.partial)),
+                    ("phrases_present", present_val),
+                    ("unit", s(&t.unit)),
+                    ("msg", s(&msg)),
+                ]),
+            ));
         }
     }
+    out.sort_by_key(|(seq, _)| *seq);
     Ok(ExpcFileOut {
         seen: true,
         skip: None,
         explicit_case,
-        faults: out,
+        faults: out.into_iter().map(|(_, f)| f).collect(),
     })
 }
 
@@ -2281,5 +2388,123 @@ mod tests {
                 o.faults
             );
         }
+    }
+
+    #[test]
+    fn m2s4_expc_validnb_r4_dedup_order_and_adversative_neg_inv05_inv10() {
+        let ck = sample_checker();
+        let wrap = |hoedap: &str, iyu: &str| {
+            format!(
+                "<ExpcService><안건번호>25-0912</안건번호><해석일자>20250601</해석일자>\
+                 <해석기관명>법제처</해석기관명><회답>{hoedap}</회답><이유>{iyu}</이유></ExpcService>"
+            )
+        };
+
+        // (1) validNB-1: 전체 조문(제5조)과 부분(제5조 제1항)이 같은 문장에 함께 나오면
+        //     순서와 무관하게 전체 1건으로 흡수되어야 한다 (INV-10 순서 대조).
+        for hoedap in [
+            "「가시험 고시」 제5조 및 같은 고시 제5조 제1항은 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "「가시험 고시」 제5조 제1항 및 같은 고시 제5조는 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+        ] {
+            let (o, _) =
+                expc_bytes_tracked(&ck, "dedup_order.xml", wrap(hoedap, "").as_bytes()).unwrap();
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "dedup 순서 의존 금지({hoedap}): {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], 5000);
+            assert_eq!(o.faults[0]["para"], 0);
+        }
+        // 대조: 부분만 나오면 부분 1건이 그대로 방출된다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "dedup_part_only.xml",
+            wrap(
+                "「가시험 고시」 제5조 제1항은 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+                "",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(o.faults.len(), 1, "부분 단독 보존: {:?}", o.faults);
+        assert_eq!(o.faults[0]["para"], 1);
+
+        // (2) validNB-2: 부정 결론 뒤 역접으로 이어지는 독립 긍정 판정은
+        //     부정 가드에 문장 전체가 억제되어 침묵 탈락하면 안 된다 (INV-05 과잉 억제).
+        for hoedap in [
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 않으나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "「가시험 고시」 제5조는 무효라고 볼 수 없으나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+        ] {
+            let (o, _) =
+                expc_bytes_tracked(&ck, "adversative.xml", wrap(hoedap, "").as_bytes()).unwrap();
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "역접 혼합 침묵 탈락 금지({hoedap}): {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], 5000);
+            assert_eq!(o.faults[0]["ruling"], "위임범위일탈");
+        }
+        // 이유 섹션의 역접 혼합 문장도 동일하게 방출된다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "adversative_iyu.xml",
+            wrap(
+                "별도 검토가 필요합니다.",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(o.faults.len(), 1, "이유 역접 혼합: {:?}", o.faults);
+        assert_eq!(o.faults[0]["art"], 5000);
+
+        // 대조 음성 1: 부정 단독 결론은 종전대로 억제되고 이유 폴백도 막는다.
+        let iyu_art5 = "「가시험 고시」 제5조는 법령의 위임 없이 신청권을 제한하여 효력이 없다.";
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "neg_only.xml",
+            wrap(
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다.",
+                iyu_art5,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(o.faults.is_empty(), "부정 단독 억제 유지: {:?}", o.faults);
+
+        // 대조 음성 2: 역접 뒤 꼬리 자체가 부정 결론이면 방출하지 않는다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "adversative_neg_tail.xml",
+            wrap(
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 법령의 위임 없이 신청권을 제한하여 효력이 없다고 볼 수 없습니다.",
+                "",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            o.faults.is_empty(),
+            "역접 뒤 부정 꼬리 억제 유지: {:?}",
+            o.faults
+        );
+
+        // 대조 음성 3: 질의자 주장 함정은 역접 뒤 긍정 꼬리가 있어도 격리를 유지한다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "claim_trap.xml",
+            wrap(
+                "질의자는 「가시험 고시」 제5조가 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없다고 주장하나, 이는 타당하지 않습니다.",
+                "",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(o.faults.is_empty(), "질의자 주장 격리 유지: {:?}", o.faults);
     }
 }
