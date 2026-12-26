@@ -1100,21 +1100,35 @@ fn has_exceed_negation(t: &str) -> bool {
         "수는 없",
         "수도 없",
         "아니 된",
+        "아니된",
+        "아니 되",
         "안 된",
+        "안된",
+        "안 되",
+        "안되",
         "아니한",
         "아니하",
         "않는",
         "않다",
+        "않으",
+        "않도",
+        "않게",
+        "않고",
         "못한",
+        "못하",
         "금지",
     ]
     .iter()
     .any(|neg| t.contains(neg))
 }
 
-/// Passive `초과되-` inflections (`초과된`, `초과되는`, `초과됨`, `초과되어`, `초과될`).
+/// Passive `초과되-` inflections (`초과된`, `초과되는`, `초과됨`, `초과되어`, `초과될`) and
+/// their contracted forms (`초과돼야`, `초과돼도`, `초과됐을`).
 fn is_chogwa_passive_doe(r: &str) -> bool {
-    matches!(r.chars().next(), Some('되' | '된' | '됨' | '될' | '됩'))
+    matches!(
+        r.chars().next(),
+        Some('되' | '된' | '됨' | '될' | '됩' | '돼' | '됐')
+    )
 }
 
 fn classify_polarity(after: &str) -> BoundPolarity {
@@ -1446,6 +1460,18 @@ fn is_unit_suffix_boundary(rest: &str) -> bool {
     }
 }
 
+/// Hedging suffixes attached without a space (`15명쯤`, `15명내외`, `15명내외쯤`): consume
+/// `쯤` alone or `내외` with an optional trailing `쯤`, then require a word/particle
+/// boundary so unrelated compounds (`15명내외부`, `3일분량계`) stay rejected.
+fn strip_hedge_suffix(rest: &str) -> Option<&str> {
+    if let Some(tail) = rest.strip_prefix('쯤') {
+        return is_unit_suffix_boundary(tail).then_some(tail);
+    }
+    let tail = rest.strip_prefix("내외")?;
+    let tail = tail.strip_prefix('쯤').unwrap_or(tail);
+    is_unit_suffix_boundary(tail).then_some(tail)
+}
+
 fn unit_continuation_tail(after: &str) -> Option<&str> {
     let Some(first) = after.chars().next() else {
         return Some(after);
@@ -1473,23 +1499,20 @@ fn unit_continuation_tail(after: &str) -> Option<&str> {
             if is_unit_suffix_boundary(rest) {
                 return Some(rest);
             }
-            // Quantity compounds `분량` (`3일분량`) and `용량` (`2인용량`) keep the same unit.
+            // Quantity compounds `분량` (`3일분량`) and `용량` (`2인용량`) keep the same unit,
+            // including spaceless hedging suffixes (`3일분량쯤`, `2인용량내외쯤`).
             let rest = rest.strip_prefix('량')?;
-            is_unit_suffix_boundary(rest).then_some(rest)
+            if is_unit_suffix_boundary(rest) {
+                return Some(rest);
+            }
+            strip_hedge_suffix(rest)
         }
         '짜' => {
             let rest = after.strip_prefix("짜리")?;
             is_unit_suffix_boundary(rest).then_some(rest)
         }
-        '내' => {
-            let rest = after.strip_prefix("내외")?;
-            if is_unit_suffix_boundary(rest) {
-                return Some(rest);
-            }
-            // `15명내외쯤` hedges `내외` with a trailing `쯤`.
-            let rest = rest.strip_prefix('쯤')?;
-            is_unit_suffix_boundary(rest).then_some(rest)
-        }
+        // Spaceless hedging suffixes: `15명쯤`, `15명내외`, `15명내외쯤`.
+        '쯤' | '내' => strip_hedge_suffix(after),
         _ => None,
     }
 }
@@ -3963,6 +3986,172 @@ mod tests {
         assert!(check_pair(
             "보존기간은 46일 이하로 한다.",
             "보존기간은 45일초과시 보고한다."
+        )
+        .is_empty());
+
+        // 5) Hedging suffixes attached without a space: `쯤` alone and `내외(쯤)` after a
+        //    unit or a quantity compound (`분량`/`용량`) extract the same fixed value as
+        //    the spaced forms and the existing `15명내외쯤`.
+        assert_eq!(
+            check_pair(
+                "위원은 10명 이하로 구성한다.",
+                "위원은 15명쯤으로 구성한다."
+            )
+            .len(),
+            1,
+            "15명쯤 must be extracted as Count=15"
+        );
+        assert_eq!(
+            check_pair("투약량은 2일 이하로 한다.", "투약량은 3일쯤으로 한다.").len(),
+            1,
+            "3일쯤 must be extracted as DurationDays=3"
+        );
+        assert_eq!(
+            check_pair("투약량은 2일 이하로 한다.", "투약량은 3일분량쯤으로 한다.").len(),
+            1,
+            "3일분량쯤 must be extracted as DurationDays=3"
+        );
+        assert_eq!(
+            check_pair("투약량은 2일 이하로 한다.", "투약량은 3일분량내외로 한다.").len(),
+            1,
+            "3일분량내외 must be extracted as DurationDays=3"
+        );
+        assert_eq!(
+            check_pair(
+                "투약량은 2일 이하로 한다.",
+                "투약량은 3일분량내외쯤으로 한다."
+            )
+            .len(),
+            1,
+            "3일분량내외쯤 must be extracted as DurationDays=3"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 1명 이하로 둘 수 있다.",
+                "위원은 2인용량쯤으로 둔다."
+            )
+            .len(),
+            1,
+            "2인용량쯤 must be extracted as Count=2"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 1명 이하로 둘 수 있다.",
+                "위원은 2인용량내외쯤으로 둔다."
+            )
+            .len(),
+            1,
+            "2인용량내외쯤 must be extracted as Count=2"
+        );
+        // Negative controls for hedging suffixes:
+        // - Compliant ceiling admits the hedged fixed value.
+        assert!(check_pair(
+            "위원은 15명 이하로 구성한다.",
+            "위원은 15명쯤으로 구성한다."
+        )
+        .is_empty());
+        // - Unrelated compounds `3일분량계` / `2인용량계` / `3일분량내외부` stay rejected.
+        assert!(check_pair(
+            "투약량은 2일 이하로 한다.",
+            "투약량은 3일분량계로 산정한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "위원은 1명 이하로 둘 수 있다.",
+            "위원은 2인용량계로 산정한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "투약량은 2일 이하로 한다.",
+            "투약량은 3일분량내외부 회의로 한다."
+        )
+        .is_empty());
+
+        // 6) Negated passive/active endings (`않으며`, `않도록`, `않게`, `않고`, spaceless
+        //    `안된다`, `아니된다`, `못하는`) are inclusive upper bounds, not strict lower
+        //    bounds, so they comply with a `<= 45일` ceiling at the tie value.
+        for sub_txt in [
+            "보존기간은 45일 초과되지 않으며 관리한다.",
+            "보존기간은 45일 초과되지 않도록 관리한다.",
+            "보존기간은 45일 초과되지 않게 관리한다.",
+            "보존기간은 45일 초과되지 않고 관리한다.",
+            "보존기간은 45일 초과되어서는 안된다.",
+            "보존기간은 45일 초과되어서는 아니된다.",
+            "보존기간은 45일초과되지 않으며 관리한다.",
+            "보존기간은 45일 초과하지 않으며 관리한다.",
+            "보존기간은 45일 초과하지 않도록 관리한다.",
+            "보존기간은 45일 초과하지 못하는 기간으로 한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).is_empty(),
+                "negated exceed form must not be a strict lower bound: {sub_txt}"
+            );
+        }
+        // Positive control: the non-negated passive still detects at the tie value.
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과되어 보고한다."
+            )
+            .len(),
+            1,
+            "non-negated chogwa-doeo tie must be detected"
+        );
+
+        // 7) Contracted passive `돼`/`됐` (`초과돼야`, `초과됐을`, `초과돼도`) is a strict
+        //    lower bound like the uncontracted `초과되어야`/`초과되었을`.
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과돼야 한다."
+            )
+            .len(),
+            1,
+            "contracted chogwa-dwaeya tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과됐을 때 보고한다."
+            )
+            .len(),
+            1,
+            "contracted chogwa-dwaesseul tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과돼도 된다."
+            )
+            .len(),
+            1,
+            "contracted chogwa-dwaedo tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과돼야 한다."
+            )
+            .len(),
+            1,
+            "attached unit + contracted passive 45일초과돼야 tie must be detected"
+        );
+        // Negative controls for contracted passive:
+        // - Compliant ceiling admits `> 45일`.
+        assert!(check_pair(
+            "보존기간은 46일 이하로 한다.",
+            "보존기간은 45일 초과돼야 한다."
+        )
+        .is_empty());
+        // - Negated contracted passive is an inclusive upper bound (spaced and spaceless).
+        assert!(check_pair(
+            "보존기간은 45일 이하로 한다.",
+            "보존기간은 45일 초과돼서는 안 된다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "보존기간은 45일 이하로 한다.",
+            "보존기간은 45일 초과돼서는 안된다."
         )
         .is_empty());
     }
