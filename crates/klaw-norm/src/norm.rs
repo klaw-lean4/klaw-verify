@@ -354,6 +354,8 @@ pub struct Norm {
     /// fam 에서 첫 `@` 앞 base (지자체 접미 제거). 위임 해소가 국가법령→조례 쌍을
     /// 같은 fam 으로 보도록 한다 (M1, verify#3).
     fam_base: String,
+    /// fam 의 `@` 뒤 기관(지자체·행정기관). 없으면 국가법령이거나 기관 미상이다 (verify#102).
+    org: Option<String>,
     pub art: i128,
     para: String,
     para_num: i128,
@@ -411,11 +413,30 @@ fn is_pos(m: &str) -> bool {
     m == "OBL" || m == "PERM"
 }
 
-/// 서로 다른 지자체의 조례끼리인가 (M1, verify#3). fam 격리 해제로 한 그룹에
-/// 모인 조례 쌍 중 지자체가 다르면 서로를 구속하지 않으므로 충돌 후보에서 뺀다.
-/// 같은 지자체 조례끼리와 국가법령↔조례 쌍은 그대로 검사한다.
+/// fam 의 `@` 뒤 기관 이름. 생산자(klaw-rec)가 org 가 있는 기록에만 붙인다.
+pub(crate) fn org_of_fam(fam: &str) -> Option<&str> {
+    fam.split_once('@')
+        .map(|(_, org)| org)
+        .filter(|org| !org.is_empty())
+}
+
+/// 서로 다른 기관의 규정끼리인가 (M1 verify#3, verify#102). fam 격리 해제로 한
+/// 그룹에 모인 쌍 중 기관(지자체·행정기관)이 다르면 서로를 구속하지 않으므로
+/// 충돌 후보에서 뺀다. level 로 가르면 level 4 행정규칙이 새고 level 6
+/// 국가기관 규칙이 자치법규로 오인되므로 기관 접미로 판정한다.
+/// 같은 기관끼리와 국가법령(@ 없음)↔하위규정 쌍은 그대로 검사한다.
+/// 기관 접미가 없는 조례 fam(validNB-4)은 level>=5 폴백으로 기존 동작을 유지한다.
 fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
-    a.level >= 5 && b.level >= 5 && a.fam != b.fam
+    match (&a.org, &b.org) {
+        (Some(x), Some(y)) => x != y,
+        _ => a.level >= 5 && b.level >= 5 && a.fam != b.fam,
+    }
+}
+
+/// 자치법규인가. level 이 아니라 종류(doc)로 판정하고, doc 가 없는 기록은
+/// 법령명에 조례가 들어간 경우만 자치법규로 본다 (verify#102).
+fn is_ordinance(n: &Norm) -> bool {
+    matches!(n.doc.as_str(), "ordin" | "ordinbyl") || n.law_name.contains("조례")
 }
 
 /// 알 수 없는 양상은 부정 쪽으로 접지 않고 드러낸다 (#758)
@@ -620,6 +641,7 @@ impl Norm {
                 .map(|(base, _)| base)
                 .unwrap_or(s(&v, "fam"))
                 .to_string(),
+            org: org_of_fam(s(&v, "fam")).map(|org| org.to_string()),
             art: art_n,
             para: para_json,
             para_num: para,
@@ -1697,8 +1719,8 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     "권한 충돌"
                 };
                 let scope = doc_scope(a, b).unwrap_or_else(|| {
-                    if (a.level >= 5) != (b.level >= 5) {
-                        // M1: 국가법령과 자치법규 사이의 충돌을 따로 표시한다 (verify#3)
+                    if is_ordinance(a) != is_ordinance(b) {
+                        // M1: 국가법령과 자치법규 사이의 충돌을 따로 표시한다 (verify#3, #102)
                         "국가-자치 충돌"
                     } else if a.level != b.level {
                         "상위법 충돌"
@@ -1771,6 +1793,7 @@ mod tests {
             level: 5,
             fam: "테스트".into(),
             fam_base: "테스트".into(),
+            org: None,
             art: 5000,
             para: "1".into(),
             para_num: 1,
@@ -1808,6 +1831,7 @@ mod tests {
     fn set_fam(n: &mut Norm, fam: &str) {
         n.fam = js(fam);
         n.fam_base = fam.split_once('@').map(|(b, _)| b).unwrap_or(fam).to_string();
+        n.org = org_of_fam(fam).map(|org| org.to_string());
     }
 
     #[test]
@@ -1828,6 +1852,27 @@ mod tests {
         set_fam(&mut national, "임기시험법");
         assert!(!cross_org_ordin(&national, &seoul));
         assert!(!cross_org_ordin(&seoul, &national));
+        // verify#102: level 4 행정규칙도 기관이 다르면 뺀다
+        let mut adm_a = mk_norm("OBL", &[], &[]);
+        adm_a.level = 4;
+        set_fam(&mut adm_a, "근로자참여법@국립과천과학관");
+        let mut adm_b = mk_norm("PROH", &[], &[]);
+        adm_b.level = 4;
+        set_fam(&mut adm_b, "근로자참여법@국립식량과학원");
+        assert!(cross_org_ordin(&adm_a, &adm_b));
+        // 같은 기관 행정규칙끼리와 국가법령↔행정규칙은 검사한다
+        let mut adm_a2 = mk_norm("PROH", &[], &[]);
+        adm_a2.level = 4;
+        set_fam(&mut adm_a2, "근로자참여법@국립과천과학관");
+        assert!(!cross_org_ordin(&adm_a, &adm_a2));
+        assert!(!cross_org_ordin(&national, &adm_a));
+        // level 6 국가기관 운영규칙은 자치법규가 아니다
+        let mut rule6 = mk_norm("PROH", &[], &[]);
+        rule6.level = 6;
+        rule6.law_name = "청문회 운영규칙".into();
+        set_fam(&mut rule6, "과거사정리법@과거사정리위원회");
+        assert!(!is_ordinance(&rule6));
+        assert!(is_ordinance(&seoul));
     }
 
     #[test]

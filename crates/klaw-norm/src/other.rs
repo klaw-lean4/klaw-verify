@@ -201,10 +201,18 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
                     continue;
                 }
-                // M1 (verify#3): fam 격리 해제로 모인 서로 다른 지자체 조례끼리는
-                // 서로를 구속하지 않으므로 수치 충돌 후보에서 뺀다. norm 의 cross_org_ordin 과
-                // 같이 레코드의 level 로 조례 여부를 가른다 (@ 없는 조례 fam 오탐 방지, validNB-4).
-                if a.level >= 5 && b.level >= 5 && a.fam != b.fam {
+                // M1 (verify#3, verify#102): fam 격리 해제로 모인 서로 다른 기관의
+                // 규정(조례·행정규칙)끼리는 서로를 구속하지 않으므로 수치 충돌 후보에서
+                // 뺀다. norm 의 cross_org_ordin 과 같이 fam 의 @기관 접미로 판정하고,
+                // 기관 접미가 없을 때만 level>=5 폴백(@ 없는 조례 fam, validNB-4)을 쓴다.
+                let cross_org = match (
+                    crate::norm::org_of_fam(&a.fam),
+                    crate::norm::org_of_fam(&b.fam),
+                ) {
+                    (Some(x), Some(y)) => x != y,
+                    _ => a.level >= 5 && b.level >= 5 && a.fam != b.fam,
+                };
+                if cross_org {
                     continue;
                 }
                 if a.conds != b.conds {
