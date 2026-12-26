@@ -1206,3 +1206,154 @@ fn cli_cache_dir_tier_b_envelopes_roundtrip_and_evict_zero_byte_annex_and_compac
         "0-byte KLWCA01 pack must be immediately evicted on read"
     );
 }
+
+#[test]
+fn m2s3_prec_cli_positive_negative_boundaries_and_incremental_cache_zero_diff() {
+    let c = Case::new("m2s3_prec");
+    let laws_body = concat!(
+        r#"{"id":"L1","name":"가시험법","kind":"법률","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"text":"제1조(목적) 목적이다."},{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+        "\n",
+        r#"{"id":"D1","name":"가시험법 시행령","kind":"대통령령","effective":"20260101","base_date":"20240101","articles":[{"code":5000,"text":"제5조(한도) 초과 부담을 부과한다."},{"code":6000,"text":"제6조(절차) 개정 조항이다. <개정 2026. 2. 1.>"}]}"#,
+        "\n"
+    );
+    let laws = c.write("laws_prec.jsonl", laws_body);
+    let refs = c.write("refs_prec.jsonl", REF);
+    let deleg = c.write("deleg_prec.jsonl", "");
+    let jidx = c.write("jidx_prec.txt", "");
+
+    // 1. 인자·경로 경계 검사: 빈 항목 거부, 없는 디렉터리 거부, 출력/캐시 겹침 거부
+    let pdir = c.mkdir("prec");
+    let mut bad_empty = vec![
+        "check".to_string(),
+        "--laws".into(),
+        laws.clone(),
+        "--refs".into(),
+        refs.clone(),
+        "--deleg".into(),
+        deleg.clone(),
+        "--junyong-idx".into(),
+        jidx.clone(),
+        "--prec".into(),
+        format!("{pdir},,"),
+        "--faults-out".into(),
+        c.s("f_bad.jsonl"),
+    ];
+    let o_empty = Command::new(find_or_build_bin("klaw-check"))
+        .args(&bad_empty)
+        .output()
+        .unwrap();
+    assert_eq!(code(&o_empty), 2);
+    assert!(stderr(&o_empty).contains("--prec 에 빈 항목"));
+
+    bad_empty[10] = c.s("no_such_prec_dir");
+    let o_missing = Command::new(find_or_build_bin("klaw-check"))
+        .args(&bad_empty)
+        .output()
+        .unwrap();
+    assert_eq!(code(&o_missing), 2);
+    assert!(stderr(&o_missing).contains("--prec"));
+
+    // 출력 파일이 --prec 디렉터리 안이면 거부
+    let mut bad_overlap = vec![
+        "check".to_string(),
+        "--laws".into(),
+        laws.clone(),
+        "--refs".into(),
+        refs.clone(),
+        "--deleg".into(),
+        deleg.clone(),
+        "--junyong-idx".into(),
+        jidx.clone(),
+        "--prec".into(),
+        pdir.clone(),
+        "--faults-out".into(),
+        Path::new(&pdir).join("out.jsonl").to_str().unwrap().to_string(),
+    ];
+    let o_ov = Command::new(find_or_build_bin("klaw-check"))
+        .args(&bad_overlap)
+        .output()
+        .unwrap();
+    assert_eq!(code(&o_ov), 2);
+    assert!(stderr(&o_ov).contains("--prec 디렉터리 안"));
+    let _ = &mut bad_overlap;
+
+    // 2. 양성·음성 판례 + 깨진 XML/숨김 파일 통계 + 증분 캐시(KLWCP01) 0-Diff 및 조문 삭제 시 증인 무효화(0-FN)
+    let pd = Path::new(&pdir);
+    std::fs::write(
+        pd.join("p_pos.xml"),
+        r#"<PrecService><사건번호>2025두7777</사건번호><선고일자>2025. 8. 15.</선고일자>
+        <판결요지>가시험법 시행령 제5조 및 같은 영 제6조 절차 규정은 모법인 가시험법 제2조의 위임범위를 일탈하여 무효이다.</판결요지></PrecService>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pd.join("p_neg.xml"),
+        r#"<PrecService><사건번호>2025두8888</사건번호><선고일자>2025. 8. 15.</선고일자>
+        <판시사항>[1] 가시험법 시행령 제5조가 위임범위를 벗어나 무효인지 여부(소극)</판시사항>
+        <판결요지>가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 할 수 없다.</판결요지></PrecService>"#,
+    )
+    .unwrap();
+    std::fs::write(pd.join("p_broken.xml"), "<Broken").unwrap();
+    std::fs::write(pd.join(".hidden.xml"), "<PrecService/>").unwrap();
+
+    let cache_dir = c.mkdir("prec_cache");
+    let run_tag = |tag: &str, laws_path: &str, use_cache: bool| {
+        let mut a = vec![
+            "check".to_string(),
+            "--laws".into(),
+            laws_path.to_string(),
+            "--refs".into(),
+            refs.clone(),
+            "--deleg".into(),
+            deleg.clone(),
+            "--junyong-idx".into(),
+            jidx.clone(),
+            "--prec".into(),
+            format!("{pdir},{pdir}"),
+            "--faults-out".into(),
+            c.s(&format!("{tag}_faults.jsonl")),
+            "--stats-out".into(),
+            c.s(&format!("{tag}_stats.json")),
+        ];
+        if use_cache {
+            a.push("--cache-dir".into());
+            a.push(cache_dir.clone());
+        }
+        let out = Command::new(find_or_build_bin("klaw-check"))
+            .args(&a)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "stderr={}", stderr(&out));
+    };
+
+    run_tag("clean1", &laws, false);
+    run_tag("warm1", &laws, true);
+    run_tag("hit1", &laws, true);
+    assert_eq!(c.read("clean1_faults.jsonl"), c.read("hit1_faults.jsonl"));
+    assert_eq!(c.read("clean1_stats.json"), c.read("hit1_stats.json"));
+
+    let f1 = c.read("clean1_faults.jsonl");
+    assert!(f1.contains("\"ultraViresInForce\""), "{f1}");
+    assert!(f1.contains("\"ultraViresAmendedAfter\""), "{f1}");
+    let st1 = c.read("clean1_stats.json");
+    assert!(st1.contains("\"prec_seen\": 2"), "{st1}");
+    assert!(st1.contains("\"prec_faults\": 2"), "{st1}");
+    assert!(st1.contains("\"prec_unreadable\": 1"), "{st1}");
+    assert!(st1.contains("\"prec_skipped\": 1"), "{st1}");
+    assert!(st1.contains("\"prec_dup_dirs\": 1"), "{st1}");
+
+    // 시행령 제5조가 삭제되면 캐시된 PrecWitness 가 즉시 무효화되어 제6조 1건만 남아야 함 (과소 무효화 0-FN)
+    let laws_v2 = c.write(
+        "laws_prec_v2.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","kind":"법률","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"text":"제1조(목적) 목적이다."},{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+            "\n",
+            r#"{"id":"D1","name":"가시험법 시행령","kind":"대통령령","effective":"20260101","base_date":"20240101","articles":[{"code":5000,"deleted":true,"text":"제5조 삭제"},{"code":6000,"text":"제6조(절차) 개정 조항이다. <개정 2026. 2. 1.>"}]}"#,
+            "\n"
+        ),
+    );
+    run_tag("clean2", &laws_v2, false);
+    run_tag("inc2", &laws_v2, true);
+    assert_eq!(c.read("clean2_faults.jsonl"), c.read("inc2_faults.jsonl"));
+    assert_eq!(c.read("clean2_stats.json"), c.read("inc2_stats.json"));
+    assert!(c.read("inc2_stats.json").contains("\"prec_faults\": 1"));
+}

@@ -1,6 +1,6 @@
 # klaw-check
 
-3단계 구조 검사(인용·위임·준용 순환·별표·중복 조문·부칙 신호·헌재결정례 `detc_check`)를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`).
+3단계 구조 검사(인용·위임·준용 순환·별표·중복 조문·부칙 신호·헌재결정례 `detc_check`·대법원 위임입법 무효 판시 `prec_file`)를 수행하는 순수 Rust 크레이트입니다 (`klaw-lean4#180`, `klaw-verify#4`).
 구 파이썬 `check`(현재 퇴역)와 동일한 결함 목록(키, 키 순서, 값, 형, 차례) 및 `refs` 상태 갱신 결과를 생성합니다. 결정적 코드만 씁니다. 파이프라인에 파이썬이나 LLM 은 없습니다.
 
 ## 옮긴 것 (구 파이썬 대비 매핑 기록)
@@ -38,7 +38,7 @@ cargo test --locked -p klaw-check
 ```bash
 target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELEG.jsonl \
     --junyong-idx JIDX.txt --annex ANNEX.jsonl [--date YYYYMMDD] \
-    [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir CACHE] \
+    [--detc DIR,DIR --snapshot YYYYMMDD] [--prec DIR,DIR] [--cache-dir CACHE] \
     --faults-out FAULTS.jsonl [--refs-out REFS2.jsonl] [--ok-out OK.jsonl] [--stats-out STATS.json] [--jobs N]
 ```
 
@@ -51,15 +51,15 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - `--junyong-idx`: 준용 목록의 각 항목이 `refs` 의 몇 번째 dict 인지 한 줄에 정수 하나(`{id(r): i}` 로 만든다).
   같은 객체가 아닌 준용 dict 를 따로 줄 때는 `--junyong JUNYONG.jsonl`(이때는 `alts` 로 바뀐 `dst` 가 그래프에 들어가지 않는다).
 - `--annex`: `annex_refs(laws)`.
-- `--date`: `check(..., date=)`. `--detc`·`--snapshot`: `detc_check(dirs, laws, b.eff_date)`.
+- `--date`: `check(..., date=)`. `--detc`·`--snapshot`: `detc_check(dirs, laws, b.eff_date)`. `--prec`: 대법원 판례(`prec`) 위임입법 일탈·무효 판시↔현행 하위법령 교차 검증(`ultraViresInForce` / `ultraViresAmendedAfter`, 두 종류 모두 `detc_check` 와 동일하게 등급 `M`).
 
 출력:
 
-- `--faults-out`: `stage_check` 가 쓰는 `faults.jsonl` 과 같은 줄들(검사 결함 뒤에 헌재결정례 결함).
+- `--faults-out`: `stage_check` 가 쓰는 `faults.jsonl` 과 같은 줄들(검사 결함 뒤에 헌재결정례 결함, 그 뒤에 대법원 판례 위임입법 무효 결함).
 - `--refs-out`: `check` 가 고친 뒤의 `refs`(뒤 단계 `emit` 등이 `status` 를 본다).
 - `--ok-out`: `ok` 목록(= `status == "ok"` 인 refs, 차례 그대로).
 - `--stats-out`: `{"laws","refs","refs_external","refs_ok","refs_fault","refs_unverifiable","refs_ambig","junyong",
-  "check_faults","detc_seen","detc_faults","detc_unreadable","detc_skipped","junyong_idx_dups","detc_dup_dirs",
+  "check_faults","detc_seen","detc_faults","detc_unreadable","detc_skipped","prec_seen","prec_faults","prec_unreadable","prec_skipped","junyong_idx_dups","detc_dup_dirs","prec_dup_dirs",
   "laws_duplicate_ids","deleg"}`.
   `refs_ok`·`refs_ambig` 은 `status == "ok"` 인 인용과 그중 `status_note: "ok_ambig"` 인 인용 수이고, `refs_fault`·`refs_unverifiable`·
   `refs_external` 은 나머지 상태별 수입니다. `check_faults` 는 `--faults-out` 에 쓴 모든 결함 줄 수(헌재결정례 결함 포함)입니다.
@@ -93,7 +93,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 
 | 환경변수 | 참조 위치 | 설명 |
 |---|---|---|
-| `KLAW_CHECK_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령 구조 골격(`CachedLaw`), `(CHECK_SRC_HASH, src_law_sha, dst_law_structural_sha)` 간선·별표 진단(`edges`/`annex`), 헌재결정례 파싱 신호(`detc`) 영속 증분 캐시 디렉터리 |
+| `KLAW_CHECK_CACHE_DIR` | `src/main.rs` | `--cache-dir` 미지정 시 사용할 법령 구조 골격(`CachedLaw`), `(CHECK_SRC_HASH, src_law_sha, dst_law_structural_sha)` 간선·별표 진단(`edges`/`annex`), 헌재결정례(`detc`, `KLWCD01`) 및 대법원 판례(`prec`, `KLWCP01`) 증인 영속 증분 캐시 디렉터리 |
 
 ## 현행 검증
 
