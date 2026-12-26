@@ -257,7 +257,7 @@ expc_re_static!(expc_date_dot_before_rx, r"(?:\d{4}|\d{4}\.\s*\d{1,2})\z");
 fn expc_sent_split_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| {
-        frx(r"(?<=[다요음임])\.(?=\s|\z)|;|\n|(?:(?<=아니하나|아니하지만|않으나|않지만|적법하나|적법하지만|유효하나|유효하지만|가능하나|가능하지만|있으나|있지만|없고|없으며|무효이고|무효이며|위반되고|위반되며|위배되고|위배되며)\s*,?\s+(?=(?:「|(?:같은|동|위|해당|이\s*사안의|이\s*사건)\s*(?:고시|훈령|예규|지침|공고|규정|기준|요령|세칙|준칙)|반면|그러나|한편)))")
+        frx(r"(?<=[다요음임])\.(?=\s|\z)|;|\n|(?:(?<=아니하나|아니하지만|않으나|않지만|적법하나|적법하지만|유효하나|유효하지만|가능하나|가능하지만|있으나|있지만|없고|없으며|무효이고|무효이며|위반되고|위반되며|위배되고|위배되며)\s*,?\s+(?=(?:「|(?:같은|동|위|해당|이\s*사안의|이\s*사건)\s*(?:고시|훈령|예규|지침|공고|규정|기준|요령|세칙|준칙)|이\s*(?:고시|훈령|예규|지침|공고|규정|기준|요령|세칙|준칙)|같은\s*(?:조|항|호)|제\s*\d+\s*(?:항|호|조(?:의\s*\d+)?)|반면|그러나|한편)))")
     })
 }
 
@@ -385,17 +385,34 @@ enum ExpcSec {
     Iyu,
 }
 
+/// 문장 판정 결과. `clause` 는 부정 결론 뒤 역접 꼬리 절을 판정 근거로 삼은 경우 그 꼬리 절의
+/// 바이트 범위 `[start, end)` 이고, 문장 전체를 근거로 삼았으면 `None` 이다.
+/// 대상 귀속은 이 절 범위 안의 대상으로 한정하고, 꼬리 절에 대상이 없을 때만 역접 앞 대상
+/// (같은 주어)에 귀속한다 (`INV-05`, `INV-10`).
+#[derive(Clone, Copy)]
+struct ExpcRulingScope {
+    ruling: &'static str,
+    clause: Option<(usize, usize)>,
+}
+
 fn expc_ruling_of(sent: &str, sec: ExpcSec) -> Option<&'static str> {
+    expc_ruling_scoped(sent, sec).map(|r| r.ruling)
+}
+
+fn expc_ruling_scoped(sent: &str, sec: ExpcSec) -> Option<ExpcRulingScope> {
     if expc_neg_conflict_rx().is_match(sent) {
         return expc_ruling_after_adversative(sent, sec);
     }
-    expc_ruling_positive(sent, sec)
+    expc_ruling_positive(sent, sec).map(|ruling| ExpcRulingScope {
+        ruling,
+        clause: None,
+    })
 }
 
 /// 부정 결론 뒤 역접(`아니하나`·`않으나`·`볼 수 없으나` 등)으로 이어지는 독립 긍정 판정만
 /// 분리해 평가한다 (`INV-05` 과잉 억제 방지). 질의자 주장·가정·한정해석 함정 마커가 있는
 /// 문장은 종전대로 문장 전체를 억제하고, 역접 뒤 꼬리 자체가 부정 결론이면 방출하지 않는다.
-fn expc_ruling_after_adversative(sent: &str, sec: ExpcSec) -> Option<&'static str> {
+fn expc_ruling_after_adversative(sent: &str, sec: ExpcSec) -> Option<ExpcRulingScope> {
     const TRAP_MARKERS: &[&str] = &[
         "주장",
         "의견",
@@ -426,36 +443,61 @@ fn expc_ruling_after_adversative(sent: &str, sec: ExpcSec) -> Option<&'static st
             .map(|n| n.start())
             .unwrap_or(tail.len());
         if let Some(r) = expc_ruling_positive(&tail[..seg_end], sec) {
-            return Some(r);
+            let tail_start = tail.as_ptr() as usize - sent.as_ptr() as usize;
+            return Some(ExpcRulingScope {
+                ruling: r,
+                clause: Some((tail_start, tail_start + seg_end)),
+            });
         }
     }
     None
 }
 
+/// 문장이 역접 부사로 시작하는지(문장 경계 마침표·세미콜론 뒤 역접 이어받기 판정).
+fn expc_adversative_lead(sent: &str) -> bool {
+    let t = sent.trim_start();
+    [
+        "그러나",
+        "다만",
+        "한편",
+        "반면",
+        "하지만",
+        "그렇지만",
+        "그런데",
+    ]
+    .iter()
+    .any(|w| t.starts_with(w))
+}
+
+/// 부정 가드 매치 직후에 올 수 있는 역접 연결 어미·표현 전수(`INV-10` 표 기반 대조 테스트가
+/// 전 항목을 개별 고정한다). `아니`/`않` 뒤에 붙는 형태를 순서대로 검사한다.
+const EXPC_ADVERSATIVE_SUFFIXES: &[&str] = &[
+    "함에도 불구하고",
+    "음에도 불구하고",
+    "에도 불구하고",
+    "하면서도",
+    "습니다만",
+    "합니다만",
+    "하면서",
+    "하지만",
+    "하더라도",
+    "하되",
+    "더라도",
+    "하나",
+    "하고",
+    "하며",
+    "으나",
+    "지만",
+    "우나",
+    "면서",
+    "나",
+    "고",
+    "며",
+];
+
 /// 부정 가드 매치 직후의 역접 연결을 건너뛴 꼬리를 반환한다. 연결이 없으면 `None`.
 fn expc_adversative_tail(rest: &str) -> Option<&str> {
-    const SUFFIXES: &[&str] = &[
-        "함에도 불구하고",
-        "음에도 불구하고",
-        "에도 불구하고",
-        "하면서도",
-        "습니다만",
-        "합니다만",
-        "하면서",
-        "하지만",
-        "더라도",
-        "하나",
-        "하고",
-        "하며",
-        "으나",
-        "지만",
-        "우나",
-        "면서",
-        "나",
-        "고",
-        "며",
-    ];
-    for suf in SUFFIXES {
+    for suf in EXPC_ADVERSATIVE_SUFFIXES {
         if let Some(tail) = rest.strip_prefix(suf) {
             if tail.is_empty() || tail.starts_with([' ', ',', '·', '\n']) {
                 return Some(tail.trim_start_matches([' ', ',', '·']));
@@ -824,6 +866,26 @@ fn expc_same_admin_rule_before(s: &str) -> bool {
         "이 사건 예규",
         "이 사건 지침",
         "이 사건 규정",
+        "이 고시",
+        "이고시",
+        "이 훈령",
+        "이훈령",
+        "이 예규",
+        "이예규",
+        "이 지침",
+        "이지침",
+        "이 공고",
+        "이공고",
+        "이 규정",
+        "이규정",
+        "이 기준",
+        "이기준",
+        "이 요령",
+        "이요령",
+        "이 세칙",
+        "이세칙",
+        "이 준칙",
+        "이준칙",
     ];
     for suf in ANAPHORA {
         if let Some(before) = t.strip_suffix(suf) {
@@ -913,6 +975,7 @@ fn expc_unique_title_admin_law(
     found
 }
 
+#[derive(Clone)]
 struct ExpcTarget {
     law_idx: usize,
     code: Code,
@@ -922,6 +985,8 @@ struct ExpcTarget {
     partial: bool,
     phrases: Vec<String>,
     unit: String,
+    /// 대상 참조가 시작하는 문장 내 문자 인덱스(역접 꼬리 절 범위 판정용).
+    pos: usize,
 }
 
 fn expc_targets_in_section(
@@ -933,32 +998,26 @@ fn expc_targets_in_section(
 ) -> R<Vec<(&'static str, Vec<ExpcTarget>)>> {
     let mut out = Vec::new();
     let mut last_admin_law: Option<(usize, bool)> = init_admin_law;
+    // 직전 문장이 부정 결론으로 억제됐을 때 그 대상을 다음 역접 문장으로 넘긴다(문장 경계 역접 이어받기).
+    let mut neg_carry: Option<(Vec<ExpcTarget>, (usize, bool))> = None;
+    // `같은 조 제2항` 같은 상대 참조가 문장 경계를 넘어 이어지도록 대상 문맥을 문장 간 유지한다.
+    let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
     for sent in expc_split_sents(text) {
-        let Some(ruling) = expc_ruling_of(&sent, sec) else {
-            let sb = char_bytes(&sent);
-            let (ms, mb) = detc_mask(&sent, &sb);
-            for am in detc_art_rx().captures_iter(&ms) {
-                let am_s_c = ci_of(&mb, am.get(0).unwrap().start());
-                let (li_opt, old, name_start_c, name_end_c, explicit_unknown) =
-                    expc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
-                if let Some(li) = li_opt {
-                    let pre_lo = name_start_c.saturating_sub(16);
-                    if is_admin_rule_law(&ck.laws[li])
-                        && !expc_basis_before_rx().is_match(&ms[mb[pre_lo]..mb[name_start_c]])
-                    {
-                        let between = &sent[sb[name_end_c]..sb[am_s_c]];
-                        last_admin_law = Some((li, old || detc_old_rx().is_match(between)));
-                    }
-                } else if explicit_unknown == UnknownBracket::AdminOrOther {
-                    last_admin_law = None;
-                }
-            }
-            continue;
-        };
-
+        let rscope = expc_ruling_scoped(&sent, sec);
         let sb = char_bytes(&sent);
         let (ms, mb) = detc_mask(&sent, &sb);
         let ms_len_c = mb.len() - 1;
+        let adv_lead = expc_adversative_lead(&sent);
+        let starts_with_bare_art = detc_art_rx()
+            .find(&ms)
+            .is_some_and(|m| ms[..m.start()].trim().is_empty());
+        // 직전 부정 결론 문장을 이어받는 문장에서 법령 표지 없는 조문 참조는 그 문장 대상의
+        // 행정규칙으로 귀속한다(문장 경계 `;` 뒤 `제4조는 ...` 등).
+        let neg_law_fallback: Option<(usize, bool)> = if adv_lead || starts_with_bare_art {
+            neg_carry.as_ref().map(|(_, law)| *law)
+        } else {
+            None
+        };
         let mut unit_bounds: Vec<(usize, usize)> = Vec::new();
         let mut pos_b = 0usize;
         while pos_b <= ms.len() {
@@ -979,7 +1038,6 @@ fn expc_targets_in_section(
 
         let mut targets = Vec::new();
         let mut last_unit_cap: Option<(usize, usize, Code, bool)> = None;
-        let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
         let mut pos_c = 0usize;
         let mut open_qual = false;
         for (end_c, next_pos_c) in unit_bounds
@@ -1037,6 +1095,7 @@ fn expc_targets_in_section(
                         let unit: String = unit_full.chars().take(200).collect();
                         let base_partial = detc_partial_rx().is_match(&ms[mb[u0]..mb[u1]]);
                         let phrases = detc_phrases(&sent, &sb, &ms, &mb, u0, u1);
+                        let rel_pos = u0 + u_q_ms.chars().take_while(|c| c.is_whitespace()).count();
                         for (para, item, has_mok) in subs {
                             last_art_ctx =
                                 Some((li, prev_code.clone(), prev_old, para, item.clone()));
@@ -1049,6 +1108,7 @@ fn expc_targets_in_section(
                                 partial: base_partial || has_mok,
                                 phrases: phrases.clone(),
                                 unit: unit.clone(),
+                                pos: rel_pos,
                             });
                         }
                     }
@@ -1115,6 +1175,14 @@ fn expc_targets_in_section(
                                 cur = Some(p_li);
                                 cur_old = prev_old;
                             }
+                        }
+                    }
+                    // 문장 경계 역접 이어받기: 직전 부정 결론 문장과 이어지는 문장에서
+                    // 법령 표지 없는 조문 참조는 그 부정 문장 대상의 행정규칙으로 귀속한다.
+                    if cur.is_none() {
+                        if let Some((lli, lold)) = neg_law_fallback {
+                            cur = Some(lli);
+                            cur_old = lold;
                         }
                     }
                 }
@@ -1195,6 +1263,7 @@ fn expc_targets_in_section(
                                     partial: false,
                                     phrases: vec![],
                                     unit: unit.clone(),
+                                    pos: am_s_c,
                                 });
                             }
                         }
@@ -1215,14 +1284,56 @@ fn expc_targets_in_section(
                         partial: base_partial || has_mok,
                         phrases: phrases.clone(),
                         unit: unit.clone(),
+                        pos: am_s_c,
                     });
                 }
                 prev_cap = Some((li, am_e_c, code.clone()));
                 last_unit_cap = Some((li, am_e_c, code.clone(), cur_old));
             }
         }
-        if !targets.is_empty() {
-            out.push((ruling, targets));
+        let negated = expc_neg_conflict_rx().is_match(&sent);
+        match rscope {
+            Some(rs) => {
+                let chosen: Vec<ExpcTarget> = match rs.clause {
+                    Some((lo_b, hi_b)) => {
+                        let (lo_c, hi_c) = (ci_of(&sb, lo_b), ci_of(&sb, hi_b));
+                        let in_clause: Vec<ExpcTarget> = targets
+                            .iter()
+                            .filter(|t| t.pos >= lo_c && t.pos < hi_c)
+                            .cloned()
+                            .collect();
+                        if in_clause.is_empty() {
+                            // 꼬리 절에 새 대상이 없으면 역접 앞 대상(공통 주어)에 귀속한다.
+                            targets.iter().filter(|t| t.pos < lo_c).cloned().collect()
+                        } else {
+                            in_clause
+                        }
+                    }
+                    None => targets,
+                };
+                // 문장 경계(마침표·세미콜론) 뒤 역접 부사로 이어지는 문장에 대상이 없으면
+                // 직전 부정 결론 문장의 대상을 이어받는다.
+                let chosen = if chosen.is_empty() && adv_lead {
+                    neg_carry.take().map(|(t, _)| t).unwrap_or_default()
+                } else {
+                    chosen
+                };
+                if !chosen.is_empty() {
+                    out.push((rs.ruling, chosen));
+                }
+                neg_carry = None;
+            }
+            None => {
+                neg_carry = if negated && !targets.is_empty() {
+                    let law = targets
+                        .last()
+                        .map(|t| (t.law_idx, t.old))
+                        .unwrap_or_default();
+                    Some((targets, law))
+                } else {
+                    None
+                };
+            }
         }
     }
     Ok(out)
@@ -2506,5 +2617,301 @@ mod tests {
         )
         .unwrap();
         assert!(o.faults.is_empty(), "질의자 주장 격리 유지: {:?}", o.faults);
+    }
+
+    #[test]
+    fn m2s4_expc_validnb_r5_adversative_suffix_scope_and_sentence_carry_inv05_inv10() {
+        let ck = sample_checker();
+        let wrap = |hoedap: &str, iyu: &str| {
+            format!(
+                "<ExpcService><안건번호>25-0913</안건번호><해석일자>20250601</해석일자>\
+                 <해석기관명>법제처</해석기관명><회답>{hoedap}</회답><이유>{iyu}</이유></ExpcService>"
+            )
+        };
+        let emit = |name: &str, hoedap: &str, iyu: &str| {
+            let (o, _) = expc_bytes_tracked(&ck, name, wrap(hoedap, iyu).as_bytes()).unwrap();
+            o
+        };
+
+        // (1) validNB-1 + validNB-3: 역접 연결 어미 전수(EXPC_ADVERSATIVE_SUFFIXES)를 표로 고정한다.
+        //     어미를 하나라도 빼면 그 행이 0건이 되어 FAIL 한다. `아니하더라도`·`아니하되` 포함 21종.
+        const SUFFIX_CASES: &[(&str, &str)] = &[
+            (
+                "함에도 불구하고",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니함에도 불구하고 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "음에도 불구하고",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 않음에도 불구하고 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "에도 불구하고",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니에도 불구하고 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하면서도",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하면서도 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "습니다만",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 않습니다만 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "합니다만",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다만 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하면서",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하면서 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하지만",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하지만 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하더라도",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하더라도 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하되",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하되 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "더라도",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 않더라도 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하나",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하고",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하고 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "하며",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하며 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "으나",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 않으나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "지만",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 않지만 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "우나",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니우나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "면서",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니면서 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "나",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "고",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니고 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+            (
+                "며",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니며 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            ),
+        ];
+        {
+            let mut tested: Vec<&str> = SUFFIX_CASES.iter().map(|(s, _)| *s).collect();
+            let mut declared: Vec<&str> = EXPC_ADVERSATIVE_SUFFIXES.to_vec();
+            tested.sort_unstable();
+            declared.sort_unstable();
+            assert_eq!(
+                tested, declared,
+                "표 기반 대조가 EXPC_ADVERSATIVE_SUFFIXES 전 항목을 덮어야 한다"
+            );
+        }
+        for (suffix, hoedap) in SUFFIX_CASES {
+            let o = emit("suffix.xml", hoedap, "");
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "역접 어미 {suffix} 방출 실패: {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], 5000, "역접 어미 {suffix}");
+            assert_eq!(o.faults[0]["ruling"], "위임범위일탈", "역접 어미 {suffix}");
+        }
+
+        // (2) validNB-3: TRAP_MARKERS(만약·만일·소극 등)가 있는 문장은 역접 꼬리가 있어도 억제한다.
+        //     TRAP 검사를 끄면 아래 문장들이 1건을 방출해 FAIL 한다.
+        for hoedap in [
+            "만약 「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "만일 「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다(소극).",
+        ] {
+            let o = emit("trap_r5.xml", hoedap, "");
+            assert!(
+                o.faults.is_empty(),
+                "TRAP 마커 문장 억제 유지({hoedap}): {:?}",
+                o.faults
+            );
+        }
+
+        // (3) validNB-3: seg_end 절단(역접 꼬리 안의 후행 부정 결론 앞까지만 평가) 양성/음성 대조.
+        //     절단을 빼면 음성 문장이 1건을 방출해 FAIL 한다.
+        let o = emit(
+            "seg_end_pos.xml",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "",
+        );
+        assert_eq!(o.faults.len(), 1, "seg_end 양성 대조: {:?}", o.faults);
+        assert_eq!(o.faults[0]["art"], 5000);
+        let o = emit(
+            "seg_end_neg.xml",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나 위반된다고 볼 수 없는 사정이 있고, 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "",
+        );
+        assert!(
+            o.faults.is_empty(),
+            "seg_end 절단 유지(후행 부정 결론 뒤 결론 미평가): {:?}",
+            o.faults
+        );
+
+        // (4) validNB-2: 역접 꼬리 판정의 대상 귀속을 꼬리 절 범위로 한정한다 — 반례 4종.
+        for (practice, hoedap, art, para) in [
+            (
+                "same_jo_para2",
+                "「가시험 고시」 제5조 제1항은 상위법령에 위반되지 아니하나, 같은 조 제2항은 법령의 위임 없이 효력이 없습니다.",
+                5000,
+                2,
+            ),
+            (
+                "i_gosi_art4",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 이 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+                4000,
+                0,
+            ),
+            (
+                "bare_art4",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 제4조는 법령의 위임 없이 효력이 없습니다.",
+                4000,
+                0,
+            ),
+            (
+                "anihago_same_gosi_art4",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하고, 같은 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+                4000,
+                0,
+            ),
+        ] {
+            let o = emit("scope_r5.xml", hoedap, "");
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "{practice} 대상 귀속 1건이어야 함: {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], art, "{practice}");
+            assert_eq!(o.faults[0]["para"], para, "{practice}");
+            assert_eq!(o.faults[0]["ruling"], "위임범위일탈", "{practice}");
+        }
+        // 기존 대조 정상 유지: 같은 고시·해당 고시·「가시험 고시」 명시.
+        for hoedap in [
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 같은 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 해당 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 「가시험 고시」 제4조는 법령의 위임 없이 효력이 없습니다.",
+        ] {
+            let o = emit("scope_ctrl.xml", hoedap, "");
+            assert_eq!(o.faults.len(), 1, "기존 대조 정상({hoedap}): {:?}", o.faults);
+            assert_eq!(o.faults[0]["art"], 4000);
+        }
+
+        // (5) validNB-2 lookahead 확장: 역접 어미 뒤 `같은 조`·`제N항`·`이 고시`·맨 조문 참조에서 문장을 분리한다.
+        //     lookahead 토큰을 빼면 분리되지 않아 FAIL 한다.
+        for (text, tail) in [
+            (
+                "「가시험 고시」 제5조 제1항은 상위법령에 위반되지 아니하나, 같은 조 제2항은 법령의 위임 없이 효력이 없습니다.",
+                "같은 조 제2항은 법령의 위임 없이 효력이 없습니다",
+            ),
+            (
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 제2항은 법령의 위임 없이 효력이 없습니다.",
+                "제2항은 법령의 위임 없이 효력이 없습니다",
+            ),
+            (
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 이 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+                "이 고시 제4조는 법령의 위임 없이 효력이 없습니다",
+            ),
+            (
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나, 제4조는 법령의 위임 없이 효력이 없습니다.",
+                "제4조는 법령의 위임 없이 효력이 없습니다",
+            ),
+        ] {
+            let sents = expc_split_sents(text);
+            assert_eq!(sents.len(), 2, "역접 lookahead 분리 실패({text}): {sents:?}");
+            assert_eq!(sents[1], tail, "역접 lookahead 꼬리 문장({text})");
+        }
+
+        // (6) validNB-4: 문장 경계(마침표·세미콜론) 뒤 역접 절 대상 귀속 — 그러나·다만·이유 섹션·`; 제4조는` 변형.
+        for (practice, hoedap, iyu, art) in [
+            (
+                "geureona_boundary",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다. 그러나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+                "",
+                5000,
+            ),
+            (
+                "daman_boundary",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다. 다만 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+                "",
+                5000,
+            ),
+            (
+                "iyu_boundary",
+                "별도 검토가 필요합니다.",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다. 그러나 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+                5000,
+            ),
+            (
+                "semi_bare_art",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나; 제4조는 법령의 위임 없이 효력이 없습니다.",
+                "",
+                4000,
+            ),
+            (
+                "semi_same_gosi",
+                "「가시험 고시」 제5조는 상위법령에 위반되지 아니하나; 같은 고시 제4조는 법령의 위임 없이 효력이 없습니다.",
+                "",
+                4000,
+            ),
+        ] {
+            let o = emit("carry_r5.xml", hoedap, iyu);
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "{practice} 문장 경계 역접 이어받기 1건이어야 함: {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], art, "{practice}");
+            assert_eq!(o.faults[0]["ruling"], "위임범위일탈", "{practice}");
+        }
+        // 대조 음성: 역접 부사 없이 새로 시작하는 문장에는 직전 부정 결론 대상을 이어받지 않는다.
+        let o = emit(
+            "carry_neg_plain.xml",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다. 법령의 위임 없이 신청권을 제한하여 효력이 없습니다.",
+            "",
+        );
+        assert!(
+            o.faults.is_empty(),
+            "역접 부사 없는 새 문장 이어받기 금지: {:?}",
+            o.faults
+        );
+        // 대조 음성: 부정 단독 결론(이유 폴백 억제)은 종전대로 0건.
+        let o = emit(
+            "carry_neg_only.xml",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니합니다.",
+            "「가시험 고시」 제5조는 법령의 위임 없이 신청권을 제한하여 효력이 없다.",
+        );
+        assert!(o.faults.is_empty(), "부정 단독 억제 유지: {:?}", o.faults);
     }
 }
