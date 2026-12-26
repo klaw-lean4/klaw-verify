@@ -303,6 +303,9 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
 fn split_fam_org(fam: &str) -> (&str, Option<&str>) {
     match fam.split_once('@') {
         Some((base, org)) => {
+            // 기관명 앞뒤 공백 변형은 같은 기관으로 본다 (verify#104 validNB-3,
+            // norm::org_of_fam 과 같은 최소 정규화: 내부 공백은 그대로 둔다).
+            let org = org.trim();
             assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
             assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
             (base, Some(org))

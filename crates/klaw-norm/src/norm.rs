@@ -414,9 +414,13 @@ fn is_pos(m: &str) -> bool {
 }
 
 /// fam 의 `@` 뒤 기관 이름. 생산자(klaw-rec)가 org 가 있는 기록에만 붙인다.
+/// 생산자가 org 를 정규화하지 않으므로 앞뒤 공백만 벗겨 표기 변형(뒤 공백 등)이
+/// 같은 기관을 다른 기관으로 만들지 않게 한다 (verify#104 validNB-3).
+/// 내부 공백·글자 차이는 그대로 둔다: 다른 기관을 같게 보는 과잉 병합을 막기
+/// 위한 최소 범위다.
 pub(crate) fn org_of_fam(fam: &str) -> Option<&str> {
     fam.split_once('@')
-        .map(|(_, org)| org)
+        .map(|(_, org)| org.trim())
         .filter(|org| !org.is_empty())
 }
 
@@ -433,10 +437,108 @@ fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
     }
 }
 
-/// 자치법규인가. level 이 아니라 종류(doc)로 판정하고, doc 가 없는 기록은
-/// 법령명에 조례가 들어간 경우만 자치법규로 본다 (verify#102).
+/// 자치단체명(행정구역명)으로 시작하는 제목인가. 생산자 klaw-rec 의
+/// `starts_with_local_gov_name`(#605)과 같은 판정을 옮긴 것이다: 자치규칙의
+/// 제목은 자치단체명으로 시작하므로(`성남시 공유재산 관리 규칙`,
+/// `서울특별시 조례 시행규칙`) 이런 제목의 `...규칙`은 국가 법령이 아니다.
+/// klaw-rec 는 이 크레이트의 dev-dependency 라 생산자 함수를 직접 부를 수 없다.
+fn starts_with_local_gov_name(name: &str) -> bool {
+    const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
+    const AREA_SUFS: &[&str] = &[
+        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    // 자치단체명 뒤에 기관 표지가 이어 붙는다: `경기도교육감 소속 … 인사규칙`,
+    // `서울특별시의회 회의 규칙`. 표지를 벗긴 뒤 행정구역명인지 본다 (#605).
+    const ORG_SUFS: &[&str] = &["교육감", "교육청", "의회", "위원회", "사무처", "본부", "청"];
+    // 행정구역 접미어로 끝나지만 행정구역명이 아닌 낱말(국가 부령 제목의 머리).
+    // `도시철도운전규칙`·`철도건설규칙`·`도시철도 운전규칙` 을 자치규칙으로 오인하지 않는다.
+    const NON_AREA: &[&str] = &[
+        "도시", "철도", "수도", "제도", "정도", "고도", "궤도", "유도", "각도", "태도",
+    ];
+    let is_non_area = |s: &str| NON_AREA.iter().any(|x| s.starts_with(x));
+    fn strip_org<'a>(s: &'a str) -> &'a str {
+        for suf in ORG_SUFS {
+            if let Some(t) = s.strip_suffix(suf) {
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        s
+    }
+    let toks: Vec<&str> = name.split_whitespace().collect();
+    let is_area = |s: &str| {
+        let s = strip_org(s);
+        s.chars().count() >= 2 && !is_non_area(s) && AREA_SUFS.iter().any(|x| s.ends_with(x))
+    };
+    if toks.len() >= 2 {
+        // 띄어 쓴 제목은 첫 낱말이 행정구역명인지만 본다.
+        // (`도로의 구조·시설 기준에 관한 규칙` 같은 국가 법령 제목을 자치규칙으로 오인하지 않도록)
+        return is_area(toks[0]);
+    }
+    // 붙여 쓴 제목은 행정구역명이 끝나는 자리에서 끊어 본다(`성남시공유재산관리규칙` → `성남시`).
+    let ns = toks.join("");
+    for (i, ch) in ns.char_indices() {
+        let head = &ns[..i + ch.len_utf8()];
+        if is_non_area(head) {
+            continue;
+        }
+        if MUNI_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+        // `도`·`시`·`군`·`구` 한 글자 접미어는 2~4글자 행정구역명일 때만 경계로 본다.
+        // (기초자치단체명은 모두 2~4글자다. `도로의구조…규칙` 같은 국가 법령 제목을 막는다.)
+        if (2..=4).contains(&head.chars().count()) && AREA_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// fam `@` 뒤 기관이 자치단체(지자체·교육감 등)인가. 자치규칙은 제목에
+/// 자치단체명이 없어도(`공유재산 관리 규칙`) 기관이 지자체면 자치법규다.
+/// 국가기관(`과거사정리위원회`·`행정안전부`)은 행정구역 접미어로 끝나지 않는다.
+fn org_is_local_gov(org: &str) -> bool {
+    const AREA_SUFS: &[&str] = &[
+        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    const ORG_SUFS: &[&str] = &["교육감", "교육청", "의회"];
+    // `경상남도 고성군`처럼 광역+기초가 함께 실리면 마지막 낱말이 소속 자치단체다.
+    let last = org.split_whitespace().last().unwrap_or("");
+    let mut s = last;
+    for suf in ORG_SUFS {
+        if let Some(t) = s.strip_suffix(suf) {
+            if !t.is_empty() {
+                s = t;
+                break;
+            }
+        }
+    }
+    s.chars().count() >= 2 && AREA_SUFS.iter().any(|x| s.ends_with(x))
+}
+
+/// 자치법규인가 (verify#102, #104 validNB-1·2). 종류(doc)가 자치법규면 그대로
+/// 자치법규다. doc 가 없는 기록은 level 과 모양으로 가른다: level 5 는 조례
+/// 종류에만 붙고, level 6 은 자치규칙과 국가기관 규칙이 섞이므로 자치단체명
+/// 제목·지자체 기관·조례 시행규칙 모양일 때만 자치법규로 본다. 법령명에
+/// `조례`가 들어간 level 4 행정규칙(`조례안 검토 지침`)은 국가기관 규정이므로
+/// 자치법규가 아니다.
 fn is_ordinance(n: &Norm) -> bool {
-    matches!(n.doc.as_str(), "ordin" | "ordinbyl") || n.law_name.contains("조례")
+    if matches!(n.doc.as_str(), "ordin" | "ordinbyl") {
+        return true;
+    }
+    match n.level {
+        5 => true,
+        6 => {
+            starts_with_local_gov_name(&n.law_name)
+                || n.org.as_deref().is_some_and(org_is_local_gov)
+                || n.law_name
+                    .split_whitespace()
+                    .collect::<String>()
+                    .ends_with("조례시행규칙")
+        }
+        _ => false,
+    }
 }
 
 /// 알 수 없는 양상은 부정 쪽으로 접지 않고 드러낸다 (#758)
@@ -1873,6 +1975,49 @@ mod tests {
         set_fam(&mut rule6, "과거사정리법@과거사정리위원회");
         assert!(!is_ordinance(&rule6));
         assert!(is_ordinance(&seoul));
+    }
+
+    #[test]
+    fn ordinance_scope_and_org_trim_validnb_104() {
+        // INV-10: verify#104 validNB 3건마다 양성·음성 대조 쌍을 고정한다.
+        let mk = |level: i128, law_name: &str, fam: &str| {
+            let mut n = mk_norm("PROH", &[], &[]);
+            n.level = level;
+            n.law_name = law_name.into();
+            set_fam(&mut n, fam);
+            n
+        };
+        // validNB-1 양성: 자치규칙(level 6, 법령명에 조례 없음)은 자치법규다.
+        // 제목이 자치단체명으로 시작하는 모양과, 제목엔 없어도 기관이 지자체인 모양 모두.
+        assert!(is_ordinance(&mk(6, "성남시 공유재산 관리 규칙", "공유재산법@성남시")));
+        assert!(is_ordinance(&mk(6, "공유재산 관리 규칙", "공유재산법@성남시")));
+        assert!(is_ordinance(&mk(6, "서울특별시 조례 시행규칙", "시험법@서울특별시")));
+        // validNB-1 음성: level 6 국가기관 규칙은 자치법규가 아니다.
+        assert!(!is_ordinance(&mk(6, "청문회 운영규칙", "과거사정리법@과거사정리위원회")));
+        assert!(!is_ordinance(&mk(6, "도로의 구조·시설 기준에 관한 규칙", "도로법@국토교통부")));
+        // validNB-2 음성: 법령명에 조례가 들어간 level 4 국가기관 행정규칙은 자치법규가 아니다.
+        assert!(!is_ordinance(&mk(4, "조례안 검토 지침", "지방자치법@행정안전부")));
+        // validNB-2 양성 대조: level 5 조례와 doc 가 자치법규인 기록은 자치법규다.
+        assert!(is_ordinance(&mk(5, "서울특별시 임기시험 조례", "임기시험법@서울특별시")));
+        let mut doc_ordin = mk(4, "조례안 검토 지침", "지방자치법@행정안전부");
+        doc_ordin.doc = "ordin".into();
+        assert!(is_ordinance(&doc_ordin));
+        // validNB-3 양성: 기관명 앞뒤 공백 변형은 같은 기관으로 본다 (norm 경로).
+        let adm = mk(4, "노사협의회 운영규정", "근로자참여법@국립과천과학관");
+        let adm_sp = mk(4, "노사협의회 운영규정", "근로자참여법@국립과천과학관 ");
+        let adm_sp2 = mk(4, "노사협의회 운영규정", "근로자참여법@ 국립과천과학관");
+        assert!(!cross_org_ordin(&adm, &adm_sp));
+        assert!(!cross_org_ordin(&adm, &adm_sp2));
+        // validNB-3 음성: trim 뒤에도 다른 기관은 여전히 다른 기관이고,
+        // 내부 공백 차이는 병합하지 않는다 (과잉 병합 방지 최소 범위).
+        let other = mk(4, "노사협의회 규정", "근로자참여법@국립식량과학원 ");
+        assert!(cross_org_ordin(&adm, &other));
+        let inner1 = mk(5, "고성군 건축 조례", "건축법@경상남도 고성군");
+        let inner2 = mk(5, "고성군 건축 조례", "건축법@경상남도  고성군");
+        assert!(cross_org_ordin(&inner1, &inner2));
+        // 공백뿐인 기관 접미는 기관 미상으로 접는다 (빈 접미와 같은 취급).
+        assert_eq!(org_of_fam("건축법@  "), None);
+        assert_eq!(org_of_fam("건축법@ 고성군 "), Some("고성군"));
     }
 
     #[test]

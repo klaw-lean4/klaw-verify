@@ -362,6 +362,76 @@ fn level6_admin_rule_is_not_national_local_scope_102() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn autonomous_rule_scope_and_admin_rule_name_validnb_104() {
+    // verify#104 validNB-1·2 (INV-10 양성·음성 쌍):
+    // 자치규칙(level 6, 법령명에 조례 없음, doc 없음)과의 충돌은 국가-자치 충돌로,
+    // 법령명에 조례가 들어간 level 4 국가기관 행정규칙과의 충돌은 그렇게 표시하지 않는다.
+    let run_scope = |tag: &str, lower: Value| -> String {
+        let root = tmpdir(tag);
+        let shards = root.join("shards");
+        let out = root.join("out");
+        let national = norm_row(
+            "공유재산법", 1, "N0001", "공유재산 및 물품 관리법", 3000, "OBL",
+            "시장", "허가", 1, json!([]), json!([]), json!([]), json!([]),
+        );
+        let lines = klaw_rec::shard_lines(&records(vec![national, lower], vec![])).unwrap();
+        write_lines(&shards, &lines);
+        run(&shards, &out, true);
+        let conf = fs::read_to_string(out.join("conflicts.jsonl")).unwrap();
+        let rows: Vec<Value> = conf.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(rows.len(), 1, "{tag}: {conf}");
+        let scope = rows[0]["scope"].as_str().unwrap().to_string();
+        let _ = fs::remove_dir_all(&root);
+        scope
+    };
+    // 양성: 자치규칙은 국가-자치 충돌
+    let autonomous = norm_row(
+        "공유재산법@성남시", 6, "A0001", "성남시 공유재산 관리 규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104a", autonomous), "국가-자치 충돌");
+    // 음성: 조례안 검토 지침(level 4 국가기관 행정규칙)은 국가-자치 충돌이 아니다
+    let admin = norm_row(
+        "공유재산법@행정안전부", 4, "A0002", "조례안 검토 지침", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_ne!(run_scope("scope104b", admin), "국가-자치 충돌");
+}
+
+#[test]
+fn org_trailing_space_same_org_quantity_conflict_validnb_104() {
+    // verify#104 validNB-3 (INV-10 양성·음성 쌍): 기관명 뒤 공백 변형은 같은
+    // 기관으로 보아 수치 충돌 검사를 유지하고, 다른 기관은 여전히 제외한다.
+    let root = tmpdir("orgtrim104");
+    let base = "근로자참여및협력증진에관한법률";
+    let mk = |org: &str, law: &str, n: i64| {
+        let mut r = qty_row(&format!("{base}@{org}"), 4, law, "노사협의회 운영규정", 5000, n);
+        r["subj"] = json!("중재위원회");
+        r["act"] = json!("노사대표");
+        r["kind"] = json!("인");
+        r
+    };
+    // 양성: 뒤 공백만 다른 같은 기관끼리는 충돌 1건
+    let a = mk("국립과천과학관", "A0001", 2);
+    let b = mk("국립과천과학관 ", "A0002", 3);
+    let shards = root.join("shards");
+    let out = root.join("out");
+    let lines = klaw_rec::shard_lines(&records(vec![], vec![a.clone(), b])).unwrap();
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+    assert_eq!(stats(&out)["quantity_conflicts"], 1, "뒤 공백 같은 기관 대조군");
+    // 음성: trim 뒤에도 다른 기관이면 제외 0건
+    let c = mk("국립식량과학원 ", "A0003", 3);
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    let lines2 = klaw_rec::shard_lines(&records(vec![], vec![a, c])).unwrap();
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+    assert_eq!(stats(&out2)["quantity_conflicts"], 0, "다른 기관 제외 대조군");
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn def_row(
     fam: &str,
     term: &str,
