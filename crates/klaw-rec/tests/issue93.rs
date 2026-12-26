@@ -362,7 +362,10 @@ fn deleg_atoms_double_negation_auxiliary_variants_and_triple_negation_guard() {
     // validNB-2(r2) 양성: 보조사 결합 이중부정(`금지하지는 아니한다`·`금지할 수는 없다`)과
     // `금지하지 못한다` 변형은 위임 금지가 아니므로 원자를 정상 방출한다.
     for (txt, want) in [
-        ("조례로 정하는 것만을 금지하는 것은 아니다", vec!["위임:조례"]),
+        (
+            "조례로 정하는 것만을 금지하는 것은 아니다",
+            vec!["위임:조례"],
+        ),
         ("조례로 정하는 것을 금지하지는 아니한다", vec!["위임:조례"]),
         ("조례로 정하는 것을 금지하지는 않는다", vec!["위임:조례"]),
         ("조례로 정하는 것을 금지하지는 아니 된다", vec!["위임:조례"]),
@@ -515,13 +518,11 @@ fn deleg_atoms_passive_double_negation_and_triple_negation_obligations() {
             "ord_deleg 삼중부정 의무형 음성: {txt}"
         );
     }
-    assert!(
-        deleg_atoms(
-            &["대통령령으로 정하는 것을 금지하지 아니하여서는 아니 된다"],
-            &[]
-        )
-        .is_empty()
-    );
+    assert!(deleg_atoms(
+        &["대통령령으로 정하는 것을 금지하지 아니하여서는 아니 된다"],
+        &[]
+    )
+    .is_empty());
 }
 
 #[test]
@@ -588,7 +589,11 @@ fn deleg_atoms_restrictive_connector_variants_euihayeoman_and_rosseoman() {
         ("조례에 의하여만 별도로 정한 기준", vec!["위임:조례"], true),
         ("서울특별시조례로써만 정하는 기준", vec!["위임:조례"], true),
         ("대통령령으로써만 정하는 사항", vec!["위임:대통령령"], false),
-        ("대통령령에 의하여만 정하는 사항", vec!["위임:대통령령"], false),
+        (
+            "대통령령에 의하여만 정하는 사항",
+            vec!["위임:대통령령"],
+            false,
+        ),
         (
             "대통령령 또는 조례로써만 정하는 기준",
             vec!["위임:대통령령", "위임:조례"],
@@ -600,11 +605,7 @@ fn deleg_atoms_restrictive_connector_variants_euihayeoman_and_rosseoman() {
             true,
         ),
     ] {
-        assert_eq!(
-            deleg_atoms(&[txt], &[]),
-            want,
-            "한정 연결 변형 양성: {txt}"
-        );
+        assert_eq!(deleg_atoms(&[txt], &[]), want, "한정 연결 변형 양성: {txt}");
         assert_eq!(
             !extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().is_empty(),
             expect_ord,
@@ -752,9 +753,17 @@ fn deleg_atoms_modern_and_post_noun_restrictive_connectors_euihaeseo_maneuro() {
         ("조례만으로 정하는 사항", vec!["위임:조례"], true),
         ("조례만으로써 정하는 기준", vec!["위임:조례"], true),
         ("조례만이 정할 수 있는 사항", vec!["위임:조례"], true),
-        ("서울특별시조례만으로 별도로 정하는 사항", vec!["위임:조례"], true),
+        (
+            "서울특별시조례만으로 별도로 정하는 사항",
+            vec!["위임:조례"],
+            true,
+        ),
         ("대통령령만으로 정하는 사항", vec!["위임:대통령령"], false),
-        ("대통령령에 의해서만 정하는 사항", vec!["위임:대통령령"], false),
+        (
+            "대통령령에 의해서만 정하는 사항",
+            vec!["위임:대통령령"],
+            false,
+        ),
         (
             "대통령령 또는 조례만으로 정하는 기준",
             vec!["위임:대통령령", "위임:조례"],
@@ -1150,14 +1159,8 @@ fn deleg_atoms_direct_copula_negation_suppressed_with_positive_countercontrols()
             vec!["위임:조례"],
         ),
         ("조례로 정하는 것이 아니지 않다", vec!["위임:조례"]),
-        (
-            "조례로 정하는 것을 금지하는 것은 아니다",
-            vec!["위임:조례"],
-        ),
-        (
-            "조례로 정하는 것이 아니라고 할 수 없다",
-            vec!["위임:조례"],
-        ),
+        ("조례로 정하는 것을 금지하는 것은 아니다", vec!["위임:조례"]),
+        ("조례로 정하는 것이 아니라고 할 수 없다", vec!["위임:조례"]),
         ("조례로 정하는 것이 아니면 아니 된다", vec!["위임:조례"]),
         (
             "조례로 정하는 사항은 금지행위와 구분한다",
@@ -1167,7 +1170,10 @@ fn deleg_atoms_direct_copula_negation_suppressed_with_positive_countercontrols()
             "대통령령으로 정하는 것이 아니라는 주장은 받아들일 수 없다",
             vec!["위임:대통령령"],
         ),
-        ("대통령령으로 정하는 것이 아니지 않다", vec!["위임:대통령령"]),
+        (
+            "대통령령으로 정하는 것이 아니지 않다",
+            vec!["위임:대통령령"],
+        ),
     ] {
         assert_eq!(deleg_atoms(&[txt], &[]), want, "계사 부정 양성 대조: {txt}");
     }
@@ -1213,9 +1219,17 @@ fn deleg_atoms_r9_blk1_blk2_copula_head_isolation_and_post_particle_boundary() {
         ("조례로 정하는 경우는 금지한다", vec!["위임:조례"], 1),
         ("조례로 정하는 경우는 할 수 없다", vec!["위임:조례"], 1),
         ("조례로 정하는 사항은 허가할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 사항을 허가하지 아니한다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 사항을 허가하지 아니한다",
+            vec!["위임:조례"],
+            1,
+        ),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-1 조건부 위임 보존: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-1 조건부 위임 보존: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1267,7 +1281,11 @@ fn deleg_atoms_r9_blk1_blk2_copula_head_isolation_and_post_particle_boundary() {
             1,
         ),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-2 긍정 계사 연결 보존: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-2 긍정 계사 연결 보존: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1281,12 +1299,20 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
     // 1) BLK-3a 부분부정(`것만은/사항만은/것만도/것까지는 아니다` = 위임 포함) 양성 vs `것만은 금지한다` 음성 대조:
     for (txt, want, ord_want) in [
         ("조례로 정하는 것만은 아니다", vec!["위임:조례"], 1),
-        ("대통령령으로 정하는 것만은 아니다", vec!["위임:대통령령"], 0),
+        (
+            "대통령령으로 정하는 것만은 아니다",
+            vec!["위임:대통령령"],
+            0,
+        ),
         ("조례로 정하는 사항만은 아니다", vec!["위임:조례"], 1),
         ("조례로 정하는 것만도 아니다", vec!["위임:조례"], 1),
         ("조례로 정하는 것까지는 아니다", vec!["위임:조례"], 1),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-3a 부분부정 양성: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-3a 부분부정 양성: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1294,7 +1320,11 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
         );
     }
     assert!(deleg_atoms(&["조례로 정하는 것만은 금지한다"], &[]).is_empty());
-    assert!(extract_ord_deleg_law(&mk_ord_law("조례로 정하는 것만은 금지한다")).unwrap().is_empty());
+    assert!(
+        extract_ord_deleg_law(&mk_ord_law("조례로 정하는 것만은 금지한다"))
+            .unwrap()
+            .is_empty()
+    );
 
     // 2) BLK-3b 여집합 예외 위임(`사항이 아닌 경미한 사항`, `경우가 아닌 경우`, `것이 아닌 다른 용도`) 양성
     //    vs 법원(法源) 대체 부정(`것이 아닌 대통령령으로…`, `것이 아닌 관계 법령에서…`) 음성 대조:
@@ -1320,7 +1350,11 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
             1,
         ),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-3b 여집합 예외 위임 양성: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-3b 여집합 예외 위임 양성: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1336,11 +1370,18 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
         ("조례로 정하는 사항이 아닌 법률로 정하는 사항", vec![]),
         ("조례로 정하는 것이 아닌 관계 법령에서 정하는 사항", vec![]),
         ("조례로 정하는 것이 아닌 「도로법」에서 정하는 사항", vec![]),
-        ("조례로 정하는 것이 아닌 「도로법」 제10조에서 정하는 사항", vec![]),
+        (
+            "조례로 정하는 것이 아닌 「도로법」 제10조에서 정하는 사항",
+            vec![],
+        ),
         ("조례로 정하는 것이 아닌 시행령으로 정한다", vec![]),
         ("조례로 정하는 것이 아닌 이 법에서 정하는 사항", vec![]),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-3b 법원 대체 부정 음성: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-3b 법원 대체 부정 음성: {txt}"
+        );
         assert!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().is_empty(),
             "BLK-3b ord_deleg 법원 대체 부정 음성: {txt}"
@@ -1350,18 +1391,46 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
     // 3) BLK-3c 곡언법(`아니라 볼 수 없다/보기 어렵다/단정할 수 없다/하기 어렵다`) 및 2차 부정 앞 부사 개재 양성:
     for (txt, want, ord_want) in [
         ("조례로 정하는 것이 아니라 볼 수 없다", vec!["위임:조례"], 1),
-        ("대통령령으로 정하는 것이 아니라 볼 수 없다", vec!["위임:대통령령"], 0),
-        ("조례로 정하는 것이 아니라 보기 어렵다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아니라 단정할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아니라 하기 어렵다", vec!["위임:조례"], 1),
+        (
+            "대통령령으로 정하는 것이 아니라 볼 수 없다",
+            vec!["위임:대통령령"],
+            0,
+        ),
+        (
+            "조례로 정하는 것이 아니라 보기 어렵다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라 단정할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라 하기 어렵다",
+            vec!["위임:조례"],
+            1,
+        ),
         ("조례로 정하는 것이 아니라할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아닌 것은 결코 아니다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아닌 것은 결코 아니다",
+            vec!["위임:조례"],
+            1,
+        ),
         ("조례로 정하는 것이 아닌 바 아니다", vec!["위임:조례"], 1),
         ("조례로 정하는 것이 아닌 바는 아니다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아니면 결코 안 된다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아니면 결코 안 된다",
+            vec!["위임:조례"],
+            1,
+        ),
         ("조례로 정하는 것이 아니지 결코 않다", vec!["위임:조례"], 1),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "BLK-3c 곡언법/부사 이중부정 양성: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "BLK-3c 곡언법/부사 이중부정 양성: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1374,8 +1443,14 @@ fn deleg_atoms_r9_blk3_partial_negation_set_complement_anin_and_litotes() {
 fn deleg_atoms_r9_validnb1_validnb2_paren_proviso_connectives_adverbs_and_nouns() {
     // validNB-1 음성: 괄호 단서 무공백 결합 `아니다(…)` 및 법령 표준 계사 부정 연결·종결 어미, 양보 부정 `아니라 할지라도`
     for (txt, want) in [
-        ("조례로 정하는 것이 아니다(제2항의 경우는 제외한다).", vec![]),
-        ("대통령령으로 정하는 것이 아니다(제2항의 경우는 제외한다).", vec![]),
+        (
+            "조례로 정하는 것이 아니다(제2항의 경우는 제외한다).",
+            vec![],
+        ),
+        (
+            "대통령령으로 정하는 것이 아니다(제2항의 경우는 제외한다).",
+            vec![],
+        ),
         ("조례로 정하는 사항이 아님", vec![]),
         (
             "조례로 정하는 것이 아니므로 대통령령으로 정하는 바에 따른다",
@@ -1419,7 +1494,11 @@ fn deleg_atoms_r9_validnb1_validnb2_paren_proviso_connectives_adverbs_and_nouns(
         ),
         ("조례로 정하는 것이 아니라 할 것이다", vec![]),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "validNB-1 계사 부정 음성: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "validNB-1 계사 부정 음성: {txt}"
+        );
         assert!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().is_empty(),
             "validNB-1 ord_deleg 계사 부정 음성: {txt}"
@@ -1497,23 +1576,51 @@ fn deleg_atoms_r10_validnb1_nominalized_reported_copula_negation() {
             vec!["위임:조례"],
             1,
         ),
-        ("조례로 정하는 것이 아니라고 할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아님을 부정할 수 없다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아니라고 할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아님을 부정할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
         (
             "조례로 정하는 것이 아니라는 주장을 받아들일 수 없다",
             vec!["위임:조례"],
             1,
         ),
-        ("조례로 정하는 것이 아니라고 말할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아니라고 보기 어렵다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아니라고 주장할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아님을 부인할 수 없다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아니라고 말할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라고 보기 어렵다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라고 주장할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아님을 부인할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
         (
             "조례로 정하는 것이 아니라는 주장은 타당하지 않다",
             vec!["위임:조례"],
             1,
         ),
-        ("조례로 정하는 것이 아님은 사실이 아니다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아님은 사실이 아니다",
+            vec!["위임:조례"],
+            1,
+        ),
         (
             "대통령령으로 정하는 것이 아님을 부정할 수 없다",
             vec!["위임:대통령령"],
@@ -1525,7 +1632,11 @@ fn deleg_atoms_r10_validnb1_nominalized_reported_copula_negation() {
             0,
         ),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "r10 이중부정 양성 대조: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "r10 이중부정 양성 대조: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
@@ -1599,8 +1710,16 @@ fn deleg_atoms_r11_validnb1_adverb_validnb2_scope_validnb3_triple() {
             vec!["위임:조례"],
             1,
         ),
-        ("조례로 정하는 것이 아니라고 할 수 없다", vec!["위임:조례"], 1),
-        ("조례로 정하는 것이 아님을 부정할 수 없다", vec!["위임:조례"], 1),
+        (
+            "조례로 정하는 것이 아니라고 할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아님을 부정할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
         (
             "대통령령으로 정하는 것이 아니라는 주장은 받아들일 수 없다",
             vec!["위임:대통령령"],
@@ -1637,11 +1756,107 @@ fn deleg_atoms_r11_validnb1_adverb_validnb2_scope_validnb3_triple() {
             1,
         ),
     ] {
-        assert_eq!(deleg_atoms(&[txt], &[]), want, "r11 이중부정 양성 대조: {txt}");
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "r11 이중부정 양성 대조: {txt}"
+        );
         assert_eq!(
             extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
             ord_want,
             "r11 ord_deleg 이중부정 양성 대조: {txt}"
+        );
+    }
+}
+
+#[test]
+fn deleg_atoms_r12_validnb1_go_nouns_validnb2_requoted_aux_and_mutants() {
+    // validNB-1(r12, 적대 검증 2/2 코멘트 8091743766): `'고'`로 끝나는 한자어 법률 명사
+    // (`신고`/`원고`/`피고`/`입찰공고` 등)·보조용언(`두고`/`가지고`)과 인용 종결(`-다고`/`-라고`,
+    // M94_5 사살 케이스 포함)이 첫 절 반박 서술어를 오절단하지 않고 이중부정 위임을 보존한다.
+    for (txt, want, ord_want) in [
+        (
+            "조례로 정하는 것이 아니라는 신고 해석은 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 원고 주장은 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 피고 주장은 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 입찰공고 해석은 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아님을 두고 부정할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 사정만 가지고 단정할 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 취지라고 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "조례로 정하는 것이 아니라는 주장이 타당하다고 받아들일 수 없다",
+            vec!["위임:조례"],
+            1,
+        ),
+        (
+            "대통령령으로 정하는 것이 아니라는 원고 주장은 받아들일 수 없다",
+            vec!["위임:대통령령"],
+            0,
+        ),
+    ] {
+        assert_eq!(
+            deleg_atoms(&[txt], &[]),
+            want,
+            "r12 validNB-1/M94_5 양성 보존: {txt}"
+        );
+        assert_eq!(
+            extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
+            ord_want,
+            "r12 ord_deleg 양성 보존: {txt}"
+        );
+    }
+
+    // validNB-2(r12): 재인용 보조사(`-다고는`/`-다고도`/`-다고만`), `수 없다는 것은 아니` 삼중부정,
+    // 1차 반박 `어렵다고`(M94_7)·`-는다고`(M94_8) 및 대등절(`있고`/`타당하고`) 음성 대조는 모두 억제한다.
+    for txt in [
+        "조례로 정하는 것이 아님을 부정할 수 없다고는 할 수 없다",
+        "조례로 정하는 것이 아니라는 주장은 받아들일 수 없다고도 볼 수 없다",
+        "조례로 정하는 것이 아님을 부정할 수 없다고만 단정할 수 없다",
+        "조례로 정하는 것이 아님을 부정할 수 없다는 것은 아니다",
+        "조례로 정하는 것이 아니라고 할 수 없다는 것이 아니다",
+        "조례로 정하는 것이 아님을 부정하기 어렵다고 할 수 없다",
+        "조례로 정하는 것이 아니라는 주장은 성립하지 않는다고 볼 수 없다",
+        "조례로 정하는 것이 아니라는 주장이 있고 다른 주장은 받아들일 수 없다",
+        "조례로 정하는 것이 아니라는 주장이 타당하고 다른 주장은 받아들일 수 없다",
+        "대통령령으로 정하는 것이 아님을 부정할 수 없다고는 할 수 없다",
+        "대통령령으로 정하는 것이 아님을 부정하기 어렵다고 할 수 없다",
+        "대통령령으로 정하는 것이 아니라는 주장은 성립하지 않는다고 볼 수 없다",
+    ] {
+        assert!(
+            deleg_atoms(&[txt], &[]).is_empty(),
+            "r12 validNB-2/M94_7/M94_8 음성 억제: {txt} => {:?}",
+            deleg_atoms(&[txt], &[])
+        );
+        assert!(
+            extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().is_empty(),
+            "r12 ord_deleg 음성 억제: {txt}"
         );
     }
 }
