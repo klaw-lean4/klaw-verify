@@ -508,7 +508,7 @@ fn is_double_neg_prohib(tail: &str) -> bool {
     false
 }
 
-fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
+fn strip_neg_adverbs(mut pred: &str) -> &str {
     loop {
         let trimmed = pred.trim_start();
         let mut stripped = None;
@@ -526,12 +526,62 @@ fn is_negated_nominal_prohib_pred(mut pred: &str) -> bool {
         }
         match stripped {
             Some(r) => pred = r,
-            None => {
-                pred = trimmed;
-                break;
+            None => return trimmed,
+        }
+    }
+}
+
+/// 위임 명사구(`정하는 것/바/사항/경우/일` + 조사) 뒤 직접 계사 부정인가 (#93 validNB r8):
+/// `조례로 정하는 것이/것은/바는 아니다`, `것이 아니며/아닌/아니라 대통령령으로…`처럼
+/// 위임 자체를 부정하면 위임 원자를 방출하지 않는다. 공유 경로라 대통령령 등 기존 대상도 같다.
+/// 단 명사화 주장·이중부정(`아니라는 주장은 받아들일 수 없다`, `아니라고 할 수 없다`,
+/// `아니지 않다`, `아니면 아니 된다`, `아니고는/아니고서는 …`)은 위임이 서므로 억제하지 않는다.
+fn is_direct_copula_negation(rest: &str) -> bool {
+    let s = strip_neg_adverbs(rest);
+    // 이중부정·명사화 주장·필연형은 먼저 제외한다.
+    if [
+        "아니라는", "아니라고", "아니라 할", "아니라할", "아니다고", "아니다는",
+        "아니지 않", "아니지 아니", "아니지는 않", "아니지는 아니", "아니지도 않", "아니지도 아니",
+        "아니할 수 없", "아니할수 없", "아니하여서는", "아니해서는", "아니하여서도", "아니해서도",
+        "아니면 아니", "아니면 안", "아니고는", "아니고서",
+        "아닌 것은 아니", "아닌 것도 아니", "아닌 것이 아니",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+    {
+        return false;
+    }
+    // 계사 부정 종결·연결형. 뒤에 다른 어미가 붙은 형태(`아니라는` 등)는 경계 검사로 거른다.
+    [
+        "아닙니다", "아니었다", "아니었으며", "아니었던", "아니었고",
+        "아니다", "아니며", "아니면서", "아니고", "아니라", "아니면", "아닌",
+        "아니오", "아니요",
+    ]
+    .iter()
+    .any(|stem| {
+        s.strip_prefix(stem).is_some_and(|r| {
+            r.is_empty() || r.starts_with([' ', '\t', ',', ')', ']', '」', '』'])
+        })
+    })
+}
+
+/// `정하는 사항/경우/일` + 조사 뒤 계사 부정 전용 명사구 머리 (#93 validNB r8).
+/// `것/바`는 `strip_prohib_head`가 이미 처리하므로 여기서는 나머지 명사만 본다.
+fn strip_copula_nominal_head(a: &str) -> Option<&str> {
+    for noun in ["사항", "경우", "일"] {
+        if let Some(after_noun) = a.strip_prefix(noun) {
+            for part in ["만은", "만도", "까지는", "까지도", "은", "는", "이", "가", "을", "를", "도"] {
+                if let Some(r) = after_noun.strip_prefix(part) {
+                    return Some(r);
+                }
             }
         }
     }
+    None
+}
+
+fn is_negated_nominal_prohib_pred(pred: &str) -> bool {
+    let pred = strip_neg_adverbs(pred);
     if starts_with_neg_an(pred) {
         let triple = [
             "아닌 것은 아니", "아닌 것도 아니", "아닌 것이 아니",
@@ -788,10 +838,17 @@ fn between_breaks_prohib_target(between: &str) -> bool {
 pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
     let clause = after.split(['.', ';', '\n']).next().unwrap_or("");
     let bounded: String = clause.trim_start().chars().take(120).collect();
-    let Some(rest) = strip_prohib_head(&bounded) else {
+    let Some(rest) =
+        strip_prohib_head(&bounded).or_else(|| strip_copula_nominal_head(&bounded))
+    else {
         return false;
     };
     let rest = rest.trim_start();
+    // 직접 계사 부정(`정하는 것이 아니다`·`것이 아니며 대통령령으로…`)은 위임 자체의
+    // 부정이므로 금지 꼬리와 같은 극성으로 억제한다 (#93 validNB r8, 공유 경로).
+    if is_direct_copula_negation(rest) {
+        return true;
+    }
     if let Some(pos) = rest.find("금지") {
         let tail = &rest[pos..];
         if is_double_neg_prohib(tail) {
