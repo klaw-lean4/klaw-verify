@@ -1860,3 +1860,57 @@ fn deleg_atoms_r12_validnb1_go_nouns_validnb2_requoted_aux_and_mutants() {
         );
     }
 }
+
+#[test]
+fn deleg_atoms_r13_neg_connective_scope_and_triple_negation_residual() {
+    // validNB-1(r13): `타당하지 않고/옳지 않고`의 부정 연결은 반박 서술어 자체라
+    // 절 스코프 절단 대상이 아니다. 복합 명사 `변경신고`도 절 경계가 아니다.
+    for txt in [
+        "조례로 정하는 것이 아니라는 주장은 타당하지 않고 받아들일 수 없다",
+        "조례로 정하는 것이 아니라는 주장은 옳지 않고 부정할 수 없다",
+        "조례로 정하는 것이 아니라는 주장은 타당하지 아니하고 받아들일 수 없다",
+        "조례로 정하는 것이 아니라는 주장은 타당하지 않으며 받아들일 수 없다",
+        "조례로 정하는 것이 아니라는 변경신고 해석은 받아들일 수 없다",
+        "대통령령으로 정하는 것이 아니라는 주장은 타당하지 않고 받아들일 수 없다",
+    ] {
+        assert!(
+            deleg_atoms(&[txt], &[])
+                .iter()
+                .any(|a| a.ends_with("조례") || a.ends_with("대통령령")),
+            "r13 validNB-1 양성 보존: {txt} => {:?}",
+            deleg_atoms(&[txt], &[])
+        );
+        if txt.starts_with("조례") {
+            assert_eq!(
+                extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().len(),
+                1,
+                "r13 ord_deleg 양성 보존: {txt}"
+            );
+        }
+    }
+    // validNB-2(r13): 재인용 보조사 `-다고까지는`, `어렵다는 것이/것도 아니`,
+    // `수 없지 않다`·`않지 않다` 삼중부정은 보존하지 않는다.
+    for txt in [
+        "조례로 정하는 것이 아님을 부정할 수 없다고까지는 할 수 없다",
+        "조례로 정하는 것이 아님을 부정하기 어렵다는 것도 아니다",
+        "조례로 정하는 것이 아님을 부정하기 어렵다는 것이 아니다",
+        "조례로 정하는 것이 아님을 부정하기 어렵다는 것은 아니다",
+        "조례로 정하는 것이 아니라는 주장은 받아들일 수 없지 않다",
+        "조례로 정하는 것이 아님을 부정할 수 없지 않다",
+        "조례로 정하는 것이 아니라는 주장은 타당하지 않지 않다",
+        "조례로 정하는 것이 아니라는 주장이 있고 다른 주장은 받아들일 수 없다",
+        "대통령령으로 정하는 것이 아님을 부정할 수 없다고까지는 할 수 없다",
+    ] {
+        assert!(
+            deleg_atoms(&[txt], &[]).is_empty(),
+            "r13 validNB-2 음성 억제: {txt} => {:?}",
+            deleg_atoms(&[txt], &[])
+        );
+        if txt.starts_with("조례") {
+            assert!(
+                extract_ord_deleg_law(&mk_ord_law(txt)).unwrap().is_empty(),
+                "r13 ord_deleg 음성 억제: {txt}"
+            );
+        }
+    }
+}

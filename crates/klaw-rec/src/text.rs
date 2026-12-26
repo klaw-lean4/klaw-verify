@@ -1037,6 +1037,7 @@ fn negation_claim_rejection_scope(t: &str) -> &str {
         }
     }
     let mut offset = 0;
+    let mut prev_bare = "";
     for tok in t.split_whitespace() {
         if let Some(i) = t[offset..].find(tok) {
             offset += i;
@@ -1047,6 +1048,14 @@ fn negation_claim_rejection_scope(t: &str) -> &str {
             break;
         }
         let bare = tok.trim_end_matches([',', '.', '·']);
+        // `타당하지 않고/아니하고/않으며 …`의 부정 연결은 반박 서술어 자체이므로
+        // 절 경계로 자르면 `타당하지 않` 반박 패턴이 절단돼 거짓 억제된다 (#94 r13).
+        let neg_connective =
+            prev_bare.ends_with('지') && (bare.starts_with("않") || bare.starts_with("아니"));
+        prev_bare = bare;
+        if neg_connective {
+            continue;
+        }
         if bare.ends_with('고') {
             if is_non_clausal_go_token(bare) {
                 continue;
@@ -1071,7 +1080,17 @@ fn is_rejection_requoted_negated(after_rejection: &str) -> bool {
     let r = after_rejection.trim_start();
     for tag in ["는다고", "은다고", "던다고", "다고", "라고", "고"] {
         if let Some(rest) = r.strip_prefix(tag) {
-            for aux in ["는", "도", "만", ""] {
+            for aux in [
+                "까지는",
+                "까지도",
+                "까지",
+                "조차",
+                "마저",
+                "는",
+                "도",
+                "만",
+                "",
+            ] {
                 if let Some(after_aux) = rest.strip_prefix(aux) {
                     if after_aux.starts_with(char::is_whitespace) {
                         return is_anira_litotes(after_aux);
@@ -1122,6 +1141,12 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "어렵지는 않",
         "어렵지 아니",
         "어렵다는 것은 아니",
+        "어렵다는 것이 아니",
+        "어렵다는 것도 아니",
+        "수 없지 않",
+        "수 없지 아니",
+        "않지 않",
+        "않지 아니",
         "곤란하지 않",
     ]
     .iter()
