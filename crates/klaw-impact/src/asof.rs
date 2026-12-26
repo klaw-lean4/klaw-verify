@@ -185,7 +185,7 @@ const EFLAW_SNAPSHOT_PREFIXES: [&str; 2] = ["EFLAW_CURRENT_", "EFLAW_UPCOMING_"]
 /// the file stem (`DocUid.mst`). Comparing literal `raw_id` values would keep
 /// the current and upcoming editions of one law apart, so strip the snapshot
 /// prefix and the `_{mst}` suffix; every other `raw_id` is its own identity.
-fn normalize_doc_id(raw_id: &str, mst: &str) -> String {
+pub(crate) fn normalize_doc_id(raw_id: &str, mst: &str) -> String {
     for prefix in EFLAW_SNAPSHOT_PREFIXES {
         if let Some(rest) = raw_id.strip_prefix(prefix) {
             if !mst.is_empty() {
@@ -205,7 +205,7 @@ fn normalize_doc_id(raw_id: &str, mst: &str) -> String {
 /// Matches a lookup key against a document by its literal `raw_id`, by its
 /// canonical document identity, or by a snapshot-prefixed id of the same law
 /// (`EFLAW_CURRENT_{법령ID}_{stem}` / `EFLAW_UPCOMING_{법령ID}_{stem}`).
-fn raw_id_matches(doc: &DocUid, query: &str) -> bool {
+pub(crate) fn raw_id_matches(doc: &DocUid, query: &str) -> bool {
     if doc.raw_id == query {
         return true;
     }
@@ -221,7 +221,7 @@ fn raw_id_matches(doc: &DocUid, query: &str) -> bool {
     })
 }
 
-fn corpus_rank(kind: CorpusKind) -> u8 {
+pub(crate) fn corpus_rank(kind: CorpusKind) -> u8 {
     match kind {
         CorpusKind::Law => 0,
         CorpusKind::AdminRule => 1,
