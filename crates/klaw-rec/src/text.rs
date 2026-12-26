@@ -1020,6 +1020,27 @@ fn is_non_clausal_go_token(bare: &str) -> bool {
     false
 }
 
+/// 부정 연결(`-지 않고`·`-지 않으며`·`-지 아니하며`·`-지 않고서` 등) 뒤에 새 주어가 이어지는가
+/// (#94 r14 validNB-3). `…해석은 명백하지 않고 별개 주장은 받아들일 수 없다`·`…주장은 근거가
+/// 있지 않고 다른 주장은 받아들일 수 없다`처럼 연결 뒤에 별개의 주어(`…은/는/이/가`)가 새로
+/// 놓이면 앞 부정 주장이 아니라 다른 절을 향한 반박이므로 연결 앞에서 스코프를 자른다.
+/// 지시·접속 수식어를 사이에 둔 짧은 구간(3어절)만 미리 본다.
+fn neg_connective_opens_new_clause(after: &str) -> bool {
+    for tok in after.split_whitespace().take(3) {
+        let bare = tok.trim_end_matches([',', '.', '·']);
+        if bare.chars().count() < 2 {
+            continue;
+        }
+        let Some(stem) = bare.strip_suffix(['은', '는', '이', '가']) else {
+            continue;
+        };
+        if !["수", "것", "바", "때", "데", "등", "중", "줄", "없"].contains(&stem) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 부정 주장의 반박 여부를 판단할 인접 스코프만 남긴다 (#94 validNB-2 r11, validNB-1 r12): 대조 전환(`그러나` 등)·
 /// 문장 종결·절 연결 어미(`-고`/`-며`/`-지만`/`-으나`/`-는데`/`-거나`) 뒤의 반박 표현은 앞 부정 주장이
 /// 아니라 다른 절·다른 주장을 향한 것이므로 스코프 밖으로 둔다. 인용 종결(`-다고`/`-라고`)과 `'고'` 종성
@@ -1050,10 +1071,15 @@ fn negation_claim_rejection_scope(t: &str) -> &str {
         let bare = tok.trim_end_matches([',', '.', '·']);
         // `타당하지 않고/아니하고/않으며 …`의 부정 연결은 반박 서술어 자체이므로
         // 절 경계로 자르면 `타당하지 않` 반박 패턴이 절단돼 거짓 억제된다 (#94 r13).
+        // 다만 연결 뒤에 새 주어가 오면 무관한 절의 반박이므로 연결 앞에서 자른다 (#94 r14 validNB-3).
         let neg_connective =
             prev_bare.ends_with('지') && (bare.starts_with("않") || bare.starts_with("아니"));
         prev_bare = bare;
         if neg_connective {
+            if neg_connective_opens_new_clause(t.get(offset..end).unwrap_or("")) {
+                end = start;
+                break;
+            }
             continue;
         }
         if bare.ends_with('고') {
@@ -1084,11 +1110,17 @@ fn is_rejection_requoted_negated(after_rejection: &str) -> bool {
                 "까지는",
                 "까지도",
                 "까지",
+                "조차도",
+                "조차는",
                 "조차",
+                "마저도",
+                "마저는",
                 "마저",
+                "만은",
+                "만도",
+                "만",
                 "는",
                 "도",
-                "만",
                 "",
             ] {
                 if let Some(after_aux) = rest.strip_prefix(aux) {
@@ -1133,6 +1165,12 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "수 없다는 것은 아니",
         "수 없다는 것이 아니",
         "수 없다는 것도 아니",
+        "수 없다는 것조차 아니",
+        "수 없다는 것조차도 아니",
+        "수 없다는 것마저 아니",
+        "수 없다는 것마저도 아니",
+        "수 없다는 것까지 아니",
+        "수 없다는 것까지도 아니",
         "수 없지는 않",
         "수 없지도 않",
         "수 없지는 아니",
@@ -1143,6 +1181,12 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "어렵다는 것은 아니",
         "어렵다는 것이 아니",
         "어렵다는 것도 아니",
+        "어렵다는 것조차 아니",
+        "어렵다는 것조차도 아니",
+        "어렵다는 것마저 아니",
+        "어렵다는 것마저도 아니",
+        "어렵다는 것까지 아니",
+        "어렵다는 것까지도 아니",
         "수 없지 않",
         "수 없지 아니",
         "않지 않",
