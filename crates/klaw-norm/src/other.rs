@@ -288,8 +288,10 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     n_out
 }
 
-/// `fam` 에서 `(base_fam, Option<지자체명>)` 을 분리한다 (verify#3 M1).
-/// `shard::fam_group_key`·`klaw_rec::fam_shard_base` 와 동일하게 빈 base·빈 지자체 접미를 거부한다.
+/// `fam` 에서 `(base_fam, Option<기관명>)` 을 분리한다 (verify#3 M1).
+/// 격리 해제로 접힌 그룹(fam_group_key_ordinance)에서는 `@` 뒤가 자치법규의 지자체명이고,
+/// 접히지 않은 그룹(행정규칙·학칙의 `fam@기관`)에서는 기관명이다. `shard::fam_group_key`·
+/// `klaw_rec::fam_shard_base` 와 동일하게 빈 base·빈 접미를 거부한다.
 fn split_fam_org(fam: &str) -> (&str, Option<&str>) {
     match fam.split_once('@') {
         Some((base, org)) => {
@@ -373,9 +375,11 @@ fn emit_def_conflict_for_slice<W: Write>(
     let should_emit = match require_org {
         // 전국 공통(국가법령) 단독 슬라이스: 외부 정의가 섞여 있어도 비외부 정의가 하나라도 있으면 방출 (#758)
         None => !slice.iter().all(|d| bool_field(d, "ext")),
-        // 지자체 관할 슬라이스(국가법령 ∪ 해당 지자체 자치법규): 서로 다른 지자체는 슬라이스가 분리돼 절대 섞이지 않는다.
-        // 해당 지자체 레코드가 속한 군집 ka 와 다른 군집 kb != ka 사이에 비외부 쌍(!(ext_a && ext_b))이 존재해야 하며,
-        // 국가법령끼리 이미 불일치가 방출된 경우(nat_emitted) 지자체 레코드가 새 군집을 만들지 않고 기존 국가 군집에
+        // 관할 슬라이스(국가법령 ∪ 해당 기관의 자치법규): 서로 다른 기관은 슬라이스가 분리돼 절대 섞이지 않는다.
+        // 자치법규가 아닌 `fam@기관` 그룹(행정규칙)은 접히지 않아 국가법령 없이 그 기관 레코드만 이 슬라이스에
+        // 들어오므로(nat 없음), 격리 해제 전과 같이 그 기관 안에서만 견준다 (verify#3 M1, blk-1).
+        // 해당 기관 레코드가 속한 군집 ka 와 다른 군집 kb != ka 사이에 비외부 쌍(!(ext_a && ext_b))이 존재해야 하며,
+        // 국가법령끼리 이미 불일치가 방출된 경우(nat_emitted) 자치법규 레코드가 새 군집을 만들지 않고 기존 국가 군집에
         // 얹히기만 한 재진술(ext=true 이거나 이미 비외부 국가 정의가 있는 군집에 합류)은 중복이라 건너뛴다 (verify#3 M1).
         Some((org, nat_emitted, nat_clusters)) => {
             let mut has_non_ext = vec![false; n_clusters];
@@ -496,6 +500,7 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         let mut by_org: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
         for d in &ds {
             bool_field(d, "ext");
+            bool_field(d, "ordinance");
             s(d, "text");
             s(d, "body");
             s(d, "law_name");
@@ -863,6 +868,7 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
         // 버려지는 자기 간선(가중치 0 이상)·단일 지자체 레코드도 법령 이름·조·사건 이름·가중치를 모두 검증한다 (#886).
         for d in &ds {
             bool_field(d, "ext");
+            bool_field(d, "ordinance");
             s(d, "text");
             s(d, "law");
             s(d, "law_name");

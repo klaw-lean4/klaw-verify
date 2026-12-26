@@ -76,8 +76,8 @@ fn is_key_field(kind: Kind, k: &str) -> bool {
     match kind {
         Kind::Norm => matches!(k, "subj" | "act"),
         Kind::Qty => matches!(k, "subj" | "act" | "kind"),
-        Kind::Def => matches!(k, "term" | "scope" | "scope_key"),
-        Kind::Dl => false,
+        Kind::Def => matches!(k, "term" | "scope" | "scope_key" | "ordinance"),
+        Kind::Dl => matches!(k, "ordinance"),
     }
 }
 
@@ -190,7 +190,7 @@ fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
     }
 }
 
-/// 규범·수치·정의·기한 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
+/// 규범·수치 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
 /// 그룹에 합류시킨다 (M1 국가↔조례 통합 검증, verify#3). 지자체가 다른 조례끼리의
 /// 쌍·군집·순환은 각 검사 루프가 fam 원본(관할권 슬라이스)으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
 /// 침묵 통과시키지 않는다.
@@ -209,6 +209,31 @@ fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     };
     assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
     crate::py::js(base)
+}
+
+/// 정의·기한 그룹 열쇠의 fam: 자치법규 표지(`ordinance: true`)가 있는 레코드만 `fam@지자체명`
+/// 격리를 해제해 base fam 으로 접는다. 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌
+/// `@기관` fam 은 원본 fam 을 유지해 격리를 지킨다 (verify#3 M1, blk-1). 표지가 없으면 거짓이다.
+fn fam_group_key_ordinance(fields: &HashMap<String, Value>) -> String {
+    let fam = match fields.get("fam") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(x) => panic!("키 \"fam\" 가 문자열이 아니다: {x}"),
+        None => panic!("레코드에 키 \"fam\" 가 없다"),
+    };
+    let ordinance = match fields.get("ordinance") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(x) => panic!("키 \"ordinance\" 가 불리언이 아니다: {x}"),
+    };
+    let base = match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            base
+        }
+        None => fam,
+    };
+    assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+    crate::py::js(if ordinance { base } else { fam })
 }
 
 /// 정의 레코드의 scope 와 scope_key 가 생산자 계약에 맞는지 검사한다 (#886).
@@ -305,7 +330,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             parts.push(need_str(fields, "kind"));
         }
         Kind::Def => {
-            parts.push(fam_group_key(fields));
+            parts.push(fam_group_key_ordinance(fields));
             parts.push(need_str(fields, "term"));
             let scope = match fields.get("scope") {
                 None | Some(Value::Null) => None,
@@ -324,7 +349,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             check_def_scope(fields, &scope, &sk);
             parts.push(crate::py::js(&sk));
         }
-        Kind::Dl => parts.push(fam_group_key(fields)),
+        Kind::Dl => parts.push(fam_group_key_ordinance(fields)),
     }
     // 각 조각이 JSON 문자열이라 이어 붙여도 경계가 모호하지 않다
     parts.join("\u{0}")
