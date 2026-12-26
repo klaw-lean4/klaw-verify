@@ -1308,8 +1308,8 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         // `초과일 때`, `초과일때`, `초과일경우`, `초과일때까지`, `초과일경우부터`), the nominal
         // form `함`/`함이` or `임` with a particle (`초과임이`/`초과임에도`/`초과임을`,
         // excluding compounds such as `초과임대`), a spaceless hedge (`초과남짓`/`초과안팎`/
-        // `초과쯤`), passive forms (`초과된`, `초과되는`, `초과됨`, unless negated as
-        // in `초과되지 않는`), or the conditional suffix `-시` (`초과시`, `초과시에`,
+        // `초과쯤`/`초과가량`/`초과근처`), passive forms (`초과된`, `초과되는`, `초과됨`, unless
+        // negated as in `초과되지 않는`), or the conditional suffix `-시` (`초과시`, `초과시에`,
         // `초과시부터`, excluding compound nouns like `초과시간`/`초과액`).
         // `초과하여`/`초과하는`/`초과하면` are handled by `초과하` above.
         if is_chogwa_passive_doe(r) {
@@ -1679,15 +1679,16 @@ fn is_unit_suffix_boundary(rest: &str) -> bool {
 }
 
 /// Hedging suffixes attached without a space (`15명쯤`, `15명내외`, `15명내외쯤`,
-/// `15명정도`, `15명안팎`, `15명남짓`, `15명정도쯤`): consume `쯤` alone or
-/// `내외`/`정도`/`안팎`/`남짓` with an optional trailing `쯤`, then require a word/particle
-/// boundary so unrelated compounds (`15명내외부`, `15명정도계`, `15명안팎부`,
-/// `15명남짓계`, `3일분량계`) stay rejected.
+/// `15명정도`, `15명안팎`, `15명남짓`, `15명정도쯤`, `45일초과가량`, `45일초과근처`):
+/// consume `쯤` alone or `내외`/`정도`/`안팎`/`남짓`/`가량`/`근처` with an optional
+/// trailing `쯤`, then require a word/particle boundary so unrelated compounds
+/// (`15명내외부`, `15명정도계`, `15명안팎부`, `15명남짓계`, `3일분량계`,
+/// `45일초과가량계`, `45일초과근처계`) stay rejected.
 fn strip_hedge_suffix(rest: &str) -> Option<&str> {
     if let Some(tail) = rest.strip_prefix('쯤') {
         return is_unit_suffix_boundary(tail).then_some(tail);
     }
-    for form in ["내외", "정도", "안팎", "남짓"] {
+    for form in ["내외", "정도", "안팎", "남짓", "가량", "근처"] {
         if let Some(tail) = rest.strip_prefix(form) {
             let tail = tail.strip_prefix('쯤').unwrap_or(tail);
             return is_unit_suffix_boundary(tail).then_some(tail);
@@ -1696,11 +1697,12 @@ fn strip_hedge_suffix(rest: &str) -> Option<&str> {
     None
 }
 
-/// True unless `tail` starts with a spaceless hedge (`쯤`/`내외`/`정도`/`안팎`/`남짓`)
-/// that does not end at a word/particle boundary (e.g. `쯤계`, `정도계`, `남짓계`).
+/// True unless `tail` starts with a spaceless hedge
+/// (`쯤`/`내외`/`정도`/`안팎`/`남짓`/`가량`/`근처`) that does not end at a word/particle
+/// boundary (e.g. `쯤계`, `정도계`, `남짓계`, `가량계`, `근처계`).
 fn hedge_tail_boundary_ok(tail: &str) -> bool {
     let hedge_start = tail.starts_with('쯤')
-        || ["내외", "정도", "안팎", "남짓"]
+        || ["내외", "정도", "안팎", "남짓", "가량", "근처"]
             .iter()
             .any(|form| tail.starts_with(form));
     !hedge_start || strip_hedge_suffix(tail).is_some()
@@ -4949,5 +4951,111 @@ mod tests {
             "위원은 10명 초과족으로 구성한다."
         )
         .is_empty());
+    }
+
+    #[test]
+    fn inv10_chogwa_hedge_garang_and_geuncheo_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-V8",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-V8",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) Spaceless `가량`/`근처` hedges directly after `초과` keep the strict-lower
+        //    polarity, matching the already-accepted `쯤`/`내외`/`정도`/`안팎`/`남짓` forms
+        //    (`45일초과가량`, `45일초과가량으로`, `45일초과근처`).
+        for sub_txt in [
+            "보존기간은 45일초과가량으로 한다.",
+            "보존기간은 45일초과가량.",
+            "보존기간은 45일 초과가량으로 한다.",
+            "보존기간은 45일초과근처.",
+            "보존기간은 45일초과근처로 한다.",
+            "보존기간은 45일 초과근처로 한다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "chogwa + 가량/근처 hedge must be a strict lower bound: {sub_txt}"
+            );
+        }
+        // Symmetric `미만` + `가량`/`근처` (boundary-only check already admitted these)
+        // stays a strict upper bound, so both polarities stay aligned.
+        for sub_txt in [
+            "보존기간은 45일미만가량으로 한다.",
+            "보존기간은 45일미만근처로 한다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이상으로 한다.", sub_txt).len(),
+                1,
+                "miman + 가량/근처 hedge must stay a strict upper bound: {sub_txt}"
+            );
+        }
+
+        // 2) Negative controls: a compliant ceiling admits the hedged value, hedge
+        //    compounds without a word/particle boundary stay rejected, a standalone
+        //    hedge after a plain quantity is a fixed value (not a bound), and `가량`/`근처`
+        //    in an unrelated clause never create an inversion.
+        for (parent_txt, sub_txt) in [
+            (
+                "보존기간은 46일 이하로 한다.",
+                "보존기간은 45일초과가량으로 한다.",
+            ),
+            (
+                "보존기간은 46일 이하로 한다.",
+                "보존기간은 45일초과근처로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과가량계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과근처계로 한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 12명가량으로 구성한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 12명 근처로 구성한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 이하로 하며 시설 근처에 게시한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "compliant/compound/unrelated 가량·근처 form must not be detected: {sub_txt}"
+            );
+        }
     }
 }
