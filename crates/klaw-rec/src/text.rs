@@ -411,6 +411,7 @@ fn sec_name_of(k: i128) -> &'static str {
         6 => "별표", 7 => "서식", 8 => "부록", 9 => "구조문", 10 => "신조문",
         11 => "삼단비교", 12 => "위임정보", 13 => "관련법령", 14 => "체계도",
         15 => "용어정의", 16 => "용어연계", 17 => "목록", 18 => "판시사항",
+        19 => "이유", 20 => "전문",
         _ => "",
     }
 }
@@ -444,7 +445,7 @@ fn ksem_nonneg_int(v: &Value, k: &str) -> R<i128> {
     Ok(n)
 }
 
-/// `klaw-norm::rec::ksem_label` 과 동일한 구조화 섹션(`1..=18`) 및 조문 라벨 표기 (#4, #97).
+/// `klaw-norm::rec::ksem_label` 과 동일한 구조화 섹션(`1..=20`) 및 조문 라벨 표기 (#4, #97).
 pub fn ksem_label(r: &Value) -> R<String> {
     use num_integer::Integer;
     let art = ksem_nonneg_int(req(r, "art")?, "art")?;
@@ -502,11 +503,12 @@ mod tests {
     use super::ksem_label;
     use serde_json::{json, Value};
 
-    const CANON_SECS: [(i64, &str); 18] = [
+    const CANON_SECS: [(i64, &str); 20] = [
         (1, "주문"), (2, "판결요지"), (3, "결정요지"), (4, "재결요지"), (5, "회답"),
         (6, "별표"), (7, "서식"), (8, "부록"), (9, "구조문"), (10, "신조문"),
         (11, "삼단비교"), (12, "위임정보"), (13, "관련법령"), (14, "체계도"),
         (15, "용어정의"), (16, "용어연계"), (17, "목록"), (18, "판시사항"),
+        (19, "이유"), (20, "전문"),
     ];
 
     #[test]
@@ -525,8 +527,13 @@ mod tests {
                 format!("{expected} 1의2 문단 3")
             );
         }
-        assert_eq!(ksem_label(&json!({ "art": 1_900_000_000i64, "para": 1 })).unwrap(), "제1900000조 제1항");
+        assert_eq!(
+            ksem_label(&json!({ "art": 2_099_999_999i64, "para": 4, "item": 3000 })).unwrap(),
+            "전문 99999의999 문단 4"
+        );
+        assert_eq!(ksem_label(&json!({ "art": 2_100_000_000i64, "para": 1 })).unwrap(), "제2100000조 제1항");
         assert_eq!(ksem_label(&json!({ "art": 9_900_000_000i64 })).unwrap(), "제9900000조");
+        assert_eq!(ksem_label(&json!({ "art": 19_000_000_000i64 })).unwrap(), "제19000000조");
         assert_eq!(ksem_label(&json!({ "art": 99_999_000i64 })).unwrap(), "제99999조");
         assert_eq!(
             ksem_label(&json!({ "art": 1002, "para": 1, "item": 2003 })).unwrap(),
@@ -549,6 +556,10 @@ mod tests {
             json!({ "art": 1_800_000_000i64, "item": -1000 }),
             json!({ "art": 1_800_000_000i64, "item": "깨진호" }),
             json!({ "art": 1_800_000_000i64, "item": false }),
+            json!({ "art": 1_900_000_000i64, "para": -1 }),
+            json!({ "art": 1_900_000_000i64, "para": "1" }),
+            json!({ "art": 2_000_000_000i64, "item": -1 }),
+            json!({ "art": 2_000_000_000i64, "item": "1000" }),
         ] {
             assert!(ksem_label(&bad).is_err(), "expected Err for {bad}");
         }

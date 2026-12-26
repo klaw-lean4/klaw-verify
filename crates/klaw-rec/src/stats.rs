@@ -344,8 +344,18 @@ mod tests {
             "sent": 0, "role": "main", "reason": "unknownPredicate",
             "tail": "하더라도", "text": "별표 기준을 정한다."
         });
-        let st = stats(&law(), &[amb, fail], 2, &recs()).unwrap();
+        let mut amb_reason = row(json!(2));
+        amb_reason["art"] = json!(1_900_000_000i64);
+        amb_reason["para"] = json!(1);
+        let fail_full = json!({
+            "ok": false, "unit": "para", "art": 2_000_000_002i64, "para": 0, "item": 0,
+            "sent": 0, "role": "main", "reason": "unknownPredicate",
+            "tail": "하더라도", "text": "전문 본문 문장이다."
+        });
+        let st = stats(&law(), &[amb, fail, amb_reason, fail_full], 4, &recs()).unwrap();
         assert_eq!(st["examples"]["ambiguous"][0]["art"], json!("판시사항 문단 2"));
+        assert_eq!(st["examples"]["ambiguous"][1]["art"], json!("이유 문단 1"));
         assert_eq!(st["examples"]["unknownPredicate"][0]["art"], json!("별표 1의2 문단 3"));
+        assert_eq!(st["examples"]["unknownPredicate"][1]["art"], json!("전문 2"));
     }
 }
