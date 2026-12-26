@@ -856,13 +856,32 @@ impl Rational128 {
         Self::new(v, 1)
     }
 
+    fn mul_int(self, m: i128) -> Option<Self> {
+        Self::new(self.num.checked_mul(m)?, self.den)
+    }
+
+    fn add(self, other: Self) -> Option<Self> {
+        Self::new(
+            self.num
+                .checked_mul(other.den)?
+                .checked_add(other.num.checked_mul(self.den)?)?,
+            self.den.checked_mul(other.den)?,
+        )
+    }
+
     fn display_with_dim(self, dim: LimitDimension) -> String {
+        // Decimal quantities (`1.5일`) keep their exact fraction instead of truncating.
+        let v = if self.den == 1 {
+            format!("{}", self.num)
+        } else {
+            format!("{}/{}", self.num, self.den)
+        };
         match dim {
-            LimitDimension::CurrencyKrw => format!("{}원", self.num / self.den),
-            LimitDimension::DurationMonths => format!("{}개월", self.num / self.den),
-            LimitDimension::DurationDays => format!("{}일", self.num / self.den),
-            LimitDimension::DurationMinutes => format!("{}분", self.num / self.den),
-            LimitDimension::Count => format!("{}명", self.num / self.den),
+            LimitDimension::CurrencyKrw => format!("{v}원"),
+            LimitDimension::DurationMonths => format!("{v}개월"),
+            LimitDimension::DurationDays => format!("{v}일"),
+            LimitDimension::DurationMinutes => format!("{v}분"),
+            LimitDimension::Count => format!("{v}명"),
             LimitDimension::Ratio => {
                 if (self.num * 100) % self.den == 0 {
                     format!("{}%", (self.num * 100) / self.den)
@@ -1093,6 +1112,83 @@ fn parse_sub_eok(raw: &str) -> Option<i128> {
     Some(acc)
 }
 
+/// Parses one plain quantity token as an exact rational: comma-grouped or decimal Arabic
+/// numerals (`1,000`, `1.5`, `1,000.5`) or a Korean numeral (`오백`).
+fn parse_quantity_rational(raw: &str) -> Option<Rational128> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        let cleaned: String = s.chars().filter(|c| *c != ',').collect();
+        let (num, den) = parse_decimal_i128(&cleaned)?;
+        Rational128::new(num, den)
+    } else {
+        Rational128::int(parse_korean_number(s)?)
+    }
+}
+
+fn parse_sub_eok_rational(raw: &str) -> Option<Rational128> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Rational128::int(0);
+    }
+    if !s.contains(['천', '백', '십']) {
+        return parse_quantity_rational(s);
+    }
+    let mut rem = s;
+    let mut acc = Rational128::int(0)?;
+    for (unit_ch, mult) in [('천', 1000_i128), ('백', 100_i128), ('십', 10_i128)] {
+        if let Some((lhs, rhs)) = rem.split_once(unit_ch) {
+            let coef = if lhs.trim().is_empty() {
+                Rational128::int(1)?
+            } else {
+                parse_quantity_rational(lhs)?
+            };
+            acc = acc.add(coef.mul_int(mult)?)?;
+            rem = rhs;
+        }
+    }
+    if !rem.trim().is_empty() {
+        acc = acc.add(parse_quantity_rational(rem)?)?;
+    }
+    Some(acc)
+}
+
+/// Rational counterpart of [`parse_korean_number`] for decimal coefficients such as
+/// `1.5만` / `1.5억` (and comma-grouped `1,000만`).
+fn parse_korean_number_rational(raw: &str) -> Option<Rational128> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut total = Rational128::int(0)?;
+    if let Some((lhs, rhs)) = s.split_once('억') {
+        let coef = if lhs.trim().is_empty() {
+            Rational128::int(1)?
+        } else {
+            parse_sub_eok_rational(lhs)?
+        };
+        total = total.add(coef.mul_int(100_000_000)?)?;
+        s = rhs.trim();
+    }
+    if !s.is_empty() {
+        if let Some((lhs, rhs)) = s.split_once('만') {
+            let coef = if lhs.trim().is_empty() {
+                Rational128::int(1)?
+            } else {
+                parse_sub_eok_rational(lhs)?
+            };
+            total = total.add(coef.mul_int(10_000)?)?;
+            s = rhs.trim();
+        }
+    }
+    if !s.is_empty() {
+        total = total.add(parse_sub_eok_rational(s)?)?;
+    }
+    Some(total)
+}
+
 fn has_exceed_negation(t: &str) -> bool {
     [
         "수 없",
@@ -1102,10 +1198,18 @@ fn has_exceed_negation(t: &str) -> bool {
         "아니 된",
         "아니된",
         "아니 되",
+        "아니 됨",
+        "아니됨",
+        "아니 될",
+        "아니될",
         "안 된",
         "안된",
         "안 되",
         "안되",
+        "안 됨",
+        "안됨",
+        "안 될",
+        "안될",
         "아니한",
         "아니하",
         "않는",
@@ -1114,8 +1218,15 @@ fn has_exceed_negation(t: &str) -> bool {
         "않도",
         "않게",
         "않고",
+        "않음",
+        "않을",
+        "않아",
         "못한",
         "못하",
+        "못할",
+        "못함",
+        "못 할",
+        "못 함",
         "금지",
     ]
     .iter()
@@ -1184,10 +1295,12 @@ fn classify_polarity(after: &str) -> BoundPolarity {
     if let Some(r) = t.strip_prefix("초과") {
         // `초과` is a strict lower bound when it stands alone (followed by a boundary such as
         // whitespace, `,`, `)`) and also when it takes postpositions (`로`/`의`), copula
-        // forms (`인`/`이며`/`이고`/`이나`/`이면`, or `일` before whitespace/end or `때`/`경우`
-        // such as `초과일 때`, `초과일때`, `초과일경우`), passive forms (`초과된`, `초과되는`,
-        // `초과됨`, unless negated as in `초과되지 않는`), or the conditional suffix `-시`
-        // (`초과시`, `초과시에`, `초과시부터`, excluding compound nouns like `초과시간`).
+        // forms (`인`/`이며`/`이고`/`이나`/`이면`/`이다`/`입니다`/`이므로`/`이거나`/`이라서`/
+        // `이지`, or `일` before whitespace/end or `때`/`경우`/`수록`/`지라도`/`망정` such as
+        // `초과일 때`, `초과일때`, `초과일경우`, `초과일때까지`, `초과일경우부터`), the nominal
+        // form `함`/`함이`, passive forms (`초과된`, `초과되는`, `초과됨`, unless negated as
+        // in `초과되지 않는`), or the conditional suffix `-시` (`초과시`, `초과시에`,
+        // `초과시부터`, excluding compound nouns like `초과시간`/`초과액`).
         // `초과하여`/`초과하는`/`초과하면` are handled by `초과하` above.
         if is_chogwa_passive_doe(r) {
             return if has_exceed_negation(t) {
@@ -1202,10 +1315,8 @@ fn classify_polarity(after: &str) -> BoundPolarity {
             || r.starts_with("로")
             || r.starts_with("인")
             || r.starts_with("의")
-            || r.starts_with("이며")
-            || r.starts_with("이고")
-            || r.starts_with("이나")
-            || r.starts_with("이면")
+            || is_chogwa_copula_i(r)
+            || is_chogwa_nominal_ham(r)
             || is_chogwa_copula_il(r)
             || is_chogwa_conditional_si(r)
         {
@@ -1234,6 +1345,17 @@ fn record_bound(
     }
 }
 
+/// True when a quantity match starts inside a longer numeric token (preceded by a digit,
+/// `.`, or `,`), e.g. the `5일` tail of a malformed `1.5.5일` or the `34명` tail of
+/// `12,34명`; such suffix matches must not be extracted as standalone quantities.
+fn has_numeric_prefix(text: &str, start: usize) -> bool {
+    start > 0
+        && text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
 fn extract_all_bounds(
     raw_text: &str,
     is_subordinate: bool,
@@ -1246,29 +1368,44 @@ fn extract_all_bounds(
     static RE_HM: OnceLock<Regex> = OnceLock::new();
     static RE_CNT: OnceLock<Regex> = OnceLock::new();
 
+    // Arabic quantity tokens are comma-grouped and/or decimal (`1,000`, `1.5`,
+    // `1,000.5`) so a grouped/decimal quantity parses as one exact rational instead of
+    // its trailing group (`000명`) or fractional tail (`5일` from `1.5일`).
     let re_krw = RE_KRW.get_or_init(|| {
         Regex::new(concat!(
-            r"((?:\d{1,3}(?:,\d{3})+|\d+|[일이삼사오육륙칠팔구십]+)",
-            r"(?:[억만천백십](?:\s*(?:\d{1,3}(?:,\d{3})+|\d+|[일이삼사오육륙칠팔구십]+))?|[억만천백십])*|",
-            r"[억만천백십](?:\s*(?:\d{1,3}(?:,\d{3})+|\d+|[일이삼사오육륙칠팔구십]+|[억만천백십]))*)\s*원",
+            r"((?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+)",
+            r"(?:[억만천백십](?:\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+))?|[억만천백십])*|",
+            r"[억만천백십](?:\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+|[억만천백십]))*)\s*원",
         ))
         .unwrap()
     });
     let re_frac = RE_RATIO_FRAC.get_or_init(|| {
         Regex::new(r"(\d[\d,]*|[일이삼사오육륙칠팔구십천백만]+)\s*분의\s*(\d+(?:\.\d+)?)").unwrap()
     });
-    let re_pct =
-        RE_RATIO_PCT.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%)").unwrap());
+    let re_pct = RE_RATIO_PCT.get_or_init(|| {
+        Regex::new(r"(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:퍼센트|%)").unwrap()
+    });
     let re_ym = RE_YM.get_or_init(|| {
-        Regex::new(
-            r"(?:(\d+|[일이삼사오육륙칠팔구십]+)\s*년(?:\s*(\d+|[일이삼사오육륙칠팔구십]+)\s*개월)?|(\d+|[일이삼사오육륙칠팔구십]+)\s*개월)",
-        )
+        Regex::new(concat!(
+            r"(?:((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+)\s*년",
+            r"(?:\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+)\s*개월)?|",
+            r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[일이삼사오육륙칠팔구십]+)\s*개월)",
+        ))
         .unwrap()
     });
-    let re_wd = RE_WD.get_or_init(|| Regex::new(r"(\d+)\s*(주일|주|일)").unwrap());
-    let re_hm =
-        RE_HM.get_or_init(|| Regex::new(r"(?:(\d+)\s*시간(?:\s*(\d+)\s*분)?|(\d+)\s*분)").unwrap());
-    let re_cnt = RE_CNT.get_or_init(|| Regex::new(r"(\d+)\s*(명|인)").unwrap());
+    let re_wd = RE_WD.get_or_init(|| {
+        Regex::new(r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(주일|주|일)").unwrap()
+    });
+    let re_hm = RE_HM.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*시간",
+            r"(?:\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*분)?|",
+            r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*분)",
+        ))
+        .unwrap()
+    });
+    let re_cnt = RE_CNT
+        .get_or_init(|| Regex::new(r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(명|인)").unwrap());
 
     let masked = mask_non_quantity_spans(raw_text, is_subordinate);
     let mut out: BTreeMap<LimitDimension, ExtractedDimBounds> = BTreeMap::new();
@@ -1290,6 +1427,9 @@ fn extract_all_bounds(
 
     for caps in re_pct.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
         if let Some((num_scaled, scale)) = parse_decimal_i128(&caps[1]) {
             if let Some(r) = Rational128::new(num_scaled, 100 * scale) {
                 let pol = classify_polarity(&ratio_masked[m0.end()..]);
@@ -1311,11 +1451,12 @@ fn extract_all_bounds(
                 continue;
             }
         }
-        if let Some(krw) = parse_korean_number(&caps[1]) {
-            if let Some(r) = Rational128::int(krw) {
-                let pol = classify_polarity(&ratio_masked[m0.end()..]);
-                record_bound(&mut out, LimitDimension::CurrencyKrw, r, pol);
-            }
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
+        if let Some(r) = parse_korean_number_rational(&caps[1]) {
+            let pol = classify_polarity(&ratio_masked[m0.end()..]);
+            record_bound(&mut out, LimitDimension::CurrencyKrw, r, pol);
         }
     }
 
@@ -1331,19 +1472,23 @@ fn extract_all_bounds(
                 continue;
             }
         }
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
         let months = if let Some(y_m) = caps.get(1) {
-            let y = parse_korean_number(y_m.as_str()).unwrap_or(0);
-            let m = caps
-                .get(2)
-                .and_then(|mm| parse_korean_number(mm.as_str()))
-                .unwrap_or(0);
-            y * 12 + m
+            let y = parse_quantity_rational(y_m.as_str());
+            let m = match caps.get(2) {
+                Some(mm) => parse_quantity_rational(mm.as_str()),
+                None => Rational128::int(0),
+            };
+            y.and_then(|y| y.mul_int(12))
+                .and_then(|y| m.and_then(|m| y.add(m)))
         } else if let Some(only_m) = caps.get(3) {
-            parse_korean_number(only_m.as_str()).unwrap_or(0)
+            parse_quantity_rational(only_m.as_str())
         } else {
-            0
+            None
         };
-        if let Some(r) = Rational128::int(months) {
+        if let Some(r) = months {
             let pol = classify_polarity(&ratio_masked[m0.end()..]);
             record_bound(&mut out, LimitDimension::DurationMonths, r, pol);
         }
@@ -1352,14 +1497,21 @@ fn extract_all_bounds(
     // 4. Duration in days (`주일` / `주` / `일`)
     for caps in re_wd.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
         let after = &ratio_masked[m0.end()..];
         // Avoid `1일` inside `1일당` or word fragments while admitting particles and unit suffixes.
         let Some(pol_after) = unit_continuation_tail(after) else {
             continue;
         };
-        if let Ok(n) = caps[1].parse::<i128>() {
-            let days = if &caps[2] == "일" { n } else { n * 7 };
-            if let Some(r) = Rational128::int(days) {
+        if let Some(n) = parse_quantity_rational(&caps[1]) {
+            let days = if &caps[2] == "일" {
+                Some(n)
+            } else {
+                n.mul_int(7)
+            };
+            if let Some(r) = days {
                 let pol = classify_polarity(pol_after);
                 record_bound(&mut out, LimitDimension::DurationDays, r, pol);
             }
@@ -1369,23 +1521,27 @@ fn extract_all_bounds(
     // 5. Duration in minutes (`시간` / `분`)
     for caps in re_hm.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
         let after = &ratio_masked[m0.end()..];
         if after.starts_with('의') || after.starts_with("야") {
             continue;
         }
         let mins = if let Some(h_m) = caps.get(1) {
-            let h = h_m.as_str().parse::<i128>().unwrap_or(0);
-            let m = caps
-                .get(2)
-                .and_then(|mm| mm.as_str().parse::<i128>().ok())
-                .unwrap_or(0);
-            h * 60 + m
+            let h = parse_quantity_rational(h_m.as_str());
+            let m = match caps.get(2) {
+                Some(mm) => parse_quantity_rational(mm.as_str()),
+                None => Rational128::int(0),
+            };
+            h.and_then(|h| h.mul_int(60))
+                .and_then(|h| m.and_then(|m| h.add(m)))
         } else if let Some(only_m) = caps.get(3) {
-            only_m.as_str().parse::<i128>().unwrap_or(0)
+            parse_quantity_rational(only_m.as_str())
         } else {
-            0
+            None
         };
-        if let Some(r) = Rational128::int(mins) {
+        if let Some(r) = mins {
             let pol = classify_polarity(after);
             record_bound(&mut out, LimitDimension::DurationMinutes, r, pol);
         }
@@ -1394,15 +1550,16 @@ fn extract_all_bounds(
     // 6. Headcount (`명` / `인`)
     for caps in re_cnt.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
+        if has_numeric_prefix(&ratio_masked, m0.start()) {
+            continue;
+        }
         let after = &ratio_masked[m0.end()..];
         let Some(pol_after) = unit_continuation_tail(after) else {
             continue;
         };
-        if let Ok(n) = caps[1].parse::<i128>() {
-            if let Some(r) = Rational128::int(n) {
-                let pol = classify_polarity(pol_after);
-                record_bound(&mut out, LimitDimension::Count, r, pol);
-            }
+        if let Some(r) = parse_quantity_rational(&caps[1]) {
+            let pol = classify_polarity(pol_after);
+            record_bound(&mut out, LimitDimension::Count, r, pol);
         }
     }
 
@@ -1413,6 +1570,41 @@ fn is_hangul_syllable(c: char) -> bool {
     ('\u{AC00}'..='\u{D7A3}').contains(&c)
 }
 
+/// Copula `이-` forms after `초과` (`초과이다`/`초과입니다`/`초과이므로`/`초과이거나`/
+/// `초과이라서`/`초과이지`, plus `이며`/`이고`/`이나`/`이면`), each requiring a word or
+/// particle boundary so compounds such as `초과이직` stay rejected.
+fn is_chogwa_copula_i(r: &str) -> bool {
+    [
+        "입니다",
+        "이므로",
+        "이거나",
+        "이라서",
+        "이며",
+        "이고",
+        "이나",
+        "이면",
+        "이다",
+        "이지",
+    ]
+    .iter()
+    .any(|form| {
+        r.strip_prefix(form).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.chars().next().is_some_and(|c| {
+                    !is_hangul_syllable(c)
+                        || is_allowed_unit_particle_start(c)
+                        || matches!(c, '서' | '요' | '써' | '고')
+                })
+        })
+    })
+}
+
+/// Nominal `함` after `초과` (`초과함`, `초과함이`, `초과함으로`), requiring a word or
+/// particle boundary so compounds such as `초과함수` stay rejected.
+fn is_chogwa_nominal_ham(r: &str) -> bool {
+    r.strip_prefix('함').is_some_and(is_unit_suffix_boundary)
+}
+
 fn is_chogwa_copula_il(r: &str) -> bool {
     let Some(rest) = r.strip_prefix('일') else {
         return false;
@@ -1421,10 +1613,14 @@ fn is_chogwa_copula_il(r: &str) -> bool {
         return true;
     }
     // Spaceless `일때` / `일경우` (`5명 초과일때`, `5명 초과일경우`), optionally followed by a
-    // particle (`일때에는`). Compound nouns such as `초과일수` remain rejected.
-    ["때", "경우"].iter().any(|cond| {
+    // particle (`일때에는`) or a range postposition (`일때까지`, `일경우부터`), and the
+    // concessive/proportional forms `일수록` / `일지라도` / `일망정`. Compound nouns such
+    // as `초과일수` remain rejected.
+    ["때", "경우", "수록", "지라도", "망정"].iter().any(|cond| {
         rest.strip_prefix(cond).is_some_and(|tail| {
             tail.is_empty()
+                || tail.starts_with("까지")
+                || tail.starts_with("부터")
                 || tail
                     .chars()
                     .next()
@@ -1460,16 +1656,22 @@ fn is_unit_suffix_boundary(rest: &str) -> bool {
     }
 }
 
-/// Hedging suffixes attached without a space (`15명쯤`, `15명내외`, `15명내외쯤`): consume
-/// `쯤` alone or `내외` with an optional trailing `쯤`, then require a word/particle
-/// boundary so unrelated compounds (`15명내외부`, `3일분량계`) stay rejected.
+/// Hedging suffixes attached without a space (`15명쯤`, `15명내외`, `15명내외쯤`,
+/// `15명정도`, `15명안팎`, `15명남짓`, `15명정도쯤`): consume `쯤` alone or
+/// `내외`/`정도`/`안팎`/`남짓` with an optional trailing `쯤`, then require a word/particle
+/// boundary so unrelated compounds (`15명내외부`, `15명정도계`, `15명안팎부`,
+/// `15명남짓계`, `3일분량계`) stay rejected.
 fn strip_hedge_suffix(rest: &str) -> Option<&str> {
     if let Some(tail) = rest.strip_prefix('쯤') {
         return is_unit_suffix_boundary(tail).then_some(tail);
     }
-    let tail = rest.strip_prefix("내외")?;
-    let tail = tail.strip_prefix('쯤').unwrap_or(tail);
-    is_unit_suffix_boundary(tail).then_some(tail)
+    for form in ["내외", "정도", "안팎", "남짓"] {
+        if let Some(tail) = rest.strip_prefix(form) {
+            let tail = tail.strip_prefix('쯤').unwrap_or(tail);
+            return is_unit_suffix_boundary(tail).then_some(tail);
+        }
+    }
+    None
 }
 
 fn unit_continuation_tail(after: &str) -> Option<&str> {
@@ -1511,14 +1713,27 @@ fn unit_continuation_tail(after: &str) -> Option<&str> {
             let rest = after.strip_prefix("짜리")?;
             is_unit_suffix_boundary(rest).then_some(rest)
         }
-        // Spaceless hedging suffixes: `15명쯤`, `15명내외`, `15명내외쯤`.
-        '쯤' | '내' => strip_hedge_suffix(after),
+        // Spaceless polarity suffixes (`45일미만으로`, `45일부터로`, `45일까지로`,
+        // `15명미만`/`부터`/`까지`) forward to polarity classification, requiring a
+        // word/particle boundary after the suffix.
+        '미' | '부' | '까' => ["미만", "부터", "까지"]
+            .iter()
+            .any(|form| {
+                after
+                    .strip_prefix(form)
+                    .is_some_and(|tail| is_unit_suffix_boundary(tail) || tail.starts_with('일'))
+            })
+            .then_some(after),
+        // Spaceless hedging suffixes: `15명쯤`, `15명내외`, `15명내외쯤`, `15명정도`,
+        // `15명안팎`, `15명남짓`, `15명정도쯤`.
+        '쯤' | '내' | '정' | '안' | '남' => strip_hedge_suffix(after),
         _ => None,
     }
 }
 
 fn parse_decimal_i128(s: &str) -> Option<(i128, i128)> {
-    let trimmed = s.trim();
+    let cleaned: String = s.trim().chars().filter(|c| *c != ',').collect();
+    let trimmed = cleaned.as_str();
     if let Some((int_part, frac_part)) = trimmed.split_once('.') {
         if frac_part.is_empty() || frac_part.len() > 9 {
             return None;
@@ -4152,6 +4367,329 @@ mod tests {
         assert!(check_pair(
             "보존기간은 45일 이하로 한다.",
             "보존기간은 45일 초과돼서는 안된다."
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn inv10_validnb7_spaceless_polarity_hedge_negation_comma_decimal_copula_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-V7",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-V7",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) Spaceless polarity suffixes `미만`/`부터`/`까지` after `일`/`명`/`인` classify
+        //    like their spaced forms (strict upper / inclusive lower / inclusive upper).
+        for (parent_txt, sub_txt) in [
+            (
+                "보존기간은 45일 이상으로 한다.",
+                "보존기간은 45일미만으로 한다.",
+            ),
+            (
+                "보존기간은 45일 미만으로 한다.",
+                "보존기간은 45일부터로 한다.",
+            ),
+            (
+                "보존기간은 45일 초과로 한다.",
+                "보존기간은 45일까지로 한다.",
+            ),
+            (
+                "위원은 15명 이상으로 구성한다.",
+                "위원은 15명미만으로 구성한다.",
+            ),
+            (
+                "위원은 15명 미만으로 구성한다.",
+                "위원은 15명부터로 구성한다.",
+            ),
+            (
+                "위원은 15명 초과로 구성한다.",
+                "위원은 15명까지로 구성한다.",
+            ),
+            (
+                "위원은 15인 이상으로 구성한다.",
+                "위원은 15인미만으로 구성한다.",
+            ),
+            (
+                "위원은 15인 미만으로 구성한다.",
+                "위원은 15인부터로 구성한다.",
+            ),
+            (
+                "위원은 15인 초과로 구성한다.",
+                "위원은 15인까지로 구성한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "spaceless polarity suffix must be detected: {sub_txt}"
+            );
+        }
+        // Negative control: a compatible floor admits `< 45일`.
+        assert!(check_pair(
+            "보존기간은 44일 이상으로 한다.",
+            "보존기간은 45일미만으로 한다."
+        )
+        .is_empty());
+
+        // 2) Spaceless hedging suffixes `정도`/`안팎`/`남짓` (also `정도쯤`, and after the
+        //    quantity compound `분량`) extract the same fixed value as the spaced forms.
+        for sub_txt in [
+            "위원은 15명정도로 구성한다.",
+            "위원은 15명안팎으로 구성한다.",
+            "위원은 15명남짓으로 구성한다.",
+            "위원은 15명정도쯤으로 구성한다.",
+        ] {
+            assert_eq!(
+                check_pair("위원은 10명 이하로 구성한다.", sub_txt).len(),
+                1,
+                "spaceless hedge suffix must be extracted as Count=15: {sub_txt}"
+            );
+        }
+        assert_eq!(
+            check_pair("투약량은 2일 이하로 한다.", "투약량은 3일분량정도로 한다.").len(),
+            1,
+            "3일분량정도 must be extracted as DurationDays=3"
+        );
+        // Negative controls: unrelated compounds and per-unit `당` stay rejected, and a
+        // compliant ceiling admits the hedged fixed value.
+        for sub_txt in [
+            "위원은 15명정도계로 산정한다.",
+            "위원은 15명안팎부로 산정한다.",
+            "위원은 15명남짓계로 산정한다.",
+            "위원은 15명당으로 산정한다.",
+        ] {
+            assert!(
+                check_pair("위원은 10명 이하로 구성한다.", sub_txt).is_empty(),
+                "unrelated compound must stay rejected: {sub_txt}"
+            );
+        }
+        assert!(check_pair("투약량은 2일 이하로 한다.", "투약량은 3일당으로 산정한다.").is_empty());
+        assert!(check_pair(
+            "위원은 15명 이하로 구성한다.",
+            "위원은 15명정도로 구성한다."
+        )
+        .is_empty());
+
+        // 3) Remaining negated endings (`않음`/`않을`/`않아도`/`못할`/`못함`/`안됨`/`안될`/
+        //    `아니됨`) are inclusive upper bounds, not strict lower bounds.
+        for sub_txt in [
+            "보존기간은 45일 초과되지 않음으로 한다.",
+            "보존기간은 45일 초과되지 않을 경우로 한다.",
+            "보존기간은 45일 초과되지 않아도 된다.",
+            "보존기간은 45일 초과되지 못할 경우로 한다.",
+            "보존기간은 45일 초과하지 않음으로 한다.",
+            "보존기간은 45일 초과하지 않을 경우로 한다.",
+            "보존기간은 45일 초과하지 못할 경우로 한다.",
+            "보존기간은 45일 초과하지 못함으로 한다.",
+            "보존기간은 45일 초과되어서는 안됨으로 한다.",
+            "보존기간은 45일 초과되어서는 안될 경우로 한다.",
+            "보존기간은 45일 초과되어서는 아니됨으로 한다.",
+            "보존기간은 45일초과되지 않음으로 한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).is_empty(),
+                "negated exceed form must not be a strict lower bound: {sub_txt}"
+            );
+        }
+        // Positive control: the non-negated passive still detects at the tie value.
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과됨으로 한다."
+            )
+            .len(),
+            1,
+            "non-negated chogwa-doem tie must be detected"
+        );
+
+        // 4) Comma-grouped quantities parse as one number in every dimension.
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 500명 이하로 구성한다.",
+                "위원은 1,000명으로 구성한다.",
+            ),
+            (
+                "보존기간은 500일 이하로 한다.",
+                "보존기간은 1,000일로 한다.",
+            ),
+            (
+                "보존기간은 500개월 이하로 한다.",
+                "보존기간은 1,000개월로 한다.",
+            ),
+            (
+                "대기시간은 500분 이하로 한다.",
+                "대기시간은 1,000분으로 한다.",
+            ),
+            (
+                "대기시간은 500시간 이하로 한다.",
+                "대기시간은 1,000시간으로 한다.",
+            ),
+            (
+                "과태료는 500만원 이하로 한다.",
+                "과태료는 1,000만원으로 한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "comma-grouped quantity must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: a comma-grouped ceiling admits smaller subordinate values
+        // (previously the ceiling misparsed as `000` and produced false findings).
+        assert!(check_pair(
+            "위원은 1,000명 이하로 구성한다.",
+            "위원은 15명으로 구성한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "보존기간은 1,000년 이하로 한다.",
+            "보존기간은 15개월로 한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "과태료는 1,000만원 이하로 한다.",
+            "과태료는 500만원으로 한다."
+        )
+        .is_empty());
+        assert_eq!(
+            check_pair(
+                "위원은 500인 이하로 구성한다.",
+                "위원은 1,000인으로 구성한다."
+            )
+            .len(),
+            1,
+            "comma-grouped 1,000인 must be detected"
+        );
+        // Malformed numeric tokens must not leak their tail as a standalone quantity.
+        assert!(check_pair(
+            "위원은 10명 이하로 구성한다.",
+            "위원은 12,34명으로 구성한다."
+        )
+        .is_empty());
+        assert!(check_pair("투약량은 2일 이하로 한다.", "투약량은 1.5.5일로 한다.").is_empty());
+
+        // 4b) Decimal quantities parse as exact rationals, not as their fractional tail.
+        for (parent_txt, sub_txt) in [
+            ("투약량은 2일 이하로 한다.", "투약량은 1.5일로 한다."),
+            (
+                "대기시간은 3시간 이하로 한다.",
+                "대기시간은 2.5시간으로 한다.",
+            ),
+            (
+                "보존기간은 2개월 이하로 한다.",
+                "보존기간은 1.5개월로 한다.",
+            ),
+            ("보존기간은 2년 이하로 한다.", "보존기간은 1.5년으로 한다."),
+            ("위원은 2명 이하로 구성한다.", "위원은 1.5명으로 구성한다."),
+            ("과태료는 2만원 이하로 한다.", "과태료는 1.5만원으로 한다."),
+            ("과태료는 2억원 이하로 한다.", "과태료는 1.5억원으로 한다."),
+            ("비율은 2퍼센트 이하로 한다.", "비율은 1.5퍼센트로 한다."),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "decimal quantity must not be misparsed as its tail: {sub_txt}"
+            );
+        }
+        // Positive controls: decimal values above a smaller ceiling still detect, and a
+        // decimal ceiling is enforced against an integer subordinate value.
+        for (parent_txt, sub_txt) in [
+            ("투약량은 1일 이하로 한다.", "투약량은 1.5일로 한다."),
+            ("위원은 1명 이하로 구성한다.", "위원은 1.5명으로 구성한다."),
+            ("과태료는 1만원 이하로 한다.", "과태료는 1.5만원으로 한다."),
+            ("과태료는 1억원 이하로 한다.", "과태료는 1.5억원으로 한다."),
+            ("비율은 1퍼센트 이하로 한다.", "비율은 1.5퍼센트로 한다."),
+            ("과태료는 1천원 이하로 한다.", "과태료는 1.5천원으로 한다."),
+            ("투약량은 1.5일 이하로 한다.", "투약량은 3일로 한다."),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "decimal quantity must be detected: {sub_txt}"
+            );
+        }
+
+        // 5) Copula/nominal `초과` forms (`이다`/`입니다`/`이므로`/`이거나`/`이라서`/`이지`/
+        //    `일수록`/`일지라도`/`일망정`/`함`/`함이`, `일때까지`/`일경우부터`) are strict
+        //    lower bounds at the tie value.
+        for sub_txt in [
+            "보존기간은 45일 초과이다.",
+            "보존기간은 45일 초과입니다.",
+            "보존기간은 45일 초과이므로 보고한다.",
+            "보존기간은 45일 초과이거나 보고한다.",
+            "보존기간은 45일 초과이라서 보고한다.",
+            "보존기간은 45일 초과이지 그 이하가 아니다.",
+            "보존기간은 45일 초과일수록 보고한다.",
+            "보존기간은 45일 초과일지라도 보고한다.",
+            "보존기간은 45일 초과일망정 보고한다.",
+            "보존기간은 45일 초과함.",
+            "보존기간은 45일 초과함이 확인되면 보고한다.",
+            "보존기간은 45일 초과일때까지 보고한다.",
+            "보존기간은 45일 초과일경우부터 보고한다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "copula/nominal chogwa form must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: compound noun `초과액` stays rejected, and a compliant
+        // ceiling admits `> 45일`.
+        assert!(check_pair(
+            "보존기간은 45일 이하로 한다.",
+            "보존기간은 45일 초과액을 산정한다."
+        )
+        .is_empty());
+        assert!(check_pair("보존기간은 46일 이하로 한다.", "보존기간은 45일 초과이다.").is_empty());
+
+        // 7) Passive `될`/`됩` (`초과될 경우`, `초과됩니다`) regression coverage.
+        for sub_txt in [
+            "보존기간은 45일 초과될 경우 보고한다.",
+            "보존기간은 45일 초과됩니다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "passive doel/doem-ni-da tie must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: compliant ceiling, and negated `초과될 수 없다` upper bound.
+        assert!(check_pair(
+            "보존기간은 46일 이하로 한다.",
+            "보존기간은 45일 초과될 경우 보고한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "보존기간은 45일 이하로 한다.",
+            "보존기간은 45일 초과될 수 없다."
         )
         .is_empty());
     }
