@@ -483,4 +483,67 @@ mod tests {
             "같은 길이·복원된 mtime 의 제자리 덮어쓰기도 ctime 으로 탐지해야 한다"
         );
     }
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    fn write_temp_shard(tag: &str, body: &str) -> TempFileGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "klaw_norm_shard_{tag}_{}_{}_{}.jsonl",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&p, body).unwrap();
+        TempFileGuard(p)
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn grouped_open_def_rejects_non_bool_ordinance_strict_typing() {
+        let row = r#"{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"ORD1","art":2000,"para":1,"ordinance":"true"}"#;
+        let g = write_temp_shard("def_nonbool", &format!("{row}\n"));
+        let _ = Grouped::open(g.0.to_str().unwrap(), Kind::Def);
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn grouped_open_dl_rejects_non_bool_ordinance_strict_typing() {
+        let row = r#"{"fam":"건축법@서울특별시","law":"ORD1","art":4000,"para":1,"ordinance":1}"#;
+        let g = write_temp_shard("dl_nonbool", &format!("{row}\n"));
+        let _ = Grouped::open(g.0.to_str().unwrap(), Kind::Dl);
+    }
+
+    #[test]
+    fn grouped_open_def_and_dl_accept_bool_or_absent_and_reject_non_bool_json_types() {
+        let def_lines = [
+            r#"{"fam":"건축법","term":"건축물","scope":"법","scope_key":"","law":"N1","art":2000,"para":1}"#,
+            r#"{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":true}"#,
+            r#"{"fam":"건축법@국토교통부","term":"건축물","scope":"법","scope_key":"","law":"A1","art":2000,"para":1,"ordinance":false}"#,
+            r#"{"fam":"건축법@행정안전부","term":"건축물","scope":"법","scope_key":"","law":"A2","art":2000,"para":1}"#,
+        ];
+        let gd = write_temp_shard("def_pos", &format!("{}\n", def_lines.join("\n")));
+        let od = Grouped::open(gd.0.to_str().unwrap(), Kind::Def);
+        assert_eq!((od.groups.len(), od.groups[0].len()), (3, 2));
+
+        let dl_lines = [
+            r#"{"fam":"건축법","law":"N1","art":4000,"para":1}"#,
+            r#"{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":true}"#,
+            r#"{"fam":"건축법@국토교통부","law":"A1","art":4000,"para":1,"ordinance":false}"#,
+        ];
+        let gl = write_temp_shard("dl_pos", &format!("{}\n", dl_lines.join("\n")));
+        let ol = Grouped::open(gl.0.to_str().unwrap(), Kind::Dl);
+        assert_eq!((ol.groups.len(), ol.groups[0].len()), (2, 2));
+
+        for bad in [r#""false""#, "0", "null", "[]", "{}"] {
+            let bd = format!(r#"{{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":{bad}}}"#);
+            let f1 = write_temp_shard("def_bad", &format!("{bd}\n"));
+            assert!(std::panic::catch_unwind(|| Grouped::open(f1.0.to_str().unwrap(), Kind::Def)).is_err());
+            let bl = format!(r#"{{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":{bad}}}"#);
+            let f2 = write_temp_shard("dl_bad", &format!("{bl}\n"));
+            assert!(std::panic::catch_unwind(|| Grouped::open(f2.0.to_str().unwrap(), Kind::Dl)).is_err());
+        }
+    }
 }

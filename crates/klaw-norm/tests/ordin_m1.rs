@@ -1013,6 +1013,24 @@ fn def_record_with_non_bool_ordinance_is_rejected_strict_typing() {
         .unwrap();
     assert!(!r.status.success(), "비불리언 ordinance 표지는 거부돼야 한다");
     let err = String::from_utf8_lossy(&r.stderr);
-    assert!(err.contains("ordinance"), "stderr={err}");
+    assert!(err.contains("키 \"ordinance\" 가 불리언이 아니다"), "stderr={err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_record_with_non_bool_ordinance_is_rejected_strict_typing() {
+    let root = tmpdir("dl_ordinance_typing");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    let row = serde_json::json!({
+        "fam": GOSEONG_FAM, "law": "ORD1", "law_name": "고성군 건축 조례",
+        "art": 4000, "para": 1, "item": 0, "e_from": "신청", "e_to": "통보", "w": 5,
+        "text": "신청한 날부터 5일 이내에 통보해야 한다.", "ext": false, "ordinance": 1
+    });
+    write_lines(&shards, &[("dl", 0u32, format!("{row}\n").into_bytes())]);
+    let r = Command::new(bin()).args(["check", "--shards"]).arg(&shards).arg("--out").arg(&out).output().unwrap();
+    assert!(!r.status.success());
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("키 \"ordinance\" 가 불리언이 아니다"), "stderr={err}");
     let _ = fs::remove_dir_all(&root);
 }

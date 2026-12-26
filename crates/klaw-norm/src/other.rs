@@ -1266,4 +1266,79 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    struct TempShardGuard(std::path::PathBuf);
+    impl Drop for TempShardGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    fn write_temp_other_shard(tag: &str, row: &Value) -> TempShardGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "klaw_norm_other_{tag}_{}_{}_{}.jsonl",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&p, format!("{row}\n")).unwrap();
+        TempShardGuard(p)
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance")]
+    fn check_def_shard_panics_on_non_bool_ordinance() {
+        let row = serde_json::json!({
+            "fam": "건축법@서울특별시", "term": "건축물", "scope": "조례", "scope_key": "",
+            "law": "ORD1", "law_name": "서울특별시 건축 조례", "art": 2000, "para": 1, "item": 0,
+            "body": "공작물", "text": "\"건축물\"이란 공작물을 말한다.",
+            "ext": false, "ordinance": "false"
+        });
+        let g = write_temp_other_shard("def_nonbool", &row);
+        let mut out = Vec::new();
+        let _ = check_def_shard(g.0.to_str().unwrap(), &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance")]
+    fn check_dl_shard_panics_on_non_bool_ordinance() {
+        let row = serde_json::json!({
+            "fam": "건축법@서울특별시", "law": "ORD1", "law_name": "서울특별시 건축 조례",
+            "art": 4000, "para": 1, "item": 0, "ext": false, "ordinance": 1,
+            "e_from": "신청", "e_to": "통보", "w": -5, "text": "통보일 5일 전까지 신청해야 한다."
+        });
+        let g = write_temp_other_shard("dl_nonbool", &row);
+        let mut out = Vec::new();
+        let _ = check_dl_shard(g.0.to_str().unwrap(), &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance 가 참거짓이 아니다")]
+    fn bool_field_rejects_non_bool_ordinance_directly() {
+        let _ = bool_field(&serde_json::json!({ "ordinance": "true" }), "ordinance");
+    }
+
+    #[test]
+    fn check_def_and_dl_shards_accept_valid_bool_or_absent_ordinance() {
+        let def_ok = serde_json::json!({
+            "fam": "건축법@서울특별시", "term": "건축물", "scope": "조례", "scope_key": "",
+            "law": "ORD1", "law_name": "서울특별시 건축 조례", "art": 2000, "para": 1, "item": 0,
+            "body": "공작물", "text": "\"건축물\"이란 공작물을 말한다.",
+            "ext": false, "ordinance": true
+        });
+        let gd = write_temp_other_shard("def_ok", &def_ok);
+        let mut out_d = Vec::new();
+        assert_eq!(check_def_shard(gd.0.to_str().unwrap(), &mut out_d), 0);
+
+        let dl_ok = serde_json::json!({
+            "fam": "건축법@서울특별시", "law": "ORD1", "law_name": "서울특별시 건축 조례",
+            "art": 4000, "para": 1, "item": 0, "ext": false, "ordinance": false,
+            "e_from": "신청", "e_to": "통보", "w": 5, "text": "신청한 날부터 5일 이내에 통보해야 한다."
+        });
+        let gl = write_temp_other_shard("dl_ok", &dl_ok);
+        let mut out_l = Vec::new();
+        assert_eq!(check_dl_shard(gl.0.to_str().unwrap(), &mut out_l), (0, 0));
+
+        assert!(bool_field(&serde_json::json!({"ordinance": true}), "ordinance"));
+        assert!(!bool_field(&serde_json::json!({"ordinance": false}), "ordinance"));
+        assert!(!bool_field(&serde_json::json!({}), "ordinance"));
+    }
 }
