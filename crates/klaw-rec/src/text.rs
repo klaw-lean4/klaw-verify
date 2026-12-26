@@ -308,33 +308,33 @@ pub fn exc_atom(e: &str, refs: &[&str]) -> String {
     }
 }
 
+fn has_post_particle_boundary(r: &str) -> bool {
+    r.is_empty()
+        || r.starts_with(char::is_whitespace)
+        || r.starts_with([',', '(', ')', '[', ']', '「', '」', '『', '』'])
+}
+
 fn strip_prohib_head(a: &str) -> Option<&str> {
     if let Some(after_noun) = a.strip_prefix('것') {
         for p in [
             "만을", "만은", "만이", "만도", "까지는", "까지도", "까지를", "까지", "조차도",
-            "조차를", "조차는", "조차", "마저도", "마저", "을", "은", "이", "도",
+            "조차를", "조차는", "조차", "마저도", "마저", "만", "을", "은", "이", "도",
         ] {
             if let Some(r) = after_noun.strip_prefix(p) {
-                return Some(r);
-            }
-        }
-        if let Some(r) = after_noun.strip_prefix('만') {
-            if !r.starts_with(['으', '로']) {
-                return Some(r);
+                if has_post_particle_boundary(r) {
+                    return Some(r);
+                }
             }
         }
     } else if let Some(after_noun) = a.strip_prefix('바') {
         for p in [
             "만을", "만은", "만이", "만도", "까지는", "까지도", "까지를", "까지", "조차도",
-            "조차를", "조차는", "조차", "마저도", "마저", "를", "는", "가", "도",
+            "조차를", "조차는", "조차", "마저도", "마저", "만", "를", "는", "가", "도",
         ] {
             if let Some(r) = after_noun.strip_prefix(p) {
-                return Some(r);
-            }
-        }
-        if let Some(r) = after_noun.strip_prefix('만') {
-            if !r.starts_with(['으', '로']) {
-                return Some(r);
+                if has_post_particle_boundary(r) {
+                    return Some(r);
+                }
             }
         }
     }
@@ -515,7 +515,8 @@ fn strip_neg_adverbs(mut pred: &str) -> &str {
         for adv in [
             "어떠한 경우에도", "어떤 경우에도", "어느 경우에도", "어떠한 사유로도", "어떠한 이유로도",
             "원칙적으로는", "원칙적으로", "원칙상", "결코", "절대로", "절대", "일절", "일체",
-            "도저히", "전혀", "별도로", "따로", "더 이상", "더이상", "함부로",
+            "도저히", "전혀", "별도로", "따로", "더 이상", "더이상", "더는", "아직",
+            "본래", "원래", "실상", "함부로",
         ] {
             if let Some(r) = trimmed.strip_prefix(adv) {
                 if r.starts_with(char::is_whitespace) {
@@ -531,16 +532,154 @@ fn strip_neg_adverbs(mut pred: &str) -> &str {
     }
 }
 
-/// 위임 명사구(`정하는 것/바/사항/경우/일` + 조사) 뒤 직접 계사 부정인가 (#93 validNB r8):
+fn is_anira_litotes(after_anira: &str) -> bool {
+    // `아니라 할 수 없다`·`아니라 볼 수 없다`·`아니라 보기 어렵다`·`아니라 단정할 수 없다`·`아니라 하기 어렵다` 등
+    // 판단·인용 용언의 정확한 활용형 + 부정/곤란 결합(곡언법 이중부정 = 위임 긍정)만 양성으로 보존하고,
+    // `아니라 할지라도`·`아니라 할 것이다`·`아니라 보건복지부령으로 정할 수 없다` 등은 계사 부정으로 유지한다 (#93 r9).
+    let s = strip_neg_adverbs(after_anira);
+    for lstem in [
+        "단정할", "단정지을", "해석할", "판단할", "인정할", "간주할", "취급할", "평가할",
+        "치부할", "말할", "여길", "할", "볼",
+    ] {
+        if let Some(r) = s.strip_prefix(lstem) {
+            if r.starts_with(char::is_whitespace) || r.starts_with("수") {
+                let tail = strip_neg_adverbs(r);
+                if [
+                    "수 없", "수없", "수는 없", "수는없", "수도 없", "수도없",
+                    "것은 아니", "것도 아니", "것이 아니", "바는 아니", "바 아니",
+                ]
+                .iter()
+                .any(|neg| tail.starts_with(neg))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for gstem in [
+        "단정하기", "단정짓기", "해석하기", "판단하기", "인정하기", "간주하기", "취급하기",
+        "평가하기", "치부하기", "말하기", "여기기", "하기", "보기",
+    ] {
+        if let Some(r) = s.strip_prefix(gstem) {
+            for part in ["가", "는", "도", "란", "에는", ""] {
+                if let Some(after_p) = r.strip_prefix(part) {
+                    if after_p.starts_with(char::is_whitespace) {
+                        let tail = strip_neg_adverbs(after_p);
+                        if ["어렵", "어려우", "곤란", "힘들", "쉽지 아니", "쉽지 않"]
+                            .iter()
+                            .any(|neg| tail.starts_with(neg))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for jstem in ["단정하지", "해석하지", "판단하지", "인정하지", "하지", "보지"] {
+        if let Some(r) = s.strip_prefix(jstem) {
+            for part in ["는", "도", ""] {
+                if let Some(after_p) = r.strip_prefix(part) {
+                    if after_p.starts_with(char::is_whitespace) {
+                        let tail = strip_neg_adverbs(after_p);
+                        if ["아니할 수 없", "아니할수 없", "않을 수 없", "않을수 없"]
+                            .iter()
+                            .any(|neg| tail.starts_with(neg))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_contrastive_source_after_anin(after_anin: &str) -> bool {
+    // 관형형 `아닌`이 위임 자체를 부정하는 법원(法源) 대체 구문(`조례로 정하는 것이 아닌 대통령령으로 정하는 사항`,
+    // `사항이 아닌 법률로 정하는 사항`, `것이 아닌 관계 법령/이 법/시행령에서…`)인지, 위임을 전제한 여집합 예외 위임
+    // (`경우가 아닌 경우`, `사항이 아닌 경미한 사항`, `것이 아닌 다른 용도`)인지 구분한다 (#93 BLK-3 r9).
+    let mut s = strip_neg_adverbs(after_anin);
+    if s.is_empty() {
+        return false;
+    }
+    if rx().deleg.captures(s).is_some_and(|c| c.get(0).unwrap().start() == 0)
+        || rx()
+            .deleg_notice
+            .captures(s)
+            .is_some_and(|c| c.get(0).unwrap().start() == 0)
+    {
+        return true;
+    }
+    for det in [
+        "관계", "상위", "하위", "개별", "해당", "당해", "다른", "별도의", "별도", "관련",
+        "현행", "국가", "같은", "이",
+    ] {
+        if let Some(r) = s.strip_prefix(det) {
+            if r.starts_with(char::is_whitespace) {
+                s = r.trim_start();
+                break;
+            }
+        }
+    }
+    if let Some(inner) = s.strip_prefix('「') {
+        if let Some(i) = inner.find('」') {
+            let rq = inner[i + '」'.len_utf8()..].trim_start();
+            if [
+                "으로써", "으로", "로써", "로", "에서", "에", "이", "가", "만",
+                "제", "시행령", "시행규칙",
+            ]
+            .iter()
+            .any(|p| rq.starts_with(p))
+            {
+                return true;
+            }
+        }
+    }
+    let mut toks = s.split_whitespace();
+    let first_tok = toks.next().unwrap_or("");
+    let second_tok = toks.next().unwrap_or("");
+    if (first_tok == "법" || first_tok == "영") && second_tok.starts_with('제') {
+        return true;
+    }
+    if [
+        "법으로", "법으로써", "법으로만", "법에서", "법에서는", "법에서만", "법에", "법이",
+        "영으로", "영으로써", "영으로만", "영에서", "영에서는", "영에서만", "영에",
+    ]
+    .contains(&first_tok)
+    {
+        return true;
+    }
+    for src in [
+        "헌법", "법률", "법령", "조약", "상위법령", "상위법", "자치법규", "법규명령", "행정법규",
+        "대통령령", "총리령", "부령", "시행령", "조례", "규칙", "고시", "훈령", "예규", "지침",
+    ] {
+        if first_tok == src {
+            return true;
+        }
+        for p in [
+            "으로써", "으로만", "으로", "로써", "로만", "로",
+            "에서만", "에서는", "에서", "에", "이", "가", "만",
+        ] {
+            let pat = format!("{src}{p}");
+            if first_tok.ends_with(&pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 위임 명사구(`정하는 것/바/사항/경우/일/대상` + 전면부정 조사) 뒤 직접 계사 부정인가 (#93 validNB r8/r9):
 /// `조례로 정하는 것이/것은/바는 아니다`, `것이 아니며/아닌/아니라 대통령령으로…`처럼
 /// 위임 자체를 부정하면 위임 원자를 방출하지 않는다. 공유 경로라 대통령령 등 기존 대상도 같다.
-/// 단 명사화 주장·이중부정(`아니라는 주장은 받아들일 수 없다`, `아니라고 할 수 없다`,
-/// `아니지 않다`, `아니면 아니 된다`, `아니고는/아니고서는 …`)은 위임이 서므로 억제하지 않는다.
+/// 단 명사화 주장·곡언법·이중부정·여집합 예외 위임은 위임이 서므로 억제하지 않는다.
 fn is_direct_copula_negation(rest: &str) -> bool {
     let s = strip_neg_adverbs(rest);
-    // 이중부정·명사화 주장·필연형은 먼저 제외한다.
+    // 1) 이중부정·명사화 주장·필연형 선행 제외 (방어 심층 유지: invalidNB-1).
     if [
-        "아니라는", "아니라고", "아니라 할", "아니라할", "아니다고", "아니다는",
+        "아니라는", "아니라고", "아니다고", "아니다는",
         "아니지 않", "아니지 아니", "아니지는 않", "아니지는 아니", "아니지도 않", "아니지도 아니",
         "아니할 수 없", "아니할수 없", "아니하여서는", "아니해서는", "아니하여서도", "아니해서도",
         "아니면 아니", "아니면 안", "아니고는", "아니고서",
@@ -551,28 +690,86 @@ fn is_direct_copula_negation(rest: &str) -> bool {
     {
         return false;
     }
-    // 계사 부정 종결·연결형. 뒤에 다른 어미가 붙은 형태(`아니라는` 등)는 경계 검사로 거른다.
+    // 2) 2차 부정 앞 부사 개재 이중부정(`아니지 결코 않다`, `아니면 결코 안 된다`, `아닌 것은 결코 아니다`, `아닌 바(는) 아니다`):
+    for ji in ["아니지는", "아니지도", "아니지"] {
+        if let Some(r) = s.strip_prefix(ji) {
+            if has_post_particle_boundary(r) {
+                let tail = strip_neg_adverbs(r);
+                if starts_with_neg_an(tail) || tail.starts_with(['않', '못']) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(r) = s.strip_prefix("아니면") {
+        if has_post_particle_boundary(r) {
+            let tail = strip_neg_adverbs(r);
+            if starts_with_neg_an(tail) || tail.starts_with('않') {
+                return false;
+            }
+        }
+    }
+    if let Some(r) = s.strip_prefix("아닌") {
+        let r_trim = r.trim_start();
+        for noun in ["것", "바", "일", "경우", "셈"] {
+            if let Some(after_n) = r_trim.strip_prefix(noun) {
+                for part in ["은", "는", "이", "가", "도", ""] {
+                    if let Some(after_p) = after_n.strip_prefix(part) {
+                        if after_p.starts_with(char::is_whitespace) {
+                            let tail = strip_neg_adverbs(after_p);
+                            if starts_with_neg_an(tail) || tail.starts_with('않') {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3) `아니라 볼 수 없다`·`아니라 보기 어렵다`·`아니라 할 수 없다`·`아니라할 수 없다` 곡언법 보존
+    //    (`아니라 할지라도`·`아니라 하더라도` 양보 부정은 제외):
+    if let Some(r) = s.strip_prefix("아니라") {
+        if (r.starts_with(char::is_whitespace) || r.starts_with("할") || r.starts_with("볼"))
+            && is_anira_litotes(r)
+        {
+            return false;
+        }
+    }
+    // 4) 관형형 `아닌`: 법원 대체 부정(`것이 아닌 대통령령으로…`)만 억제하고 여집합 예외 위임은 보존한다.
+    if let Some(r) = s.strip_prefix("아닌") {
+        if r.starts_with(char::is_whitespace) {
+            return is_contrastive_source_after_anin(r);
+        }
+    }
+    // 5) 계사 부정 종결·연결형(괄호 단서 `'('` 경계 및 법령 표준 연결어미 포함, #93 validNB-1 r9).
     [
+        "아니라 할지라도", "아니라할지라도", "아니라 하더라도", "아니라하더라도",
         "아닙니다", "아니었다", "아니었으며", "아니었던", "아니었고",
-        "아니다", "아니며", "아니면서", "아니고", "아니라", "아니면", "아닌",
-        "아니오", "아니요",
+        "아니므로", "아니더라도", "아닐지라도", "아님에도", "아니어서", "아니기에",
+        "아닌바", "아닌데", "아니나",
+        "아니다", "아니며", "아니면서", "아니고", "아니라", "아니면",
+        "아니오", "아니요", "아님",
     ]
     .iter()
     .any(|stem| {
         s.strip_prefix(stem).is_some_and(|r| {
-            r.is_empty() || r.starts_with([' ', '\t', ',', ')', ']', '」', '』'])
+            r.is_empty()
+                || r.starts_with([' ', '\t', ',', '(', ')', '[', ']', '「', '」', '『', '』'])
         })
     })
 }
 
-/// `정하는 사항/경우/일` + 조사 뒤 계사 부정 전용 명사구 머리 (#93 validNB r8).
-/// `것/바`는 `strip_prohib_head`가 이미 처리하므로 여기서는 나머지 명사만 본다.
-fn strip_copula_nominal_head(a: &str) -> Option<&str> {
-    for noun in ["사항", "경우", "일"] {
+/// 직접 계사 부정 전용 명사구 머리 (#93 validNB r8/r9).
+/// 부분부정 보조사(`만은`·`만도`·`까지는`·`까지도`)와 목적격(`을`·`를`)을 제외하고
+/// 전면부정 조사(`조차`·`마저`·`은/는/이/가/도`) + 어절 경계만 허용한다.
+fn strip_copula_head(a: &str) -> Option<&str> {
+    for noun in ["사항", "경우", "대상", "것", "바", "일"] {
         if let Some(after_noun) = a.strip_prefix(noun) {
-            for part in ["만은", "만도", "까지는", "까지도", "은", "는", "이", "가", "을", "를", "도"] {
+            for part in ["조차도", "조차는", "조차", "마저도", "마저", "은", "는", "이", "가", "도"] {
                 if let Some(r) = after_noun.strip_prefix(part) {
-                    return Some(r);
+                    if has_post_particle_boundary(r) {
+                        return Some(r);
+                    }
                 }
             }
         }
@@ -838,17 +1035,17 @@ fn between_breaks_prohib_target(between: &str) -> bool {
 pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
     let clause = after.split(['.', ';', '\n']).next().unwrap_or("");
     let bounded: String = clause.trim_start().chars().take(120).collect();
-    let Some(rest) =
-        strip_prohib_head(&bounded).or_else(|| strip_copula_nominal_head(&bounded))
-    else {
+    // 직접 계사 부정(`정하는 것/바/사항/경우/일/대상` + 전면부정 조사 + `아니다` 계열)은
+    // 비계사 금지·불허 분기(`strip_prohib_head` 전용)와 분리해 먼저 판정한다 (#93 BLK-1/3 r9).
+    if let Some(cop_rest) = strip_copula_head(&bounded) {
+        if is_direct_copula_negation(cop_rest.trim_start()) {
+            return true;
+        }
+    }
+    let Some(rest) = strip_prohib_head(&bounded) else {
         return false;
     };
     let rest = rest.trim_start();
-    // 직접 계사 부정(`정하는 것이 아니다`·`것이 아니며 대통령령으로…`)은 위임 자체의
-    // 부정이므로 금지 꼬리와 같은 극성으로 억제한다 (#93 validNB r8, 공유 경로).
-    if is_direct_copula_negation(rest) {
-        return true;
-    }
     if let Some(pos) = rest.find("금지") {
         let tail = &rest[pos..];
         if is_double_neg_prohib(tail) {
