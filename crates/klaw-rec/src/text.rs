@@ -405,19 +405,84 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
     1
 }
 
+fn sec_name_of(k: i128) -> &'static str {
+    match k {
+        1 => "주문", 2 => "판결요지", 3 => "결정요지", 4 => "재결요지", 5 => "회답",
+        6 => "별표", 7 => "서식", 8 => "부록", 9 => "구조문", 10 => "신조문",
+        11 => "삼단비교", 12 => "위임정보", 13 => "관련법령", 14 => "체계도",
+        15 => "용어정의", 16 => "용어연계", 17 => "목록", 18 => "판시사항",
+        _ => "",
+    }
+}
+
+fn format_sec_label(sec: &str, n: i128) -> String {
+    use num_integer::Integer;
+    if n == 0 {
+        return sec.to_string();
+    }
+    let (q, r) = n.div_mod_floor(&1000);
+    if q == 0 {
+        format!("{sec} {r}")
+    } else if r != 0 {
+        format!("{sec} {q}의{r}")
+    } else {
+        format!("{sec} {q}")
+    }
+}
+
+fn ksem_nonneg_int(v: &Value, k: &str) -> R<i128> {
+    let n = match v {
+        Value::Number(num) => num
+            .to_string()
+            .parse::<i128>()
+            .map_err(|_| format!("TypeError: '{k}' not an int: {num}"))?,
+        _ => return Err(format!("TypeError: '{k}' not an int: {}", type_name(v))),
+    };
+    if n < 0 {
+        return Err(format!("ValueError: '{k}' is negative: {n}"));
+    }
+    Ok(n)
+}
+
+/// `klaw-norm::rec::ksem_label` 과 동일한 구조화 섹션(`1..=18`) 및 조문 라벨 표기 (#4, #97).
 pub fn ksem_label(r: &Value) -> R<String> {
-    let art = gi(r, "art")?;
-    let mut s_ = format!("제{}조", art.div_euclid(1000));
-    if art.rem_euclid(1000) != 0 {
-        s_ += &format!("의{}", art.rem_euclid(1000));
+    use num_integer::Integer;
+    let art = ksem_nonneg_int(req(r, "art")?, "art")?;
+    let para = match r.get("para") {
+        None => 0,
+        Some(p) => ksem_nonneg_int(p, "para")?,
+    };
+    let item = match r.get("item") {
+        None | Some(Value::Null) => 0,
+        Some(it) => ksem_nonneg_int(it, "item")?,
+    };
+    if art >= 100_000_000 {
+        let sec = sec_name_of(art / 100_000_000);
+        if !sec.is_empty() {
+            let mut out = format_sec_label(sec, art % 100_000_000);
+            if para > 0 {
+                out.push_str(&format!(" 문단 {para}"));
+            }
+            return Ok(out);
+        }
     }
-    if truthy(r.get("para")) {
-        s_ += &format!(" 제{}항", py_str(req(r, "para")?));
+    let (q, r_art) = art.div_mod_floor(&1000);
+    let mut out = format!("제{q}조");
+    if r_art != 0 {
+        out.push_str(&format!("의{r_art}"));
     }
-    if truthy(r.get("item")) {
-        s_ += &format!(" 제{}호", gi(r, "item")?.div_euclid(1000));
+    if para > 0 {
+        out.push_str(&format!(" 제{para}항"));
     }
-    Ok(s_)
+    if item > 0 {
+        let (iq, ir) = item.div_mod_floor(&1000);
+        if ir != 0 {
+            out.push_str(&format!(" 제{iq}호의{ir}"));
+        } else {
+            out.push_str(&format!(" 제{iq}호"));
+        }
+    }
+    Ok(out)
 }
 
 /// f-string 에 넣은 값 (정수·글)
@@ -429,5 +494,63 @@ pub fn py_str(v: &Value) -> String {
         Value::Bool(false) => "False".into(),
         Value::Null => "None".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ksem_label;
+    use serde_json::{json, Value};
+
+    const CANON_SECS: [(i64, &str); 18] = [
+        (1, "주문"), (2, "판결요지"), (3, "결정요지"), (4, "재결요지"), (5, "회답"),
+        (6, "별표"), (7, "서식"), (8, "부록"), (9, "구조문"), (10, "신조문"),
+        (11, "삼단비교"), (12, "위임정보"), (13, "관련법령"), (14, "체계도"),
+        (15, "용어정의"), (16, "용어연계"), (17, "목록"), (18, "판시사항"),
+    ];
+
+    #[test]
+    fn m2s1_ksem_label_syncs_sections_1_to_18_and_fallbacks() {
+        for (k, expected) in CANON_SECS {
+            let base = k * 100_000_000;
+            assert_eq!(ksem_label(&json!({ "art": base })).unwrap(), expected);
+            assert_eq!(
+                ksem_label(&json!({ "art": base, "para": 2, "item": Value::Null })).unwrap(),
+                format!("{expected} 문단 2")
+            );
+            assert_eq!(ksem_label(&json!({ "art": base + 1 })).unwrap(), format!("{expected} 1"));
+            assert_eq!(ksem_label(&json!({ "art": base + 1000 })).unwrap(), format!("{expected} 1"));
+            assert_eq!(
+                ksem_label(&json!({ "art": base + 1002, "para": 3 })).unwrap(),
+                format!("{expected} 1의2 문단 3")
+            );
+        }
+        assert_eq!(ksem_label(&json!({ "art": 1_900_000_000i64, "para": 1 })).unwrap(), "제1900000조 제1항");
+        assert_eq!(ksem_label(&json!({ "art": 9_900_000_000i64 })).unwrap(), "제9900000조");
+        assert_eq!(ksem_label(&json!({ "art": 99_999_000i64 })).unwrap(), "제99999조");
+        assert_eq!(
+            ksem_label(&json!({ "art": 1002, "para": 1, "item": 2003 })).unwrap(),
+            "제1조의2 제1항 제2호의3"
+        );
+    }
+
+    #[test]
+    fn m2s1_ksem_label_rejects_missing_negative_and_non_integer_fields() {
+        assert!(ksem_label(&json!({})).is_err());
+        for bad in [
+            json!({ "art": -1000 }),
+            json!({ "art": true }),
+            json!({ "art": "1000" }),
+            json!({ "art": 1000.5 }),
+            json!({ "art": 1_800_000_000i64, "para": -1 }),
+            json!({ "art": 1_800_000_000i64, "para": "1" }),
+            json!({ "art": 1_800_000_000i64, "para": true }),
+            json!({ "art": 1_800_000_000i64, "para": Value::Null }),
+            json!({ "art": 1_800_000_000i64, "item": -1000 }),
+            json!({ "art": 1_800_000_000i64, "item": "깨진호" }),
+            json!({ "art": 1_800_000_000i64, "item": false }),
+        ] {
+            assert!(ksem_label(&bad).is_err(), "expected Err for {bad}");
+        }
     }
 }
