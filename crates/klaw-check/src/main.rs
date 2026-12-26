@@ -624,6 +624,7 @@ struct ExpcEmittedKey {
     decided: String,
     kind: String,
     ruling: String,
+    partial: bool,
 }
 
 fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
@@ -2391,8 +2392,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 }
                 for x in o.faults {
                     // 명시적 사건번호 태그가 있는 안건만 디렉터리 간 중복 사본을 접으며,
-                    // 기관·해석일자·결함 종류까지 키에 포함해 동명 파일명(`basename`) 폴백이나
-                    // 부처 간 일련번호 충돌로 서로 다른 결함이 침묵 병합되지 않게 한다 (`INV-03`, `INV-06`).
+                    // 기관·해석일자·결함 종류·부분 여부(`partial`)까지 키에 포함해 동명 파일명(`basename`) 폴백이나
+                    // 부처 간 일련번호 충돌, 부분/전부 결함 차이로 서로 다른 결함이 침묵 병합되지 않게 한다 (`INV-03`, `INV-06`).
                     if o.explicit_case {
                         let dedup_k = ExpcEmittedKey {
                             law: x
@@ -2428,6 +2429,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
+                            // 부분/전부 결함은 서로 다른 결함이라 키에서 구분한다 (`INV-03`).
+                            partial: x
+                                .get("partial")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
                         };
                         if !expc_emitted_keys.insert(dedup_k) {
                             continue;

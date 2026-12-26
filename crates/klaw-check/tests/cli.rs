@@ -1427,6 +1427,17 @@ fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10
         r#"<ExpcService><안건번호>25-0800</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
     );
 
+    // (4) validNB-3: 명시 사건번호·기관·해석일자가 같아도 부분(`partial=true`) 결함과
+    //     전부(`partial=false`) 결함은 서로 다른 결함이라 침묵 병합하면 안 된다 (INV-03).
+    c.write(
+        "d1/06_partial.xml",
+        r#"<ExpcService><안건번호>25-0700</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조 중 신청 제한 부분은 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/06_full.xml",
+        r#"<ExpcService><안건번호>25-0700</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
     for tag in ["cold", "warm"] {
         let args = vec![
             "--laws".to_string(),
@@ -1456,12 +1467,27 @@ fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10
     assert_eq!(c.read("cold_stats.json"), c.read("warm_stats.json"));
 
     let st: serde_json::Value = serde_json::from_str(c.read("cold_stats.json").trim()).unwrap();
-    assert_eq!(st["expc_seen"], 10);
-    // (1) 2건 + (2) 2건 + (3-same) 1건 + (3-org-distinct) 2건 + (3-decided-distinct) 2건 = 총 9건
+    assert_eq!(st["expc_seen"], 12);
+    // (1) 2건 + (2) 2건 + (3-same) 1건 + (3-org-distinct) 2건 + (3-decided-distinct) 2건
+    // + (4-partial/full-distinct) 2건 = 총 11건
     assert_eq!(
         st["expc_faults"],
-        9,
+        11,
         "faults={}",
+        c.read("cold_faults.jsonl")
+    );
+    // (4) 부분/전부 쌍이 둘 다 살아 있어야 한다 (양성 대조, INV-10).
+    let partial_flags: Vec<bool> = c
+        .read("cold_faults.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["case"] == "25-0700")
+        .map(|v| v["partial"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        partial_flags,
+        vec![true, false],
+        "partial/full 쌍 보존 필수: {}",
         c.read("cold_faults.jsonl")
     );
 }
