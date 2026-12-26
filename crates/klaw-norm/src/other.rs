@@ -7,7 +7,7 @@ use num_bigint::BigInt;
 type BigRational = num_rational::Ratio<BigInt>;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -288,6 +288,206 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     n_out
 }
 
+/// `fam` 에서 `(base_fam, Option<기관명>)` 을 분리한다 (verify#3 M1).
+/// 격리 해제로 접힌 그룹(fam_group_key_ordinance)에서는 `@` 뒤가 자치법규의 지자체명이고,
+/// 접히지 않은 그룹(행정규칙·학칙의 `fam@기관`)에서는 기관명이다. `shard::fam_group_key`·
+/// `klaw_rec::fam_shard_base` 와 동일하게 빈 base·빈 접미를 거부한다.
+fn split_fam_org(fam: &str) -> (&str, Option<&str>) {
+    match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+            (base, Some(org))
+        }
+        None => {
+            assert!(!fam.is_empty(), "fam 이 비어 있다: {fam:?}");
+            (fam, None)
+        }
+    }
+}
+
+fn cluster_def_slice<'a>(slice: &[&'a Value], r: &Rx) -> Vec<(String, Vec<Vec<char>>, Vec<usize>)> {
+    // bodies: 정규화 본문 → 정의 목록 (처음 나온 순서). 군집마다 구성원 본문을 모두 쥐고 비교한다 (#758).
+    let mut keys: Vec<(String, Vec<Vec<char>>, Vec<usize>)> = Vec::new();
+    let mut kidx: HashMap<String, usize> = HashMap::new();
+    for (di, &d) in slice.iter().enumerate() {
+        let body = s(d, "body");
+        let nb = r.norm_def.replace_all(body, "").into_owned();
+        // 정규화하면 비는 본문끼리는 원문이 같을 때만 같은 변형으로 본다 (#758)
+        let key_nb = if nb.is_empty() {
+            format!("\u{0}empty:{body}")
+        } else {
+            nb.clone()
+        };
+        if let Some(&k) = kidx.get(&key_nb) {
+            keys[k].2.push(di);
+            continue;
+        }
+        let nbc: Vec<char> = nb.chars().collect();
+        let lnb = nbc.len();
+        let mut hit = None;
+        if !nb.is_empty() {
+            for (ki, (_, members, _)) in keys.iter().enumerate() {
+                // 첫 대표만이 아니라 군집 구성원 전부와 견줘 순서 의존을 줄인다 (#758)
+                let similar = members.iter().any(|kc| {
+                    let lk = kc.len();
+                    if ((2 * lk.min(lnb)) as f64) < 0.9 * ((lk + lnb) as f64) {
+                        return false;
+                    }
+                    let mut sm = Sm::new(kc, &nbc);
+                    sm.real_quick_ratio() >= 0.9 && sm.quick_ratio() >= 0.9 && sm.ratio() >= 0.9
+                });
+                if similar {
+                    hit = Some(ki);
+                    break;
+                }
+            }
+        }
+        match hit {
+            Some(k) => {
+                keys[k].1.push(nbc);
+                keys[k].2.push(di);
+            }
+            None => {
+                kidx.insert(key_nb, keys.len());
+                keys.push((nb, vec![nbc], vec![di]));
+            }
+        }
+    }
+    keys
+}
+
+fn emit_def_conflict_for_slice<W: Write>(
+    slice: &[&Value],
+    family_label: &str,
+    require_org: Option<(&str, bool, usize)>,
+    r: &Rx,
+    out: &mut W,
+) -> (u64, usize) {
+    if slice.len() < 2 {
+        return (0, slice.len());
+    }
+    let keys = cluster_def_slice(slice, r);
+    let n_clusters = keys.len();
+    if n_clusters <= 1 {
+        return (0, n_clusters);
+    }
+    let should_emit = match require_org {
+        // 전국 공통(국가법령) 단독 슬라이스: 외부 정의가 섞여 있어도 비외부 정의가 하나라도 있으면 방출 (#758)
+        None => !slice.iter().all(|d| bool_field(d, "ext")),
+        // 관할 슬라이스(국가법령 ∪ 해당 기관의 자치법규): 서로 다른 기관은 슬라이스가 분리돼 절대 섞이지 않는다.
+        // 자치법규가 아닌 `fam@기관` 그룹(행정규칙)은 접히지 않아 국가법령 없이 그 기관 레코드만 이 슬라이스에
+        // 들어오므로(nat 없음), 격리 해제 전과 같이 그 기관 안에서만 견준다 (verify#3 M1, blk-1).
+        // 해당 기관 레코드가 속한 군집 ka 와 다른 군집 kb != ka 사이에 비외부 쌍(!(ext_a && ext_b))이 존재해야 하며,
+        // 국가법령끼리 이미 불일치가 방출된 경우(nat_emitted) 자치법규 레코드가 새 군집을 만들지 않고 기존 국가 군집에
+        // 얹히기만 한 재진술(ext=true 이거나 이미 비외부 국가 정의가 있는 군집에 합류)은 중복이라 건너뛴다 (verify#3 M1).
+        Some((org, nat_emitted, nat_clusters)) => {
+            let mut has_non_ext = vec![false; n_clusters];
+            let mut has_org = vec![false; n_clusters];
+            let mut has_org_non_ext = vec![false; n_clusters];
+            let mut has_nat_non_ext = vec![false; n_clusters];
+            for (ki, (_, _, members)) in keys.iter().enumerate() {
+                for &di in members {
+                    let d = slice[di];
+                    let is_ext = bool_field(d, "ext");
+                    let is_org = split_fam_org(s(d, "fam")).1 == Some(org);
+                    if !is_ext {
+                        has_non_ext[ki] = true;
+                    }
+                    if is_org {
+                        has_org[ki] = true;
+                        if !is_ext {
+                            has_org_non_ext[ki] = true;
+                        }
+                    } else if !is_ext {
+                        has_nat_non_ext[ki] = true;
+                    }
+                }
+            }
+            // 지자체 레코드가 만든 새 군집이 없고(n_clusters <= nat_clusters), 모든 비외부 지자체 레코드가
+            // 이미 비외부 국가 정의가 있는 국가 군집에 합류했다면 국가 단독 방출과 같은 충돌의 재진술이다.
+            let org_restates_only = n_clusters <= nat_clusters
+                && (0..n_clusters).all(|ki| !has_org_non_ext[ki] || has_nat_non_ext[ki]);
+            if nat_emitted && org_restates_only {
+                false
+            } else {
+                (0..n_clusters).any(|ka| {
+                    has_org[ka]
+                        && (0..n_clusters)
+                            .any(|kb| kb != ka && (has_org_non_ext[ka] || has_non_ext[kb]))
+                })
+            }
+        }
+    };
+    if !should_emit {
+        return (0, n_clusters);
+    }
+    let def_rep_key = |d: &Value| {
+        (
+            bool_field(d, "ext"),
+            dumps(field(d, "law")),
+            dumps(field(d, "law_name")),
+            ksem_label(d),
+            dumps(field(d, "text")),
+            dumps(field(d, "body")),
+        )
+    };
+    let reps: Vec<&Value> = keys
+        .iter()
+        .map(|(_, _, v)| {
+            v.iter()
+                .map(|&di| slice[di])
+                .min_by_key(|d| def_rep_key(d))
+                .unwrap()
+        })
+        .collect();
+    // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
+    // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
+    // 동률 비교는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이다. 입력 순서가
+    // 바뀌어도 변형 순서와 6개 절단 탈락이 달라지지 않는다 (#886).
+    let rep_nb: Vec<String> = reps
+        .iter()
+        .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
+        .collect();
+    // 정렬 비교마다 대표 키 문자열을 다시 만들지 않게 미리 계산한다.
+    let rep_keys: Vec<_> = reps.iter().map(|d| def_rep_key(d)).collect();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        keys[ib]
+            .2
+            .len()
+            .cmp(&keys[ia].2.len())
+            .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
+            .then_with(|| rep_keys[ia].cmp(&rep_keys[ib]))
+    });
+    let variants = arr(order.iter().take(6).map(|&ki| {
+        let v = &keys[ki].2;
+        let d0 = reps[ki];
+        Obj::new()
+            .raw("law", &dumps(field(d0, "law_name")))
+            .s("art", &ksem_label(d0))
+            .raw("text", &dumps(field(d0, "text")))
+            .n("count", v.len())
+            .end()
+    }));
+    let mut o = Obj::new()
+        .s("grade", "M")
+        .s("kind", "정의 불일치")
+        .raw("term", &dumps(field(slice[0], "term")))
+        .raw("family", &crate::py::js(family_label))
+        .raw("variants", &variants);
+    if keys.len() > 6 {
+        // 변형 절단을 표시 없이 버리지 않는다 (#758). 빠진 변형의 건수 합도 남긴다 (#886).
+        let omitted_members: usize = order.iter().skip(6).map(|&ki| keys[ki].2.len()).sum();
+        o = o
+            .n("variants_omitted", keys.len() - 6)
+            .n("variants_omitted_members", omitted_members);
+    }
+    let o = o.end();
+    writeln!(out, "{o}").unwrap();
+    (1, n_clusters)
+}
+
 pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     let g = Grouped::open(path, Kind::Def);
     let r = rx();
@@ -295,129 +495,47 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     for gi in 0..g.groups.len() {
         // 그룹이 1건이어도 모든 레코드의 필수 필드를 검증해 깨진 레코드가 침묵 통과하지 않게 한다 (#886).
         let ds = g.read(gi);
+        let mut base_fam: Option<&str> = None;
+        let mut nat: Vec<&Value> = Vec::new();
+        let mut by_org: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
         for d in &ds {
             bool_field(d, "ext");
+            bool_field(d, "ordinance");
             s(d, "text");
             s(d, "body");
             s(d, "law_name");
             let _ = ksem_label(d);
+            let (base, org) = split_fam_org(s(d, "fam"));
+            if let Some(prev) = base_fam {
+                assert_eq!(prev, base, "같은 정의 그룹 안에서 base fam 이 갈렸다");
+            } else {
+                base_fam = Some(base);
+            }
+            match org {
+                None => nat.push(d),
+                Some(o) => by_org.entry(o).or_default().push(d),
+            }
         }
         if ds.len() < 2 {
             continue;
         }
-        // bodies: 정규화 본문 → 정의 목록 (처음 나온 순서). 군집마다 구성원 본문을 모두 쥐고 비교한다 (#758).
-        let mut keys: Vec<(String, Vec<Vec<char>>, Vec<usize>)> = Vec::new();
-        let mut kidx: HashMap<String, usize> = HashMap::new();
-        for (di, d) in ds.iter().enumerate() {
-            let body = s(d, "body");
-            let nb = r.norm_def.replace_all(body, "").into_owned();
-            // 정규화하면 비는 본문끼리는 원문이 같을 때만 같은 변형으로 본다 (#758)
-            let key_nb = if nb.is_empty() {
-                format!("\u{0}empty:{body}")
-            } else {
-                nb.clone()
-            };
-            if let Some(&k) = kidx.get(&key_nb) {
-                keys[k].2.push(di);
-                continue;
-            }
-            let nbc: Vec<char> = nb.chars().collect();
-            let lnb = nbc.len();
-            let mut hit = None;
-            if !nb.is_empty() {
-                for (ki, (_, members, _)) in keys.iter().enumerate() {
-                    // 첫 대표만이 아니라 군집 구성원 전부와 견줘 순서 의존을 줄인다 (#758)
-                    let similar = members.iter().any(|kc| {
-                        let lk = kc.len();
-                        if ((2 * lk.min(lnb)) as f64) < 0.9 * ((lk + lnb) as f64) {
-                            return false;
-                        }
-                        let mut sm = Sm::new(kc, &nbc);
-                        sm.real_quick_ratio() >= 0.9 && sm.quick_ratio() >= 0.9 && sm.ratio() >= 0.9
-                    });
-                    if similar {
-                        hit = Some(ki);
-                        break;
-                    }
-                }
-            }
-            match hit {
-                Some(k) => {
-                    keys[k].1.push(nbc);
-                    keys[k].2.push(di);
-                }
-                None => {
-                    kidx.insert(key_nb, keys.len());
-                    keys.push((nb, vec![nbc], vec![di]));
-                }
-            }
-        }
-        // 외부 정의가 섞인 변형이 있어도 비외부 정의가 있으면 충돌을 억제하지 않는다 (#758)
-        if keys.len() > 1 && !ds.iter().all(|d| bool_field(d, "ext")) {
-            let def_rep_key = |d: &Value| {
-                (
-                    bool_field(d, "ext"),
-                    dumps(field(d, "law")),
-                    dumps(field(d, "law_name")),
-                    ksem_label(d),
-                    dumps(field(d, "text")),
-                    dumps(field(d, "body")),
-                )
-            };
-            let reps: Vec<&Value> = keys
-                .iter()
-                .map(|(_, _, v)| {
-                    v.iter()
-                        .map(|&di| &ds[di])
-                        .min_by_key(|d| def_rep_key(d))
-                        .unwrap()
-                })
-                .collect();
-            // 표시할 변형은 등장 순서가 아니라 건수 많은 순으로 고르고(같으면 정규화 본문·대표 출처 순),
-            // 변형 안의 대표 출처도 비외부 우선 내용 기준으로 골라 입력 순서에 의존하지 않게 한다 (#886).
-            // 동률 비교는 군집 첫 등장 본문이 아니라 정규 대표 본문 기준이다. 입력 순서가
-            // 바뀌어도 변형 순서와 6개 절단 탈락이 달라지지 않는다 (#886).
-            let rep_nb: Vec<String> = reps
-                .iter()
-                .map(|d| r.norm_def.replace_all(s(d, "body"), "").into_owned())
-                .collect();
-            // 정렬 비교마다 대표 키 문자열을 다시 만들지 않게 미리 계산한다.
-            let rep_keys: Vec<_> = reps.iter().map(|d| def_rep_key(d)).collect();
-            let mut order: Vec<usize> = (0..keys.len()).collect();
-            order.sort_by(|&ia, &ib| {
-                keys[ib]
-                    .2
-                    .len()
-                    .cmp(&keys[ia].2.len())
-                    .then_with(|| rep_nb[ia].cmp(&rep_nb[ib]))
-                    .then_with(|| rep_keys[ia].cmp(&rep_keys[ib]))
-            });
-            let variants = arr(order.iter().take(6).map(|&ki| {
-                let v = &keys[ki].2;
-                let d0 = reps[ki];
-                Obj::new()
-                    .raw("law", &dumps(field(d0, "law_name")))
-                    .s("art", &ksem_label(d0))
-                    .raw("text", &dumps(field(d0, "text")))
-                    .n("count", v.len())
-                    .end()
-            }));
-            let mut o = Obj::new()
-                .s("grade", "M")
-                .s("kind", "정의 불일치")
-                .raw("term", &dumps(field(&ds[0], "term")))
-                .raw("family", &dumps(field(&ds[0], "fam")))
-                .raw("variants", &variants);
-            if keys.len() > 6 {
-                // 변형 절단을 표시 없이 버리지 않는다 (#758). 빠진 변형의 건수 합도 남긴다 (#886).
-                let omitted_members: usize = order.iter().skip(6).map(|&ki| keys[ki].2.len()).sum();
-                o = o
-                    .n("variants_omitted", keys.len() - 6)
-                    .n("variants_omitted_members", omitted_members);
-            }
-            let o = o.end();
-            writeln!(out, "{o}").unwrap();
-            n_out += 1;
+        let base = base_fam.unwrap();
+        let (emitted_nat, nat_clusters) = emit_def_conflict_for_slice(&nat, base, None, r, out);
+        n_out += emitted_nat;
+        let nat_emitted = emitted_nat > 0;
+        for (org, org_rows) in &by_org {
+            let mut slice = Vec::with_capacity(nat.len() + org_rows.len());
+            slice.extend_from_slice(&nat);
+            slice.extend_from_slice(org_rows);
+            let fam_label = format!("{base}@{org}");
+            let (emitted_org, _) = emit_def_conflict_for_slice(
+                &slice,
+                &fam_label,
+                Some((org, nat_emitted, nat_clusters)),
+                r,
+                out,
+            );
+            n_out += emitted_org;
         }
     }
     n_out
@@ -488,6 +606,255 @@ fn dl_source_key(d: &Value) -> (String, String, String, i128, i128, String, bool
     )
 }
 
+fn check_dl_slice<W: Write>(
+    slice: &[&Value],
+    fam_label: &str,
+    require_org: Option<&str>,
+    out: &mut W,
+) -> (u64, bool) {
+    let mut ev: HashMap<String, usize> = HashMap::new();
+    let mut edges: Vec<(usize, usize, i128)> = Vec::new();
+    let mut eidx: HashMap<(usize, usize, i128), usize> = HashMap::new();
+    let mut srcs: Vec<Vec<&Value>> = Vec::new();
+    for &d in slice {
+        let f = dl_event(d, "e_from");
+        let u = {
+            let l = ev.len();
+            *ev.entry(f).or_insert(l)
+        };
+        let t = dl_event(d, "e_to");
+        let v = {
+            let l = ev.len();
+            *ev.entry(t).or_insert(l)
+        };
+        let w = i(d, "w");
+        if u != v || w < 0 {
+            if let Some(&idx) = eidx.get(&(u, v, w)) {
+                srcs[idx].push(d);
+            } else {
+                let idx = edges.len();
+                eidx.insert((u, v, w), idx);
+                edges.push((u, v, w));
+                srcs.push(vec![d]);
+            }
+        }
+    }
+    if edges.is_empty() {
+        return (0, false);
+    }
+    for v in srcs.iter_mut() {
+        v.sort_by_cached_key(|d| dl_source_key(d));
+    }
+    // 간선 대표 출처: 내용 기준 정렬에서 첫 번째 비외부 출처, 없으면 첫 출처
+    let rep_src: Vec<&Value> = srcs
+        .iter()
+        .map(|v| {
+            v.iter()
+                .copied()
+                .find(|d| !bool_field(d, "ext"))
+                .unwrap_or(v[0])
+        })
+        .collect();
+    let edge_ext: Vec<bool> = srcs
+        .iter()
+        .map(|v| v.iter().all(|d| bool_field(d, "ext")))
+        .collect();
+    let edge_has_org: Vec<bool> = srcs
+        .iter()
+        .map(|v| {
+            require_org.is_some_and(|org| {
+                v.iter()
+                    .any(|d| split_fam_org(s(d, "fam")).1 == Some(org))
+            })
+        })
+        .collect();
+    let edge_org_non_ext: Vec<bool> = srcs
+        .iter()
+        .map(|v| {
+            require_org.is_some_and(|org| {
+                v.iter()
+                    .any(|d| split_fam_org(s(d, "fam")).1 == Some(org) && !bool_field(d, "ext"))
+            })
+        })
+        .collect();
+    let edge_nat_exists: Vec<bool> = srcs
+        .iter()
+        .map(|v| v.iter().any(|d| split_fam_org(s(d, "fam")).1.is_none()))
+        .collect();
+    let edge_nat_non_ext: Vec<bool> = srcs
+        .iter()
+        .map(|v| {
+            v.iter()
+                .any(|d| split_fam_org(s(d, "fam")).1.is_none() && !bool_field(d, "ext"))
+        })
+        .collect();
+
+    let n = ev.len();
+    let lin: Vec<(Vec<i128>, i128)> = edges
+        .iter()
+        .map(|&(u, v, w)| {
+            let mut a = vec![0i128; n];
+            a[v] += 1;
+            a[u] -= 1;
+            (a, w)
+        })
+        .collect();
+    let mut emitted_rows: Vec<(String, String)> = Vec::new();
+    // 찾은 순환의 간선을 전부 끄면 간선을 공유하는 두 번째 순환을 놓친다.
+    // 간선 하나씩 끈 갈래를 모두 탐색하고 같은 순환은 한 번만 낸다 (#758).
+    let mut stack: Vec<Vec<bool>> = vec![vec![true; edges.len()]];
+    let mut seen_active: HashSet<Vec<bool>> = HashSet::new();
+    let mut seen_cycles: HashSet<Vec<usize>> = HashSet::new();
+    let mut rounds = 0usize;
+    let mut truncated = false;
+    while let Some(active) = stack.pop() {
+        // 이미 본 활성 집합은 라운드로 세지 않는다. 상한은 실제로 남은 미탐색 갈래에만 적용한다 (#886).
+        if !seen_active.insert(active.clone()) {
+            continue;
+        }
+        if rounds >= 8192 {
+            // 전수 탐색 상한 도달: 이 활성 집합은 아직 탐색하지 않았으므로 절단을 통계에 표시한다
+            truncated = true;
+            break;
+        }
+        rounds += 1;
+        let Some(cyc) = negative_cycle_active(n, &edges, &active) else {
+            continue;
+        };
+        if cyc.is_empty() {
+            continue;
+        }
+        for &k in &cyc {
+            let mut next = active.clone();
+            next[k] = false;
+            stack.push(next);
+        }
+        let mut cyc_key = cyc.clone();
+        cyc_key.sort_unstable();
+        cyc_key.dedup();
+        if !seen_cycles.insert(cyc_key) {
+            continue;
+        }
+        if cyc.iter().all(|&k| edge_ext[k]) {
+            continue;
+        }
+        if require_org.is_some() {
+            // M1 (verify#3): 해당 지자체 출처가 하나도 참여하지 않은 순수 국가법령 순환은
+            // 국가 단독 슬라이스에서 이미 방출되므로 중복 내지 않는다.
+            if !cyc.iter().any(|&k| edge_has_org[k]) {
+                continue;
+            }
+            // 국가법령만으로 이미 비외부 순환이 완성되는데(모든 간선이 국가법령에도 있고 그중 비외부 국가 간선이 있다)
+            // 해당 지자체 출처가 외부 맥락(ext=true)으로만 얹히거나, 이미 비외부 국가 출처가 있는 기존 간선을
+            // 재진술(비외부 조례가 같은 간선에 출처만 보탬)할 뿐이면 중복 방출하지 않는다 (verify#3 M1).
+            let all_nat_edges = cyc.iter().all(|&k| edge_nat_exists[k]);
+            let any_nat_non_ext = cyc.iter().any(|&k| edge_nat_non_ext[k]);
+            let org_restates_only = cyc
+                .iter()
+                .all(|&k| !edge_org_non_ext[k] || edge_nat_non_ext[k]);
+            if all_nat_edges && any_nat_non_ext && org_restates_only {
+                continue;
+            }
+        }
+        let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
+        let comb_zero = (0..n).all(|j| {
+            lin.iter()
+                .zip(&lam)
+                .map(|((a, _), l)| l * a[j])
+                .sum::<i128>()
+                == 0
+        });
+        let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
+        if !(comb_zero && rhs < 0) {
+            continue;
+        }
+        let mut used: Vec<usize> = (0..edges.len()).filter(|k| cyc.contains(k)).collect();
+        used.sort_by(|&ka, &kb| {
+            let (sa, sb) = (rep_src[ka], rep_src[kb]);
+            let key_a = (
+                dumps(field(sa, "law_name")),
+                ksem_label(sa),
+                edges[ka].2,
+                dl_event(sa, "e_from"),
+                dl_event(sa, "e_to"),
+            );
+            let key_b = (
+                dumps(field(sb, "law_name")),
+                ksem_label(sb),
+                edges[kb].2,
+                dl_event(sb, "e_from"),
+                dl_event(sb, "e_to"),
+            );
+            key_a.cmp(&key_b)
+        });
+        let mut vmap: HashMap<usize, usize> = HashMap::new();
+        for &k in &used {
+            let (u, v, _) = edges[k];
+            let l = vmap.len();
+            vmap.entry(u).or_insert(l);
+            let l = vmap.len();
+            vmap.entry(v).or_insert(l);
+        }
+        let m_v = vmap.len();
+        let lin_j = arr(used.iter().map(|&k| {
+            let (u, v, w) = edges[k];
+            let mut a = vec![0i128; m_v];
+            a[vmap[&v]] += 1;
+            a[vmap[&u]] -= 1;
+            format!("[{}, {}]", arr(a.iter().map(|x| x.to_string())), w)
+        }));
+        let mut cons_keys = Vec::new();
+        let cons = arr(used.iter().map(|&k| {
+            let s = rep_src[k];
+            let law_j = dumps(field(s, "law_name"));
+            let art_j = ksem_label(s);
+            let from_j = crate::py::js(&dl_event(s, "e_from"));
+            let to_j = crate::py::js(&dl_event(s, "e_to"));
+            cons_keys.push(format!("{law_j}|{art_j}|{}|{from_j}|{to_j}", edges[k].2));
+            let mut co = Obj::new()
+                .raw("law", &law_j)
+                .s("art", &art_j)
+                .n("w", edges[k].2)
+                .raw("from", &from_j)
+                .raw("to", &to_j)
+                .raw("text", &dumps(field(s, "text")));
+            if srcs[k].len() > 1 {
+                // 같은 간선의 다른 법령 출처도 함께 낸다 (#758). 순서는 내용 기준 정렬을 따른다 (#886).
+                let all = arr(srcs[k].iter().map(|d| {
+                    Obj::new()
+                        .raw("law", &dumps(field(d, "law_name")))
+                        .s("art", &ksem_label(d))
+                        .raw("text", &dumps(field(d, "text")))
+                        .end()
+                }));
+                co = co.raw("sources", &all);
+            }
+            co.end()
+        }));
+        let sort_key = cons_keys.join(";;");
+        let o = Obj::new()
+            .s("grade", "C")
+            .s("kind", "기한 모순")
+            .raw("fam", &crate::py::js(fam_label))
+            .raw("lin", &lin_j)
+            .raw("lam", &arr(used.iter().map(|_| "1")))
+            .raw("constraints", &cons)
+            .end();
+        if emitted_rows.len() >= 128 {
+            truncated = true;
+            break;
+        }
+        emitted_rows.push((sort_key, o));
+    }
+    emitted_rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut n_out = 0u64;
+    for (_, o) in emitted_rows {
+        writeln!(out, "{o}").unwrap();
+        n_out += 1;
+    }
+    (n_out, truncated)
+}
+
 /// (방출 행 수, 탐색 상한에 닿아 절단된 그룹 수). 상한 도달은 패닉이 아니라 절단으로 표시한다.
 pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
     let g = Grouped::open(path, Kind::Dl);
@@ -495,206 +862,51 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
     let mut n_truncated = 0u64;
     for gi in 0..g.groups.len() {
         let ds = g.read(gi);
-        let mut ev: HashMap<String, usize> = HashMap::new();
-        let mut edges: Vec<(usize, usize, i128)> = Vec::new();
-        let mut eidx: HashMap<(usize, usize, i128), usize> = HashMap::new();
-        // 같은 간선의 출처를 모두 남긴다. 사건 이름은 문자열이어야 하고 말미 공백을 다듬는다.
-        // 버려지는 자기 간선(가중치 0 이상) 레코드도 법령 이름·조 등을 검증한다 (#886).
-        let mut srcs: Vec<Vec<&Value>> = Vec::new();
+        let mut base_fam: Option<&str> = None;
+        let mut nat: Vec<&Value> = Vec::new();
+        let mut by_org: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+        // 버려지는 자기 간선(가중치 0 이상)·단일 지자체 레코드도 법령 이름·조·사건 이름·가중치를 모두 검증한다 (#886).
         for d in &ds {
             bool_field(d, "ext");
+            bool_field(d, "ordinance");
             s(d, "text");
             s(d, "law");
             s(d, "law_name");
             let _ = ksem_label(d);
-            let f = dl_event(d, "e_from");
-            let u = {
-                let l = ev.len();
-                *ev.entry(f).or_insert(l)
-            };
-            let t = dl_event(d, "e_to");
-            let v = {
-                let l = ev.len();
-                *ev.entry(t).or_insert(l)
-            };
-            let w = i(d, "w");
-            if u != v || w < 0 {
-                if let Some(&idx) = eidx.get(&(u, v, w)) {
-                    srcs[idx].push(d);
-                } else {
-                    let idx = edges.len();
-                    eidx.insert((u, v, w), idx);
-                    edges.push((u, v, w));
-                    srcs.push(vec![d]);
-                }
+            let _ = dl_event(d, "e_from");
+            let _ = dl_event(d, "e_to");
+            let _ = i(d, "w");
+            let (base, org) = split_fam_org(s(d, "fam"));
+            if let Some(prev) = base_fam {
+                assert_eq!(prev, base, "같은 기한 그룹 안에서 base fam 이 갈렸다");
+            } else {
+                base_fam = Some(base);
+            }
+            match org {
+                None => nat.push(d),
+                Some(o) => by_org.entry(o).or_default().push(d),
             }
         }
-        if edges.is_empty() {
+        let Some(base) = base_fam else {
             continue;
+        };
+        let mut group_truncated = false;
+        if !nat.is_empty() {
+            let (emitted, trunc) = check_dl_slice(&nat, base, None, out);
+            n_out += emitted;
+            group_truncated |= trunc;
         }
-        for v in srcs.iter_mut() {
-            v.sort_by_cached_key(|d| dl_source_key(d));
+        for (org, org_rows) in &by_org {
+            let mut slice = Vec::with_capacity(nat.len() + org_rows.len());
+            slice.extend_from_slice(&nat);
+            slice.extend_from_slice(org_rows);
+            let fam_label = format!("{base}@{org}");
+            let (emitted, trunc) = check_dl_slice(&slice, &fam_label, Some(org), out);
+            n_out += emitted;
+            group_truncated |= trunc;
         }
-        // 간선 대표 출처: 내용 기준 정렬에서 첫 번째 비외부 출처, 없으면 첫 출처
-        let rep_src: Vec<&Value> = srcs
-            .iter()
-            .map(|v| {
-                v.iter()
-                    .copied()
-                    .find(|d| !bool_field(d, "ext"))
-                    .unwrap_or(v[0])
-            })
-            .collect();
-        let edge_ext: Vec<bool> = srcs
-            .iter()
-            .map(|v| v.iter().all(|d| bool_field(d, "ext")))
-            .collect();
-        let n = ev.len();
-        let lin: Vec<(Vec<i128>, i128)> = edges
-            .iter()
-            .map(|&(u, v, w)| {
-                let mut a = vec![0i128; n];
-                a[v] += 1;
-                a[u] -= 1;
-                (a, w)
-            })
-            .collect();
-        let mut emitted_rows: Vec<(String, String)> = Vec::new();
-        // 찾은 순환의 간선을 전부 끄면 간선을 공유하는 두 번째 순환을 놓친다.
-        // 간선 하나씩 끈 갈래를 모두 탐색하고 같은 순환은 한 번만 낸다 (#758).
-        let mut stack: Vec<Vec<bool>> = vec![vec![true; edges.len()]];
-        let mut seen_active: HashSet<Vec<bool>> = HashSet::new();
-        let mut seen_cycles: HashSet<Vec<usize>> = HashSet::new();
-        let mut rounds = 0usize;
-        let mut truncated = false;
-        while let Some(active) = stack.pop() {
-            // 이미 본 활성 집합은 라운드로 세지 않는다. 상한은 실제로 남은 미탐색 갈래에만 적용한다 (#886).
-            if !seen_active.insert(active.clone()) {
-                continue;
-            }
-            if rounds >= 8192 {
-                // 전수 탐색 상한 도달: 이 활성 집합은 아직 탐색하지 않았으므로 절단을 통계에 표시한다
-                truncated = true;
-                break;
-            }
-            rounds += 1;
-            let Some(cyc) = negative_cycle_active(n, &edges, &active) else {
-                continue;
-            };
-            if cyc.is_empty() {
-                continue;
-            }
-            for &k in &cyc {
-                let mut next = active.clone();
-                next[k] = false;
-                stack.push(next);
-            }
-            let mut cyc_key = cyc.clone();
-            cyc_key.sort_unstable();
-            cyc_key.dedup();
-            if !seen_cycles.insert(cyc_key) {
-                continue;
-            }
-            if cyc.iter().all(|&k| edge_ext[k]) {
-                continue;
-            }
-            let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
-            let comb_zero = (0..n).all(|j| {
-                lin.iter()
-                    .zip(&lam)
-                    .map(|((a, _), l)| l * a[j])
-                    .sum::<i128>()
-                    == 0
-            });
-            let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
-            if !(comb_zero && rhs < 0) {
-                continue;
-            }
-            let mut used: Vec<usize> = (0..edges.len()).filter(|k| cyc.contains(k)).collect();
-            used.sort_by(|&ka, &kb| {
-                let (sa, sb) = (rep_src[ka], rep_src[kb]);
-                let key_a = (
-                    dumps(field(sa, "law_name")),
-                    ksem_label(sa),
-                    edges[ka].2,
-                    dl_event(sa, "e_from"),
-                    dl_event(sa, "e_to"),
-                );
-                let key_b = (
-                    dumps(field(sb, "law_name")),
-                    ksem_label(sb),
-                    edges[kb].2,
-                    dl_event(sb, "e_from"),
-                    dl_event(sb, "e_to"),
-                );
-                key_a.cmp(&key_b)
-            });
-            let mut vmap: HashMap<usize, usize> = HashMap::new();
-            for &k in &used {
-                let (u, v, _) = edges[k];
-                let l = vmap.len();
-                vmap.entry(u).or_insert(l);
-                let l = vmap.len();
-                vmap.entry(v).or_insert(l);
-            }
-            let m_v = vmap.len();
-            let lin_j = arr(used.iter().map(|&k| {
-                let (u, v, w) = edges[k];
-                let mut a = vec![0i128; m_v];
-                a[vmap[&v]] += 1;
-                a[vmap[&u]] -= 1;
-                format!("[{}, {}]", arr(a.iter().map(|x| x.to_string())), w)
-            }));
-            let mut cons_keys = Vec::new();
-            let cons = arr(used.iter().map(|&k| {
-                let s = rep_src[k];
-                let law_j = dumps(field(s, "law_name"));
-                let art_j = ksem_label(s);
-                let from_j = crate::py::js(&dl_event(s, "e_from"));
-                let to_j = crate::py::js(&dl_event(s, "e_to"));
-                cons_keys.push(format!("{law_j}|{art_j}|{}|{from_j}|{to_j}", edges[k].2));
-                let mut co = Obj::new()
-                    .raw("law", &law_j)
-                    .s("art", &art_j)
-                    .n("w", edges[k].2)
-                    .raw("from", &from_j)
-                    .raw("to", &to_j)
-                    .raw("text", &dumps(field(s, "text")));
-                if srcs[k].len() > 1 {
-                    // 같은 간선의 다른 법령 출처도 함께 낸다 (#758). 순서는 내용 기준 정렬을 따른다 (#886).
-                    let all = arr(srcs[k].iter().map(|d| {
-                        Obj::new()
-                            .raw("law", &dumps(field(d, "law_name")))
-                            .s("art", &ksem_label(d))
-                            .raw("text", &dumps(field(d, "text")))
-                            .end()
-                    }));
-                    co = co.raw("sources", &all);
-                }
-                co.end()
-            }));
-            let sort_key = cons_keys.join(";;");
-            let o = Obj::new()
-                .s("grade", "C")
-                .s("kind", "기한 모순")
-                .raw("fam", &dumps(field(&ds[0], "fam")))
-                .raw("lin", &lin_j)
-                .raw("lam", &arr(used.iter().map(|_| "1")))
-                .raw("constraints", &cons)
-                .end();
-            if emitted_rows.len() >= 128 {
-                truncated = true;
-                break;
-            }
-            emitted_rows.push((sort_key, o));
-        }
-        if truncated {
+        if group_truncated {
             n_truncated += 1;
-        }
-        emitted_rows.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, o) in emitted_rows {
-            writeln!(out, "{o}").unwrap();
-            n_out += 1;
         }
     }
     (n_out, n_truncated)
@@ -1053,5 +1265,80 @@ mod tests {
             String::from_utf8(buf_rev).unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TempShardGuard(std::path::PathBuf);
+    impl Drop for TempShardGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    fn write_temp_other_shard(tag: &str, row: &Value) -> TempShardGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "klaw_norm_other_{tag}_{}_{}_{}.jsonl",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&p, format!("{row}\n")).unwrap();
+        TempShardGuard(p)
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance")]
+    fn check_def_shard_panics_on_non_bool_ordinance() {
+        let row = serde_json::json!({
+            "fam": "건축법@서울특별시", "term": "건축물", "scope": "조례", "scope_key": "",
+            "law": "ORD1", "law_name": "서울특별시 건축 조례", "art": 2000, "para": 1, "item": 0,
+            "body": "공작물", "text": "\"건축물\"이란 공작물을 말한다.",
+            "ext": false, "ordinance": "false"
+        });
+        let g = write_temp_other_shard("def_nonbool", &row);
+        let mut out = Vec::new();
+        let _ = check_def_shard(g.0.to_str().unwrap(), &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance")]
+    fn check_dl_shard_panics_on_non_bool_ordinance() {
+        let row = serde_json::json!({
+            "fam": "건축법@서울특별시", "law": "ORD1", "law_name": "서울특별시 건축 조례",
+            "art": 4000, "para": 1, "item": 0, "ext": false, "ordinance": 1,
+            "e_from": "신청", "e_to": "통보", "w": -5, "text": "통보일 5일 전까지 신청해야 한다."
+        });
+        let g = write_temp_other_shard("dl_nonbool", &row);
+        let mut out = Vec::new();
+        let _ = check_dl_shard(g.0.to_str().unwrap(), &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "ordinance 가 참거짓이 아니다")]
+    fn bool_field_rejects_non_bool_ordinance_directly() {
+        let _ = bool_field(&serde_json::json!({ "ordinance": "true" }), "ordinance");
+    }
+
+    #[test]
+    fn check_def_and_dl_shards_accept_valid_bool_or_absent_ordinance() {
+        let def_ok = serde_json::json!({
+            "fam": "건축법@서울특별시", "term": "건축물", "scope": "조례", "scope_key": "",
+            "law": "ORD1", "law_name": "서울특별시 건축 조례", "art": 2000, "para": 1, "item": 0,
+            "body": "공작물", "text": "\"건축물\"이란 공작물을 말한다.",
+            "ext": false, "ordinance": true
+        });
+        let gd = write_temp_other_shard("def_ok", &def_ok);
+        let mut out_d = Vec::new();
+        assert_eq!(check_def_shard(gd.0.to_str().unwrap(), &mut out_d), 0);
+
+        let dl_ok = serde_json::json!({
+            "fam": "건축법@서울특별시", "law": "ORD1", "law_name": "서울특별시 건축 조례",
+            "art": 4000, "para": 1, "item": 0, "ext": false, "ordinance": false,
+            "e_from": "신청", "e_to": "통보", "w": 5, "text": "신청한 날부터 5일 이내에 통보해야 한다."
+        });
+        let gl = write_temp_other_shard("dl_ok", &dl_ok);
+        let mut out_l = Vec::new();
+        assert_eq!(check_dl_shard(gl.0.to_str().unwrap(), &mut out_l), (0, 0));
+
+        assert!(bool_field(&serde_json::json!({"ordinance": true}), "ordinance"));
+        assert!(!bool_field(&serde_json::json!({"ordinance": false}), "ordinance"));
+        assert!(!bool_field(&serde_json::json!({}), "ordinance"));
     }
 }

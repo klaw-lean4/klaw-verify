@@ -291,3 +291,826 @@ fn ext_context_pairs_do_not_emit_exclusive_results_in_mixed_signature_bucket() {
     assert_eq!(res, "", "외부 맥락 쌍의 해소 결과가 나오면 안 된다: {res}");
     let _ = fs::remove_dir_all(&root);
 }
+
+fn def_row(
+    fam: &str,
+    term: &str,
+    scope: &str,
+    scope_key: &str,
+    law: &str,
+    law_name: &str,
+    art: i64,
+    body: &str,
+    ext: bool,
+    ordinance: bool,
+) -> Value {
+    let mut o = json!({
+        "fam": fam, "term": term, "scope": scope, "scope_key": scope_key,
+        "law": law, "law_name": law_name, "art": art, "para": 1, "item": 1000,
+        "body": body,
+        "text": format!("\"{term}\"란 {body}을 말한다."),
+        "ext": ext
+    });
+    if ordinance {
+        o["ordinance"] = json!(true);
+    }
+    o
+}
+
+fn dl_row(
+    fam: &str,
+    law: &str,
+    law_name: &str,
+    art: i64,
+    e_from: &str,
+    e_to: &str,
+    w: i64,
+    ext: bool,
+    ordinance: bool,
+) -> Value {
+    let mut o = json!({
+        "fam": fam, "law": law, "law_name": law_name,
+        "art": art, "para": 1, "item": 0, "ext": ext,
+        "e_from": e_from, "e_to": e_to, "w": w,
+        "text": format!("{e_from}부터 {e_to}까지 {w}일.")
+    });
+    if ordinance {
+        o["ordinance"] = json!(true);
+    }
+    o
+}
+
+fn records_def_dl(defs: Vec<Value>, dls: Vec<Value>) -> klaw_rec::rec::Records {
+    klaw_rec::rec::Records {
+        norms: vec![],
+        qtys: vec![],
+        defs,
+        typing: vec![],
+        dls,
+        qty_dropped: 0,
+        local_reserve: Default::default(),
+    }
+}
+
+#[test]
+fn producer_def_and_dl_shards_group_national_and_ordinance_and_skip_cross_org_m1() {
+    let root = tmpdir("def_dl_m1");
+
+    // 1) 양성(INV-10): 생산자 shard_lines 를 거쳐 국가법령↔서울 조례 정의·기한이 같은 샤드로 모이고
+    //    충돌이 검출되며, 국가법령과 일치하는 부산 조례 정의는 충돌로 나오지 않는다.
+    //    또한 입력 순서(국가→조례 vs 조례→국가)를 뒤집어도 산출물 바이트가 동일해야 한다(INV-06).
+    let nat_rec = records_def_dl(
+        vec![def_row(
+            "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+            "중앙행정기관 소속 정규직 공무원 전원", false, false)],
+        vec![dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false, false)],
+    );
+    let seoul_rec = records_def_dl(
+        vec![def_row(
+            "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+            "민간 위탁 자문위원 및 외부 명예직 위촉자", false, true)],
+        vec![dl_row(
+            "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 5, false, true)],
+    );
+    let busan_same_def = records_def_dl(
+        vec![def_row(
+            "임기시험법@부산광역시", "공직자", "조례", "", "O0002", "부산광역시 임기시험 조례", 2000,
+            "중앙행정기관 소속 정규직 공무원 전원", false, true)],
+        vec![],
+    );
+
+    let nl = klaw_rec::shard_lines(&nat_rec).unwrap();
+    let sl = klaw_rec::shard_lines(&seoul_rec).unwrap();
+    let bl = klaw_rec::shard_lines(&busan_same_def).unwrap();
+    assert_eq!(nl[0].1, sl[0].1, "국가↔조례 def 샤드 번호 일치");
+    assert_eq!(nl[0].1, bl[0].1, "부산 조례 def 샤드 번호 일치");
+    assert_eq!(nl[1].1, sl[1].1, "국가↔조례 dl 샤드 번호 일치");
+
+    let shards_fwd = root.join("shards_fwd");
+    let out_fwd = root.join("out_fwd");
+    write_lines(&shards_fwd, &nl);
+    write_lines(&shards_fwd, &sl);
+    write_lines(&shards_fwd, &bl);
+    run(&shards_fwd, &out_fwd, false);
+
+    let shards_rev = root.join("shards_rev");
+    let out_rev = root.join("out_rev");
+    write_lines(&shards_rev, &bl);
+    write_lines(&shards_rev, &sl);
+    write_lines(&shards_rev, &nl);
+    run(&shards_rev, &out_rev, false);
+
+    let st_fwd = stats(&out_fwd);
+    assert_eq!(st_fwd["definition_conflicts"], 1, "국가↔서울 정의 불일치 1건만: {st_fwd}");
+    assert_eq!(st_fwd["farkas_conflicts"], 1, "국가↔서울 기한 모순 1건만: {st_fwd}");
+
+    let dconf_fwd = fs::read_to_string(out_fwd.join("definition_conflicts.jsonl")).unwrap();
+    let dconf_rev = fs::read_to_string(out_rev.join("definition_conflicts.jsonl")).unwrap();
+    assert_eq!(dconf_fwd, dconf_rev, "입력 순서 역전 시에도 정의 불일치 산출물 바이트 동치");
+    let drow: Value = serde_json::from_str(dconf_fwd.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], "임기시험법@서울특별시");
+    assert_eq!(drow["variants"].as_array().unwrap().len(), 2, "부산 변형이 섞이지 않아야 함: {drow}");
+
+    let fconf_fwd = fs::read_to_string(out_fwd.join("farkas_conflicts.jsonl")).unwrap();
+    let fconf_rev = fs::read_to_string(out_rev.join("farkas_conflicts.jsonl")).unwrap();
+    assert_eq!(fconf_fwd, fconf_rev, "입력 순서 역전 시에도 기한 모순 산출물 바이트 동치");
+    let frow: Value = serde_json::from_str(fconf_fwd.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], "임기시험법@서울특별시");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_org_ordinance_def_and_dl_pairs_and_three_way_cycles_are_skipped_m1() {
+    let root = tmpdir("def_dl_cross_skip");
+
+    // 2) 음성 1(타 지자체 쌍 skip): 국가법령 없이 서울 조례와 부산 조례가 서로 다른 정의·상반된 기한을 가져도
+    //    서로를 구속하지 않으므로 definition_conflicts=0, farkas_conflicts=0 이어야 한다.
+    //    음성 2(3-간선 혼합 순환 skip): 국가(A->B, -10) + 서울(B->C, +3) + 부산(C->A, +3) 은
+    //    단일 관할권에서 동시에 성립할 수 없으므로 farkas_conflicts=0 이어야 한다.
+    let cross_lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "서울특별시 산하 지방공기업 임직원 전원", false, true),
+            def_row(
+                "임기시험법@부산광역시", "공직자", "조례", "", "O0002", "부산광역시 임기시험 조례", 2000,
+                "부산광역시 민간 자문위원 및 외부 전문가", false, true),
+            // 지역 범위(조 단위) 조례 정의는 국가법령 전역 정의와도 격리 유지
+            def_row(
+                "지역범위법", "시설", "법", "", "N0010", "지역범위법", 2000,
+                "국가 기간 전력망 설비 전체", false, false),
+            def_row(
+                "지역범위법@서울특별시", "시설", "조", "O0010:5000:0", "O0010", "서울특별시 지역범위 조례", 5000,
+                "자치구 주민 문화체육 편의 공간", false, true),
+        ],
+        vec![
+            // 서울↔부산 2-간선 교차 순환 (-10 + 5 = -5 < 0 이지만 이종 지자체)
+            dl_row("임기시험법@서울특별시", "O0001", "서울 조례", 3000, "신청", "통보", -10, false, true),
+            dl_row("임기시험법@부산광역시", "O0002", "부산 조례", 3000, "통보", "신청", 5, false, true),
+            // 국가 + 서울 + 부산 3-간선 혼합 순환 (-10 + 3 + 3 = -4 < 0 이지만 서울·부산 동시 적용 불가)
+            dl_row("임기시험법", "N0001", "임기시험법", 6000, "접수", "심의", -10, false, false),
+            dl_row("임기시험법@서울특별시", "O0001", "서울 조례", 6000, "심의", "공고", 3, false, true),
+            dl_row("임기시험법@부산광역시", "O0002", "부산 조례", 6000, "공고", "접수", 3, false, true),
+        ],
+    ))
+    .unwrap();
+
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &cross_lines);
+    run(&shards1, &out1, false);
+    let st1 = stats(&out1);
+    assert_eq!(st1["definition_conflicts"], 0, "타 지자체 정의 쌍 및 지역 범위 정의는 0건: {st1}");
+    assert_eq!(st1["farkas_conflicts"], 0, "타 지자체 2간선·3간선 혼합 기한 순환은 0건: {st1}");
+
+    // 3) 양성 대조 + 타 지자체 비혼입 + 순수 국가 순환 미복제:
+    //    - 같은 서울 지자체 안의 두 조례가 충돌할 때 같은 그룹의 부산 조례는 서울 variants 에 끼지 않는다.
+    //    - 순수 국가법령 내부 기한 순환(개시<->승인)이 있을 때 무관한 서울/부산 조례 간선이 같은 그룹에 있어도
+    //      순수 국가 기한 순환은 fam="임기시험법" 으로 정확히 1건만 방출된다.
+    let same_org_and_nat_lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법@서울특별시", "전담기구", "조례", "", "O0001", "서울 제1조례", 2000,
+                "본청 기획조정실 산하 상설 행정과", false, true),
+            def_row(
+                "임기시험법@서울특별시", "전담기구", "조례", "", "O0003", "서울 제2조례", 2000,
+                "외부 민간 위탁 출연 연구원 센터", false, true),
+            def_row(
+                "임기시험법@부산광역시", "전담기구", "조례", "", "O0002", "부산 조례", 2000,
+                "부산항만 물류 진흥 특별 위원회", false, true),
+        ],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 1000, "개시", "승인", -10, false, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 2000, "승인", "개시", 4, false, false),
+            dl_row("임기시험법@서울특별시", "O0001", "서울 조례", 3000, "점검", "보고", 7, false, true),
+            dl_row("임기시험법@부산광역시", "O0002", "부산 조례", 3000, "점검", "보고", 9, false, true),
+        ],
+    ))
+    .unwrap();
+
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &same_org_and_nat_lines);
+    run(&shards2, &out2, false);
+    let st2 = stats(&out2);
+    assert_eq!(st2["definition_conflicts"], 1, "같은 지자체(서울) 정의 불일치 1건: {st2}");
+    assert_eq!(st2["farkas_conflicts"], 1, "순수 국가 기한 순환 1건(지자체 중복 복제 없음): {st2}");
+
+    let dconf2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    let drow2: Value = serde_json::from_str(dconf2.lines().next().unwrap()).unwrap();
+    assert_eq!(drow2["family"], "임기시험법@서울특별시");
+    assert_eq!(drow2["variants"].as_array().unwrap().len(), 2, "부산 조례 미혼입: {drow2}");
+    assert!(!dconf2.contains("부산"), "서울 충돌 카드에 부산 출처가 섞이면 안 됨: {dconf2}");
+
+    let fconf2 = fs::read_to_string(out2.join("farkas_conflicts.jsonl")).unwrap();
+    let frow2: Value = serde_json::from_str(fconf2.lines().next().unwrap()).unwrap();
+    assert_eq!(frow2["fam"], "임기시험법");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_national_conflict_with_matching_ext_ordinance_is_not_duplicated_m1() {
+    let root = tmpdir("def_nat_conflict_ext");
+
+    // INV-10 양성: 국가법령 두 정의가 이미 불일치(A vs B, definition_conflicts=1)이고
+    // 서울 조례 정의가 A와 같되 외부 맥락(ext=true)으로만 기존 국가 군집에 얹히면
+    // 국가 단독 카드 1건 외에 관할 카드(임기시험법@서울특별시)를 중복 방출하지 않는다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, false),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false, false),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", true, true),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["definition_conflicts"], 1, "국가 카드 1건만(서울 중복 없음): {st1}");
+    let dconf1 = fs::read_to_string(out1.join("definition_conflicts.jsonl")).unwrap();
+    let drow1: Value = serde_json::from_str(dconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(drow1["family"], "임기시험법", "{dconf1}");
+    assert!(!dconf1.contains("서울특별시"), "중복 관할 카드가 나오면 안 된다: {dconf1}");
+
+    // INV-10 음성 대조: 같은 국가 불일치에 서울 조례가 기존 국가 군집에 없는 새 변형(ext=true)을
+    // 보태면 그 변형은 국가 단독 검사가 보지 못한 것이므로 관할 카드가 방출돼야 한다(2건).
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, false),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false, false),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", true, true),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 4000,
+                "임기제 공무원 및 무기계약직 근로자 전원", true, true),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["definition_conflicts"], 2, "새 변형이면 관할 카드도 방출: {st2}");
+    let dconf2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    let fams: BTreeSet<String> = dconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["family"].as_str().unwrap().to_string())
+        .collect();
+    assert!(fams.contains("임기시험법") && fams.contains("임기시험법@서울특별시"), "{fams:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_national_conflict_restated_by_non_ext_ordinance_is_not_duplicated_m1() {
+    let root = tmpdir("def_nat_conflict_restate");
+
+    // INV-10 양성: 국가법령 A vs B 불일치에 서울 조례가 A와 같은 비외부(ext=false) 정의를 가져도
+    // 새 변형을 보태지 않는 재진술이므로 국가 단독 카드 1건만 방출한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, false),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false, false),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, true),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["definition_conflicts"], 1, "국가 카드 1건만(서울 재진술 중복 없음): {st1}");
+    let dconf1 = fs::read_to_string(out1.join("definition_conflicts.jsonl")).unwrap();
+    let drow1: Value = serde_json::from_str(dconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(drow1["family"], "임기시험법", "{dconf1}");
+    assert_eq!(drow1["variants"].as_array().unwrap().len(), 2, "{dconf1}");
+    assert!(!dconf1.contains("서울특별시"), "재진술 관할 카드가 나오면 안 된다: {dconf1}");
+
+    // INV-10 음성 대조: 서울 조례가 A를 재진술하면서 새 변형 C도 함께 가지면(3군집 > 국가 2군집)
+    // 국가 카드 + 관할 카드(서울 변형 포함) 2건이 돼야 한다.
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, false),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false, false),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, true),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 4000,
+                "임기제 공무원 및 무기계약직 근로자 전원", false, true),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["definition_conflicts"], 2, "새 변형이면 관할 카드도 방출: {st2}");
+    let dconf2 = fs::read_to_string(out2.join("definition_conflicts.jsonl")).unwrap();
+    let seoul_card: Value = dconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["family"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {dconf2}"));
+    assert_eq!(seoul_card["variants"].as_array().unwrap().len(), 3, "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_national_cycle_restated_by_non_ext_ordinance_edge_is_not_duplicated_m1() {
+    let root = tmpdir("dl_nat_cycle_restate");
+
+    // INV-10 양성: 국가법령 순환(신청→통보 -10, 통보→신청 +5)이 이미 방출되는데 서울 조례가
+    // 같은 간선(통보→신청 +5)을 비외부(ext=false)로 재진술하면 국가 카드 1건만 방출한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 4000, "통보", "신청", 5, false, false),
+            dl_row(
+                "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 5, false, true),
+        ],
+    ))
+    .unwrap();
+    let shards1 = root.join("shards1");
+    let out1 = root.join("out1");
+    write_lines(&shards1, &lines);
+    run(&shards1, &out1, false);
+
+    let st1 = stats(&out1);
+    assert_eq!(st1["farkas_conflicts"], 1, "국가 순환 카드 1건만(서울 재진술 중복 없음): {st1}");
+    let fconf1 = fs::read_to_string(out1.join("farkas_conflicts.jsonl")).unwrap();
+    let frow1: Value = serde_json::from_str(fconf1.lines().next().unwrap()).unwrap();
+    assert_eq!(frow1["fam"], "임기시험법", "{fconf1}");
+    assert!(!fconf1.contains("서울특별시"), "재진술 관할 카드가 나오면 안 된다: {fconf1}");
+
+    // INV-10 음성 대조: 서울 조례가 국가 간선과 다른 가중치(+3)의 새 간선을 보태면
+    // 국가 순환 1건 + 서울 관할 새 순환 1건(간선 -10 +3 = -7 < 0)으로 2건이 돼야 한다.
+    let lines2 = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 4000, "통보", "신청", 5, false, false),
+            dl_row(
+                "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 3, false, true),
+        ],
+    ))
+    .unwrap();
+    let shards2 = root.join("shards2");
+    let out2 = root.join("out2");
+    write_lines(&shards2, &lines2);
+    run(&shards2, &out2, false);
+
+    let st2 = stats(&out2);
+    assert_eq!(st2["farkas_conflicts"], 2, "국가 순환 + 서울 새 간선 순환: {st2}");
+    let fconf2 = fs::read_to_string(out2.join("farkas_conflicts.jsonl")).unwrap();
+    assert!(fconf2.contains("임기시험법@서울특별시"), "서울 관할 카드가 있어야 한다: {fconf2}");
+    let seoul_card: Value = fconf2
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["fam"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {fconf2}"));
+    assert!(seoul_card.to_string().contains("서울특별시 임기시험 조례"), "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_ext_only_national_cluster_joined_by_non_ext_ordinance_emits_jurisdiction_card_m1() {
+    let root = tmpdir("def_ext_only_nat_join");
+
+    // INV-10 과잉억제 가드 고정: 국가법령 A(ext=true 군집) vs B(ext=false) 불일치에 서울 조례가
+    // A와 같은 비외부(ext=false) 정의를 보태면, A 군집에는 비외부 국가 정의가 없어 서울 정의가
+    // 그 군집의 첫 비외부 출처가 된다. 재진술 억제(org_restates_only)의 has_nat_non_ext 조건이
+    // 빠지면 이 관할 카드가 국가 카드에 묻혀 사라지므로 국가+서울 2건을 고정한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", true, false),
+            def_row(
+                "임기시험법", "공직자", "법", "", "N0001", "임기시험법", 3000,
+                "지방자치단체 소속 공무원 전원", false, false),
+            def_row(
+                "임기시험법@서울특별시", "공직자", "조례", "", "O0001", "서울특별시 임기시험 조례", 2000,
+                "중앙행정기관 소속 정규직 공무원 전원", false, true),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+
+    let st = stats(&out);
+    assert_eq!(st["definition_conflicts"], 2, "국가 카드 + 서울 관할 카드: {st}");
+    let dconf = fs::read_to_string(out.join("definition_conflicts.jsonl")).unwrap();
+    let fams: BTreeSet<String> = dconf
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["family"].as_str().unwrap().to_string())
+        .collect();
+    assert!(fams.contains("임기시험법") && fams.contains("임기시험법@서울특별시"), "{fams:?}");
+    let seoul_card: Value = dconf
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["family"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {dconf}"));
+    assert_eq!(seoul_card["variants"].as_array().unwrap().len(), 2, "{seoul_card}");
+    assert!(seoul_card.to_string().contains("서울특별시 임기시험 조례"), "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_ext_only_national_edge_restated_by_non_ext_ordinance_emits_jurisdiction_card_m1() {
+    let root = tmpdir("dl_ext_only_nat_restate");
+
+    // INV-10 과잉억제 가드 고정: 국가법령 순환 간선 중 통보→신청 +5 가 ext=true 출처뿐이고
+    // 서울 조례가 같은 간선을 비외부(ext=false)로 재진술하면, 그 간선의 첫 비외부 출처는 서울이다.
+    // 재진술 억제(org_restates_only)의 edge_nat_non_ext 조건이 빠지면 서울 관할 카드가
+    // 국가 순환 카드에 묻혀 사라지므로 국가+서울 2건을 고정한다.
+    let lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row("임기시험법", "N0001", "임기시험법", 3000, "신청", "통보", -10, false, false),
+            dl_row("임기시험법", "N0001", "임기시험법", 4000, "통보", "신청", 5, true, false),
+            dl_row(
+                "임기시험법@서울특별시", "O0001", "서울특별시 임기시험 조례", 4000, "통보", "신청", 5, false, true),
+        ],
+    ))
+    .unwrap();
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+
+    let st = stats(&out);
+    assert_eq!(st["farkas_conflicts"], 2, "국가 순환 + 서울 관할 순환: {st}");
+    let fconf = fs::read_to_string(out.join("farkas_conflicts.jsonl")).unwrap();
+    let fams: BTreeSet<String> = fconf
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["fam"].as_str().unwrap().to_string())
+        .collect();
+    assert!(fams.contains("임기시험법") && fams.contains("임기시험법@서울특별시"), "{fams:?}");
+    let seoul_card: Value = fconf
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|r| r["fam"] == "임기시험법@서울특별시")
+        .unwrap_or_else(|| panic!("서울 관할 카드가 없다: {fconf}"));
+    assert!(seoul_card.to_string().contains("서울특별시 임기시험 조례"), "{seoul_card}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// 실제 생산자 모양 회귀 (verify#3 M1, 행정규칙 격리 유지·자치법규만 접기):
+// - 행정규칙 `부모법률명@부처`는 자치법규가 아니므로 `@기관` 격리를 유지한다(음성).
+// - 자치법규 `조례명@지자체`만 base fam 으로 접혀 같은 지자체 안에서 비교되고,
+//   다른 지자체는 섞이지 않는다(양성).
+// ---------------------------------------------------------------------------
+
+const BUPYEONG_LAW: &str = "부패방지및국민권익위원회의설치와운영에관한법률";
+const BUPYEONG_NAME: &str = "부패방지 및 국민권익위원회의 설치와 운영에 관한 법률";
+const GOSEONG_FAM: &str = "고성군건축조례@경상남도 고성군";
+
+fn shaped_def_row(
+    fam: &str,
+    term: &str,
+    scope: &str,
+    law: &str,
+    law_name: &str,
+    art: i64,
+    body: &str,
+    ordinance: bool,
+) -> Value {
+    let mut o = json!({
+        "fam": fam, "term": term, "scope": scope, "scope_key": "",
+        "law": law, "law_name": law_name, "art": art, "para": 1, "item": 1000,
+        "body": body,
+        "text": format!("\"{term}\"란 {body}을 말한다."),
+        "ext": false
+    });
+    if ordinance {
+        o["ordinance"] = json!(true);
+    }
+    o
+}
+
+fn shaped_dl_row(
+    fam: &str,
+    law: &str,
+    law_name: &str,
+    art: i64,
+    e_from: &str,
+    e_to: &str,
+    w: i64,
+    ordinance: bool,
+) -> Value {
+    let mut o = json!({
+        "fam": fam, "law": law, "law_name": law_name, "art": art, "para": 1, "item": 0,
+        "ext": false, "e_from": e_from, "e_to": e_to, "w": w,
+        "text": format!("{e_from}부터 {e_to}까지 {w}일.")
+    });
+    if ordinance {
+        o["ordinance"] = json!(true);
+    }
+    o
+}
+
+#[test]
+fn admin_rule_parent_law_fam_at_ministry_stays_isolated_from_national_law_m1() {
+    let root = tmpdir("admin_rule_isolated");
+
+    // 음성(실제 모양): 행정규칙은 `부모법률명@부처` fam 을 쓰지만 자치법규가 아니므로
+    // `@재외동포청` 격리를 풀면 안 된다. 국가법령 정의·기한과 부처 지침이 섞이면 오탐 카드가 생긴다.
+    let nat_rec = records_def_dl(
+        vec![shaped_def_row(
+            BUPYEONG_LAW, "부패행위", "법", "N0001", BUPYEONG_NAME, 2000,
+            "뇌물을 수수·요구 또는 약속하는 행위", false,
+        )],
+        vec![
+            shaped_dl_row(BUPYEONG_LAW, "N0001", BUPYEONG_NAME, 3000, "신청", "통보", -10, false),
+            shaped_dl_row(BUPYEONG_LAW, "N0001", BUPYEONG_NAME, 4000, "통보", "신청", 5, false),
+        ],
+    );
+    let admin_fam = format!("{BUPYEONG_LAW}@재외동포청");
+    let admin_name = "부패방지 및 국민권익위원회의 설치와 운영에 관한 법률 운영지침";
+    let admin_rec = records_def_dl(
+        vec![shaped_def_row(
+            &admin_fam, "부패행위", "법", "ADM1", admin_name, 2000,
+            "법 제2조제4호의 어느 하나에 해당하는 행위", false,
+        )],
+        vec![shaped_dl_row(&admin_fam, "ADM1", admin_name, 4000, "통보", "신청", 3, false)],
+    );
+
+    let nl = klaw_rec::shard_lines(&nat_rec).unwrap();
+    let al = klaw_rec::shard_lines(&admin_rec).unwrap();
+    // 생산자: 행정규칙 def·dl 레코드는 접히지 않고 원본 fam(`…@재외동포청`) 샤드로 간다.
+    assert_ne!(nl[0].1, al[0].1, "행정규칙 def 샤드가 국가법령과 갈라져야 한다");
+    assert_ne!(nl[1].1, al[1].1, "행정규칙 dl 샤드가 국가법령과 갈라져야 한다");
+    assert_eq!(al[0].1, klaw_rec::shard_of(&format!("{admin_fam}|부패행위")));
+    assert_eq!(al[1].1, klaw_rec::shard_of(&admin_fam));
+
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &nl);
+    write_lines(&shards, &al);
+    run(&shards, &out, false);
+    let st = stats(&out);
+    assert_eq!(st["definition_conflicts"], 0, "국가법령↔부처 지침 정의 카드가 나오면 안 된다: {st}");
+    assert_eq!(st["farkas_conflicts"], 1, "국가 기한 순환 1건만: {st}");
+    let fconf = fs::read_to_string(out.join("farkas_conflicts.jsonl")).unwrap();
+    assert_eq!(fconf.lines().count(), 1, "{fconf}");
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], BUPYEONG_LAW, "부처 지침 카드가 나오면 안 된다: {fconf}");
+    assert!(!fconf.contains("재외동포청"), "{fconf}");
+
+    // 소비자 그룹 열쇠도 갈라야 한다: 같은 샤드 번호(0)로 합쳐 써도 결과가 같아야 한다.
+    let merged_shards = root.join("merged_shards");
+    let merged_out = root.join("merged_out");
+    let flat: Vec<(&'static str, u32, Vec<u8>)> = nl
+        .into_iter()
+        .chain(al)
+        .map(|(k, _, b)| (k, 0u32, b))
+        .collect();
+    write_lines(&merged_shards, &flat);
+    run(&merged_shards, &merged_out, false);
+    let st2 = stats(&merged_out);
+    assert_eq!(st2["definition_conflicts"], 0, "그룹 열쇠가 갈라져야 한다: {st2}");
+    assert_eq!(st2["farkas_conflicts"], 1, "그룹 열쇠가 갈라져야 한다: {st2}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn real_ordinance_shape_folds_by_base_fam_and_skips_cross_org_m1() {
+    let root = tmpdir("real_ordinance_shape");
+
+    // 양성(실제 모양): 자치법규 `고성군건축조례@경상남도 고성군` 은 `ordinance: true` 표지로
+    // base fam `고성군건축조례` 로 접힌다. 같은 지자체 조례 안 정의 불일치·기한 순환은 검출되고,
+    // 다른 지자체(`@경상남도 창녕군`) 레코드는 섞이지 않는다.
+    // 국가법령 `건축법` 은 base fam 이 달라(조례 자기 이름) 그룹이 합쳐지지 않는다.
+    let rec = records_def_dl(
+        vec![
+            shaped_def_row(
+                GOSEONG_FAM, "건축물", "조례", "ORD1", "고성군 건축 조례", 2000,
+                "주거용 외의 용도로 쓰이는 공작물", true,
+            ),
+            shaped_def_row(
+                GOSEONG_FAM, "건축물", "조례", "ORD2", "고성군 건축 조례", 3000,
+                "농업용 창고를 뺀 모든 공작물", true,
+            ),
+            shaped_def_row(
+                "고성군건축조례@경상남도 창녕군", "건축물", "조례", "ORD3", "창녕군 건축 조례", 2000,
+                "창녕군이 정하는 대형 공작물", true,
+            ),
+            shaped_def_row(
+                "건축법", "건축물", "법", "N0002", "건축법", 2000,
+                "토지에 정착하는 공작물 중 지붕과 기둥 또는 벽이 있는 것", false,
+            ),
+        ],
+        vec![
+            shaped_dl_row(GOSEONG_FAM, "ORD1", "고성군 건축 조례", 4000, "신청", "통보", -10, true),
+            shaped_dl_row(GOSEONG_FAM, "ORD2", "고성군 건축 조례", 4000, "통보", "신청", 5, true),
+            shaped_dl_row(
+                "고성군건축조례@경상남도 창녕군", "ORD3", "창녕군 건축 조례", 4000, "통보", "신청", 3, true,
+            ),
+        ],
+    );
+    let lines = klaw_rec::shard_lines(&rec).unwrap();
+    // 생산자: 조례 def·dl 은 base fam `고성군건축조례` 샤드로 접힌다.
+    let def_line = lines.iter().find(|(k, _, _)| *k == "def").unwrap();
+    let dl_line = lines.iter().find(|(k, _, _)| *k == "dl").unwrap();
+    assert_eq!(def_line.1, klaw_rec::shard_of("고성군건축조례|건축물"));
+    assert_eq!(dl_line.1, klaw_rec::shard_of("고성군건축조례"));
+
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+
+    let st = stats(&out);
+    assert_eq!(st["definition_conflicts"], 1, "고성군 조례 내부 정의 불일치 1건만: {st}");
+    assert_eq!(st["farkas_conflicts"], 1, "고성군 조례 내부 기한 순환 1건만: {st}");
+
+    let dconf = fs::read_to_string(out.join("definition_conflicts.jsonl")).unwrap();
+    let drow: Value = serde_json::from_str(dconf.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], GOSEONG_FAM, "{dconf}");
+    assert_eq!(drow["variants"].as_array().unwrap().len(), 2, "창녕·국가 변형 미혼입: {drow}");
+    assert!(!dconf.contains("창녕"), "{dconf}");
+    assert!(
+        !dconf.contains("건축법"),
+        "실제 조례는 base fam 이 달라 국가법령과 합쳐지지 않는다: {dconf}"
+    );
+
+    let fconf = fs::read_to_string(out.join("farkas_conflicts.jsonl")).unwrap();
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], GOSEONG_FAM, "{fconf}");
+    assert!(!fconf.contains("창녕"), "{fconf}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_record_with_non_bool_ordinance_is_rejected_strict_typing() {
+    // 표지 `ordinance` 는 있으면 반드시 불리언이어야 한다(엄격 타이핑, fail-closed).
+    let root = tmpdir("ordinance_typing");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    let row = serde_json::json!({
+        "fam": GOSEONG_FAM, "term": "건축물", "scope": "조례", "scope_key": "",
+        "law": "ORD1", "law_name": "고성군 건축 조례", "art": 2000, "para": 1, "item": 1000,
+        "body": "주거용 외의 용도로 쓰이는 공작물",
+        "text": "\"건축물\"란 주거용 외의 용도로 쓰이는 공작물을 말한다.",
+        "ext": false, "ordinance": "true"
+    });
+    write_lines(&shards, &[("def", 0u32, format!("{row}\n").into_bytes())]);
+    let r = Command::new(bin())
+        .arg("check")
+        .arg("--shards")
+        .arg(&shards)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!r.status.success(), "비불리언 ordinance 표지는 거부돼야 한다");
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("키 \"ordinance\" 가 불리언이 아니다"), "stderr={err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dl_record_with_non_bool_ordinance_is_rejected_strict_typing() {
+    let root = tmpdir("dl_ordinance_typing");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    let row = serde_json::json!({
+        "fam": GOSEONG_FAM, "law": "ORD1", "law_name": "고성군 건축 조례",
+        "art": 4000, "para": 1, "item": 0, "e_from": "신청", "e_to": "통보", "w": 5,
+        "text": "신청한 날부터 5일 이내에 통보해야 한다.", "ext": false, "ordinance": 1
+    });
+    write_lines(&shards, &[("dl", 0u32, format!("{row}\n").into_bytes())]);
+    let r = Command::new(bin()).args(["check", "--shards"]).arg(&shards).arg("--out").arg(&out).output().unwrap();
+    assert!(!r.status.success());
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("키 \"ordinance\" 가 불리언이 아니다"), "stderr={err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn plain_rule_kind_autonomous_gets_marker_and_folds_def_dl_into_base_fam_m1() {
+    let root = tmpdir("plain_rule_kind_autonomous");
+    // 양성(INV-10): 자치법규종류 실측값 `규칙` + 지자체명 제목(`성남시 … 규칙`)은 생산자가
+    // def·dl 레코드에 ordinance: true 를 싣고, 소비자 그룹 열쇠가 base fam 으로 접혀
+    // 같은 자치규칙 안 정의 불일치·기한 순환을 base fam 라벨로 방출한다.
+    let law = json!({
+        "id": "SIGC2",
+        "name": "성남시 공유재산 관리 규칙",
+        "kind": "규칙",
+        "org": "경기도 성남시",
+        "articles": []
+    });
+    let ctx = klaw_rec::rec::law_ctx(&law, None, None).unwrap();
+    assert_eq!(ctx.level, 6);
+    assert_eq!(ctx.fam, "성남시공유재산관리규칙@경기도 성남시");
+    let res0 = vec![
+        json!({"ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.", "refs": [],
+            "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]}),
+        json!({"ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 관리하는 모든 물건을 말한다.", "refs": [],
+            "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 관리하는 모든 물건"}]}),
+        json!({"ok": true, "art": 4000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "신청인은 신청일 10일 전까지 통보해야 한다.", "refs": [], "ir": []}),
+        json!({"ok": true, "art": 5000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "통보한 날부터 5일 이내에 신청해야 한다.", "refs": [], "ir": []}),
+    ];
+    let recs = klaw_rec::rec::law_records(&law, &res0, &ctx, None).unwrap();
+    assert_eq!(recs.defs.len(), 2, "defs: {:?}", recs.defs);
+    assert_eq!(recs.dls.len(), 2, "dls: {:?}", recs.dls);
+    assert!(recs.defs.iter().all(|d| d["ordinance"] == json!(true)), "defs: {:?}", recs.defs);
+    assert!(recs.dls.iter().all(|d| d["ordinance"] == json!(true)), "dls: {:?}", recs.dls);
+
+    let lines = klaw_rec::shard_lines(&recs).unwrap();
+    let def_line = lines.iter().find(|(k, _, _)| *k == "def").unwrap();
+    let dl_line = lines.iter().find(|(k, _, _)| *k == "dl").unwrap();
+    assert_eq!(def_line.1, klaw_rec::shard_of("성남시공유재산관리규칙|공유재산"));
+    assert_eq!(dl_line.1, klaw_rec::shard_of("성남시공유재산관리규칙"));
+
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+    let st = stats(&out);
+    assert_eq!(st["definition_conflicts"], 1, "{st}");
+    assert_eq!(st["farkas_conflicts"], 1, "{st}");
+    let dconf = fs::read_to_string(out.join("definition_conflicts.jsonl")).unwrap();
+    let drow: Value = serde_json::from_str(dconf.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], "성남시공유재산관리규칙@경기도 성남시", "{dconf}");
+    assert_eq!(drow["variants"].as_array().unwrap().len(), 2, "{drow}");
+    let fconf = fs::read_to_string(out.join("farkas_conflicts.jsonl")).unwrap();
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], "성남시공유재산관리규칙@경기도 성남시", "{fconf}");
+
+    // 음성(INV-10): 같은 종류 `규칙` 이지만 지자체명 제목이 아닌 일반 규칙은 표지가 없어
+    // 원본 fam(`국립대학교규칙@국립대학교`) 격리를 유지하고, 자치규칙 샤드와 섞이지 않는다.
+    let univ = json!({
+        "id": "UNIVC2",
+        "name": "국립대학교 규칙",
+        "kind": "규칙",
+        "level": 6,
+        "org": "국립대학교",
+        "articles": []
+    });
+    let uctx = klaw_rec::rec::law_ctx(&univ, None, None).unwrap();
+    let urecs = klaw_rec::rec::law_records(&univ, &res0, &uctx, None).unwrap();
+    assert!(urecs.defs.iter().all(|d| d.get("ordinance").is_none()), "{:?}", urecs.defs);
+    assert!(urecs.dls.iter().all(|d| d.get("ordinance").is_none()), "{:?}", urecs.dls);
+    let ulines = klaw_rec::shard_lines(&urecs).unwrap();
+    let udef = ulines.iter().find(|(k, _, _)| *k == "def").unwrap();
+    let udl = ulines.iter().find(|(k, _, _)| *k == "dl").unwrap();
+    assert_eq!(udef.1, klaw_rec::shard_of("국립대학교규칙@국립대학교|공유재산"));
+    assert_eq!(udl.1, klaw_rec::shard_of("국립대학교규칙@국립대학교"));
+    assert_ne!(udef.1, def_line.1);
+    assert_ne!(udl.1, dl_line.1);
+
+    let _ = fs::remove_dir_all(&root);
+}

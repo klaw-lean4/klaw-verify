@@ -39,10 +39,9 @@ pub fn shard_of(key: &str) -> u32 {
     v % NSHARD
 }
 
-/// 규범·수치 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명` 접미를 첫 `@` 앞 base fam 으로
-/// 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1). 소비자 `klaw-norm` 의 `fam_group_key` 와
-/// 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
-/// 정의·기한(Def·Dl)은 기존 원본 fam 격리를 유지한다.
+/// 규범·수치(Norm·Qty) 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명`
+/// 접미를 첫 `@` 앞 base fam 으로 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1).
+/// 소비자 `klaw-norm` 의 `fam_group_key` 와 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
 pub fn fam_shard_base(fam: &str) -> &str {
     let base = match fam.split_once('@') {
         Some((base, org)) => {
@@ -53,6 +52,29 @@ pub fn fam_shard_base(fam: &str) -> &str {
     };
     assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
     base
+}
+
+/// def·dl 레코드의 자치법규 표지(`ordinance: true`)를 읽는다 (verify#3 M1, blk-1).
+/// 표지가 없는 레코드(국가법령·행정규칙·학칙, 표지 도입 전 레코드)는 거짓으로 보고 `fam@기관` 격리를 지킨다.
+/// 표지가 있으면 반드시 불리언이어야 한다(엄격 타이핑).
+pub fn record_ordinance(v: &Value) -> bool {
+    match v.get("ordinance") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(x) => panic!("키 \"ordinance\" 가 불리언이 아니다: {x}"),
+    }
+}
+
+/// def·dl 샤드 열쇠에 쓰는 fam: 자치법규(`ordinance`) 레코드만 `fam@지자체명` 접미를 base fam 으로
+/// 접고, 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌 `@기관` fam 은 원본 fam 을 유지해
+/// 격리를 지킨다. 소비자 `klaw-norm` 의 def·dl 그룹 열쇠와 같은 기준이며 빈 base·빈 접미는 거부한다.
+pub fn fam_shard_base_ordinance<'a>(fam: &'a str, ordinance: bool) -> &'a str {
+    let base = fam_shard_base(fam);
+    if ordinance {
+        base
+    } else {
+        fam
+    }
 }
 
 /// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
@@ -262,12 +284,16 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     }
     for d in &r.defs {
         if !flag_on(d.get("expired")) {
-            out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
+            out.push(("def", shard_of(&format!("{}|{}", base, g(d, "term")?)), dumps_line(d)));
         }
     }
     for d in &r.dls {
         if !flag_on(d.get("expired")) {
-            out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
+            out.push(("dl", shard_of(base), dumps_line(d)));
         }
     }
     Ok(out)
@@ -613,21 +639,68 @@ mod tests {
 
     #[test]
     fn shard_lines_group_national_and_ordinance_by_base_fam_m1() {
-        let rec = |fam: &str| rec::Records {
-            norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
-            qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
-            defs: vec![],
-            typing: vec![],
-            dls: vec![],
-            qty_dropped: 0,
-            local_reserve: Default::default(),
+        let rec = |fam: &str, ordinance: bool| {
+            // def·dl 은 자치법규 표지(`ordinance: true`)가 있는 레코드만 base fam 으로 접힌다 (verify#3 M1, blk-1).
+            let def = if ordinance {
+                json!({"fam": fam, "term": "공직자", "ordinance": true})
+            } else {
+                json!({"fam": fam, "term": "공직자"})
+            };
+            let dl = if ordinance {
+                json!({"fam": fam, "ordinance": true})
+            } else {
+                json!({"fam": fam})
+            };
+            rec::Records {
+                norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
+                qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+                defs: vec![def],
+                typing: vec![],
+                dls: vec![dl],
+                qty_dropped: 0,
+                local_reserve: Default::default(),
+            }
         };
-        let national = shard_lines(&rec("임기시험법")).unwrap();
-        let seoul = shard_lines(&rec("임기시험법@서울특별시")).unwrap();
-        // 국가법령과 조례가 같은 fam base 로 같은 샤드 번호에 모인다.
+        let national = shard_lines(&rec("임기시험법", false)).unwrap();
+        let seoul = shard_lines(&rec("임기시험법@서울특별시", true)).unwrap();
+        // 국가법령과 조례가 4종 샤드 모두 같은 fam base 로 같은 샤드 번호에 모인다.
+        assert_eq!(national.len(), 4);
         assert_eq!(national[0].1, seoul[0].1, "norm 샤드 번호");
         assert_eq!(national[1].1, seoul[1].1, "qty 샤드 번호");
+        assert_eq!(national[2].1, seoul[2].1, "def 샤드 번호");
+        assert_eq!(national[3].1, seoul[3].1, "dl 샤드 번호");
         assert_ne!(shard_of("임기시험법@서울특별시|장관|허가"), national[0].1);
+        assert_ne!(shard_of("임기시험법@서울특별시|공직자"), national[2].1);
+        assert_ne!(shard_of("임기시험법@서울특별시"), national[3].1);
+
+        // 자치법규가 아닌 `fam@부처`(행정규칙) def·dl 은 표지가 없어 원본 fam 샤드로 격리를 지킨다.
+        let admin = shard_lines(&rec("임기시험법@재외동포청", false)).unwrap();
+        assert_eq!(admin[0].1, national[0].1, "norm 은 기존대로 base fam 샤드");
+        assert_eq!(admin[1].1, national[1].1, "qty 도 기존대로 base fam 샤드");
+        assert_eq!(admin[2].1, shard_of("임기시험법@재외동포청|공직자"), "행정규칙 def 는 원본 fam 샤드");
+        assert_eq!(admin[3].1, shard_of("임기시험법@재외동포청"), "행정규칙 dl 은 원본 fam 샤드");
+        assert_ne!(admin[2].1, national[2].1);
+        assert_ne!(admin[3].1, national[3].1);
+    }
+
+    #[test]
+    fn fam_shard_base_ordinance_folds_only_autonomous_records() {
+        assert_eq!(fam_shard_base_ordinance("고성군건축조례@경상남도 고성군", true), "고성군건축조례");
+        assert_eq!(fam_shard_base_ordinance("부패방지및국민권익위원회의설치와운영에관한법률@재외동포청", false), "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청");
+        assert_eq!(fam_shard_base_ordinance("임기시험법", false), "임기시험법");
+    }
+
+    #[test]
+    fn record_ordinance_reads_missing_as_false_and_true_flag_as_true() {
+        assert!(!record_ordinance(&json!({"fam": "a"})));
+        assert!(record_ordinance(&json!({"fam": "a", "ordinance": true})));
+        assert!(!record_ordinance(&json!({"fam": "a", "ordinance": false})));
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn record_ordinance_rejects_non_bool() {
+        let _ = record_ordinance(&json!({"fam": "a", "ordinance": "true"}));
     }
 
     #[test]
