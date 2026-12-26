@@ -1,7 +1,7 @@
 //! klaw-check CLI. 입력·출력은 모두 JSONL(한 줄에 dict 하나, 파이썬 json.dumps(ensure_ascii=False) 형식).
 //!
 //! klaw-check check --laws F [--laws-wrapped] --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F]
-//!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir DIR] --faults-out F [--refs-out F]
+//!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] [--expc DIR,DIR] [--cache-dir DIR] --faults-out F [--refs-out F]
 //!     [--ok-out F] [--stats-out F] [--jobs N]
 //!
 //! 경계 규칙 (#766):
@@ -13,8 +13,9 @@
 use klaw_check::py::{dumps, Code};
 use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
-    compact_law, detc_bytes_tracked, detc_file, dup_key, glob_xml, jun_nodes, parse_basis_date,
-    parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut, DetcWitness, Law, LawIn, Wrapped,
+    compact_law, detc_bytes_tracked, detc_file, dup_key, expc_bytes_tracked, expc_file, glob_xml,
+    jun_nodes, parse_basis_date, parse_date_arg, CachedLaw, Checker, DelegOutcome, DetcFileOut,
+    DetcWitness, ExpcFileOut, ExpcWitness, Law, LawIn, Wrapped,
 };
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
@@ -70,6 +71,7 @@ struct Args {
     annex: Option<PathBuf>,
     date: String,
     detc: Vec<PathBuf>,
+    expc: Vec<PathBuf>,
     snapshot: String,
     faults_out: PathBuf,
     refs_out: Option<PathBuf>,
@@ -79,7 +81,7 @@ struct Args {
     jobs: usize,
 }
 
-const USAGE: &str = "사용법: klaw-check check --laws F --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F] [--date D] [--detc DIRS --snapshot D] [--cache-dir DIR] --faults-out F [--refs-out F] [--ok-out F] [--stats-out F] [--jobs N]";
+const USAGE: &str = "사용법: klaw-check check --laws F --refs F --deleg F (--junyong-idx F | --junyong F) [--annex F] [--date D] [--detc DIRS --snapshot D] [--expc DIRS] [--cache-dir DIR] --faults-out F [--refs-out F] [--ok-out F] [--stats-out F] [--jobs N]";
 
 fn read_opt(
     it: &mut std::iter::Peekable<std::vec::IntoIter<OsString>>,
@@ -130,6 +132,7 @@ fn parse_args() -> R<Args> {
     let mut annex: Option<PathBuf> = None;
     let mut date = String::new();
     let mut detc_raw: Option<String> = None;
+    let mut expc_raw: Option<String> = None;
     let mut snapshot = String::new();
     let mut snapshot_seen = false;
     let mut faults_out: Option<PathBuf> = None;
@@ -196,6 +199,10 @@ fn parse_args() -> R<Args> {
                 once("--detc", &mut seen)?;
                 detc_raw = Some(read_opt(&mut it, &k, inline)?);
             }
+            "--expc" => {
+                once("--expc", &mut seen)?;
+                expc_raw = Some(read_opt(&mut it, &k, inline)?);
+            }
             "--snapshot" => {
                 once("--snapshot", &mut seen)?;
                 snapshot = read_opt(&mut it, &k, inline)?;
@@ -247,6 +254,15 @@ fn parse_args() -> R<Args> {
             }
         }
     }
+    let mut expc: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = expc_raw {
+        for part in raw.split(',') {
+            if part.is_empty() {
+                return Err(format!("--expc 에 빈 항목이 있다: '{raw}'"));
+            }
+            expc.push(PathBuf::from(part));
+        }
+    }
 
     let laws = laws.ok_or("--laws 는 꼭 있어야 한다")?;
     let refs = refs.ok_or("--refs 는 꼭 있어야 한다")?;
@@ -256,8 +272,8 @@ fn parse_args() -> R<Args> {
         return Err("--junyong-idx 와 --junyong 가운데 하나만 준다".into());
     }
     if detc.is_empty() {
-        if snapshot_seen {
-            return Err("--snapshot 은 --detc 와 함께 써야 한다".into());
+        if snapshot_seen && expc.is_empty() {
+            return Err("--snapshot 은 --detc(또는 --expc)와 함께 써야 한다".into());
         }
     } else if !snapshot_seen {
         return Err("--detc 에는 --snapshot YYYYMMDD 가 필요하다".into());
@@ -284,6 +300,7 @@ fn parse_args() -> R<Args> {
         annex,
         date,
         detc,
+        expc,
         snapshot,
         faults_out,
         refs_out,
@@ -585,6 +602,15 @@ struct CachedDetcEntry {
     faults: Vec<Obj>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedExpcEntry {
+    witness: ExpcWitness,
+    read: bool,
+    #[serde(default)]
+    skip: Option<String>,
+    faults: Vec<Obj>,
+}
+
 fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(cache_root) else { return };
     let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
@@ -829,6 +855,7 @@ fn publish_cache_file(tmp: &Path, dst: &Path) -> bool {
 
 const COMPACT_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCC01\0";
 const DETC_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCD01\0";
+const EXPC_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCX01\0";
 const EDGE_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCE01\0";
 const ANNEX_ENVELOPE_MAGIC: &[u8; 8] = b"KLWCA01\0";
 const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
@@ -845,6 +872,7 @@ const CHECK_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
 ///   함께 담으므로 줄당 약 16 KiB까지 수용하는 256 MiB.
 const MAX_COMPACT_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DETC_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPC_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ANNEX_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EDGE_ENVELOPE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -890,6 +918,25 @@ fn detc_cache_key(snapshot: &str, base_nm: &str, raw: &[u8]) -> String {
 
 fn detc_cache_path(detc_dir: &Path, key: &str) -> PathBuf {
     detc_dir
+        .join(CHECK_CACHE_ENV_DIR)
+        .join(&key[0..2])
+        .join(format!("{key}.pack"))
+}
+
+fn expc_cache_key(base_nm: &str, raw: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw-check-expc-cache-v1\0");
+    h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(CHECK_SRC_HASH.as_bytes());
+    h.update((base_nm.len() as u64).to_le_bytes());
+    h.update(base_nm.as_bytes());
+    h.update((raw.len() as u64).to_le_bytes());
+    h.update(raw);
+    sha256_hex_finish(h)
+}
+
+fn expc_cache_path(expc_dir: &Path, key: &str) -> PathBuf {
+    expc_dir
         .join(CHECK_CACHE_ENV_DIR)
         .join(&key[0..2])
         .join(format!("{key}.pack"))
@@ -1218,6 +1265,8 @@ pub struct CheckCacheStats {
     pub annex_law_misses: usize,
     pub detc_hits: usize,
     pub detc_misses: usize,
+    pub expc_hits: usize,
+    pub expc_misses: usize,
     pub computed_structural_shas: usize,
 }
 
@@ -1316,6 +1365,38 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             detc_dup_dirs
         );
     }
+    let mut expc_dirs: Vec<PathBuf> = Vec::new();
+    let mut expc_dup_dirs = 0usize;
+    for d in &a.expc {
+        let c = canon_input(d, "--expc")?;
+        if !c.is_dir() {
+            return Err(format!("--expc 가 디렉터리가 아니다: {}", d.display()));
+        }
+        if expc_dirs.iter().any(|q| q == &c) {
+            expc_dup_dirs += 1;
+            continue;
+        }
+        expc_dirs.push(c);
+    }
+    let mut kept_expc_dirs: Vec<PathBuf> = Vec::new();
+    for (i, d) in expc_dirs.iter().enumerate() {
+        if expc_dirs
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && d.starts_with(q))
+        {
+            expc_dup_dirs += 1;
+            continue;
+        }
+        kept_expc_dirs.push(d.clone());
+    }
+    let expc_dirs = kept_expc_dirs;
+    if expc_dup_dirs > 0 {
+        eprintln!(
+            "klaw-check: 경고: --expc 에 같거나 다른 디렉터리에 포함된 디렉터리가 {}번 다시 나왔다 — 한 번만 본다",
+            expc_dup_dirs
+        );
+    }
     let mut outputs: Vec<(&'static str, PathBuf)> = vec![(
         "--faults-out",
         canon_output(&a.faults_out, "--faults-out")?,
@@ -1346,6 +1427,14 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 ));
             }
         }
+        for d in &expc_dirs {
+            if op.starts_with(d) {
+                return Err(format!(
+                    "출력 {ol} 가 --expc 디렉터리 안이다: {}",
+                    op.display()
+                ));
+            }
+        }
     }
     for i in 0..outputs.len() {
         for j in (i + 1)..outputs.len() {
@@ -1369,6 +1458,14 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 ));
             }
         }
+        for d in &expc_dirs {
+            if cache_c.starts_with(d) || d.starts_with(&cache_c) {
+                return Err(format!(
+                    "--cache-dir 가 --expc 디렉터리와 겹친다(캐시 정리가 입력 디렉터리를 건드리지 않게 멈춘다): {}",
+                    cache_c.display()
+                ));
+            }
+        }
         for (ol, op) in &outputs {
             if op.starts_with(&cache_c) {
                 return Err(format!(
@@ -1378,7 +1475,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             }
         }
     }
-    let want_amend = !detc_dirs.is_empty();
+    let want_amend = !detc_dirs.is_empty() || !expc_dirs.is_empty();
     let bucket_dir = a.cache_dir.as_deref().and_then(|root| {
         let vname = format!("check_v_{CHECK_SRC_HASH}");
         let bdir = root.join(&vname);
@@ -1386,6 +1483,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         fs::create_dir_all(bdir.join("edges")).ok()?;
         fs::create_dir_all(bdir.join("annex")).ok()?;
         fs::create_dir_all(bdir.join("detc").join(CHECK_CACHE_ENV_DIR)).ok()?;
+        fs::create_dir_all(bdir.join("expc").join(CHECK_CACHE_ENV_DIR)).ok()?;
         gc_check_cache_versions(root, &vname, 2);
         Some(bdir)
     });
@@ -2162,13 +2260,152 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             skip_samples.join(" / ")
         );
     }
-    // check_faults 는 klaw-check 가 결함 파일에 쓴 모든 줄(헌재결정례 결함 포함)이다 (#846).
+    // 9. 법제처·중앙부처 유권해석 ↔ 현행 행정규칙 충돌 교차 검증 (M2-S4, verify#4)
+    let mut expc_seen = 0usize;
+    let mut nexpc = 0usize;
+    let mut expc_unreadable = 0usize;
+    let mut expc_skipped = 0usize;
+    let mut expc_skip_samples: Vec<String> = Vec::new();
+    let mut expc_emitted_keys: HashSet<(String, String, i64, String, String, String)> =
+        HashSet::new();
+    let expc_cache = bucket_dir.as_ref().map(|b| b.join("expc"));
+    for d in &expc_dirs {
+        let ds = d
+            .to_str()
+            .ok_or_else(|| format!("--expc 경로가 UTF-8 이 아니다: {}", d.display()))?;
+        let g = glob_xml(ds)?;
+        expc_skipped += g.skipped.len();
+        for s in &g.skipped {
+            if expc_skip_samples.len() < 8 {
+                expc_skip_samples.push(s.clone());
+            }
+        }
+        for chunk in g.files.chunks(256) {
+            let got: Vec<R<(ExpcFileOut, bool, Option<(PathBuf, String, CachedExpcEntry)>)>> =
+                chunk
+                    .par_iter()
+                    .map(|f| {
+                        if let Some(cdir) = expc_cache.as_deref() {
+                            let skip_out = |skip: String| {
+                                Ok((
+                                    ExpcFileOut {
+                                        seen: false,
+                                        skip: Some(skip),
+                                        faults: vec![],
+                                    },
+                                    false,
+                                    None,
+                                ))
+                            };
+                            match fs::metadata(f) {
+                                Ok(m) if m.is_file() => {}
+                                Ok(_) => return skip_out("일반 파일이 아님".into()),
+                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                            }
+                            let raw = match fs::read(f) {
+                                Ok(r) => r,
+                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                            };
+                            let base_nm = Path::new(f)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(f.as_str());
+                            let key = expc_cache_key(base_nm, &raw);
+                            let cpath = expc_cache_path(cdir, &key);
+                            if let Some(entry) =
+                                read_cache_envelope_json_streaming::<CachedExpcEntry>(
+                                    &cpath,
+                                    EXPC_ENVELOPE_MAGIC,
+                                    &key,
+                                    MAX_EXPC_ENVELOPE_BYTES,
+                                )
+                            {
+                                if entry.witness.is_valid(&ck) {
+                                    return Ok((
+                                        ExpcFileOut {
+                                            seen: entry.read,
+                                            skip: entry.skip,
+                                            faults: entry.faults,
+                                        },
+                                        true,
+                                        None,
+                                    ));
+                                }
+                            }
+                            let (out, wit_opt) = expc_bytes_tracked(&ck, f, &raw)?;
+                            let store_job = wit_opt.map(|witness| {
+                                (
+                                    cpath,
+                                    key,
+                                    CachedExpcEntry {
+                                        witness,
+                                        read: out.seen,
+                                        skip: out.skip.clone(),
+                                        faults: out.faults.clone(),
+                                    },
+                                )
+                            });
+                            return Ok((out, false, store_job));
+                        }
+                        Ok((expc_file(&ck, f)?, false, None))
+                    })
+                    .collect();
+            for (g, f) in got.into_iter().zip(chunk) {
+                let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some((dst, key, entry)) = store_job {
+                    write_cache_envelope_json_tier_b(&dst, EXPC_ENVELOPE_MAGIC, &key, &entry);
+                }
+                if hit {
+                    cstats.expc_hits += 1;
+                } else {
+                    cstats.expc_misses += 1;
+                }
+                if o.seen {
+                    expc_seen += 1;
+                } else {
+                    expc_unreadable += 1;
+                    if expc_skip_samples.len() < 8 {
+                        expc_skip_samples.push(format!(
+                            "{} ({})",
+                            f,
+                            o.skip.as_deref().unwrap_or("까닭 없음")
+                        ));
+                    }
+                }
+                for x in o.faults {
+                    let dedup_k = (
+                        x.get("law").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        x.get("art").map(|v| v.to_string()).unwrap_or_default(),
+                        x.get("para").and_then(|v| v.as_i64()).unwrap_or(0),
+                        x.get("item").map(|v| v.to_string()).unwrap_or_default(),
+                        x.get("case").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        x.get("ruling").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    );
+                    if !expc_emitted_keys.insert(dedup_k) {
+                        continue;
+                    }
+                    fo.obj(&x, "--faults-out")?;
+                    nexpc += 1;
+                    nfaults += 1;
+                }
+            }
+        }
+    }
+    if expc_unreadable > 0 || expc_skipped > 0 {
+        eprintln!(
+            "klaw-check: 경고: 유권해석 파일 {}개를 읽지 못했고 {}개를 건너뛰었다(예: {})",
+            expc_unreadable,
+            expc_skipped,
+            expc_skip_samples.join(" / ")
+        );
+    }
+    // check_faults 는 klaw-check 가 결함 파일에 쓴 모든 줄(헌재결정례·유권해석 결함 포함)이다 (#846, #4).
     let ncheck = nfaults;
     let deleg_stats = format!(
         "{{\"rows\": {deleg_rows}, \"decree\": {deleg_decree}, \"received\": {deleg_received}, \"unreceived\": {deleg_unreceived}, \"no_child\": {deleg_no_child}, \"child_context\": {deleg_child_ctx}, \"other\": {deleg_other}}}"
     );
     let stats = format!(
-        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"laws_duplicate_ids\": {}, \"deleg\": {deleg_stats}}}\n",
+        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"expc_seen\": {expc_seen}, \"expc_faults\": {nexpc}, \"expc_unreadable\": {expc_unreadable}, \"expc_skipped\": {expc_skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"expc_dup_dirs\": {expc_dup_dirs}, \"laws_duplicate_ids\": {}, \"deleg\": {deleg_stats}}}\n",
         ck.dup_ids.len()
     );
     // 산출물은 모두 성공한 뒤에야 제자리로 옮긴다 (실패하면 이전 산출물이 그대로 남는다).
@@ -2295,6 +2532,7 @@ mod tests {
                 annex: None,
                 date: "20261214".into(),
                 detc: vec![detc_dir.clone()],
+                expc: Vec::new(),
                 snapshot: "20261214".into(),
                 faults_out: d.join("faults.jsonl"),
                 refs_out: Some(d.join("refs.jsonl")),
@@ -2411,6 +2649,7 @@ mod tests {
                 annex: Some(annex_p.clone()),
                 date: "20261214".into(),
                 detc: vec![detc_dir.clone()],
+                expc: Vec::new(),
                 snapshot: "20261214".into(),
                 faults_out: d.join("faults.jsonl"),
                 refs_out: Some(d.join("refs.jsonl")),
@@ -2607,6 +2846,7 @@ mod tests {
                 annex: Some(annex_p.clone()),
                 date: "20261214".into(),
                 detc: Vec::new(),
+                expc: Vec::new(),
                 snapshot: "20261214".into(),
                 faults_out: d.join("faults.jsonl"),
                 refs_out: Some(d.join("refs.jsonl")),
@@ -3078,6 +3318,7 @@ mod tests {
                 annex: None,
                 date: "20261214".into(),
                 detc: vec![detc_dir.clone()],
+                expc: Vec::new(),
                 snapshot: "20261214".into(),
                 faults_out: d.join("faults.jsonl"),
                 refs_out: Some(d.join("refs.jsonl")),
@@ -3334,6 +3575,7 @@ mod tests {
                 annex: None,
                 date: date.into(),
                 detc,
+                expc: Vec::new(),
                 snapshot: snapshot.into(),
                 faults_out: d.join("faults.jsonl"),
                 refs_out: Some(d.join("refs.jsonl")),
@@ -4093,6 +4335,105 @@ mod tests {
         assert!(open_regular_cache_file_checked(&pack, true, &precheck_md).is_none());
         assert_eq!(fs::read(&pack).unwrap(), b"regular target stays intact");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m2s4_expc_cache_stats_hits_misses_and_corrupt_pack_self_heal_inv07() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_m2s4_expc_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+        let expc_dir = root.join("expc");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&expc_dir).unwrap();
+        fs::write(
+            &laws_p,
+            "{\"id\":\"A100\",\"name\":\"캐시시험 고시\",\"kind\":\"고시\",\"doc\":\"admrul\",\"effective\":\"\",\"prom_date\":\"20240101\",\"articles\":[{\"code\":5000,\"text\":\"제5조(기준) 제한 규정.\"}]}\n",
+        )
+        .unwrap();
+        fs::write(&refs_p, "").unwrap();
+        fs::write(&deleg_p, "").unwrap();
+        fs::write(&jidx_p, "").unwrap();
+        fs::write(
+            expc_dir.join("e1.xml"),
+            "<ExpcService><안건번호>25-0901</안건번호><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명><회답>「캐시시험 고시」 제5조는 상위법령의 위임범위를 벗어나 효력이 없습니다.</회답></ExpcService>",
+        )
+        .unwrap();
+
+        let mk = |tag: &str| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261218".into(),
+                detc: Vec::new(),
+                expc: vec![expc_dir.clone()],
+                snapshot: String::new(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: None,
+                ok_out: None,
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: Some(cache_dir.clone()),
+                jobs: 2,
+            };
+            (d, a)
+        };
+
+        let (d_cold, a_cold) = mk("cold");
+        let st_cold = run_check(&a_cold).unwrap();
+        assert_eq!(st_cold.expc_misses, 1);
+        assert_eq!(st_cold.expc_hits, 0);
+
+        let (d_warm, a_warm) = mk("warm");
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!(st_warm.expc_misses, 0);
+        assert_eq!(st_warm.expc_hits, 1);
+        assert_eq!(
+            fs::read_to_string(d_cold.join("faults.jsonl")).unwrap(),
+            fs::read_to_string(d_warm.join("faults.jsonl")).unwrap()
+        );
+
+        let vdir = root
+            .join("cache")
+            .join(format!("check_v_{CHECK_SRC_HASH}"))
+            .join("expc")
+            .join(CHECK_CACHE_ENV_DIR);
+        let mut pack_path: Option<PathBuf> = None;
+        for sub in fs::read_dir(&vdir).unwrap().flatten() {
+            for ent in fs::read_dir(sub.path()).unwrap().flatten() {
+                if ent.path().extension().and_then(|s| s.to_str()) == Some("pack") {
+                    pack_path = Some(ent.path());
+                }
+            }
+        }
+        let p = pack_path.expect("KLWCX01 pack exists");
+        let mut bytes = fs::read(&p).unwrap();
+        assert_eq!(&bytes[..8], EXPC_ENVELOPE_MAGIC);
+        let last_idx = bytes.len() - 1;
+        bytes[last_idx] ^= 0xff;
+        fs::write(&p, &bytes).unwrap();
+
+        let (d_heal, a_heal) = mk("heal");
+        let st_heal = run_check(&a_heal).unwrap();
+        assert_eq!(st_heal.expc_misses, 1);
+        assert_eq!(st_heal.expc_hits, 0);
+        assert_eq!(
+            fs::read_to_string(d_cold.join("faults.jsonl")).unwrap(),
+            fs::read_to_string(d_heal.join("faults.jsonl")).unwrap()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
