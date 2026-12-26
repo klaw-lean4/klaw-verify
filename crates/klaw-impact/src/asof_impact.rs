@@ -1160,7 +1160,18 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         }
     }
     if let Some(r) = t.strip_prefix("초과") {
-        if r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with([',', ')']) {
+        // `초과` is a strict lower bound when it stands alone (followed by a boundary such as
+        // whitespace, `,`, `)`) and also when it takes the postpositions `로`/`인`/`의`
+        // (`45일 초과로`, `5명 초과인`, `45일 초과의 기간`). `초과하여`/`초과하는`/`초과하면`
+        // are already handled by the `초과하` prefix above, so only these exact postpositions
+        // are admitted here.
+        if r.is_empty()
+            || r.starts_with(char::is_whitespace)
+            || r.starts_with([',', ')'])
+            || r.starts_with("로")
+            || r.starts_with("인")
+            || r.starts_with("의")
+        {
             return BoundPolarity::Lower { strict: true };
         }
     }
@@ -1306,7 +1317,7 @@ fn extract_all_bounds(
         let m0 = caps.get(0).unwrap();
         let after = &ratio_masked[m0.end()..];
         // Avoid `1일` inside `1일당` or word fragments like `1주간지`? Allow particles/spaces.
-        if after.starts_with(is_disallowed_unit_continuation) {
+        if is_disallowed_unit_continuation(after) {
             continue;
         }
         if let Ok(n) = caps[1].parse::<i128>() {
@@ -1347,7 +1358,7 @@ fn extract_all_bounds(
     for caps in re_cnt.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
         let after = &ratio_masked[m0.end()..];
-        if after.starts_with(is_disallowed_unit_continuation) {
+        if is_disallowed_unit_continuation(after) {
             continue;
         }
         if let Ok(n) = caps[1].parse::<i128>() {
@@ -1365,24 +1376,22 @@ fn is_hangul_syllable(c: char) -> bool {
     ('\u{AC00}'..='\u{D7A3}').contains(&c)
 }
 
-fn is_disallowed_unit_continuation(c: char) -> bool {
-    // Particles/suffixes allowed right after `일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`, `는`, `이`, `가`, `도`, `만`, `에`, `의`, `간`.
-    is_hangul_syllable(c)
-        && !matches!(
-            c,
-            '로' | '으'
-                | '을'
-                | '를'
-                | '은'
-                | '는'
-                | '이'
-                | '가'
-                | '도'
-                | '만'
-                | '에'
-                | '의'
-                | '간'
-        )
+fn is_disallowed_unit_continuation(after: &str) -> bool {
+    let Some(first) = after.chars().next() else {
+        return false;
+    };
+    if !is_hangul_syllable(first) {
+        return false;
+    }
+    // Particles/suffixes allowed right after `일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`, `는`,
+    // `이`, `가`, `도`, `만`, `에`, `의`, `간`, `째`, `씩`.
+    // `짜` is admitted only as the start of `짜리` (`2인짜리`), never on its own.
+    match first {
+        '로' | '으' | '을' | '를' | '은' | '는' | '이' | '가' | '도' | '만' | '에' | '의'
+        | '간' | '째' | '씩' => false,
+        '짜' => !after.starts_with("짜리"),
+        _ => true,
+    }
 }
 
 fn parse_decimal_i128(s: &str) -> Option<(i128, i128)> {
@@ -3178,5 +3187,208 @@ mod tests {
             check_pair("보존기간은 3년 이하로 한다.", "보존기간은 5년으로 한다.").len(),
             1
         );
+
+        // validNB-1: `초과로`/`초과인`/`초과의` strict lower bounds (tie with an inclusive ceiling).
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과로 한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과의 기간으로 한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 5명 이하로 구성한다.",
+                "위원은 5명 초과인 위원으로 구성한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과로 보존한다."
+            )
+            .len(),
+            1
+        );
+        // Existing `초과하여`/standalone `초과` behavior is unchanged.
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과하여 보존한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과 보존한다."
+            )
+            .len(),
+            1
+        );
+        // Negative control: strict `초과로` on both sides agrees (no inversion).
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 초과로 한다.",
+                "보존기간은 45일 초과로 한다."
+            )
+            .len(),
+            0
+        );
+
+        // validNB-2: `째`/`씩`/`짜리` unit continuations.
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일째 보존한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair("위원은 10명 이하로 구성한다.", "위원은 15명씩 구성한다.").len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 1명 이하로 둘 수 있다.",
+                "위원은 2인짜리 조로 구성한다."
+            )
+            .len(),
+            1
+        );
+        // Negative controls: other continuations stay rejected, and `짜` alone is not `짜리`.
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일당 1회로 한다."
+            )
+            .len(),
+            0
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 5명 이하로 구성한다.",
+                "위원은 10명짜 조로 구성한다."
+            )
+            .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn inv10_subordinate_gloss_mask_and_empty_intersection_tie_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-G",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-G",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) Subordinate law-reference parenthetical gloss is masked (`제10조(1천만원 이하)`).
+        // Direct guard: masked for a subordinate unit, kept for a parent unit.
+        assert!(!mask_non_quantity_spans("제10조(1천만원 이하)", true).contains("1천만원"));
+        assert!(mask_non_quantity_spans("제10조(1천만원 이하)", false).contains("1천만원"));
+        // With the gloss masked only the subordinate's own `300만원` is extracted -> no inversion.
+        assert!(check_pair(
+            "과태료는 500만원 이하로 한다.",
+            "법 제10조(1천만원 이하)에 따른 과태료는 300만원으로 한다."
+        )
+        .is_empty());
+        // Positive control: the same citation without the parenthetical still yields the finding.
+        assert_eq!(
+            check_pair(
+                "과태료는 500만원 이하로 한다.",
+                "법 제10조에 따른 과태료는 1천만원으로 한다."
+            )
+            .len(),
+            1
+        );
+
+        // 2) Empty-intersection tie (`==`): subordinate lower bound equals statutory ceiling.
+        assert_eq!(
+            check_pair(
+                "과태료는 500만원 미만으로 한다.",
+                "과태료는 500만원 이상으로 한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "과태료는 500만원 이하로 한다.",
+                "과태료는 500만원을 초과하는 금액으로 한다."
+            )
+            .len(),
+            1
+        );
+        // Negative control: inclusive ceiling and inclusive floor meet at 500만원.
+        assert!(check_pair(
+            "과태료는 500만원 이하로 한다.",
+            "과태료는 500만원 이상으로 한다."
+        )
+        .is_empty());
+
+        // 3) Empty-intersection tie (`==`): subordinate upper bound equals statutory floor.
+        assert_eq!(
+            check_pair(
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명 미만으로 구성한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 10명을 초과하는 기준으로 구성한다.",
+                "위원은 10명 이하로 구성한다."
+            )
+            .len(),
+            1
+        );
+        // Negative control: inclusive floor and inclusive ceiling meet at 10명.
+        assert!(check_pair(
+            "위원은 10명 이상으로 구성한다.",
+            "위원은 10명 이하로 구성한다."
+        )
+        .is_empty());
     }
 }
