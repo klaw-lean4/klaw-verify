@@ -304,14 +304,29 @@ fn resolve_active_callers<'a>(
 // 1. M3-ORPHAN-CITATION
 // ---------------------------------------------------------------------------
 
+/// Total-order key over citation edges so edition-duplicate edges are always processed in
+/// the same order regardless of caller input order (`INV-04`, `INV-06`).
+fn citation_edge_total_key(
+    edge: &CitationEdge,
+) -> (OrdUnitCoord, Option<OrdUnitCoord>, &str, &str) {
+    (
+        OrdUnitCoord(edge.from.clone()),
+        edge.to.clone().map(OrdUnitCoord),
+        edge.raw_ref.as_str(),
+        edge.id.0.as_str(),
+    )
+}
+
 fn evaluate_m3_orphan_citations(
     projection: &AsOfProjection,
     citations: &[CitationEdge],
     out: &mut Vec<FindingRecord>,
 ) {
-    let mut seen: BTreeSet<(OrdUnitCoord, LogicalCoordKey, String)> = BTreeSet::new();
+    let mut ordered: Vec<&CitationEdge> = citations.iter().collect();
+    ordered.sort_by(|a, b| citation_edge_total_key(a).cmp(&citation_edge_total_key(b)));
+    let mut seen: BTreeSet<(LogicalCoordKey, LogicalCoordKey, String)> = BTreeSet::new();
 
-    for edge in citations {
+    for edge in ordered {
         let callers = resolve_active_callers(projection, &edge.from, &edge.raw_ref);
         if callers.is_empty() {
             continue;
@@ -321,22 +336,23 @@ fn evaluate_m3_orphan_citations(
         };
         let resolved_targets = collect_matching_units(projection, target);
         if resolved_targets.is_empty() {
+            let target_absent = canonicalize_absent_coord(target, projection.as_of);
             for caller in callers {
                 let dedup_key = (
-                    OrdUnitCoord(caller.coord.clone()),
-                    logical_coord_key(target),
+                    logical_coord_key(&caller.coord),
+                    logical_coord_key(&target_absent),
                     edge.raw_ref.clone(),
                 );
                 if !seen.insert(dedup_key) {
                     continue;
                 }
-                let target_canon = canonical_display_coord(target);
+                let target_canon = format_coord(&target_absent);
                 let caller_canon = canonical_display_coord(&caller.coord);
                 let finding = make_finding(
                     RULE_M3_ORPHAN_CITATION,
                     FindingGrade::A,
                     caller.coord.clone(),
-                    vec![target.clone()],
+                    vec![target_absent.clone()],
                     format!(
                         "In-force unit {caller_canon} ({}) cites {target_canon}, which is repealed or absent as of {}",
                         edge.raw_ref, projection.as_of
@@ -352,6 +368,27 @@ fn canonical_display_coord(coord: &UnitCoord) -> String {
     let mut norm_coord = coord.clone();
     norm_coord.0.raw_id = normalize_doc_id(&coord.0.raw_id, &coord.0.mst);
     format_coord(&norm_coord)
+}
+
+/// Canonicalizes an absent (not projected on `as_of`) coordinate into an edition-independent
+/// coordinate: `EFLAW_CURRENT_*` / `EFLAW_UPCOMING_*` prefixes and `_{mst}` suffixes are
+/// stripped, and `mst` / `eff_date` are neutralized to the evaluated snapshot date. Findings
+/// that carry an absent coordinate therefore never depend on which edition's edge was seen
+/// first and stay byte-identical on replay (`INV-04`, `INV-06`).
+fn canonicalize_absent_coord(coord: &UnitCoord, as_of: CalendarDate) -> UnitCoord {
+    let UnitCoord(doc, art, para, item, sub) = coord;
+    UnitCoord(
+        DocUid {
+            corpus: doc.corpus,
+            raw_id: normalize_doc_id(&doc.raw_id, &doc.mst),
+            mst: String::new(),
+            eff_date: as_of,
+        },
+        art.clone(),
+        *para,
+        item.clone(),
+        sub.clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -589,28 +626,48 @@ fn had_prior_or_active_edition_by_as_of(
         .any(|u| u.envelope.valid_window.from <= as_of && logical_coord_key(&u.coord) == target_key)
 }
 
+fn delegation_kind_rank(kind: DelegationTargetKind) -> u8 {
+    match kind {
+        DelegationTargetKind::PresidentialDecree => 1,
+        DelegationTargetKind::PrimeMinisterialOrdinance => 2,
+        DelegationTargetKind::MinisterialOrdinance => 3,
+        DelegationTargetKind::LocalOrdinance => 4,
+        DelegationTargetKind::AdminRule => 5,
+        DelegationTargetKind::Unspecified => 6,
+    }
+}
+
+/// Total-order key over delegation edges so edition-duplicate edges are always processed
+/// in the same order regardless of caller input order (`INV-04`, `INV-06`).
+fn delegation_edge_total_key(
+    edge: &DelegationEdge,
+) -> (OrdUnitCoord, Option<OrdUnitCoord>, u8, &str, &str) {
+    (
+        OrdUnitCoord(edge.from.clone()),
+        edge.to.clone().map(OrdUnitCoord),
+        delegation_kind_rank(edge.to_kind),
+        edge.raw_phrase.as_str(),
+        edge.id.0.as_str(),
+    )
+}
+
 fn evaluate_m3_delegation_gaps(
     projection: &AsOfProjection,
     full_corpus: &[AstUnit],
     delegations: &[DelegationEdge],
     out: &mut Vec<FindingRecord>,
 ) {
-    let mut seen: BTreeSet<(OrdUnitCoord, Option<LogicalCoordKey>, u8)> = BTreeSet::new();
+    let mut ordered: Vec<&DelegationEdge> = delegations.iter().collect();
+    ordered.sort_by(|a, b| delegation_edge_total_key(a).cmp(&delegation_edge_total_key(b)));
+    let mut seen: BTreeSet<(LogicalCoordKey, Option<LogicalCoordKey>, u8)> = BTreeSet::new();
 
-    for edge in delegations {
+    for edge in ordered {
         let enabling_units = collect_matching_units(projection, &edge.from);
         let enabling_active_deleg = enabling_units
             .iter()
             .any(|u| has_active_delegation_for_kind(&u.text, edge.to_kind, &edge.raw_phrase));
 
-        let kind_code = match edge.to_kind {
-            DelegationTargetKind::PresidentialDecree => 1,
-            DelegationTargetKind::PrimeMinisterialOrdinance => 2,
-            DelegationTargetKind::MinisterialOrdinance => 3,
-            DelegationTargetKind::LocalOrdinance => 4,
-            DelegationTargetKind::AdminRule => 5,
-            DelegationTargetKind::Unspecified => 6,
-        };
+        let kind_code = delegation_kind_rank(edge.to_kind);
 
         if let Some(sub_target) = &edge.to {
             let sub_units = collect_matching_units(projection, sub_target);
@@ -629,9 +686,9 @@ fn evaluate_m3_delegation_gaps(
                     let related_enabling = enabling_units
                         .first()
                         .map(|u| u.coord.clone())
-                        .unwrap_or_else(|| edge.from.clone());
+                        .unwrap_or_else(|| canonicalize_absent_coord(&edge.from, projection.as_of));
                     let dedup_key = (
-                        OrdUnitCoord(primary.clone()),
+                        logical_coord_key(&primary),
                         Some(logical_coord_key(&related_enabling)),
                         kind_code,
                     );
@@ -660,9 +717,10 @@ fn evaluate_m3_delegation_gaps(
                 }
                 (true, false) => {
                     let primary = enabling_units[0].coord.clone();
+                    let related_absent = canonicalize_absent_coord(sub_target, projection.as_of);
                     let dedup_key = (
-                        OrdUnitCoord(primary.clone()),
-                        Some(logical_coord_key(sub_target)),
+                        logical_coord_key(&primary),
+                        Some(logical_coord_key(&related_absent)),
                         kind_code,
                     );
                     if !seen.insert(dedup_key) {
@@ -672,13 +730,13 @@ fn evaluate_m3_delegation_gaps(
                         RULE_M3_DELEGATION_GAP,
                         FindingGrade::M,
                         primary.clone(),
-                        vec![sub_target.clone()],
+                        vec![related_absent.clone()],
                         format!(
                             "Enabling unit {} delegates to {:?} ({}), but target {} is missing or not yet effective as of {}",
                             canonical_display_coord(&primary),
                             edge.to_kind,
                             edge.raw_phrase,
-                            canonical_display_coord(sub_target),
+                            canonical_display_coord(&related_absent),
                             projection.as_of
                         ),
                     ));
@@ -706,8 +764,8 @@ fn evaluate_m3_delegation_gaps(
             let primary = enabling_units
                 .first()
                 .map(|u| u.coord.clone())
-                .unwrap_or_else(|| edge.from.clone());
-            let dedup_key = (OrdUnitCoord(primary.clone()), None, kind_code);
+                .unwrap_or_else(|| canonicalize_absent_coord(&edge.from, projection.as_of));
+            let dedup_key = (logical_coord_key(&primary), None, kind_code);
             if !seen.insert(dedup_key) {
                 continue;
             }
@@ -784,7 +842,7 @@ fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
 
 impl Rational128 {
     fn new(num: i128, den: i128) -> Option<Self> {
-        if den <= 0 || num <= 0 {
+        if den <= 0 || num < 0 {
             return None;
         }
         let g = gcd_i128(num, den);
@@ -909,6 +967,7 @@ enum BoundPolarity {
 fn mask_non_quantity_spans(text: &str, is_subordinate: bool) -> String {
     static RE_AMEND_TAG: OnceLock<Regex> = OnceLock::new();
     static RE_CAL_DATE: OnceLock<Regex> = OnceLock::new();
+    static RE_STANDALONE_YEAR: OnceLock<Regex> = OnceLock::new();
     static RE_LAW_REF_GLOSS: OnceLock<Regex> = OnceLock::new();
     static RE_LAW_REF: OnceLock<Regex> = OnceLock::new();
     static RE_NEG_DELTA: OnceLock<Regex> = OnceLock::new();
@@ -921,6 +980,10 @@ fn mask_non_quantity_spans(text: &str, is_subordinate: bool) -> String {
         Regex::new(r"\d{4}\s*년\s*\d{1,2}\s*월(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일")
             .unwrap()
     });
+    // Standalone Gregorian year (`2026년`, `2026년도`) is a calendar year, not a duration in
+    // months. The non-digit prefix keeps the match from starting inside a longer number.
+    let re_year = RE_STANDALONE_YEAR
+        .get_or_init(|| Regex::new(r"(^|[^0-9])(?:18|19|20|21)\d{2}\s*년").unwrap());
     let re_gloss = RE_LAW_REF_GLOSS.get_or_init(|| {
         Regex::new(r"제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?\s*\([^)]*\)").unwrap()
     });
@@ -935,6 +998,7 @@ fn mask_non_quantity_spans(text: &str, is_subordinate: bool) -> String {
 
     let mut s = re_amend.replace_all(text, " ").into_owned();
     s = re_date.replace_all(&s, " ").into_owned();
+    s = re_year.replace_all(&s, "${1} ").into_owned();
     if is_subordinate {
         s = re_gloss.replace_all(&s, " ").into_owned();
     }
@@ -995,11 +1059,7 @@ fn parse_korean_number(raw: &str) -> Option<i128> {
     if !s.is_empty() {
         total = total.checked_add(parse_sub_eok(s)?)?;
     }
-    if total > 0 {
-        Some(total)
-    } else {
-        None
-    }
+    Some(total)
 }
 
 fn parse_sub_eok(raw: &str) -> Option<i128> {
@@ -1306,11 +1366,22 @@ fn is_hangul_syllable(c: char) -> bool {
 }
 
 fn is_disallowed_unit_continuation(c: char) -> bool {
-    // Particles/postpositions allowed right after `일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`, `는`, `이`, `가`, `도`, `만`, `에`, `의`.
+    // Particles/suffixes allowed right after `일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`, `는`, `이`, `가`, `도`, `만`, `에`, `의`, `간`.
     is_hangul_syllable(c)
         && !matches!(
             c,
-            '로' | '으' | '을' | '를' | '은' | '는' | '이' | '가' | '도' | '만' | '에'
+            '로' | '으'
+                | '을'
+                | '를'
+                | '은'
+                | '는'
+                | '이'
+                | '가'
+                | '도'
+                | '만'
+                | '에'
+                | '의'
+                | '간'
         )
 }
 
@@ -2697,5 +2768,415 @@ mod tests {
         .unwrap();
         assert_eq!(rep_eok.target_findings.len(), 1);
         assert_eq!(rep_eok.target_findings[0].rule_id, RULE_M3_LIMIT_INVERSION);
+    }
+
+    #[test]
+    fn inv06_edition_duplicate_citations_and_delegations_are_order_independent_and_deduplicated() {
+        let doc = |raw_id: &str, mst: &str, eff: &str| DocUid {
+            corpus: CorpusKind::Law,
+            raw_id: raw_id.to_string(),
+            mst: mst.to_string(),
+            eff_date: date(eff),
+        };
+
+        // CX-1: current + upcoming citation edges to the same absent target unit.
+        let law_cur = mk_unit(
+            CorpusKind::Law,
+            1,
+            "EFLAW_CURRENT_123456_111111",
+            "111111",
+            "2025-01-01",
+            "제10조",
+            None,
+            "제10조 목적 규정이다.",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let law_up = mk_unit(
+            CorpusKind::Law,
+            1,
+            "EFLAW_UPCOMING_123456_222222",
+            "222222",
+            "2027-07-01",
+            "제10조",
+            None,
+            "제10조 목적 규정이다.",
+            Lifecycle::Future,
+            "2027-07-01",
+            None,
+        );
+        let dec_cur = mk_unit(
+            CorpusKind::Law,
+            2,
+            "EFLAW_CURRENT_654321_333333",
+            "333333",
+            "2025-01-01",
+            "제6조",
+            None,
+            "제6조 법 제99조에 따라 보고한다.",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let dec_up = mk_unit(
+            CorpusKind::Law,
+            2,
+            "EFLAW_UPCOMING_654321_444444",
+            "444444",
+            "2027-07-01",
+            "제6조",
+            None,
+            "제6조 법 제99조에 따라 보고한다.",
+            Lifecycle::Future,
+            "2027-07-01",
+            None,
+        );
+        let cite_cur = mk_citation(
+            dec_cur.coord.clone(),
+            UnitCoord(
+                doc("EFLAW_CURRENT_123456_111111", "111111", "2025-01-01"),
+                "제99조".to_string(),
+                None,
+                None,
+                None,
+            ),
+            "제99조",
+        );
+        let cite_up = mk_citation(
+            dec_up.coord.clone(),
+            UnitCoord(
+                doc("EFLAW_UPCOMING_123456_222222", "222222", "2027-07-01"),
+                "제99조".to_string(),
+                None,
+                None,
+                None,
+            ),
+            "제99조",
+        );
+        let law_corpus = vec![law_cur, law_up, dec_cur, dec_up];
+        let cite_fwd = analyze_as_of_impact(
+            &law_corpus,
+            &[cite_cur.clone(), cite_up.clone()],
+            &[],
+            None,
+            date("2027-07-01"),
+        )
+        .unwrap();
+        let cite_rev = analyze_as_of_impact(
+            &law_corpus,
+            &[cite_up, cite_cur],
+            &[],
+            None,
+            date("2027-07-01"),
+        )
+        .unwrap();
+        assert_eq!(
+            cite_fwd.target_findings.len(),
+            1,
+            "{:?}",
+            cite_fwd.target_findings
+        );
+        assert_eq!(cite_fwd.target_findings[0].rule_id, RULE_M3_ORPHAN_CITATION);
+        assert_eq!(
+            serde_json::to_vec(&cite_fwd).unwrap(),
+            serde_json::to_vec(&cite_rev).unwrap(),
+            "CX-1: citation edge input order changed serialized report bytes"
+        );
+        let cite_rel = &cite_fwd.target_findings[0].related_coords[0];
+        assert_eq!(cite_rel.0.raw_id, "123456");
+        assert_eq!(cite_rel.0.mst, "");
+        assert_eq!(cite_rel.0.eff_date, date("2027-07-01"));
+
+        // CX-2: current + upcoming delegation edges targeting the same absent coordinate.
+        let law_deleg = mk_unit(
+            CorpusKind::Law,
+            1,
+            "EFLAW_UPCOMING_700000_555",
+            "555",
+            "2027-01-01",
+            "제20조",
+            None,
+            "제20조 세부 기준은 대통령령으로 정한다.",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let sub_cur = mk_unit(
+            CorpusKind::Law,
+            2,
+            "EFLAW_CURRENT_700001_111",
+            "111",
+            "2025-01-01",
+            "제1조",
+            None,
+            "시행령 목적 규정이다.",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let sub_up = mk_unit(
+            CorpusKind::Law,
+            2,
+            "EFLAW_UPCOMING_700001_222",
+            "222",
+            "2027-01-01",
+            "제1조",
+            None,
+            "시행령 목적 규정이다.",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let deleg_cur = mk_delegation(
+            law_deleg.coord.clone(),
+            Some(UnitCoord(
+                doc("EFLAW_CURRENT_700001_111", "111", "2025-01-01"),
+                "제8조".to_string(),
+                None,
+                None,
+                None,
+            )),
+            DelegationTargetKind::PresidentialDecree,
+            "대통령령으로 정한다",
+        );
+        let deleg_up = mk_delegation(
+            law_deleg.coord.clone(),
+            Some(UnitCoord(
+                doc("EFLAW_UPCOMING_700001_222", "222", "2027-01-01"),
+                "제8조".to_string(),
+                None,
+                None,
+                None,
+            )),
+            DelegationTargetKind::PresidentialDecree,
+            "대통령령으로 정한다",
+        );
+        let deleg_corpus = vec![law_deleg, sub_cur, sub_up];
+        let deleg_fwd = analyze_as_of_impact(
+            &deleg_corpus,
+            &[],
+            &[deleg_cur.clone(), deleg_up.clone()],
+            None,
+            date("2027-03-01"),
+        )
+        .unwrap();
+        let deleg_rev = analyze_as_of_impact(
+            &deleg_corpus,
+            &[],
+            &[deleg_up, deleg_cur],
+            None,
+            date("2027-03-01"),
+        )
+        .unwrap();
+        assert_eq!(
+            deleg_fwd.target_findings.len(),
+            1,
+            "{:?}",
+            deleg_fwd.target_findings
+        );
+        assert_eq!(deleg_fwd.target_findings[0].rule_id, RULE_M3_DELEGATION_GAP);
+        assert_eq!(
+            serde_json::to_vec(&deleg_fwd).unwrap(),
+            serde_json::to_vec(&deleg_rev).unwrap(),
+            "CX-2: delegation edge input order changed serialized report bytes"
+        );
+        let deleg_rel = &deleg_fwd.target_findings[0].related_coords[0];
+        assert_eq!(deleg_rel.0.raw_id, "700001");
+        assert_eq!(deleg_rel.0.mst, "");
+        assert_eq!(deleg_rel.0.eff_date, date("2027-03-01"));
+
+        // CX-3: both editions' unlinked delegation edges describe one logical defect.
+        let unl_cur = mk_unit(
+            CorpusKind::Law,
+            1,
+            "EFLAW_CURRENT_810001_111",
+            "111",
+            "2025-01-01",
+            "제20조",
+            None,
+            "제20조 세부 기준은 대통령령으로 정한다.",
+            Lifecycle::Live,
+            "2025-01-01",
+            None,
+        );
+        let unl_up_full = mk_unit(
+            CorpusKind::Law,
+            1,
+            "EFLAW_UPCOMING_810001_222",
+            "222",
+            "2027-01-01",
+            "제21조",
+            None,
+            "제21조 전문 개편 규정이다.",
+            Lifecycle::Future,
+            "2027-01-01",
+            None,
+        );
+        let unl_edge_cur = mk_delegation(
+            unl_cur.coord.clone(),
+            None,
+            DelegationTargetKind::PresidentialDecree,
+            "대통령령으로 정한다",
+        );
+        let unl_edge_up = mk_delegation(
+            UnitCoord(
+                doc("EFLAW_UPCOMING_810001_222", "222", "2027-01-01"),
+                "제20조".to_string(),
+                None,
+                None,
+                None,
+            ),
+            None,
+            DelegationTargetKind::PresidentialDecree,
+            "대통령령으로 정한다",
+        );
+        let unl_corpus = vec![unl_cur, unl_up_full];
+        let unl_fwd = analyze_as_of_impact(
+            &unl_corpus,
+            &[],
+            &[unl_edge_cur.clone(), unl_edge_up.clone()],
+            None,
+            date("2027-03-01"),
+        )
+        .unwrap();
+        let unl_rev = analyze_as_of_impact(
+            &unl_corpus,
+            &[],
+            &[unl_edge_up, unl_edge_cur],
+            None,
+            date("2027-03-01"),
+        )
+        .unwrap();
+        assert_eq!(
+            unl_fwd.target_findings.len(),
+            1,
+            "CX-3: edition-duplicate unlinked delegation findings: {:?}",
+            unl_fwd.target_findings
+        );
+        assert_eq!(unl_fwd.target_findings[0].rule_id, RULE_M3_DELEGATION_GAP);
+        assert_eq!(unl_fwd.target_findings[0].primary_coord.0.raw_id, "810001");
+        assert_eq!(
+            serde_json::to_vec(&unl_fwd).unwrap(),
+            serde_json::to_vec(&unl_rev).unwrap(),
+            "CX-3: unlinked delegation edge input order changed serialized report bytes"
+        );
+    }
+
+    #[test]
+    fn inv10_quantity_particle_zero_boundary_and_standalone_gregorian_year_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-Q",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-Q",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // validNB-1: `의` and `간` unit continuations (`45일의 기간`, `45일간`, `15명의 위원`).
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일의 기간으로 한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일간 보존한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 10명 이하로 구성한다.",
+                "위원은 15명의 위원으로 구성한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일 동안 보존한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 30일 이하로 한다.",
+                "보존기간은 45일 이내로 한다."
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            check_pair("보존기간은 30일 이하로 한다.", "보존기간은 30일로 한다.").len(),
+            0
+        );
+
+        // validNB-2: zero boundary values (`0퍼센트 이하`, `0원 이하`, `0% 이하`).
+        assert_eq!(
+            check_pair("이자율은 0퍼센트 이하로 한다.", "이자율은 5퍼센트로 한다.").len(),
+            1
+        );
+        assert_eq!(
+            check_pair("과태료는 0원 이하로 한다.", "과태료는 100만원으로 한다.").len(),
+            1
+        );
+        assert_eq!(
+            check_pair("감경률은 0% 이하로 한다.", "감경률은 5%로 한다.").len(),
+            1
+        );
+        assert_eq!(
+            check_pair("과태료는 0원 이하로 한다.", "과태료는 0원으로 한다.").len(),
+            0
+        );
+
+        // Standalone Gregorian year (`YYYY년`) is a calendar year, not a duration in months.
+        assert!(check_pair(
+            "시행연도는 2026년 이하로 한다.",
+            "시행연도는 2027년으로 한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "시행연도는 2026년 이하로 한다.",
+            "시행연도는 2027년 이하로 한다."
+        )
+        .is_empty());
+        // Duration in years remains a duration (positive control).
+        assert_eq!(
+            check_pair("보존기간은 3년 이하로 한다.", "보존기간은 5년으로 한다.").len(),
+            1
+        );
     }
 }
