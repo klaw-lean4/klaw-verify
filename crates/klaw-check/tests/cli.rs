@@ -1282,7 +1282,7 @@ fn m2s3_prec_cli_positive_negative_boundaries_and_incremental_cache_zero_diff() 
     std::fs::write(
         pd.join("p_pos.xml"),
         r#"<PrecService><사건번호>2025두7777</사건번호><선고일자>2025. 8. 15.</선고일자>
-        <판결요지>가시험법 시행령 제5조 및 같은 영 제6조는 모법인 가시험법 제2조의 위임범위를 일탈하여 무효이다.</판결요지></PrecService>"#,
+        <판결요지>가시험법 시행령 제5조 및 같은 영 제6조 절차 규정은 모법인 가시험법 제2조의 위임범위를 일탈하여 무효이다.</판결요지></PrecService>"#,
     )
     .unwrap();
     std::fs::write(

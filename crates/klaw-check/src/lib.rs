@@ -4066,12 +4066,12 @@ re_static!(
 );
 re_static!(
     prec_basis_after_rx,
-    r"^\s*(?:의\s*(?:위임|취지|규정|목적|한계|범위|정신)|에\s*(?:위반|위배|저촉|반하|어긋나|근거|위임받은|수권된|수권받은|정해진|정해놓은|규정된|(?:의하여|의해서|의한|의해|의하|따라)\s*(?:위임)|(?:의하여|의해서|의해|따라)\s+[^,.;()\n]{0,30}?(?:정한|정해진|규정한|규정된|수권한|수권된|위임한|위임된|마련한|마련된))|(?:에서|이|가)\s*(?:위임한|위임하고|위임된|위임받은|수권한|수권하고|수권된|수권받은|정한|정하고|정해진|정해놓은|규정한|규정하고|규정된|예정한|허용한|마련한|마련된)|(?:으로|로)부터\s*(?:위임|수권|위임받은|수권된))"
+    r"^\s*(?:의\s*(?:위임|취지|규정|목적|한계|범위|정신)|에\s*(?:위반|위배|저촉|반하|어긋나|근거|위임받은|수권된|수권받은|정해진|정해놓은|규정된|따른|의한|근거한|근거하여|의거한|의거하여|따라|의하여|의해서|의해)|(?:을|를)\s*근거로\s*(?:한|정한|정해진|규정한|규정된|마련한|마련된)|(?:에서|이|가)\s*(?:위임한|위임하고|위임된|위임받은|수권한|수권하고|수권된|수권받은|부여한|부여하고|부여된|부여받은|정한|정하고|정해진|정해놓은|규정한|규정하고|규정된|예정한|허용한|마련한|마련된)|(?:으로|로)부터\s*(?:위임|수권|부여|위임받은|수권된|부여된|부여받은))"
 );
 
 re_static!(
     prec_target_subject_verb_rx,
-    r"^\s*(?:에서|이|가)\s*(?:위임한|위임하고|위임된|수권한|수권하고|수권된|정한|정하고|정해진|규정한|규정하고|규정된|예정한|허용한)(?:\s+있는)?\s+"
+    r"^\s*(?:(?:에서|이|가)\s*(?:위임한|위임하고|위임된|수권한|수권하고|수권된|부여한|부여된|부여받은|정한|정하고|정해진|규정한|규정하고|규정된|예정한|허용한)|에\s*(?:따른|의한|근거한)|에\s*(?:의하여|의해|따라|근거하여)\s+(?:[^,.;() ]+\s+){0,6}?(?:정한|정해진|규정한|규정된|마련한|마련된)|(?:을|를)\s*근거로\s*(?:한|정한|정해진|규정한|규정된))(?:\s+있는)?\s+"
 );
 
 /// 대상 조문이 주어인 관형절인지 본다 (#98 validNB-1).
@@ -4438,6 +4438,48 @@ fn prec_same_sub_law_before(s: &str) -> bool {
     .any(|suf| t.ends_with(suf))
 }
 
+/// '같은법시행령'·'같은 법 시행규칙'처럼 모법은 같고 하위법령 종류만 다른 지시어인지 본다
+/// (#98 validNB-2, 92누12988). 직전 하위법령에 그대로 붙이는 carryover를 막고,
+/// 모법 어간에 종류를 바꿔 붙여 풀거나 풀지 못하면 버린다.
+fn prec_same_parent_sub_suffix(s: &str) -> Option<&'static str> {
+    let t = s.trim_end();
+    const RULE: &[&str] = &[
+        "같은법시행규칙", "같은 법 시행규칙", "같은법 시행규칙", "같은 법률 시행규칙",
+        "동법시행규칙", "동 법 시행규칙", "위 법 시행규칙", "이 법 시행규칙",
+    ];
+    const DECREE: &[&str] = &[
+        "같은법시행령", "같은 법 시행령", "같은법 시행령", "같은 법률 시행령",
+        "동법시행령", "동 법 시행령", "위 법 시행령", "이 법 시행령",
+    ];
+    if RULE.iter().any(|suf| t.ends_with(suf)) {
+        return Some("시행규칙");
+    }
+    if DECREE.iter().any(|suf| t.ends_with(suf)) {
+        return Some("시행령");
+    }
+    None
+}
+
+fn prec_resolve_same_parent(
+    ck: &Checker,
+    acc: Option<&mut PrecWitnessAcc>,
+    last_li: usize,
+    suffix: &str,
+) -> Option<usize> {
+    let nm = norm(&ck.laws[last_li].name);
+    let stem = ["시행규칙", "시행령", "규칙", "조례", "고시", "훈령", "예규", "규정", "지침", "령"]
+        .iter()
+        .find_map(|suf| nm.strip_suffix(suf))?;
+    if stem.is_empty() {
+        return None;
+    }
+    let cand = norm(&format!("{stem}{suffix}"));
+    match acc {
+        Some(a) => a.probe_byname(ck, &cand),
+        None => ck.byname.get(&cand).copied(),
+    }
+}
+
 fn prec_law_before(
     ck: &Checker,
     ms: &str,
@@ -4674,17 +4716,41 @@ fn prec_targets_in_section(
                     cur = Some(li);
                     cur_old = old || detc_old_rx().is_match(between);
                     last_sub_law = Some((li, cur_old));
-                } else if let Some((lli, lold)) = last_sub_law {
+                } else {
                     let pre_lo = am_s_c.saturating_sub(24);
                     let pre_seg = &ms[mb[pre_lo]..mb[am_s_c]];
-                    if prec_same_sub_law_before(pre_seg) {
-                        cur = Some(lli);
-                        cur_old = lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
-                    } else if detc_same_law_before(pre_seg) {
-                        cur = None;
-                        last_art_ctx = None;
-                        prev_cap = None;
-                        continue;
+                    if let Some(suffix) = prec_same_parent_sub_suffix(pre_seg) {
+                        // #98 validNB-2 (92누12988): '같은법시행령'은 직전 시행규칙에
+                        // 붙이지 않는다. 모법 어간으로 풀어 찾고, 못 풀면 버린다.
+                        let resolved = last_sub_law.and_then(|(lli, lold)| {
+                            prec_resolve_same_parent(ck, acc.as_deref_mut(), lli, suffix)
+                                .map(|li| (li, lold))
+                        });
+                        match resolved {
+                            Some((li, lold)) if is_subordinate_law(&ck.laws[li]) => {
+                                cur = Some(li);
+                                cur_old =
+                                    lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                                last_sub_law = Some((li, cur_old));
+                            }
+                            _ => {
+                                cur = None;
+                                last_art_ctx = None;
+                                prev_cap = None;
+                                continue;
+                            }
+                        }
+                    } else if let Some((lli, lold)) = last_sub_law {
+                        if prec_same_sub_law_before(pre_seg) {
+                            cur = Some(lli);
+                            cur_old =
+                                lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                        } else if detc_same_law_before(pre_seg) {
+                            cur = None;
+                            last_art_ctx = None;
+                            prev_cap = None;
+                            continue;
+                        }
                     }
                 }
                 let Some(li) = cur else {
@@ -5012,6 +5078,30 @@ fn prec_bytes_inner(
                 && base.as_str() > decided.as_str()
             {
                 amended = base.clone();
+            }
+            // #98 validNB-2 (막는 문제 ③): 선고 뒤 전부개정(base_date > 선고일)된
+            // 법령의 같은 번호 조문은 판시 대상과 다른 내용일 수 있어 내지 않는다.
+            // 선고 뒤 개정 표지가 있거나 선고일을 모르면, 판시 문구가 현행 조문에
+            // 있거나 조문 제목이 판시 단위에 나올 때만 "아직 있다"고 낸다.
+            let decided8 = clen(&decided) == 8;
+            if decided8 && !base.is_empty() && base.as_str() > decided.as_str() {
+                continue;
+            }
+            let amended_after =
+                decided8 && !amended.is_empty() && amended.as_str() > decided.as_str();
+            if (amended_after || !decided8) && present.is_empty() {
+                let unit_key = phrase_key(&t.unit);
+                let title_match = body
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.split(')').next())
+                    .map(|title| phrase_key(title))
+                    .is_some_and(|title| {
+                        title.chars().count() >= 2 && unit_key.contains(&title)
+                    });
+                if !title_match {
+                    continue;
+                }
             }
             let mark = if !base.is_empty() && amended == *base {
                 "전부개정·제정"
@@ -6915,7 +7005,7 @@ mod tests {
             <선고일자>2025. 5. 20.</선고일자>
             <법원명>대법원</법원명>
             <판시사항><![CDATA[<br/>[1] 가시험법 시행령 제5조 제1항 및 같은 영 제6조가 모법인 가시험법 제10조의 위임범위를 벗어나 무효인지 여부(적극)<br/>[2] 가시험법 시행령 제3조가 위임범위를 벗어나 무효인지 여부(소극)]]></판시사항>
-            <판결요지><![CDATA[가시험법 시행령 제5조 제1항 및 같은 영 제6조는 모법인 가시험법 제10조의 위임범위를 일탈하여 무효이다. 반면 가시험법 시행령 제3조가 모법의 위임범위를 벗어나 무효라고 할 수 없다.]]></판결요지>
+            <판결요지><![CDATA[가시험법 시행령 제5조 제1항 및 같은 영 제6조의 절차 규정은 모법인 가시험법 제10조의 위임범위를 일탈하여 무효이다. 반면 가시험법 시행령 제3조가 모법의 위임범위를 벗어나 무효라고 할 수 없다.]]></판결요지>
         </PrecService>"#;
         let (o1, w1) = prec_bytes_tracked(&ck, "pos1.xml", xml_pos1.as_bytes()).unwrap();
         assert!(o1.seen && o1.skip.is_none());
@@ -7329,7 +7419,7 @@ mod tests {
                             {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
                             {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
                         ]},
-                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2026. 1. 10.>", "paras": []}
+                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2024. 1. 10.>", "paras": []}
                     ]
                 })),
                 mk_law(serde_json::json!({
@@ -7506,7 +7596,7 @@ mod tests {
                             {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
                             {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
                         ]},
-                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2026. 1. 10.>", "paras": []}
+                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2024. 1. 10.>", "paras": []}
                     ]
                 })),
                 mk_law(serde_json::json!({
@@ -7782,5 +7872,155 @@ mod tests {
             assert!(od.faults.is_empty(), "{tag}: {:?}", od.faults);
         }
     }
-}
 
+    #[test]
+    fn m2s3_prec_basis_variants_same_parent_and_reenacted_inv10() {
+        // #98 validNB-2: 근거표지 변형 FP, 실사례 리뷰 막는 문제 ②(근거 조문 지목)·
+        // ③(선고 뒤 전부개정·내용 불일치 조문의 "아직 있다" 오표기) 회귀 고정 (INV-10)
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let decree = |base: &str, art5_amend: &str| {
+            mk_law(serde_json::json!({
+                "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                "effective": "20240101", "base_date": base,
+                "articles": [
+                    {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": [
+                        {"no": 1, "text": "① 기준은 다음과 같다.", "items": [
+                            {"no": 2, "text": "2. 세부 기준", "subs": []}
+                        ]}
+                    ]},
+                    {"code": 5000, "text": format!("제5조(한도) {art5_amend}"), "paras": [
+                        {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []}
+                    ]},
+                    {"code": 9000, "text": "제9조(통보)", "paras": [
+                        {"no": 1, "text": "① 통보하여야 한다.", "items": []},
+                        {"no": 2, "text": "② 통보의 효력은 다음과 같다.", "items": []}
+                    ]}
+                ]
+            }))
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                decree("20240101", ""),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(세부기준) 기준을 정한다.", "paras": []},
+                        {"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": [
+                            {"no": 2, "text": "② 단서 규정은 다음과 같다.", "items": []}
+                        ]}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005000", "name": "나시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 9000, "text": "제9조(효력)", "paras": [
+                        {"no": 1, "text": "① 효력은 다음과 같다.", "items": []},
+                        {"no": 2, "text": "② 효력이 없는 경우는 다음과 같다.", "items": []}
+                    ]}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "006000", "name": "다시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(세부기준) 기준을 정한다.", "paras": []},
+                        {"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}
+                    ]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |ck: &Checker, tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20023</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            prec_bytes_tracked(ck, tag, xml.as_bytes()).unwrap().0.faults
+        };
+
+        // (1) 근거표지 변형 FP: 부여된/부여받은, 를 근거로 정한/한, 에 의하여 … 승인을 얻어 정한
+        // (2004두14090 문형)은 근거 시행령 제3조를 지목하지 않고 시행규칙 제4조 1건만 낸다
+        for (tag, yoji) in [
+            ("basis_buyodoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여된 범위를 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_buyobadeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여받은 범위를 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_han", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_2004du14090", "가시험법 시행령 제3조에 의하여 관계 장관의 승인을 얻어 정한 가시험법 시행규칙 제4조 제2항 단서는 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_tongbo_2016du32992", "가시험법 시행령 제9조 제1항에 따른 통보와 관련하여 나시험법 시행령 제9조 제2항은 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_tongbo_euihan", "가시험법 시행령 제9조 제1항에 의한 통보와 관련하여 나시험법 시행령 제9조 제2항은 모법의 위임범위를 벗어나 무효이다."),
+        ] {
+            let faults = prec(&ck, tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_ne!(faults[0]["law"], "002000", "{tag}: 근거 시행령 지목 금지");
+        }
+
+        // (2) 대상 주어 관형절 보존: 부여된/에 따른 뒤 머리 명사구가 주제 조사로 끝나면 대상이다
+        for (tag, yoji) in [
+            ("target_buyodoen", "가시험법 시행령 제5조에서 부여된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttareun", "가시험법 시행령 제5조에 따른 한도는 모법의 위임범위를 벗어나 무효이다."),
+        ] {
+            let faults = prec(&ck, tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+        }
+
+        // (3) 같은법시행령 (92누12988): 직전 시행규칙에 붙이지 않고 모법 어간으로 풀며,
+        // 풀지 못하면 버린다. 어느 경우든 시행규칙 제3조를 지목하지 않는다
+        let faults = prec(&ck, "same_parent_resolved",
+            "가시험법 시행규칙 제4조는 같은법시행령 제3조 제1항 제2호의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "003000");
+        assert_eq!(faults[0]["art"], 4000);
+        let faults = prec(&ck, "same_parent_unresolved",
+            "다시험법 시행규칙 제4조는 같은법시행령 제3조의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "006000");
+        assert_eq!(faults[0]["art"], 4000);
+        // 나열형: 같은법시행령 조문이 대상 절에 직접 나열되면 시행령으로 풀어 지목하고,
+        // 풀지 못하면 시행규칙 조문으로 붙이지 않고 버린다 (carryover 격리)
+        let faults = prec(&ck, "same_parent_enumerated",
+            "가시험법 시행규칙 제4조 및 같은법시행령 제3조는 모법의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        assert!(faults.iter().any(|f| f["law"] == "003000" && f["art"] == 4000), "{faults:?}");
+        assert!(faults.iter().any(|f| f["law"] == "002000" && f["art"] == 3000), "{faults:?}");
+        let faults = prec(&ck, "same_parent_enumerated_unresolved",
+            "다시험법 시행규칙 제4조 및 같은법시행령 제3조는 모법의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "006000");
+        assert_eq!(faults[0]["art"], 4000);
+
+        // (4) 선고 뒤 전부개정(base_date > 선고일)은 내지 않는다 (막는 문제 ③)
+        let ck_reenacted = Checker::new(vec![decree("20260101", "")], "20261225".to_string());
+        let faults = prec(&ck_reenacted, "reenacted_after",
+            "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.");
+        assert!(faults.is_empty(), "전부개정 뒤 같은 번호 조문은 내지 않음: {faults:?}");
+        let faults = prec(&ck_reenacted, "reenacted_title_match_still_suppressed",
+            "가시험법 시행령 제5조 제1항의 한도 규정은 모법의 위임범위를 벗어나 무효이다.");
+        assert!(faults.is_empty(), "전부개정 뒤에는 제목이 맞아도 내지 않음: {faults:?}");
+
+        // (5) 선고 뒤 개정 표지가 있으면 제목·판시 문구 일치가 확인될 때만 낸다
+        let ck_amended = Checker::new(
+            vec![decree("20240101", "<개정 2026. 1. 10.>")],
+            "20261225".to_string(),
+        );
+        let faults = prec(&ck_amended, "amended_no_match",
+            "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.");
+        assert!(faults.is_empty(), "개정 뒤 내용 불일치·미확인 조문은 내지 않음: {faults:?}");
+        let faults = prec(&ck_amended, "amended_title_match",
+            "가시험법 시행령 제5조 제1항의 한도 규정은 모법의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["kind"], "ultraViresAmendedAfter");
+        let faults = prec(&ck_amended, "amended_phrase_match",
+            "가시험법 시행령 제5조 제1항 ‘신청 한도는 과세표준 외 가산금까지 포함한다’는 모법의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["kind"], "ultraViresAmendedAfter");
+    }
+}
