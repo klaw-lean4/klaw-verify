@@ -671,19 +671,85 @@ fn is_contrastive_source_after_anin(after_anin: &str) -> bool {
     false
 }
 
+/// 부정 주장의 반박 여부를 판단할 인접 스코프만 남긴다 (#94 validNB-2 r11): 대조 전환(`그러나` 등)·
+/// 문장 종결·절 연결 어미(`-고`/`-며`/`-지만`/`-으나`/`-는데`/`-거나`) 뒤의 반박 표현은 앞 부정 주장이
+/// 아니라 다른 절·다른 주장을 향한 것이므로 스코프 밖으로 둔다. 인용 종결(`-다고`/`-라고`)은 앞 주장의
+/// 인용이므로 절 경계로 자르지 않는다.
+fn negation_claim_rejection_scope(t: &str) -> &str {
+    let mut end = t.len();
+    for w in ["그러나", "하지만", "다만", "반면", "그런데"] {
+        if let Some(i) = t.find(w) {
+            end = end.min(i);
+        }
+    }
+    for p in ['.', ';', '?', '!', '\n'] {
+        if let Some(i) = t.find(p) {
+            end = end.min(i);
+        }
+    }
+    let mut offset = 0;
+    for tok in t.split_whitespace() {
+        if let Some(i) = t[offset..].find(tok) {
+            offset += i;
+        }
+        let start = offset;
+        offset += tok.len();
+        if start >= end {
+            break;
+        }
+        let bare = tok.trim_end_matches([',', '.', '·']);
+        if bare.ends_with("다고") || bare.ends_with("라고") {
+            continue;
+        }
+        if ["고", "며", "면서", "지만", "으나", "는데", "은데", "거나"]
+            .iter()
+            .any(|e| bare.ends_with(e))
+        {
+            end = start;
+            break;
+        }
+    }
+    t[..end].trim_end()
+}
+
+/// 반박 표현 자체가 인용(`-다고`)되어 다시 부정되는 삼중부정인가 (#94 validNB-3 r11):
+/// `부정할 수 없다고 할 수 없다`, `받아들일 수 없다고 보기 어렵다` 등.
+fn is_rejection_requoted_negated(after_rejection: &str) -> bool {
+    let r = after_rejection.trim_start();
+    for tag in ["는다고", "은다고", "던다고", "다고", "라고", "고"] {
+        if let Some(rest) = r.strip_prefix(tag) {
+            if rest.starts_with(char::is_whitespace) {
+                return is_anira_litotes(rest);
+            }
+        }
+    }
+    false
+}
+
+/// 스코프 안에서 반박·부정 표현이 인용되어 다시 부정되는 삼중부정이 있는가 (#94 validNB-3 r11).
+fn has_requoted_negation(seg: &str) -> bool {
+    for neg in ["수 없", "수는 없", "수도 없", "어렵", "곤란", "않", "없"] {
+        let mut from = 0;
+        while let Some(i) = seg[from..].find(neg) {
+            let pos = from + i + neg.len();
+            if is_rejection_requoted_negated(&seg[pos..]) {
+                return true;
+            }
+            from = pos;
+        }
+    }
+    false
+}
+
 /// 명사화·인용 계사 부정(`아님을…`, `아니라고…`, `아니라는 주장…`) 뒤에서 그 부정 주장 자체가
-/// 반박되는 이중부정인가 (#94 validNB-1 r10). 반박이 없으면 명사화·인용형도 직접 계사 부정과
+/// 반박되는 이중부정인가 (#94 validNB-1 r10/r11). 반박이 없으면 명사화·인용형도 직접 계사 부정과
 /// 같은 극성이므로 억제하고, `아니라는 주장은 받아들일 수 없다`·`아니라고 할 수 없다`·
-/// `아님을 부정할 수 없다`처럼 반박이 있을 때만 위임을 보존한다. 반박 자체가 다시 부정되는
-/// 삼중부정(`…수 없는 것은 아니다`)은 보존하지 않는다.
+/// `아님을 부정할 수 없다`처럼 인접 스코프에서 반박이 있을 때만 위임을 보존한다. 반박 자체가 다시
+/// 부정되는 삼중부정(`…수 없는 것은 아니다`, `…부정할 수 없다고 할 수 없다`)은 보존하지 않는다.
 fn is_negation_claim_rejected(tail: &str) -> bool {
     let t = strip_neg_adverbs(tail);
-    // 대조 전환 뒤의 무관한 반박 표현은 앞 부정 주장의 반박으로 보지 않는다.
-    let seg = ["그러나", "하지만", "다만", "반면"]
-        .iter()
-        .filter_map(|w| t.find(w))
-        .min()
-        .map_or(t, |i| &t[..i]);
+    // 대조 전환·절 경계 뒤의 무관한 반박 표현은 앞 부정 주장의 반박으로 보지 않는다 (#94 validNB-2).
+    let seg = negation_claim_rejection_scope(t);
     if [
         "수 없는 것은 아니", "수 없는 것이 아니", "수 없는 것도 아니",
         "수 없지는 않", "수 없지도 않", "수 없지는 아니", "수 없지도 아니",
@@ -692,6 +758,10 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     .iter()
     .any(|p| seg.contains(p))
     {
+        return false;
+    }
+    // 반박 자체가 인용되어 다시 부정되는 삼중부정은 보존하지 않는다 (#94 validNB-3).
+    if has_requoted_negation(seg) {
         return false;
     }
     // `아니라고 할/말할/볼 수 없다`, `아니라고 보기 어렵다` 등 인용 직후 곡언법.
@@ -724,11 +794,15 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
 /// 위임 자체를 부정하면 위임 원자를 방출하지 않는다. 공유 경로라 대통령령 등 기존 대상도 같다.
 /// 단 명사화 주장·곡언법·이중부정·여집합 예외 위임은 위임이 서므로 억제하지 않는다.
 fn is_direct_copula_negation(rest: &str) -> bool {
-    // 계사 부정 앞 개재 부사(`사실상/실제로/명백히 아니다`)는 극성을 바꾸지 않는다 (#94 validNB-1 r10).
+    // 계사 부정 앞 개재 부사(`사실상/실제로/명백히/명백하게/분명하게/실질적으로/엄연히 아니다`)는
+    // 극성을 바꾸지 않는다 (#94 validNB-1 r10/r11).
     let mut s = strip_neg_adverbs(rest);
     loop {
         let mut stripped = None;
-        for adv in ["실제로", "명백히", "분명히", "확실히", "틀림없이"] {
+        for adv in [
+            "실제로", "명백히", "명백하게", "분명히", "분명하게", "확실히", "틀림없이",
+            "실질적으로", "엄연히",
+        ] {
             if let Some(r) = s.strip_prefix(adv) {
                 if r.starts_with(char::is_whitespace) {
                     stripped = Some(strip_neg_adverbs(r));
