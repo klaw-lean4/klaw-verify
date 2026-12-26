@@ -2,7 +2,7 @@
 //!
 //! - 권위 결론 섹션(`<회답>`, 보충적으로 `<회답>`이 적법·유효 결론이 아닐 때의 `<이유>`)만 검사하며,
 //!   질의자의 질문인 `<질의요지>`와 단순 참조 조문인 `<관련법령>`은 결함 방출 대상에서 완전히 격리한다 (`INV-05`).
-//! - 비국소 `Checker` 조회를 `ExpcWitness` (`(id, name, base_date, prom_date, kind, doc)` 6필드 + 조문·범위 프로브)로
+//! - 비국소 `Checker` 조회를 `ExpcWitness` (`(id, name, base_date, prom_date, kind, doc, old_version)` 7필드 + 조문·범위 프로브)로
 //!   추적해 행정규칙의 공포·발령일(`prom_date`), 전부개정·제정일(`base_date`), 종류(`kind`), 문서군(`doc`), 조문 본문·개정일 변경 시
 //!   과소 무효화 0을 보장한다 (`INV-04`, `INV-06`, `INV-07`).
 
@@ -322,13 +322,15 @@ expc_re_static!(
 );
 
 // `<회답>` 전체가 행정규칙의 적법·유효·적용 가능을 긍정하는 결론인지 판별한다 (`INV-05`).
+// 대상 규칙의 효력과 무관한 일반 긍정(`재신청이 가능합니다`, `타당합니다`)은 `<이유>` 폴백을
+// 억제하지 않는다. 효력·적용에 묶인 결론(위반 아님·적법·유효·효력 있음·적용/제한/거부/부과/처분 가능)만 인정한다.
 expc_re_static!(
     expc_hoedap_affirm_valid_rx,
-    r"(?:위반|위배|저촉|배치)되지\s*(?:아니합|않습|아니한|않는)|(?:벗어난다고|일탈하였다고|무효라고|효력이\s*없다고|위반된다고)\s*(?:볼|할)\s*수\s*없|(?:적법|유효)(?:합니다|하다)|(?:적용|제한|거부|부과|처분)(?:됩니다|된다|할\s*수\s*있(?:습니다|다))|(?:가능합니다|가능하다|타당합니다|타당하다)"
+    r"(?:위반|위배|저촉|배치)되지\s*(?:아니합|않습|아니한|않는)|(?:벗어난다고|일탈하였다고|무효라고|효력이\s*없다고|위반된다고)\s*(?:볼|할)\s*수\s*없|(?:적법|유효)(?:합니다|하다)|효력이\s*있(?:습니다|다)|(?:적용|제한|거부|부과|처분)(?:됩니다|된다|할\s*수\s*있(?:습니다|다)|(?:이|가)?\s*가능(?:합니다|하다))"
 );
 expc_re_static!(
     expc_hoedap_neg_valid_guard_rx,
-    r"(?:적법|유효|가능|타당)한\s*것(?:은|이)\s*아니|할\s*수\s*있는\s*것(?:은|이)\s*아니"
+    r"(?:적법|유효|가능|타당)한\s*것(?:은|이)\s*아니|할\s*수\s*있는\s*것(?:은|이)\s*아니|(?:적법|유효)하다고\s*(?:볼|할)\s*수\s*없|효력이\s*있는\s*것(?:은|이)\s*아니"
 );
 
 fn expc_hoedap_is_affirm_valid(hoedap: &str) -> bool {
@@ -1233,9 +1235,14 @@ fn expc_bytes_inner(
     };
     let root = doc.root_element();
     if root.tag_name().namespace().is_some() || !expc_is_supported_root(root.tag_name().name()) {
+        // 비지원 루트를 `seen` 으로 계상하면 비유권해석 XML 디렉터리가 경고 없이
+        // `expc_seen=N, expc_faults=0` 통과처럼 보인다 (`INV-03`). unreadable 로 계상한다.
         return Ok(ExpcFileOut {
-            seen: true,
-            skip: None,
+            seen: false,
+            skip: Some(format!(
+                "지원하지 않는 XML 루트: {}",
+                root.tag_name().name()
+            )),
             faults: vec![],
         });
     }
@@ -1261,9 +1268,10 @@ fn expc_bytes_inner(
     let hoedap = fget("회답");
     let iyu = fget("이유");
     if hoedap.is_empty() && iyu.is_empty() {
+        // 검사할 권위 결론 섹션이 없는 파일은 본 것으로 계상하지 않는다 (`INV-03`).
         return Ok(ExpcFileOut {
-            seen: true,
-            skip: None,
+            seen: false,
+            skip: Some("회답·이유 없음".into()),
             faults: vec![],
         });
     }
@@ -1347,6 +1355,8 @@ fn expc_bytes_inner(
                 continue;
             }
 
+            // 동등 경계: 개정·전부개정·공포일이 해석일자와 같으면 해석 뒤 개정이 아니므로
+            // `InForce` 로 분류하되, 세 축 모두 `amended` 에 그 날짜를 기록해 일관되게 남긴다.
             let mut amended = arts
                 .iter()
                 .map(|a| a.amend.clone())
@@ -1357,7 +1367,7 @@ fn expc_bytes_inner(
             if clen(&base) == 8
                 && base.as_str() > amended.as_str()
                 && clen(&decided) == 8
-                && base.as_str() > decided.as_str()
+                && base.as_str() >= decided.as_str()
             {
                 amended = base.clone();
                 mark = "전부개정·제정";
@@ -1366,7 +1376,7 @@ fn expc_bytes_inner(
             if clen(&prom) == 8
                 && prom.as_str() > amended.as_str()
                 && clen(&decided) == 8
-                && prom.as_str() > decided.as_str()
+                && prom.as_str() >= decided.as_str()
             {
                 amended = prom.clone();
                 mark = "공포·발령";
@@ -1416,7 +1426,10 @@ fn expc_bytes_inner(
                 ("grade", s("M")),
                 (
                     "kind",
-                    s(if after {
+                    // 해석일자를 모르면 현행 잔존을 기계 판독 필드로 단정하지 않는다.
+                    s(if clen(&decided) != 8 {
+                        "expcConflictDateUnknown"
+                    } else if after {
                         "expcConflictAmendedAfter"
                     } else {
                         "expcConflictInForce"
@@ -1958,5 +1971,152 @@ mod tests {
         );
         let (out_mid, _) = expc_bytes_tracked(&ck_mid, "25-0777.xml", expc_xml.as_bytes()).unwrap();
         assert_eq!(out_mid.faults.len(), 3);
+    }
+
+    #[test]
+    fn m2s4_expc_validnb_affirm_scope_date_equality_stats_and_unknown_date_inv03_inv05_inv10() {
+        let ck = sample_checker();
+        let iyu_conflict =
+            "「가시험 고시」 제5조는 법령의 위임 없이 신청권을 제한하여 효력이 없다.";
+        let wrap = |hoedap: &str, iyu: &str| {
+            format!(
+                "<ExpcService><안건번호>25-0901</안건번호><해석일자>20250601</해석일자>\
+                 <해석기관명>법제처</해석기관명><회답>{hoedap}</회답><이유>{iyu}</이유></ExpcService>"
+            )
+        };
+
+        // (1) INV-05: 효력과 무관한 일반 긍정(`가능합니다`·`타당합니다`)은 이유 폴백을 억제하지 않는다.
+        for generic in ["재신청이 가능합니다.", "신청인의 주장은 타당합니다."]
+        {
+            let (o, _) =
+                expc_bytes_tracked(&ck, "generic.xml", wrap(generic, iyu_conflict).as_bytes())
+                    .unwrap();
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "일반 긍정 억제 금지({generic}): {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], 5000);
+        }
+        // 대조 음성: 효력에 묶인 긍정 결론이면 이유 폴백을 계속 억제한다.
+        for affirm in [
+            "「가시험 고시」 제5조는 적법합니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하므로 신청을 거부할 수 있습니다.",
+            "「가시험 고시」 제5조는 효력이 있습니다.",
+        ] {
+            let (o, _) =
+                expc_bytes_tracked(&ck, "affirm.xml", wrap(affirm, iyu_conflict).as_bytes())
+                    .unwrap();
+            assert!(
+                o.faults.is_empty(),
+                "효력 긍정 억제 유지({affirm}): {:?}",
+                o.faults
+            );
+        }
+        // 부정 가드: `적법하다고 볼 수 없습니다`는 긍정 결론이 아니다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "neg_guard.xml",
+            wrap(
+                "「가시험 고시」 제5조는 적법하다고 볼 수 없습니다.",
+                iyu_conflict,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(o.faults.len(), 1, "부정 가드: {:?}", o.faults);
+
+        // (2) 날짜 동등 경계: 세 축(조문 개정 표지·prom_date·base_date) 모두
+        //     decided == 날짜이면 InForce 이고 amended 에 그 날짜가 기록된다.
+        let dated = |decided: &str, hoedap: &str| {
+            format!(
+                "<ExpcService><안건번호>25-0902</안건번호><해석일자>{decided}</해석일자>\
+                 <해석기관명>법제처</해석기관명><회답>{hoedap}</회답></ExpcService>"
+            )
+        };
+        let art6 = "「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.";
+        let (o, _) =
+            expc_bytes_tracked(&ck, "eq_amend.xml", dated("20260201", art6).as_bytes()).unwrap();
+        assert_eq!(o.faults.len(), 1, "{:?}", o.faults);
+        assert_eq!(o.faults[0]["kind"], "expcConflictInForce");
+        assert_eq!(o.faults[0]["amended"], "20260201");
+        // 경계 양쪽 대조: 하루 전 해석이면 AmendedAfter, 하루 뒤면 InForce.
+        let (o, _) =
+            expc_bytes_tracked(&ck, "before_amend.xml", dated("20260131", art6).as_bytes())
+                .unwrap();
+        assert_eq!(o.faults[0]["kind"], "expcConflictAmendedAfter");
+        assert_eq!(o.faults[0]["amended"], "20260201");
+        let (o, _) =
+            expc_bytes_tracked(&ck, "after_amend.xml", dated("20260202", art6).as_bytes()).unwrap();
+        assert_eq!(o.faults[0]["kind"], "expcConflictInForce");
+        assert_eq!(o.faults[0]["amended"], "20260201");
+
+        let hun7 = "「나시험 훈령」 제7조는 상위법령에 위반되어 적용할 수 없습니다.";
+        let (o, _) =
+            expc_bytes_tracked(&ck, "eq_prom.xml", dated("20260510", hun7).as_bytes()).unwrap();
+        assert_eq!(o.faults.len(), 1, "{:?}", o.faults);
+        assert_eq!(o.faults[0]["kind"], "expcConflictInForce");
+        assert_eq!(o.faults[0]["amended"], "20260510");
+
+        let base_law = mk_law(serde_json::json!({
+            "id": "2100000500001",
+            "name": "라시험 고시",
+            "kind": "고시",
+            "doc": "admrul",
+            "effective": "",
+            "prom_date": "20200101",
+            "base_date": "20260301",
+            "articles": [{"code": 9000, "text": "제9조(제한) 신청을 제한한다."}]
+        }));
+        let ck_base = Checker::new(vec![base_law], "20261218".into());
+        let ra9 = "「라시험 고시」 제9조는 법령의 위임 없이 신청을 제한하여 효력이 없습니다.";
+        let (o, _) =
+            expc_bytes_tracked(&ck_base, "eq_base.xml", dated("20260301", ra9).as_bytes()).unwrap();
+        assert_eq!(o.faults.len(), 1, "{:?}", o.faults);
+        assert_eq!(o.faults[0]["kind"], "expcConflictInForce");
+        assert_eq!(o.faults[0]["amended"], "20260301");
+
+        // (3) INV-03 통계: 비지원 루트·빈 회답/이유는 seen 이 아니라 skip 사유와 함께 계상된다.
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "wrong_root.xml",
+            "<DetcService><주문>무효이다.</주문></DetcService>".as_bytes(),
+        )
+        .unwrap();
+        assert!(!o.seen && o.faults.is_empty());
+        assert!(
+            o.skip.as_deref().unwrap_or("").contains("DetcService"),
+            "skip={:?}",
+            o.skip
+        );
+        let (o, _) = expc_bytes_tracked(
+            &ck,
+            "empty.xml",
+            "<ExpcService><안건번호>25-0903</안건번호></ExpcService>".as_bytes(),
+        )
+        .unwrap();
+        assert!(!o.seen && o.faults.is_empty());
+        assert!(o.skip.as_deref().unwrap_or("").contains("회답·이유 없음"));
+        // 대조 양성: 지원 루트에 회답이 있으면 seen 으로 계상된다.
+        let (o, _) =
+            expc_bytes_tracked(&ck, "seen.xml", wrap("재신청이 가능합니다.", "").as_bytes())
+                .unwrap();
+        assert!(o.seen && o.skip.is_none() && o.faults.is_empty());
+
+        // (4) 해석일자 미상: kind 로 현행 잔존을 단정하지 않는다.
+        let no_date = format!(
+            "<ExpcService><안건번호>25-0904</안건번호><해석기관명>법제처</해석기관명>\
+             <회답>{art6}</회답></ExpcService>"
+        );
+        let (o, _) = expc_bytes_tracked(&ck, "no_date.xml", no_date.as_bytes()).unwrap();
+        assert_eq!(o.faults.len(), 1, "{:?}", o.faults);
+        assert_eq!(o.faults[0]["kind"], "expcConflictDateUnknown");
+        assert_eq!(o.faults[0]["decided"], "");
+        assert_eq!(o.faults[0]["amended"], "20260201");
+        assert!(o.faults[0]["msg"]
+            .as_str()
+            .unwrap()
+            .contains("해석일자 없음"));
     }
 }

@@ -51,7 +51,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - `--junyong-idx`: 준용 목록의 각 항목이 `refs` 의 몇 번째 dict 인지 한 줄에 정수 하나(`{id(r): i}` 로 만든다).
   같은 객체가 아닌 준용 dict 를 따로 줄 때는 `--junyong JUNYONG.jsonl`(이때는 `alts` 로 바뀐 `dst` 가 그래프에 들어가지 않는다).
 - `--annex`: `annex_refs(laws)`.
-- `--date`: `check(..., date=)`. `--detc`·`--snapshot`: `detc_check(dirs, laws, b.eff_date)`. `--expc`: 법제처(`expc`)·중앙부처(`*CgmExpc`) 유권해석↔현행 행정규칙(`admrul`) 충돌 교차 검증(`expcConflictInForce` / `expcConflictAmendedAfter`, 두 종류 모두 `detc_check` 와 동일하게 등급 `M`).
+- `--date`: `check(..., date=)`. `--detc`·`--snapshot`: `detc_check(dirs, laws, b.eff_date)`. `--expc`: 법제처(`expc`)·중앙부처(`*CgmExpc`) 유권해석↔현행 행정규칙(`admrul`) 충돌 교차 검증(`expcConflictInForce` / `expcConflictAmendedAfter` / 해석일자 미상 시 `expcConflictDateUnknown`, 모두 `detc_check` 와 동일하게 등급 `M`).
 
 출력:
 
