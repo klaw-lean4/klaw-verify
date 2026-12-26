@@ -81,6 +81,8 @@ fn sec_name_of(k: i128) -> &'static str {
         16 => "용어연계",
         17 => "목록",
         18 => "판시사항",
+        19 => "이유",
+        20 => "전문",
         _ => "",
     }
 }
@@ -175,7 +177,7 @@ mod tests {
     use super::{ksem_label, label_art};
     use serde_json::json;
 
-    const CANON_SECS: [(i128, &str); 18] = [
+    const CANON_SECS: [(i128, &str); 20] = [
         (1, "주문"),
         (2, "판결요지"),
         (3, "결정요지"),
@@ -194,6 +196,8 @@ mod tests {
         (16, "용어연계"),
         (17, "목록"),
         (18, "판시사항"),
+        (19, "이유"),
+        (20, "전문"),
     ];
 
     #[test]
@@ -217,13 +221,20 @@ mod tests {
             );
         }
 
-        // 음성 대조(INV-10): 아직 매핑되지 않은 섹션(19·99)과 일반 조문 코드는 기존 조문 표기로 폴백한다.
-        assert_eq!(label_art(1_900_000_000), "제1900000조");
+        assert_eq!(label_art(2_099_999_999), "전문 99999의999");
         assert_eq!(
-            ksem_label(&json!({ "art": 1_900_000_000i64, "para": 1 })),
-            "제1900000조 제1항"
+            ksem_label(&json!({ "art": 2_099_999_999i64, "para": 4, "item": 3000 })),
+            "전문 99999의999 문단 4"
+        );
+
+        // 음성 대조(INV-10): 미매핑 상위 섹션(21·99·190-접두)과 일반 조문 코드는 기존 조문 표기로 폴백한다.
+        assert_eq!(label_art(2_100_000_000), "제2100000조");
+        assert_eq!(
+            ksem_label(&json!({ "art": 2_100_000_000i64, "para": 1 })),
+            "제2100000조 제1항"
         );
         assert_eq!(label_art(9_900_000_000), "제9900000조");
+        assert_eq!(label_art(19_000_000_000), "제19000000조");
         assert_eq!(label_art(1000), "제1조");
         assert_eq!(label_art(1002), "제1조의2");
         assert_eq!(
@@ -253,8 +264,10 @@ mod tests {
             }
         }
         for v in [
-            json!({ "art": 1_900_000_000i64, "para": 1 }),
+            json!({ "art": 2_099_999_999i64, "para": 4, "item": 3000 }),
+            json!({ "art": 2_100_000_000i64, "para": 1 }),
             json!({ "art": 9_900_000_000i64 }),
+            json!({ "art": 19_000_000_000i64 }),
             json!({ "art": 99_999_000i64 }),
             json!({ "art": 1000 }),
             json!({ "art": 1002, "para": 1, "item": 2003 }),
