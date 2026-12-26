@@ -1161,16 +1161,25 @@ fn classify_polarity(after: &str) -> BoundPolarity {
     }
     if let Some(r) = t.strip_prefix("초과") {
         // `초과` is a strict lower bound when it stands alone (followed by a boundary such as
-        // whitespace, `,`, `)`) and also when it takes the postpositions `로`/`인`/`의`
-        // (`45일 초과로`, `5명 초과인`, `45일 초과의 기간`). `초과하여`/`초과하는`/`초과하면`
-        // are already handled by the `초과하` prefix above, so only these exact postpositions
-        // are admitted here.
+        // whitespace, `,`, `)`) and also when it takes postpositions (`로`/`의`), copula
+        // forms (`인`/`이며`/`이고`/`이나`/`이면`, or `일` before whitespace/end such as `초과일 때`),
+        // or the conditional suffix `-시` (`초과시`, `초과시에`, `초과시부터`, excluding compound
+        // nouns like `초과시간`). `초과하여`/`초과하는`/`초과하면` are handled by `초과하` above.
+        let is_copula_il = r
+            .strip_prefix('일')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
         if r.is_empty()
             || r.starts_with(char::is_whitespace)
             || r.starts_with([',', ')'])
             || r.starts_with("로")
             || r.starts_with("인")
             || r.starts_with("의")
+            || r.starts_with("이며")
+            || r.starts_with("이고")
+            || r.starts_with("이나")
+            || r.starts_with("이면")
+            || is_copula_il
+            || is_chogwa_conditional_si(r)
         {
             return BoundPolarity::Lower { strict: true };
         }
@@ -1316,14 +1325,14 @@ fn extract_all_bounds(
     for caps in re_wd.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
         let after = &ratio_masked[m0.end()..];
-        // Avoid `1일` inside `1일당` or word fragments like `1주간지`? Allow particles/spaces.
-        if is_disallowed_unit_continuation(after) {
+        // Avoid `1일` inside `1일당` or word fragments while admitting particles and unit suffixes.
+        let Some(pol_after) = unit_continuation_tail(after) else {
             continue;
-        }
+        };
         if let Ok(n) = caps[1].parse::<i128>() {
             let days = if &caps[2] == "일" { n } else { n * 7 };
             if let Some(r) = Rational128::int(days) {
-                let pol = classify_polarity(after);
+                let pol = classify_polarity(pol_after);
                 record_bound(&mut out, LimitDimension::DurationDays, r, pol);
             }
         }
@@ -1358,12 +1367,12 @@ fn extract_all_bounds(
     for caps in re_cnt.captures_iter(&ratio_masked) {
         let m0 = caps.get(0).unwrap();
         let after = &ratio_masked[m0.end()..];
-        if is_disallowed_unit_continuation(after) {
+        let Some(pol_after) = unit_continuation_tail(after) else {
             continue;
-        }
+        };
         if let Ok(n) = caps[1].parse::<i128>() {
             if let Some(r) = Rational128::int(n) {
-                let pol = classify_polarity(after);
+                let pol = classify_polarity(pol_after);
                 record_bound(&mut out, LimitDimension::Count, r, pol);
             }
         }
@@ -1376,21 +1385,63 @@ fn is_hangul_syllable(c: char) -> bool {
     ('\u{AC00}'..='\u{D7A3}').contains(&c)
 }
 
-fn is_disallowed_unit_continuation(after: &str) -> bool {
-    let Some(first) = after.chars().next() else {
+fn is_chogwa_conditional_si(r: &str) -> bool {
+    let Some(rest) = r.strip_prefix('시') else {
         return false;
     };
-    if !is_hangul_syllable(first) {
-        return false;
+    match rest.chars().next() {
+        None => true,
+        Some(c) if !is_hangul_syllable(c) => true,
+        Some('에') => true,
+        _ => rest.starts_with("부터"),
     }
-    // Particles/suffixes allowed right after `일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`, `는`,
-    // `이`, `가`, `도`, `만`, `에`, `의`, `간`, `째`, `씩`.
-    // `짜` is admitted only as the start of `짜리` (`2인짜리`), never on its own.
-    match first {
+}
+
+fn is_allowed_unit_particle_start(c: char) -> bool {
+    matches!(
+        c,
         '로' | '으' | '을' | '를' | '은' | '는' | '이' | '가' | '도' | '만' | '에' | '의'
-        | '간' | '째' | '씩' => false,
-        '짜' => !after.starts_with("짜리"),
-        _ => true,
+    )
+}
+
+fn is_unit_suffix_boundary(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) if !is_hangul_syllable(c) => true,
+        Some(c) => is_allowed_unit_particle_start(c) || c == '인',
+    }
+}
+
+fn unit_continuation_tail(after: &str) -> Option<&str> {
+    let Some(first) = after.chars().next() else {
+        return Some(after);
+    };
+    if !is_hangul_syllable(first) {
+        return Some(after);
+    }
+    // Particles allowed right after `일`/`주`/`주일`/`명`/`인`: `로`, `으로`, `을`, `를`, `은`,
+    // `는`, `이` (also covering spaceless `이하`/`이상`/`이내`), `가`, `도`, `만`, `에`, `의`.
+    if is_allowed_unit_particle_start(first) {
+        return Some(after);
+    }
+    // Attached compound unit suffixes return the remaining tail so downstream polarity
+    // markers (`2인용 이하`, `3일분 이하`) still classify cleanly while unrelated Hangul words
+    // (`3일용역`, `3일분할`, `15명내부`, `15명내`, `10명짜`) are rejected.
+    match first {
+        '간' | '째' | '씩' => Some(&after[first.len_utf8()..]),
+        '용' | '분' => {
+            let rest = &after[first.len_utf8()..];
+            is_unit_suffix_boundary(rest).then_some(rest)
+        }
+        '짜' => {
+            let rest = after.strip_prefix("짜리")?;
+            is_unit_suffix_boundary(rest).then_some(rest)
+        }
+        '내' => {
+            let rest = after.strip_prefix("내외")?;
+            is_unit_suffix_boundary(rest).then_some(rest)
+        }
+        _ => None,
     }
 }
 
@@ -3388,6 +3439,254 @@ mod tests {
         assert!(check_pair(
             "위원은 10명 이상으로 구성한다.",
             "위원은 10명 이하로 구성한다."
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn inv10_chogwa_copula_conditional_and_attached_unit_compound_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-C",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-C",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) validNB-2: `초과이며` / `초과이고` / `초과시`(+ `초과시에`, `초과일 때`) strict lower bounds
+        // violate an inclusive ceiling at the exact tie value (`(-inf, N] \cap (N, inf) = \emptyset`).
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과이며 별도로 정한다."
+            )
+            .len(),
+            1,
+            "chogwa-imyeo tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과이고 60일 이하로 한다."
+            )
+            .len(),
+            1,
+            "chogwa-igo tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과시 보고한다."
+            )
+            .len(),
+            1,
+            "chogwa-si tie must be detected"
+        );
+        assert_eq!(
+            check_pair("보존기간은 45일 이하로 한다.", "보존기간은 45일 초과시.").len(),
+            1,
+            "clause-final chogwa-si tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 45분 초과시에 보고한다."
+            )
+            .len(),
+            1,
+            "chogwa-sie tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과시부터 적용한다."
+            )
+            .len(),
+            1,
+            "chogwa-sibuteo tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과이나 단축할 수 있다."
+            )
+            .len(),
+            1,
+            "chogwa-ina tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과이면 심의에 부친다."
+            )
+            .len(),
+            1,
+            "chogwa-imyeon tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 5명 이하로 구성한다.",
+                "위원은 5명 초과일 때 해산한다."
+            )
+            .len(),
+            1,
+            "chogwa-il ttae tie must be detected"
+        );
+        assert_eq!(
+            check_pair("위원은 5명 이하로 구성한다.", "위원은 5명 초과일.").len(),
+            1,
+            "clause-final chogwa-il tie must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과로서는 인정하지 아니한다."
+            )
+            .len(),
+            1,
+            "existing chogwa-roseo control must remain detected"
+        );
+        // Negative controls for validNB-2:
+        // - Both sides share strict lower bound `> 45일` -> non-empty intersection, 0 findings.
+        assert!(check_pair(
+            "보존기간은 45일 초과이며 별도로 정한다.",
+            "보존기간은 45일 초과이고 별도로 정한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "보존기간은 45일 초과시 보고한다.",
+            "보존기간은 45일 초과시 즉시 보고한다."
+        )
+        .is_empty());
+        // - Compound nouns `초과시간` ("overtime hours") and `초과일수` ("excess day count")
+        //   are not conditional `-시` / copula `-일`, so at tie 45 against `<= 45` they stay 0.
+        assert!(check_pair(
+            "대기시간은 45분 이하로 한다.",
+            "대기시간은 45분 초과시간을 산정한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "보존기간은 45일 이하로 한다.",
+            "보존기간은 45일 초과일수를 산정한다."
+        )
+        .is_empty());
+
+        // 2) validNB-3: attached compound unit suffixes `2인용` (`-용`), `3일분` (`-분`), `15명내외` (`-내외`).
+        assert_eq!(
+            check_pair("위원은 1명 이하로 둘 수 있다.", "위원은 2인용 설비를 둔다.").len(),
+            1,
+            "2인용 must be extracted as Count=2"
+        );
+        assert_eq!(
+            check_pair("위원은 1명 이하로 둘 수 있다.", "위원은 2인용.").len(),
+            1,
+            "clause-final 2인용 must be extracted as Count=2"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 1명 이하로 둘 수 있다.",
+                "위원은 2인용인 설비를 둔다."
+            )
+            .len(),
+            1,
+            "2인용인 copula form must be extracted as Count=2"
+        );
+        assert_eq!(
+            check_pair("객실은 2인용 이하로 한다.", "객실은 4인용으로 한다.").len(),
+            1,
+            "2인용 이하 statutory ceiling must be classified as Upper"
+        );
+        assert_eq!(
+            check_pair("투약량은 2일 이하로 한다.", "투약량은 3일분으로 한다.").len(),
+            1,
+            "3일분 must be extracted as DurationDays=3"
+        );
+        assert_eq!(
+            check_pair(
+                "투약량은 3일분 이하로 한다.",
+                "투약량은 5일분의 약제를 지급한다."
+            )
+            .len(),
+            1,
+            "3일분 이하 statutory ceiling vs 5일분의 must be detected"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 10명 이하로 구성한다.",
+                "위원은 15명내외로 구성한다."
+            )
+            .len(),
+            1,
+            "15명내외 must be extracted as Count=15 against ceiling 10"
+        );
+        assert_eq!(
+            check_pair(
+                "위원은 20명 이상으로 구성한다.",
+                "위원은 15명내외의 위원으로 구성한다."
+            )
+            .len(),
+            1,
+            "15명내외 must be extracted as Count=15 against floor 20"
+        );
+        // Negative controls for validNB-3:
+        // - Compliant quantities with the same suffixes produce 0 findings.
+        assert!(check_pair("위원은 2명 이하로 둘 수 있다.", "위원은 2인용으로 한다.").is_empty());
+        assert!(check_pair("투약량은 3일 이하로 한다.", "투약량은 3일분으로 한다.").is_empty());
+        assert!(check_pair(
+            "위원은 15명 이하로 구성한다.",
+            "위원은 15명내외로 구성한다."
+        )
+        .is_empty());
+        // - Unrelated Hangul nouns starting with `용`/`분`/`내` (`용역`, `분할`, `내부`, bare `내`) stay rejected.
+        assert!(check_pair(
+            "계약기간은 2일 이하로 한다.",
+            "계약기간은 3일용역 계약에 따른다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "납부기한은 2일 이하로 한다.",
+            "납부기한은 3일분할 납부로 한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "위원은 10명 이하로 구성한다.",
+            "위원은 15명내부 회의로 한다."
+        )
+        .is_empty());
+        assert!(check_pair("위원은 10명 이하로 구성한다.", "위원은 15명내 구성한다.").is_empty());
+        assert!(check_pair(
+            "위원은 10명 이하로 구성한다.",
+            "위원은 15명내외부 합동회의로 한다."
+        )
+        .is_empty());
+        assert!(check_pair(
+            "위원은 1명 이하로 둘 수 있다.",
+            "위원은 2인짜리부서로 둔다."
         )
         .is_empty());
     }
