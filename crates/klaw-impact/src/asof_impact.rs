@@ -1246,7 +1246,12 @@ fn classify_polarity(after: &str) -> BoundPolarity {
     let clause = after.split(['.', ';', ',', '\n']).next().unwrap_or("");
     let t = clause.trim_start();
 
-    if t.starts_with("미만") {
+    if let Some(tail) = t.strip_prefix("미만") {
+        // `미만족` is `미`+`만족` (dissatisfaction), not the strict upper bound `미만`;
+        // a spaceless hedge after `미만` must end at a word/particle boundary.
+        if tail.starts_with('족') || !hedge_tail_boundary_ok(tail) {
+            return BoundPolarity::Fixed;
+        }
         return BoundPolarity::Upper { strict: true };
     }
     for up_inc in [
@@ -1271,7 +1276,10 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         "을 상한으로",
         "를 상한으로",
     ] {
-        if t.starts_with(up_inc) {
+        if let Some(tail) = t.strip_prefix(up_inc) {
+            if tail.starts_with('족') || !hedge_tail_boundary_ok(tail) {
+                return BoundPolarity::Fixed;
+            }
             return BoundPolarity::Upper { strict: false };
         }
     }
@@ -1298,7 +1306,9 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         // forms (`인`/`이며`/`이고`/`이나`/`이면`/`이다`/`입니다`/`이므로`/`이거나`/`이라서`/
         // `이지`, or `일` before whitespace/end or `때`/`경우`/`수록`/`지라도`/`망정` such as
         // `초과일 때`, `초과일때`, `초과일경우`, `초과일때까지`, `초과일경우부터`), the nominal
-        // form `함`/`함이`, passive forms (`초과된`, `초과되는`, `초과됨`, unless negated as
+        // form `함`/`함이` or `임` with a particle (`초과임이`/`초과임에도`/`초과임을`,
+        // excluding compounds such as `초과임대`), a spaceless hedge (`초과남짓`/`초과안팎`/
+        // `초과쯤`), passive forms (`초과된`, `초과되는`, `초과됨`, unless negated as
         // in `초과되지 않는`), or the conditional suffix `-시` (`초과시`, `초과시에`,
         // `초과시부터`, excluding compound nouns like `초과시간`/`초과액`).
         // `초과하여`/`초과하는`/`초과하면` are handled by `초과하` above.
@@ -1317,6 +1327,8 @@ fn classify_polarity(after: &str) -> BoundPolarity {
             || r.starts_with("의")
             || is_chogwa_copula_i(r)
             || is_chogwa_nominal_ham(r)
+            || is_chogwa_nominal_im(r)
+            || strip_hedge_suffix(r).is_some()
             || is_chogwa_copula_il(r)
             || is_chogwa_conditional_si(r)
         {
@@ -1324,7 +1336,10 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         }
     }
     for low_inc in ["이상", "부터", "을 하한으로", "를 하한으로"] {
-        if t.starts_with(low_inc) {
+        if let Some(tail) = t.strip_prefix(low_inc) {
+            if tail.starts_with('족') || !hedge_tail_boundary_ok(tail) {
+                return BoundPolarity::Fixed;
+            }
             return BoundPolarity::Lower { strict: false };
         }
     }
@@ -1605,6 +1620,13 @@ fn is_chogwa_nominal_ham(r: &str) -> bool {
     r.strip_prefix('함').is_some_and(is_unit_suffix_boundary)
 }
 
+/// Nominal `임` after `초과` (`초과임이`, `초과임에도`, `초과임을`, `초과임으로`),
+/// requiring a word or particle boundary so compounds such as `초과임대`/`초과임차`
+/// stay rejected.
+fn is_chogwa_nominal_im(r: &str) -> bool {
+    r.strip_prefix('임').is_some_and(is_unit_suffix_boundary)
+}
+
 fn is_chogwa_copula_il(r: &str) -> bool {
     let Some(rest) = r.strip_prefix('일') else {
         return false;
@@ -1674,7 +1696,29 @@ fn strip_hedge_suffix(rest: &str) -> Option<&str> {
     None
 }
 
+/// True unless `tail` starts with a spaceless hedge (`쯤`/`내외`/`정도`/`안팎`/`남짓`)
+/// that does not end at a word/particle boundary (e.g. `쯤계`, `정도계`, `남짓계`).
+fn hedge_tail_boundary_ok(tail: &str) -> bool {
+    let hedge_start = tail.starts_with('쯤')
+        || ["내외", "정도", "안팎", "남짓"]
+            .iter()
+            .any(|form| tail.starts_with(form));
+    !hedge_start || strip_hedge_suffix(tail).is_some()
+}
+
 fn unit_continuation_tail(after: &str) -> Option<&str> {
+    // A polarity marker directly followed by `족` (`미만족` = `미`+`만족`) or by a
+    // hedge compound without a boundary (`이상쯤계`, `초과남짓계`) is not a bound at
+    // all; reject the quantity instead of recording it as a fixed value.
+    let trimmed = after.trim_start();
+    for prefix in ["미만", "이하", "이내", "이상", "초과", "부터", "까지"] {
+        if let Some(tail) = trimmed.strip_prefix(prefix) {
+            if tail.starts_with('족') || !hedge_tail_boundary_ok(tail) {
+                return None;
+            }
+            break;
+        }
+    }
     let Some(first) = after.chars().next() else {
         return Some(after);
     };
@@ -1714,14 +1758,17 @@ fn unit_continuation_tail(after: &str) -> Option<&str> {
             is_unit_suffix_boundary(rest).then_some(rest)
         }
         // Spaceless polarity suffixes (`45일미만으로`, `45일부터로`, `45일까지로`,
-        // `15명미만`/`부터`/`까지`) forward to polarity classification, requiring a
-        // word/particle boundary after the suffix.
+        // `15명미만`/`부터`/`까지`), optionally followed by a spaceless hedge
+        // (`10명미만쯤`, `10명미만정도`, `45일부터쯤`), forward to polarity
+        // classification, requiring a word/particle boundary after the suffix/hedge.
         '미' | '부' | '까' => ["미만", "부터", "까지"]
             .iter()
             .any(|form| {
-                after
-                    .strip_prefix(form)
-                    .is_some_and(|tail| is_unit_suffix_boundary(tail) || tail.starts_with('일'))
+                after.strip_prefix(form).is_some_and(|tail| {
+                    is_unit_suffix_boundary(tail)
+                        || tail.starts_with('일')
+                        || strip_hedge_suffix(tail).is_some()
+                })
             })
             .then_some(after),
         // Spaceless hedging suffixes: `15명쯤`, `15명내외`, `15명내외쯤`, `15명정도`,
@@ -4690,6 +4737,216 @@ mod tests {
         assert!(check_pair(
             "보존기간은 45일 이하로 한다.",
             "보존기간은 45일 초과될 수 없다."
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn inv10_polarity_hedge_chogwa_im_and_mimanjok_guards() {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-V8",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-V8",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) Spaceless hedge directly after a polarity marker keeps that polarity:
+        //    `미만쯤`/`미만정도` strict upper, `초과남짓`/`초과안팎` strict lower,
+        //    `이상쯤` inclusive lower, `이하쯤` inclusive upper, `부터쯤`/`까지쯤`.
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명미만쯤으로 구성한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명미만정도로 구성한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명미만안팎으로 구성한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과남짓으로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과안팎으로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과남짓으로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과쯤으로 한다.",
+            ),
+            (
+                "위원은 10명 미만으로 구성한다.",
+                "위원은 10명이상쯤으로 구성한다.",
+            ),
+            (
+                "위원은 10명 미만으로 구성한다.",
+                "위원은 10명이상정도로 구성한다.",
+            ),
+            (
+                "위원은 10명 초과로 구성한다.",
+                "위원은 10명이하쯤으로 구성한다.",
+            ),
+            (
+                "보존기간은 45일 미만으로 한다.",
+                "보존기간은 45일부터쯤으로 한다.",
+            ),
+            (
+                "보존기간은 45일 초과로 한다.",
+                "보존기간은 45일까지쯤으로 한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "spaceless hedge after polarity must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: compliant bounds admit the hedged polarity value, and
+        // hedge compounds without a boundary stay rejected.
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 9명 이상으로 구성한다.",
+                "위원은 10명미만쯤으로 구성한다.",
+            ),
+            (
+                "보존기간은 46일 이하로 한다.",
+                "보존기간은 45일초과남짓으로 한다.",
+            ),
+            (
+                "위원은 11명 미만으로 구성한다.",
+                "위원은 10명이상쯤으로 구성한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명미만쯤계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명미만정도계로 구성한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과남짓계로 한다.",
+            ),
+            (
+                "위원은 10명 미만으로 구성한다.",
+                "위원은 10명이상쯤계로 구성한다.",
+            ),
+            (
+                "위원은 10명 초과로 구성한다.",
+                "위원은 10명이하정도계로 구성한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "compliant/compound hedge form must not be detected: {sub_txt}"
+            );
+        }
+
+        // 2) Nominal `초과임-` (`임이`/`임에도`/`임을`/`임으로`) is a strict lower bound.
+        for sub_txt in [
+            "보존기간은 45일 초과임이 확인되면 보고한다.",
+            "보존기간은 45일 초과임에도 보고한다.",
+            "보존기간은 45일 초과임을 보고한다.",
+            "보존기간은 45일 초과임으로 보고한다.",
+            "보존기간은 45일초과임이 확인되면 보고한다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "chogwa-im nominal tie must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: compounds `초과임대`/`초과임차` stay rejected and a
+        // compliant ceiling admits `> 45일`.
+        for sub_txt in [
+            "보존기간은 45일 초과임대로 산정한다.",
+            "보존기간은 45일 초과임차로 산정한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).is_empty(),
+                "chogwa-im compound must stay rejected: {sub_txt}"
+            );
+        }
+        assert!(check_pair(
+            "보존기간은 46일 이하로 한다.",
+            "보존기간은 45일 초과임이 확인되면 보고한다."
+        )
+        .is_empty());
+
+        // 3) `미만족` (`미`+`만족`) is not the strict upper bound `미만`, spaced or not,
+        //    even against a floor above the quantity (no fixed-value leak).
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명 미만족으로 구성한다.",
+            ),
+            (
+                "위원은 11명 이상으로 구성한다.",
+                "위원은 10명 미만족으로 구성한다.",
+            ),
+            (
+                "위원은 11명 이상으로 구성한다.",
+                "위원은 10명미만족으로 구성한다.",
+            ),
+            (
+                "보존기간은 46일 이상으로 한다.",
+                "보존기간은 45일 미만족으로 한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "mimanjok must not be read as a 미만 bound: {sub_txt}"
+            );
+        }
+        // Positive control: the real `미만` bound still detects at the tie value,
+        // and `초과족` remains a non-bound at the tie value.
+        assert_eq!(
+            check_pair(
+                "위원은 10명 이상으로 구성한다.",
+                "위원은 10명 미만으로 구성한다."
+            )
+            .len(),
+            1,
+            "real miman tie must still be detected"
+        );
+        assert!(check_pair(
+            "위원은 10명 이하로 구성한다.",
+            "위원은 10명 초과족으로 구성한다."
         )
         .is_empty());
     }
