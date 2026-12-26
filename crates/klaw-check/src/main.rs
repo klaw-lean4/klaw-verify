@@ -608,7 +608,22 @@ struct CachedExpcEntry {
     read: bool,
     #[serde(default)]
     skip: Option<String>,
+    #[serde(default)]
+    explicit_case: bool,
     faults: Vec<Obj>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ExpcEmittedKey {
+    law: String,
+    art: String,
+    para: i64,
+    item: String,
+    org: String,
+    case: String,
+    decided: String,
+    kind: String,
+    ruling: String,
 }
 
 fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
@@ -2266,8 +2281,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut expc_unreadable = 0usize;
     let mut expc_skipped = 0usize;
     let mut expc_skip_samples: Vec<String> = Vec::new();
-    let mut expc_emitted_keys: HashSet<(String, String, i64, String, String, String)> =
-        HashSet::new();
+    let mut expc_emitted_keys: HashSet<ExpcEmittedKey> = HashSet::new();
     let expc_cache = bucket_dir.as_ref().map(|b| b.join("expc"));
     for d in &expc_dirs {
         let ds = d
@@ -2291,6 +2305,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                     ExpcFileOut {
                                         seen: false,
                                         skip: Some(skip),
+                                        explicit_case: false,
                                         faults: vec![],
                                     },
                                     false,
@@ -2325,6 +2340,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                         ExpcFileOut {
                                             seen: entry.read,
                                             skip: entry.skip,
+                                            explicit_case: entry.explicit_case,
                                             faults: entry.faults,
                                         },
                                         true,
@@ -2341,6 +2357,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                         witness,
                                         read: out.seen,
                                         skip: out.skip.clone(),
+                                        explicit_case: out.explicit_case,
                                         faults: out.faults.clone(),
                                     },
                                 )
@@ -2373,16 +2390,48 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     }
                 }
                 for x in o.faults {
-                    let dedup_k = (
-                        x.get("law").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        x.get("art").map(|v| v.to_string()).unwrap_or_default(),
-                        x.get("para").and_then(|v| v.as_i64()).unwrap_or(0),
-                        x.get("item").map(|v| v.to_string()).unwrap_or_default(),
-                        x.get("case").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        x.get("ruling").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    );
-                    if !expc_emitted_keys.insert(dedup_k) {
-                        continue;
+                    // 명시적 사건번호 태그가 있는 안건만 디렉터리 간 중복 사본을 접으며,
+                    // 기관·해석일자·결함 종류까지 키에 포함해 동명 파일명(`basename`) 폴백이나
+                    // 부처 간 일련번호 충돌로 서로 다른 결함이 침묵 병합되지 않게 한다 (`INV-03`, `INV-06`).
+                    if o.explicit_case {
+                        let dedup_k = ExpcEmittedKey {
+                            law: x
+                                .get("law")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            art: x.get("art").map(|v| v.to_string()).unwrap_or_default(),
+                            para: x.get("para").and_then(|v| v.as_i64()).unwrap_or(0),
+                            item: x.get("item").map(|v| v.to_string()).unwrap_or_default(),
+                            org: x
+                                .get("org")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            case: x
+                                .get("case")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            decided: x
+                                .get("decided")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            kind: x
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            ruling: x
+                                .get("ruling")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        };
+                        if !expc_emitted_keys.insert(dedup_k) {
+                            continue;
+                        }
                     }
                     fo.obj(&x, "--faults-out")?;
                     nexpc += 1;

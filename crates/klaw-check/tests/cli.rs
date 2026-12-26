@@ -1365,3 +1365,103 @@ fn m2s4_expc_cli_cross_verify_cache_roundtrip_prom_date_invalidation_and_guards(
     assert_eq!(mut_lines[1]["kind"], "expcConflictAmendedAfter");
     assert_eq!(mut_lines[1]["amended"], "20260301");
 }
+
+#[test]
+fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10() {
+    let c = Case::new("m2s4_expc_dedup_r2");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    let cache_dir = c.mkdir("cache");
+
+    let laws = concat!(
+        r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+        "\n",
+        r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":6000,"text":"제6조(수수료) 수수료를 부과한다. <개정 2026. 2. 1.>"},{"code":5000,"text":"제5조(제한) 신청을 제한한다."}]}"#,
+        "\n"
+    );
+    let laws_p = c.write("laws.jsonl", laws);
+    let refs_p = c.write("refs.jsonl", "");
+    let deleg_p = c.write("deleg.jsonl", "");
+    let jidx_p = c.write("jidx.txt", "");
+
+    // (1) validNB-3 (P7): 사건번호 태그가 없는 동명 파일(01.xml)의 서로 다른 해석일자(AmendedAfter vs InForce)가 침묵 병합되면 안 된다.
+    c.write(
+        "d1/01.xml",
+        r#"<ExpcService><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/01.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
+    // (2) 사건번호 태그가 없는 동명 파일(02.xml)은 해석일자가 같아도 공식 사건번호가 없으므로 디렉터리 간 병합하지 않는다.
+    c.write(
+        "d1/02.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/02.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 무효입니다.</회답></ExpcService>"#,
+    );
+
+    // (3) 명시적 사건번호·기관·해석일자가 동일한 중복 사본은 1건으로 접되, 기관 또는 해석일자가 다른 별개 안건은 모두 보존한다.
+    let same_case = r#"<ExpcService><안건번호>25-0999</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 상위법령에 위반되어 적용할 수 없습니다.</회답></ExpcService>"#;
+    c.write("d1/03_a.xml", same_case);
+    c.write("d2/03_b.xml", same_case);
+
+    c.write(
+        "d1/04_env.xml",
+        r#"<CgmExpcService><법령해석일련번호>100</법령해석일련번호><회신일자>20261201</회신일자><해석기관명>환경부</해석기관명><회답>「가시험 고시」 제6조는 상위법령에 위반되어 적용할 수 없습니다.</회답></CgmExpcService>"#,
+    );
+    c.write(
+        "d2/04_molit.xml",
+        r#"<CgmExpcService><법령해석일련번호>100</법령해석일련번호><회신일자>20261201</회신일자><해석기관명>국토교통부</해석기관명><회답>「가시험 고시」 제6조는 상위법령에 위반되어 적용할 수 없습니다.</회답></CgmExpcService>"#,
+    );
+
+    c.write(
+        "d1/05_old.xml",
+        r#"<ExpcService><안건번호>25-0800</안건번호><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/05_new.xml",
+        r#"<ExpcService><안건번호>25-0800</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
+    for tag in ["cold", "warm"] {
+        let args = vec![
+            "--laws".to_string(),
+            laws_p.clone(),
+            "--refs".into(),
+            refs_p.clone(),
+            "--deleg".into(),
+            deleg_p.clone(),
+            "--junyong-idx".into(),
+            jidx_p.clone(),
+            "--expc".into(),
+            format!("{d1},{d2}"),
+            "--snapshot".into(),
+            "20261218".into(),
+            "--cache-dir".into(),
+            cache_dir.clone(),
+            "--faults-out".into(),
+            c.s(&format!("{tag}_faults.jsonl")),
+            "--stats-out".into(),
+            c.s(&format!("{tag}_stats.json")),
+        ];
+        let o = c.run(&args);
+        assert_eq!(code(&o), 0, "{tag} failed: {}", stderr(&o));
+    }
+
+    assert_eq!(c.read("cold_faults.jsonl"), c.read("warm_faults.jsonl"));
+    assert_eq!(c.read("cold_stats.json"), c.read("warm_stats.json"));
+
+    let st: serde_json::Value = serde_json::from_str(c.read("cold_stats.json").trim()).unwrap();
+    assert_eq!(st["expc_seen"], 10);
+    // (1) 2건 + (2) 2건 + (3-same) 1건 + (3-org-distinct) 2건 + (3-decided-distinct) 2건 = 총 9건
+    assert_eq!(
+        st["expc_faults"],
+        9,
+        "faults={}",
+        c.read("cold_faults.jsonl")
+    );
+}

@@ -326,11 +326,11 @@ expc_re_static!(
 // 억제하지 않는다. 효력·적용에 묶인 결론(위반 아님·적법·유효·효력 있음·적용/제한/거부/부과/처분 가능)만 인정한다.
 expc_re_static!(
     expc_hoedap_affirm_valid_rx,
-    r"(?:위반|위배|저촉|배치)되지\s*(?:아니합|않습|아니한|않는)|(?:벗어난다고|일탈하였다고|무효라고|효력이\s*없다고|위반된다고)\s*(?:볼|할)\s*수\s*없|(?:적법|유효)(?:합니다|하다)|효력이\s*있(?:습니다|다)|(?:적용|제한|거부|부과|처분)(?:됩니다|된다|할\s*수\s*있(?:습니다|다)|(?:이|가)?\s*가능(?:합니다|하다))"
+    r"(?:(?:위반|위배|저촉|배치)되지|(?:위반|위배)(?:하지|치))\s*(?:아니합|아니한|아니하(?:므로|여|고|며|였)|않습|않는|않(?:으므로|아|고|며|았|음))|(?:무효|위법|불법|위반|위배|저촉)(?:이|가|은|는|이라\s*할\s*것(?:은|이)|라\s*할\s*것(?:은|이))?\s*(?:아닙니다|아니다|아니라\s*할\s*것)|효력이\s*없는\s*것(?:은|이|도)\s*(?:아닙니다|아니다)|(?:벗어난다고|벗어났다고|일탈하였다고|일탈했다고|무효라고|효력이\s*없다고|위반된다고|위반하였다고|위배된다고|저촉된다고)\s*(?:(?:볼|할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵)|(?:적법|유효)(?:합니다|하다)|효력이\s*있(?:습니다|다)|(?:적용|제한|거부|부과|처분)(?:됩니다|된다|할\s*수\s*있(?:습니다|다)|(?:이|가)?\s*가능(?:합니다|하다))"
 );
 expc_re_static!(
     expc_hoedap_neg_valid_guard_rx,
-    r"(?:적법|유효|가능|타당)한\s*것(?:은|이)\s*아니|할\s*수\s*있는\s*것(?:은|이)\s*아니|(?:적법|유효)하다고\s*(?:볼|할)\s*수\s*없|효력이\s*있는\s*것(?:은|이)\s*아니"
+    r"(?:적법|유효|가능|타당)한\s*것(?:은|이|도)\s*아니|(?:적법|유효|가능)(?:하다고|하다)\s*(?:(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵|할\s*것(?:은|이|도)\s*아니)|효력이\s*있(?:는\s*것(?:은|이|도)\s*아니|(?:다고|다)\s*(?:(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵|할\s*것(?:은|이|도)\s*아니))|할\s*수\s*있(?:는\s*것(?:은|이|도)\s*아니|(?:다고|다)\s*(?:(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵|할\s*것(?:은|이|도)\s*아니))|(?:적용|제한|거부|부과|처분)(?:되는\s*것(?:은|이|도)\s*아니|(?:된다고|된다)\s*(?:(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵|할\s*것(?:은|이|도)\s*아니))|(?:(?:위반|위배|저촉|배치)되지|(?:위반|위배)(?:하지|치))\s*(?:아니하|아니한|않|않는)(?:다고|다)?\s*(?:(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|보기(?:는|도)?\s*어렵)"
 );
 
 fn expc_hoedap_is_affirm_valid(hoedap: &str) -> bool {
@@ -1137,6 +1137,9 @@ fn expc_targets_in_section(
 pub struct ExpcFileOut {
     pub seen: bool,
     pub skip: Option<String>,
+    /// 사건번호 4개 태그(`안건번호`·`법령해석일련번호`·`해석례일련번호`·`민원법령해석일련번호`) 중
+    /// 하나에서 명시적 식별자를 읽었으면 `true`, 모두 비어 `basename` 으로 폴백했으면 `false`.
+    pub explicit_case: bool,
     pub faults: Vec<Obj>,
 }
 
@@ -1147,6 +1150,7 @@ pub fn expc_file(ck: &Checker, f: &str) -> R<ExpcFileOut> {
             return Ok(ExpcFileOut {
                 seen: false,
                 skip: Some("일반 파일이 아님".into()),
+                explicit_case: false,
                 faults: vec![],
             })
         }
@@ -1154,6 +1158,7 @@ pub fn expc_file(ck: &Checker, f: &str) -> R<ExpcFileOut> {
             return Ok(ExpcFileOut {
                 seen: false,
                 skip: Some(format!("읽기 실패: {e}")),
+                explicit_case: false,
                 faults: vec![],
             })
         }
@@ -1164,6 +1169,7 @@ pub fn expc_file(ck: &Checker, f: &str) -> R<ExpcFileOut> {
             return Ok(ExpcFileOut {
                 seen: false,
                 skip: Some(format!("읽기 실패: {e}")),
+                explicit_case: false,
                 faults: vec![],
             })
         }
@@ -1215,6 +1221,7 @@ fn expc_bytes_inner(
             return Ok(ExpcFileOut {
                 seen: false,
                 skip: Some("비UTF-8 파일".into()),
+                explicit_case: false,
                 faults: vec![],
             })
         }
@@ -1229,6 +1236,7 @@ fn expc_bytes_inner(
             return Ok(ExpcFileOut {
                 seen: false,
                 skip: Some(format!("XML 파싱 실패: {e}")),
+                explicit_case: false,
                 faults: vec![],
             })
         }
@@ -1243,6 +1251,7 @@ fn expc_bytes_inner(
                 "지원하지 않는 XML 루트: {}",
                 root.tag_name().name()
             )),
+            explicit_case: false,
             faults: vec![],
         });
     }
@@ -1272,11 +1281,12 @@ fn expc_bytes_inner(
         return Ok(ExpcFileOut {
             seen: false,
             skip: Some("회답·이유 없음".into()),
+            explicit_case: false,
             faults: vec![],
         });
     }
 
-    let case_raw = [
+    let explicit_case_opt = [
         "안건번호",
         "법령해석일련번호",
         "해석례일련번호",
@@ -1284,9 +1294,9 @@ fn expc_bytes_inner(
     ]
     .iter()
     .map(|k| fget(k))
-    .find(|v| !v.is_empty())
-    .unwrap_or_else(|| basename(f));
-    let case = case_raw.to_string();
+    .find(|v| !v.is_empty());
+    let explicit_case = explicit_case_opt.is_some();
+    let case = explicit_case_opt.unwrap_or_else(|| basename(f)).to_string();
     let decided = ymd(if !fget("해석일자").is_empty() {
         fget("해석일자")
     } else {
@@ -1456,6 +1466,7 @@ fn expc_bytes_inner(
     Ok(ExpcFileOut {
         seen: true,
         skip: None,
+        explicit_case,
         faults: out,
     })
 }
@@ -2118,5 +2129,78 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("해석일자 없음"));
+    }
+
+    #[test]
+    fn m2s4_expc_validnb_r2_neg_guards_and_affirm_endings_inv05_inv10() {
+        let ck = sample_checker();
+        let iyu_art5 = "「가시험 고시」 제5조는 법령의 위임 없이 신청권을 제한하여 효력이 없다.";
+        let iyu_art2 =
+            "참고로 「가시험 고시」 제2조는 법령의 위임 없이 신청 자격을 제한하여 효력이 없다.";
+        let wrap = |hoedap: &str, iyu: &str| {
+            format!(
+                "<ExpcService><안건번호>25-0910</안건번호><해석일자>20250601</해석일자>\
+                 <해석기관명>법제처</해석기관명><회답>{hoedap}</회답><이유>{iyu}</이유></ExpcService>"
+            )
+        };
+
+        // (1) validNB-1: 효력·적용·적법 부정 결론 회답이 긍정으로 오인되어 이유 폴백을 억제하면 안 된다.
+        for neg_hoedap in [
+            "「가시험 고시」 제5조는 효력이 있다고 볼 수 없습니다.",
+            "「가시험 고시」 제5조는 효력이 있다고 보기 어렵습니다.",
+            "「가시험 고시」 제5조는 효력이 있다고 보기는 어렵습니다.",
+            "「가시험 고시」 제5조는 적용할 수 있다고 볼 수 없습니다.",
+            "「가시험 고시」 제5조는 적용할 수 있다고 보기 어렵습니다.",
+            "「가시험 고시」 제5조는 적용된다고 볼 수 없습니다.",
+            "「가시험 고시」 제5조는 적용이 가능하다고 보기 어렵습니다.",
+            "「가시험 고시」 제5조는 적법하다고 보기 어렵습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 않는다고 볼 수 없습니다.",
+            "「가시험 고시」 제5조는 무효가 아니라고 볼 수 없습니다.",
+        ] {
+            let (o, _) =
+                expc_bytes_tracked(&ck, "neg_r2.xml", wrap(neg_hoedap, iyu_art5).as_bytes())
+                    .unwrap();
+            assert_eq!(
+                o.faults.len(),
+                1,
+                "부정 결론 회답 과억제 금지({neg_hoedap}): {:?}",
+                o.faults
+            );
+            assert_eq!(o.faults[0]["art"], 5000);
+        }
+
+        // (2) validNB-2: 표준 법률 긍정 어미(무효가 아닙니다·위반되지 않았습니다·위반되지 아니하므로 등)는
+        //     긍정 결론으로 인식해 이유의 타 조문 언급 오탐을 억제해야 한다.
+        for affirm_hoedap in [
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하므로 무효가 아닙니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 않았습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반되지 아니하였습니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반하지 아니합니다.",
+            "「가시험 고시」 제5조는 상위법령에 위반하지 않았습니다.",
+            "「가시험 고시」 제5조는 무효가 아닙니다.",
+            "「가시험 고시」 제5조는 위법이 아닙니다.",
+            "「가시험 고시」 제5조는 효력이 없다고 보기 어렵습니다.",
+            "「가시험 고시」 제5조는 무효라고 볼 수 없습니다.",
+        ] {
+            let (o, _) = expc_bytes_tracked(
+                &ck,
+                "affirm_r2.xml",
+                wrap(affirm_hoedap, iyu_art2).as_bytes(),
+            )
+            .unwrap();
+            assert!(
+                o.faults.is_empty(),
+                "표준 효력 긍정 어미 억제 필수({affirm_hoedap}): {:?}",
+                o.faults
+            );
+        }
+
+        // (3) 대조 양성: 역접(`위반되지 아니하나`)은 전체 긍정 결론이 아니므로 이유 폴백을 보존한다.
+        let concessive = "「가시험 고시」 제2조는 상위법령에 위반되지 아니하나, 제5조에 따른 제한은 별도 검토가 필요합니다.";
+        let (o, _) =
+            expc_bytes_tracked(&ck, "concessive.xml", wrap(concessive, iyu_art5).as_bytes())
+                .unwrap();
+        assert_eq!(o.faults.len(), 1, "역접 과억제 금지: {:?}", o.faults);
+        assert_eq!(o.faults[0]["art"], 5000);
     }
 }
