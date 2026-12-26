@@ -444,6 +444,9 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
 /// `klaw_xml::ast_v1` 의 LocalOrdinance 분류(자치법규 종류 코드 C0001/C0002, 종류에
 /// 조례·자치·교육규칙, 이름이 조례로 끝남)를 따르되, 행정규칙에도 있는 level 6 같은 위계
 /// 수치만으로는 판정하지 않는다.
+/// 자치법규종류 실측값 `규칙`(자치규칙)은 종류만으로 일반 `규칙`(학교·기관)과 구별되지
+/// 않으므로, 제목이 지자체명으로 시작하는 자치규칙 모양(`성남시 … 규칙`, `서울특별시 조례
+/// 시행규칙`)일 때만 자치법규로 본다 (#605 `starts_with_local_gov_name` 재사용).
 pub fn is_autonomous_law(kind: &str, name: &str) -> bool {
     let kd = kind.trim();
     let nm = name.trim();
@@ -453,6 +456,7 @@ pub fn is_autonomous_law(kind: &str, name: &str) -> bool {
         || kd.contains("자치")
         || kd.contains("교육규칙")
         || nm.ends_with("조례")
+        || (kd == "규칙" && starts_with_local_gov_name(nm))
 }
 
 /// 비정형 하위법령(`공무원보수규정`, 고시 등)의 상위 모법 법령군을 위임 사슬 또는 제1조 유일 모법에서 추론한다 (#579).
@@ -2691,5 +2695,65 @@ mod tests {
         let srecs = law_records(&school, &res0, &sctx, None).unwrap();
         assert!(srecs.defs[0].get("ordinance").is_none(), "{:?}", srecs.defs);
         assert!(srecs.dls[0].get("ordinance").is_none(), "{:?}", srecs.dls);
+    }
+
+    #[test]
+    fn plain_rule_kind_is_autonomous_only_for_local_gov_title_m1() {
+        // 자치법규종류 실측값은 `조례`·`규칙` 두 가지다(법제처 자치법규 API). 종류 `규칙`(자치규칙)은
+        // 제목이 지자체명으로 시작하는 자치법규 모양일 때만 자치법규로 본다 (INV-10 양성).
+        assert!(is_autonomous_law("규칙", "성남시 공유재산 관리 규칙"));
+        assert!(is_autonomous_law("규칙", "서울특별시 조례 시행규칙"));
+        assert!(is_autonomous_law("규칙", "경기도교육청 소속 공무원 징계 규칙"));
+        assert!(is_autonomous_law("규칙", "성남시공유재산관리규칙"));
+        // 같은 종류 `규칙` 이라도 지자체명으로 시작하지 않는 일반 규칙은 자치법규가 아니다 (INV-10 음성).
+        assert!(!is_autonomous_law("규칙", "국립대학교 규칙"));
+        assert!(!is_autonomous_law("규칙", "도로의 구조·시설 기준에 관한 규칙"));
+        assert!(!is_autonomous_law("규칙", "부패방지 및 국민권익위원회의 설치와 운영에 관한 법률 운영지침"));
+
+        let def_row = json!({
+            "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.",
+            "refs": [], "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]
+        });
+        let dl_row = json!({
+            "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+            "refs": [], "ir": []
+        });
+        let res0 = vec![def_row, dl_row];
+
+        // 양성: 자치규칙(종류 `규칙` + 지자체명 제목) → def·dl 레코드에 ordinance: true 표지.
+        let sigun = json!({
+            "id": "SIGC2",
+            "name": "성남시 공유재산 관리 규칙",
+            "kind": "규칙",
+            "org": "경기도 성남시",
+            "articles": []
+        });
+        let sctx = law_ctx(&sigun, None, None).unwrap();
+        assert_eq!(sctx.level, 6);
+        assert_eq!(sctx.fam, "성남시공유재산관리규칙@경기도 성남시");
+        let srecs = law_records(&sigun, &res0, &sctx, None).unwrap();
+        assert_eq!(srecs.defs.len(), 1, "defs: {:?}", srecs.defs);
+        assert_eq!(srecs.defs[0]["ordinance"], true, "defs: {:?}", srecs.defs);
+        assert_eq!(srecs.dls.len(), 1, "dls: {:?}", srecs.dls);
+        assert_eq!(srecs.dls[0]["ordinance"], true, "dls: {:?}", srecs.dls);
+
+        // 음성: 같은 종류 `규칙` 이지만 지자체명 제목이 아닌 일반 규칙 → 표지 없음(격리 유지).
+        let univ = json!({
+            "id": "UNIVC2",
+            "name": "국립대학교 규칙",
+            "kind": "규칙",
+            "level": 6,
+            "org": "국립대학교",
+            "articles": []
+        });
+        let uctx = law_ctx(&univ, None, None).unwrap();
+        assert_eq!(uctx.fam, "국립대학교규칙@국립대학교");
+        let urecs = law_records(&univ, &res0, &uctx, None).unwrap();
+        assert!(urecs.defs[0].get("ordinance").is_none(), "일반 규칙 def 에 표지가 붙으면 안 된다: {:?}", urecs.defs);
+        assert!(urecs.dls[0].get("ordinance").is_none(), "일반 규칙 dl 에 표지가 붙으면 안 된다: {:?}", urecs.dls);
     }
 }

@@ -1034,3 +1034,83 @@ fn dl_record_with_non_bool_ordinance_is_rejected_strict_typing() {
     assert!(err.contains("키 \"ordinance\" 가 불리언이 아니다"), "stderr={err}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn plain_rule_kind_autonomous_gets_marker_and_folds_def_dl_into_base_fam_m1() {
+    let root = tmpdir("plain_rule_kind_autonomous");
+    // 양성(INV-10): 자치법규종류 실측값 `규칙` + 지자체명 제목(`성남시 … 규칙`)은 생산자가
+    // def·dl 레코드에 ordinance: true 를 싣고, 소비자 그룹 열쇠가 base fam 으로 접혀
+    // 같은 자치규칙 안 정의 불일치·기한 순환을 base fam 라벨로 방출한다.
+    let law = json!({
+        "id": "SIGC2",
+        "name": "성남시 공유재산 관리 규칙",
+        "kind": "규칙",
+        "org": "경기도 성남시",
+        "articles": []
+    });
+    let ctx = klaw_rec::rec::law_ctx(&law, None, None).unwrap();
+    assert_eq!(ctx.level, 6);
+    assert_eq!(ctx.fam, "성남시공유재산관리규칙@경기도 성남시");
+    let res0 = vec![
+        json!({"ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.", "refs": [],
+            "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]}),
+        json!({"ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 관리하는 모든 물건을 말한다.", "refs": [],
+            "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 관리하는 모든 물건"}]}),
+        json!({"ok": true, "art": 4000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "신청인은 신청일 10일 전까지 통보해야 한다.", "refs": [], "ir": []}),
+        json!({"ok": true, "art": 5000, "para": 1, "item": 0, "mok": 0, "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "통보한 날부터 5일 이내에 신청해야 한다.", "refs": [], "ir": []}),
+    ];
+    let recs = klaw_rec::rec::law_records(&law, &res0, &ctx, None).unwrap();
+    assert_eq!(recs.defs.len(), 2, "defs: {:?}", recs.defs);
+    assert_eq!(recs.dls.len(), 2, "dls: {:?}", recs.dls);
+    assert!(recs.defs.iter().all(|d| d["ordinance"] == json!(true)), "defs: {:?}", recs.defs);
+    assert!(recs.dls.iter().all(|d| d["ordinance"] == json!(true)), "dls: {:?}", recs.dls);
+
+    let lines = klaw_rec::shard_lines(&recs).unwrap();
+    let def_line = lines.iter().find(|(k, _, _)| *k == "def").unwrap();
+    let dl_line = lines.iter().find(|(k, _, _)| *k == "dl").unwrap();
+    assert_eq!(def_line.1, klaw_rec::shard_of("성남시공유재산관리규칙|공유재산"));
+    assert_eq!(dl_line.1, klaw_rec::shard_of("성남시공유재산관리규칙"));
+
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_lines(&shards, &lines);
+    run(&shards, &out, false);
+    let st = stats(&out);
+    assert_eq!(st["definition_conflicts"], 1, "{st}");
+    assert_eq!(st["farkas_conflicts"], 1, "{st}");
+    let dconf = fs::read_to_string(out.join("definition_conflicts.jsonl")).unwrap();
+    let drow: Value = serde_json::from_str(dconf.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], "성남시공유재산관리규칙@경기도 성남시", "{dconf}");
+    assert_eq!(drow["variants"].as_array().unwrap().len(), 2, "{drow}");
+    let fconf = fs::read_to_string(out.join("farkas_conflicts.jsonl")).unwrap();
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], "성남시공유재산관리규칙@경기도 성남시", "{fconf}");
+
+    // 음성(INV-10): 같은 종류 `규칙` 이지만 지자체명 제목이 아닌 일반 규칙은 표지가 없어
+    // 원본 fam(`국립대학교규칙@국립대학교`) 격리를 유지하고, 자치규칙 샤드와 섞이지 않는다.
+    let univ = json!({
+        "id": "UNIVC2",
+        "name": "국립대학교 규칙",
+        "kind": "규칙",
+        "level": 6,
+        "org": "국립대학교",
+        "articles": []
+    });
+    let uctx = klaw_rec::rec::law_ctx(&univ, None, None).unwrap();
+    let urecs = klaw_rec::rec::law_records(&univ, &res0, &uctx, None).unwrap();
+    assert!(urecs.defs.iter().all(|d| d.get("ordinance").is_none()), "{:?}", urecs.defs);
+    assert!(urecs.dls.iter().all(|d| d.get("ordinance").is_none()), "{:?}", urecs.dls);
+    let ulines = klaw_rec::shard_lines(&urecs).unwrap();
+    let udef = ulines.iter().find(|(k, _, _)| *k == "def").unwrap();
+    let udl = ulines.iter().find(|(k, _, _)| *k == "dl").unwrap();
+    assert_eq!(udef.1, klaw_rec::shard_of("국립대학교규칙@국립대학교|공유재산"));
+    assert_eq!(udl.1, klaw_rec::shard_of("국립대학교규칙@국립대학교"));
+    assert_ne!(udef.1, def_line.1);
+    assert_ne!(udl.1, dl_line.1);
+
+    let _ = fs::remove_dir_all(&root);
+}
