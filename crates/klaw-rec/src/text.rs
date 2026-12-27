@@ -691,6 +691,9 @@ fn strip_neg_adverbs(mut pred: &str) -> &str {
             "일절",
             "일체",
             "도저히",
+            "선뜻",
+            "차마",
+            "쉽게",
             "전혀",
             "별도로",
             "따로",
@@ -1047,18 +1050,22 @@ fn is_non_clausal_go_token(bare: &str) -> bool {
 /// 직접 주어를 수식하면(`같은 주장은/도/역시`) 역시 같은 주장의 반박이므로 자르지 않는다 (#94 r16 validNB-3/5).
 /// 지시 관형어 `앞/앞의/전`(`앞 주장 역시`·`앞 주장은`·`앞의 주장 역시`·`전 주장 역시`)도 앞 주장을
 /// 다시 가리키므로 같은 주장의 반박으로 본다 (#94 r17 validNB-2).
-/// 별개 주관 수식어(`별개`·`다른`…)는 반박 술어와 5어절 이상 떨어져도(`…명백하지 않고 이에 따라
-/// 그 이후 별개 주장도 받아들일 수 없다`) 새 절로 본다 (#94 r16 validNB-4).
+/// 같은 계열의 지시 관형어 `그러한`·`이러한`·`상기`·`앞선`·`이전`·`이전의`·`전체`와 `같은 취지의 주장`을
+/// 추가하고, 지시어가 주어 앞 두 어절까지·`역시` 앞 세 어절까지 놓인 경우도 같은 주장으로 본다 (#94 r18 muse validNB-4, qwen NB-1).
+/// 별개 주관 수식어(`별개`·`다른`…, 동의어 `새로운`·`독립…`)는 반박 술어와 거리에 관계없이(8어절 창 제거)
+/// 새 절로 본다 (#94 r16 validNB-4, r18 muse validNB-3).
 /// 단 `다른 한편(으로는)`·`다른 말(로 하면)`은 대조·부연 연결어이지 별개 주관 수식어가 아니다 (#94 r16 validNB-3).
 fn neg_connective_opens_new_clause(after: &str) -> bool {
     let all: Vec<&str> = after
         .split_whitespace()
         .map(|t| t.trim_end_matches([',', '.', '·']))
         .collect();
-    // 1) 별개의 주관을 표시하는 수식어(`별개`·`별도`·`다른`·`무관한`·`제3의`)는 새 절의 주어를 연다.
-    //    거리 8어절까지 본다. `다른 한편(으로는)`·`다른 말(로 하면)`은 수식어가 아니라 연결어이므로 제외한다.
-    for (i, bare) in all.iter().take(8).enumerate() {
-        if ["별개", "별도", "다른", "무관", "제3"]
+    // 1) 별개의 주관을 표시하는 수식어(`별개`·`별도`·`다른`·`무관한`·`제3의`, 동의어 `새로운`·`독립…`)는
+    //    새 절의 주어를 연다. 거리 창 없이 스코프 끝까지 본다 (`…명백하지 않고 이에 따라 그 이후의 경과와
+    //    사정을 보더라도 여전히 별개 주장도 받아들일 수 없다`, #94 r18 muse validNB-3).
+    //    `다른 한편(으로는)`·`다른 말(로 하면)`은 수식어가 아니라 연결어이므로 제외한다.
+    for (i, bare) in all.iter().enumerate() {
+        if ["별개", "별도", "다른", "무관", "제3", "새로운", "독립"]
             .iter()
             .any(|m| bare.starts_with(m))
         {
@@ -1074,8 +1081,25 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
     // 2) 주어 표지(은/는/이/가/도/역시)가 붙은 새 어절(4어절 창). 단 지시 대명사(`이는`…)나 지시 관형사가
     //    앞에 붙은 주어(`그 주장은`·`같은 주장은`…)·역시(`그 주장 역시`·`이는 역시`…)는 앞 주장을 다시
     //    가리키므로 새 주어가 아니다.
-    const ANAPHORIC: [&str; 11] = [
-        "그", "이", "저", "해당", "위", "본", "같은", "동", "앞", "앞의", "전",
+    const ANAPHORIC: [&str; 18] = [
+        "그",
+        "이",
+        "저",
+        "해당",
+        "위",
+        "본",
+        "같은",
+        "동",
+        "앞",
+        "앞의",
+        "전",
+        "그러한",
+        "이러한",
+        "상기",
+        "앞선",
+        "이전",
+        "이전의",
+        "전체",
     ];
     const ANAPHORIC_PRON: [&str; 8] = [
         "이는",
@@ -1088,15 +1112,13 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         "그를",
     ];
     let toks = &all[..all.len().min(4)];
+    let is_anaphoric = |t: &str| ANAPHORIC.contains(&t) || ANAPHORIC_PRON.contains(&t);
     for (i, bare) in toks.iter().enumerate() {
         let cur_prev = if i > 0 { Some(toks[i - 1]) } else { None };
-        let cur_prev2 = if i > 1 { Some(toks[i - 2]) } else { None };
         if *bare == "역시" || *bare == "또한" {
-            let anaphoric = cur_prev.is_some_and(|p| {
-                ANAPHORIC.contains(&p)
-                    || ANAPHORIC_PRON.contains(&p)
-                    || cur_prev2.is_some_and(|pp| ANAPHORIC.contains(&pp))
-            });
+            // 지시 관형어·지시 대명사는 `역시` 바로 앞 어절뿐 아니라 세 어절까지 앞에서 수식할 수 있다
+            // (`그러한 주장 역시`·`같은 취지의 주장 역시`, #94 r18 muse validNB-4).
+            let anaphoric = (1..=3).any(|k| i >= k && is_anaphoric(toks[i - k]));
             if cur_prev.is_some_and(|p| p.chars().count() >= 2) && !anaphoric {
                 return true;
             }
@@ -1126,7 +1148,9 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         if stem.ends_with("로") || stem.ends_with("으로") {
             continue;
         }
-        if cur_prev.is_some_and(|p| ANAPHORIC.contains(&p) || ANAPHORIC_PRON.contains(&p)) {
+        // 주어 바로 앞 어절뿐 아니라 두 어절 앞의 지시 관형어도 같은 주장을 수식한다
+        // (`같은 취지의 주장은`, #94 r18 muse validNB-4).
+        if (1..=2).any(|k| i >= k && is_anaphoric(toks[i - k])) {
             continue;
         }
         return true;
@@ -1302,6 +1326,44 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     let t = strip_neg_adverbs(tail);
     // 대조 전환·절 경계 뒤의 무관한 반박 표현은 앞 부정 주장의 반박으로 보지 않는다 (#94 validNB-2).
     let seg = negation_claim_rejection_scope(t);
+    // 삼중부정 고정 패턴 대조용 정규화 (#94 r18 muse validNB-2): 계사 부정 앞에 개재한 부사
+    // (`…바는 결코 아니다`·`…것은 결코 아니다`)와 존댓말 종결(`…바는 아닙니다`·`…것은 아닙니다`)을
+    // 부사 없는 평서형(`…바는 아니다`)으로 되돌린 문자열로 대조한다.
+    let triple_seg = seg
+        .split_whitespace()
+        .filter(|w| {
+            ![
+                "결코",
+                "결단코",
+                "절대로",
+                "절대",
+                "일절",
+                "일체",
+                "도저히",
+                "선뜻",
+                "차마",
+                "쉽게",
+                "전혀",
+                "원칙적으로는",
+                "원칙적으로",
+                "원칙상",
+                "별도로",
+                "따로",
+                "더는",
+                "아직",
+                "본래",
+                "원래",
+                "사실상",
+                "사실은",
+                "실상",
+                "함부로",
+            ]
+            .contains(w)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("아닙니다", "아니다")
+        .replace("아닙니까", "아니다");
     if [
         "수 없는 것은 아니",
         "수 없는 것이 아니",
@@ -1368,7 +1430,7 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "곤란하지 않",
     ]
     .iter()
-    .any(|p| seg.contains(p))
+    .any(|p| triple_seg.contains(p))
     {
         return false;
     }
