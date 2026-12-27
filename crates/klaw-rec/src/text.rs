@@ -672,11 +672,13 @@ fn is_double_neg_prohib(tail: &str) -> bool {
     false
 }
 
-/// 극성을 바꾸지 않는 부정·강조 부사(계사 부정 앞 개재 포함, #94 r18·r19).
+/// 극성을 바꾸지 않는 부정·강조 부사(계사 부정 앞 개재 포함, #94 r18·r19·r20).
 /// `strip_neg_adverbs` 와 `is_negation_claim_rejected` 의 삼중부정 정규화(`triple_seg`)가 이 집합을 공유한다.
 /// r19 추가: `도무지`(muse validNB-2), `쉽사리`·`흔쾌히`·`기꺼이`(muse validNB-1), 계사 부사 9종
 /// `실제로`·`명백히`·`명백하게`·`분명히`·`분명하게`·`확실히`·`틀림없이`·`실질적으로`·`엄연히`(gemini validNB-2),
 /// `좀처럼`·`가볍게`·`단순히`(fnhid validNB-2).
+/// r20 추가: 재인용 반박 앞 부사 `선선히`·`전적으로`·`온전히`·`거리낌 없이`(muse validNB-1), 계사 부정 부사
+/// `추호도`·`조금도`(muse validNB-2), 논항과 반박 술어 사이 조사 종결 부사 `아무래도`·`실은`·`결국은`(muse validNB-5).
 const NEG_POLARITY_ADVERBS: &[&str] = &[
     "어떠한 경우에도",
     "어떤 경우에도",
@@ -725,7 +727,54 @@ const NEG_POLARITY_ADVERBS: &[&str] = &[
     "틀림없이",
     "실질적으로",
     "엄연히",
+    "선선히",
+    "전적으로",
+    "온전히",
+    "거리낌 없이",
+    "추호도",
+    "조금도",
+    "아무래도",
+    "실은",
+    "결국은",
+    "결국",
+    "아예",
+    "오히려",
+    "끝내",
+    "차라리",
+    "어차피",
+    "아무튼",
+    "어쨌든",
+    "설령",
+    "비록",
+    "정녕",
+    "기어이",
+    "마침내",
+    "도리어",
+    "과연",
+    "설마",
+    "혹시",
+    "아마",
+    "아마도",
+    "여전히",
+    "한때",
+    "내내",
+    "갈수록",
+    "점차",
 ];
+
+/// 목록에 없어도 형태상 부사 어절이면 극성을 바꾸지 않는다 (#94 r20 validNB-1/2/5).
+/// `-히`·`-게`·`-적으로` 종결(여격 제외). `-없이` 종결은 반박 논항 스캔(`is_adverbial_token`)에서 `없이`를
+/// 부사로 건너뛰면 목적어(`필요도 없이`)의 어절이 논항으로 오인되므로 부사 제거(`strip_neg_adverbs`)에서만 본다.
+fn is_adverb_shaped(tok: &str) -> bool {
+    if ["에게", "에게서", "한테", "한테서"]
+        .iter()
+        .any(|e| tok.ends_with(e))
+    {
+        return false;
+    }
+    tok.chars().count() >= 2
+        && (tok.ends_with("히") || tok.ends_with("게") || tok.ends_with("적으로"))
+}
 
 fn strip_neg_adverbs(mut pred: &str) -> &str {
     loop {
@@ -736,6 +785,30 @@ fn strip_neg_adverbs(mut pred: &str) -> &str {
                 if r.starts_with(char::is_whitespace) {
                     stripped = Some(r);
                     break;
+                }
+            }
+        }
+        if stripped.is_none() {
+            // 목록 밖이라도 형태상 부사 어절(`선선히`·`온전히`·`전적으로`·`거침없이` …)은 건너뛴다.
+            if let Some(tok) = trimmed.split_whitespace().next() {
+                let r = &trimmed[tok.len()..];
+                if r.starts_with(char::is_whitespace)
+                    && (is_adverb_shaped(tok) || tok.ends_with("없이"))
+                {
+                    stripped = Some(r);
+                }
+            }
+            // `주저 없이`·`망설임 없이`처럼 `X 없이` 부사구도 건너뛴다 (`수 없이`·`것 없이` 제외).
+            if stripped.is_none() {
+                let mut it = trimmed.split_whitespace();
+                if let (Some(a), Some(b)) = (it.next(), it.next()) {
+                    if !matches!(a, "수" | "것") && b.starts_with("없이") {
+                        let after_b = trimmed[a.len()..].trim_start();
+                        let r = &after_b[b.len()..];
+                        if r.starts_with(char::is_whitespace) {
+                            stripped = Some(r);
+                        }
+                    }
                 }
             }
         }
@@ -1063,9 +1136,10 @@ fn is_non_clausal_go_token(bare: &str) -> bool {
     false
 }
 
-/// 지시 관형어·지시 대명사: 앞 주장을 다시 가리키는 같은 주장의 수식 표현 (#94 r15~r19).
+/// 지시 관형어·지시 대명사: 앞 주장을 다시 가리키는 같은 주장의 수식 표현 (#94 r15~r20).
 /// r19 추가: `동일한`·`동일`·`기존`·`기존의`·`전술한`·`종전`·`종전의`(muse validNB-6)와
 /// 구어 축약 지시 관형사 `그런`·`이런`·`저런`·`저러한`(gemini validNB-3, fnhid validNB-4).
+/// r20 추가: `당초`·`당초의`·`원래`·`원래의`(muse validNB-7 `당초의 주장은`·`원래의 주장 역시`).
 const ANAPHORIC: &[&str] = &[
     "그",
     "이",
@@ -1096,6 +1170,10 @@ const ANAPHORIC: &[&str] = &[
     "전술한",
     "종전",
     "종전의",
+    "당초",
+    "당초의",
+    "원래",
+    "원래의",
 ];
 
 const ANAPHORIC_PRON: &[&str] = &[
@@ -1156,10 +1234,47 @@ fn is_adverbial_token(tok: &str) -> bool {
     {
         return false;
     }
-    NEG_POLARITY_ADVERBS.contains(&tok)
-        || tok.ends_with("히")
-        || tok.ends_with("게")
-        || tok.ends_with("적으로")
+    NEG_POLARITY_ADVERBS.contains(&tok) || is_adverb_shaped(tok)
+}
+
+/// 닫힌 목록 밖의 일반 반박 술어 어절(`찬성할 수 없다`·`따를 수 없다`·`지지할 수 없다`·`공감하기 어렵다` …)인가
+/// (#94 r20 validNB-4). `-ㄹ` 받침 관형사형 + `수(는/도) 없…` 또는 `-기` + `어렵/곤란/힘들` 결합을 본다.
+fn is_generic_rejection_predicate_at(all: &[&str], idx: usize) -> bool {
+    let tok = all[idx];
+    let next = all.get(idx + 1).copied().unwrap_or("");
+    let after_next = all.get(idx + 2).copied().unwrap_or("");
+    let has_rieul = tok
+        .chars()
+        .last()
+        .and_then(|c| (c as u32).checked_sub(0xAC00))
+        .is_some_and(|d| d < 11172 && d % 28 == 8);
+    if has_rieul {
+        if matches!(next, "수" | "수는" | "수도") && after_next.starts_with("없") {
+            return true;
+        }
+        if next.starts_with("수없") {
+            return true;
+        }
+    }
+    // 명사술어형 반박(`근거가 없다`·`사실이 아니다`)도 반박 술어로 본다 (#94 r20 gemini validNB-3③).
+    if matches!(tok, "근거가" | "근거는") && next.starts_with("없") {
+        return true;
+    }
+    if matches!(tok, "사실이" | "사실은") && next.starts_with("아니") {
+        return true;
+    }
+    if tok.ends_with('기') && tok.chars().count() >= 2 {
+        if ["어렵", "어려우", "곤란", "힘들"]
+            .iter()
+            .any(|e| next.starts_with(e))
+        {
+            return true;
+        }
+        if next == "쉽지" && (after_next.starts_with("않") || after_next.starts_with("아니")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 반박 술어의 논항이 되는 명사구 토큰(주어·목적격 조사)에서 조사를 뗀 어간을 돌려준다 (#94 r19).
@@ -1179,13 +1294,37 @@ fn argument_noun_stem(tok: &str) -> Option<&str> {
     .iter()
     .any(|e| tok.ends_with(e))
     {
-        return None;
+        // `견해도`·`이해도`·`오해도`·`피해도`는 한자어 명사 + 보조사 `도`다 (#94 r20 gemini validNB-1).
+        let noun_haedo = tok
+            .strip_suffix("해도")
+            .is_some_and(|h| ["견", "이", "오", "피"].contains(&h));
+        if !noun_haedo {
+            return None;
+        }
     }
-    let stem = if let Some(s) = tok.strip_suffix(['은', '는', '이', '가']) {
-        s
-    } else if let Some(s) = tok.strip_suffix(['도', '을', '를']) {
-        s
-    } else {
+    // `조차`·`마저`·`까지`·`만`계 보조사도 논항 조사로 벗긴다 (#94 r20 validNB-3 `새 주장조차`·`다른 주장마저`).
+    const PARTICLE_SUFFIXES: &[&str] = &[
+        "조차도",
+        "조차는",
+        "조차",
+        "마저도",
+        "마저는",
+        "마저",
+        "까지도",
+        "까지는",
+        "까지",
+        "만은",
+        "만도",
+        "만",
+        "은",
+        "는",
+        "이",
+        "가",
+        "도",
+        "을",
+        "를",
+    ];
+    let Some(stem) = PARTICLE_SUFFIXES.iter().find_map(|p| tok.strip_suffix(p)) else {
         return None;
     };
     if stem.is_empty()
@@ -1237,7 +1376,9 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         .split_whitespace()
         .map(|t| t.trim_end_matches([',', '.', '·']))
         .collect();
-    let Some(pred) = all.iter().position(|t| is_rejection_predicate_token(t)) else {
+    let Some(pred) = all.iter().enumerate().find_map(|(i, t)| {
+        (is_rejection_predicate_token(t) || is_generic_rejection_predicate_at(&all, i)).then_some(i)
+    }) else {
         return false;
     };
     // 반박 술어 바로 앞에서 부사(`쉽게`·`결코` …)를 건너뛰며 논항 명사구를 찾는다.
@@ -1272,6 +1413,22 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
     if !is_argument {
         return false;
     }
+    // 수식어 없는 단독 논항(`…않고 주장은 받아들일 수 없다`)은 지시 관형어 없이도 앞 주장을 되받으므로
+    // 같은 주장으로 본다 (#94 r20 validNB-7). 단 `주장`·`해석`류 논증 명사에 한정한다.
+    if i == 0 {
+        let stem = if with_yeoksi {
+            all[i]
+        } else {
+            argument_noun_stem(all[i]).unwrap_or(all[i])
+        };
+        if [
+            "주장", "해석", "논지", "견해", "의견", "입장", "취지", "요지", "내용", "판단",
+        ]
+        .contains(&stem)
+        {
+            return false;
+        }
+    }
     // 직전 한 어절, 또는 관형격(`…의`) 의존 명사구를 사이에 둔 두 어절 앞의 지시 관형어만 같은 주장 수식이다.
     if i >= 1 && is_anaphoric_word(all[i - 1]) {
         return false;
@@ -1280,9 +1437,24 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         if is_anaphoric_word(all[i - 2]) && genitive_gap_ok(all[i - 1]) {
             return false;
         }
-        // `앞서 언급한 주장`·`앞서 설명한 해석`·`위에서 언급한 주장`의 선행 참조 관형구 (#94 r19 fnhid validNB-4).
-        if ["앞서", "앞에서", "위에서"].contains(&all[i - 2])
-            && (all[i - 1].ends_with("한") || all[i - 1].ends_with("된"))
+        // `앞서 언급한 주장`·`앞서 설명한 해석`·`위에서 언급한 주장`·`기존에 제기된 주장`의 선행 참조 관형구
+        // (#94 r19 fnhid validNB-4, #94 r20 validNB-7).
+        if [
+            "앞서",
+            "앞에서",
+            "위에서",
+            "기존",
+            "기존에",
+            "종전",
+            "종전에",
+            "이전에",
+            "당초",
+            "당초에",
+        ]
+        .contains(&all[i - 2])
+            && (all[i - 1].ends_with("한")
+                || all[i - 1].ends_with("된")
+                || all[i - 1].ends_with("본"))
         {
             return false;
         }
@@ -1290,12 +1462,13 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
     true
 }
 
-/// 지시 관형어와 주어 사이에 낄 수 있는 관형격 의존 명사구인가 (#94 r19).
-/// `같은 취지의 주장`·`같은 맥락의 주장`처럼 내용 의존 명사는 같은 주장 수식으로 허용하지만,
-/// `그 밖의 주장`·`그 외의 주장`·`그 반대의 주장`처럼 다른 대상을 가리키는 말은 새 주장으로 본다
-/// (#94 r19 fnhid validNB-3).
+/// 지시 관형어와 주어 사이에 낄 수 있는 관형격 의존 명사구인가 (#94 r19·r20).
+/// `같은 취지의 주장`·`같은 맥락의 주장`처럼 내용 의존 명사만 같은 주장 수식으로 허용한다.
+/// `그 밖의 주장`·`그 외의 주장`·`그 반대의 주장`과 `그 원고의 주장은`·`이러한 피고의 주장 역시`처럼
+/// 소유자를 가리키는 관형격은 다른 주장으로 본다 (#94 r19 fnhid validNB-3, #94 r20 validNB-6).
 fn genitive_gap_ok(tok: &str) -> bool {
-    tok.ends_with('의') && !["밖", "외", "이외", "반대"].contains(&tok.trim_end_matches('의'))
+    tok.strip_suffix('의')
+        .is_some_and(|n| ["취지", "맥락", "요지", "논지", "내용", "뜻", "의미"].contains(&n))
 }
 
 /// 부정 주장의 반박 여부를 판단할 인접 스코프만 남긴다 (#94 validNB-2 r11, validNB-1 r12): 대조 전환(`그러나` 등)·
@@ -1345,8 +1518,10 @@ fn negation_claim_rejection_scope(t: &str) -> &str {
         // `타당하지 않고/아니하고/않으며 …`의 부정 연결은 반박 서술어 자체이므로
         // 절 경계로 자르면 `타당하지 않` 반박 패턴이 절단돼 거짓 억제된다 (#94 r13).
         // 다만 연결 뒤에 새 주어가 오면 무관한 절의 반박이므로 연결 앞에서 자른다 (#94 r14 validNB-3).
-        let neg_connective =
-            prev_bare.ends_with('지') && (bare.starts_with("않") || bare.starts_with("아니"));
+        let neg_connective = (prev_bare.ends_with('지')
+            || prev_bare.ends_with("지는")
+            || prev_bare.ends_with("지도"))
+            && (bare.starts_with("않") || bare.starts_with("아니"));
         prev_bare = bare;
         if neg_connective {
             if neg_connective_opens_new_clause(t.get(offset..end).unwrap_or("")) {
@@ -1495,6 +1670,9 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     let t = strip_neg_adverbs(tail);
     // 대조 전환·절 경계 뒤의 무관한 반박 표현은 앞 부정 주장의 반박으로 보지 않는다 (#94 validNB-2).
     let seg = negation_claim_rejection_scope(t);
+    // 보조사 결합 부정 연결(`타당하지는 않고`·`수 없지는 않…`)의 `-지는/-지도`를 평서형 `-지`로 정규화해
+    // 반박 패턴을 대조한다 (#94 r20 gemini validNB-2).
+    let seg_particle = seg.replace("지는 ", "지 ").replace("지도 ", "지 ");
     // 삼중부정 고정 패턴 대조용 정규화 (#94 r18 muse validNB-2, r19 muse validNB-2 / gemini validNB-2):
     // 계사 부정 앞에 개재한 부사(`…바는 결코 아니다`·`…바는 도무지 아니다`·`…것은 분명히 아니다`)와
     // 존댓말 종결(`…바는 아닙니다`·`…것은 아닙니다`)을 부사 없는 평서형(`…바는 아니다`)으로 되돌린
@@ -1664,19 +1842,11 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "확실하지 않",
     ]
     .iter()
-    .any(|p| seg.contains(p))
+    .any(|p| seg.contains(p) || seg_particle.contains(p))
 }
 
-/// 위임 명사구(`정하는 것/바/사항/경우/일/대상` + 전면부정 조사) 뒤 직접 계사 부정인가 (#93 validNB r8/r9):
-/// `조례로 정하는 것이/것은/바는 아니다`, `것이 아니며/아닌/아니라 대통령령으로…`처럼
-/// 위임 자체를 부정하면 위임 원자를 방출하지 않는다. 공유 경로라 대통령령 등 기존 대상도 같다.
-/// 단 명사화 주장·곡언법·이중부정·여집합 예외 위임은 위임이 서므로 억제하지 않는다.
-fn is_direct_copula_negation(rest: &str) -> bool {
-    // 계사 부정 앞 개재 부사(`사실상/실제로/명백히/명백하게/분명하게/실질적으로/엄연히/도무지 아니다`)는
-    // 극성을 바꾸지 않는다 (#94 validNB-1 r10/r11, r19). NEG_POLARITY_ADVERBS 가 계사 부사 9종을 포함한다.
-    let s = strip_neg_adverbs(rest);
-    // 0) 명사화·인용 계사 부정(`아님을 명시하여야 한다`, `아니라고 본다`, `아니라는 주장이 있다`)은
-    //    뒤에서 그 부정 주장이 반박될 때만 보존하고, 그 외에는 직접 계사 부정과 같이 억제한다.
+/// 명사화·인용 계사 부정 주장의 꼬리 (`아니라는 주장은 …` → `주장은 …`) (#94 r20 gemini validNB-4).
+fn reported_copula_negation_tail(s: &str) -> Option<&str> {
     for reported in [
         "아님이라는",
         "아님이라고",
@@ -1692,9 +1862,25 @@ fn is_direct_copula_negation(rest: &str) -> bool {
                     .iter()
                     .any(|v| r.starts_with(v))
             {
-                return !is_negation_claim_rejected(r.trim_start());
+                return Some(r.trim_start());
             }
         }
+    }
+    None
+}
+
+/// 위임 명사구(`정하는 것/바/사항/경우/일/대상` + 전면부정 조사) 뒤 직접 계사 부정인가 (#93 validNB r8/r9):
+/// `조례로 정하는 것이/것은/바는 아니다`, `것이 아니며/아닌/아니라 대통령령으로…`처럼
+/// 위임 자체를 부정하면 위임 원자를 방출하지 않는다. 공유 경로라 대통령령 등 기존 대상도 같다.
+/// 단 명사화 주장·곡언법·이중부정·여집합 예외 위임은 위임이 서므로 억제하지 않는다.
+fn is_direct_copula_negation(rest: &str) -> bool {
+    // 계사 부정 앞 개재 부사(`사실상/실제로/명백히/명백하게/분명하게/실질적으로/엄연히/도무지 아니다`)는
+    // 극성을 바꾸지 않는다 (#94 validNB-1 r10/r11, r19). NEG_POLARITY_ADVERBS 가 계사 부사 9종을 포함한다.
+    let s = strip_neg_adverbs(rest);
+    // 0) 명사화·인용 계사 부정(`아님을 명시하여야 한다`, `아니라고 본다`, `아니라는 주장이 있다`)은
+    //    뒤에서 그 부정 주장이 반박될 때만 보존하고, 그 외에는 직접 계사 부정과 같이 억제한다.
+    if let Some(claim_tail) = reported_copula_negation_tail(s) {
+        return !is_negation_claim_rejected(claim_tail);
     }
     if let Some(r) = s.strip_prefix("아님") {
         for part in [
@@ -2355,8 +2541,16 @@ pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
     // 직접 계사 부정(`정하는 것/바/사항/경우/일/대상` + 전면부정 조사 + `아니다` 계열)은
     // 비계사 금지·불허 분기(`strip_prohib_head` 전용)와 분리해 먼저 판정한다 (#93 BLK-1/3 r9).
     if let Some(cop_rest) = strip_copula_head(&bounded) {
-        if is_direct_copula_negation(cop_rest.trim_start()) {
+        let cr = cop_rest.trim_start();
+        if is_direct_copula_negation(cr) {
             return true;
+        }
+        // 명사화·인용 계사 부정 주장(`아니라는 주장은 …`)이 반박되면(이중부정=위임 보존) 비계사 불허 분기
+        // (`DISALLOWANCE_VERBS`의 `인정할 수 없다` 등)로 흘려 재억제하지 않는다 (#94 r20 gemini validNB-4).
+        if let Some(claim_tail) = reported_copula_negation_tail(strip_neg_adverbs(cr)) {
+            if is_negation_claim_rejected(claim_tail) {
+                return false;
+            }
         }
     }
     let Some(rest) = strip_prohib_head(&bounded) else {
