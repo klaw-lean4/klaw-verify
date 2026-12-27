@@ -4812,11 +4812,17 @@ fn prec_double_neg_affirm_rx() -> &'static fancy_regex::Regex {
 }
 
 fn prec_is_neg_void(sent: &str) -> bool {
-    let dn = prec_double_neg_affirm_rx().find(sent).ok().flatten();
-    prec_neg_void_rx().find_iter(sent).any(|m| match &dn {
-        Some(d) => m.start() < d.start() || m.end() > d.end(),
-        None => true,
-    })
+    // #98 blk-2: 이중부정 긍정 판시가 한 문장에 두 절 이상 나올 수 있으므로
+    // 첫 span만 보지 않고 전 span을 모아, 어느 부정 표지든 이중부정 span
+    // 밖에 있으면 소극 판시로 본다 (INV-05 문맥 가림 방지).
+    let dn_spans: Vec<(usize, usize)> = prec_double_neg_affirm_rx()
+        .find_iter(sent)
+        .filter_map(Result::ok)
+        .map(|d| (d.start(), d.end()))
+        .collect();
+    prec_neg_void_rx()
+        .find_iter(sent)
+        .any(|m| !dn_spans.iter().any(|&(s, e)| m.start() >= s && m.end() <= e))
 }
 
 fn prec_jumun_void_rx() -> &'static fancy_regex::Regex {
@@ -10082,4 +10088,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m2s3_prec_two_clause_double_neg_affirm_inv05_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{
+                        "code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                            {"no": 2, "text": "② 추가 한도는 감면 대상을 제외한다.", "items": []}
+                        ]
+                    }]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!("<PrecService><사건번호>2025두20099</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>");
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+        // 양성 대조 (#98 blk-2): 한 문장에 이중부정 긍정 판시가 두 절로 있는
+        // 복합문장은 두 번째 절의 '무효가 아니' 때문에 문장 전체가 억제되면 안 된다.
+        for (tag, yoji) in [
+            (
+                "two_clause_pos_hal_bol",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다 할 것인바, 가시험법 시행령 제5조 제2항 또한 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다.",
+            ),
+            (
+                "two_clause_pos_bol_hal",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다 할 것인바, 가시험법 시행령 제5조 제2항 또한 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다.",
+            ),
+        ] {
+            let f = prec(tag, yoji);
+            let paras: Vec<i64> = f
+                .iter()
+                .filter(|x| x["law"] == "002000" && x["art"] == 5000)
+                .map(|x| x["para"].as_i64().unwrap_or(-1))
+                .collect();
+            assert!(
+                paras.contains(&1) && paras.contains(&2),
+                "{tag}: 두 절 모두 무효 지목돼야 한다: {f:?}"
+            );
+            assert!(
+                f.iter()
+                    .all(|x| x["kind"] == "ultraViresInForce" && x["ruling"] == "위임일탈무효"),
+                "{tag}: {f:?}"
+            );
+        }
+        // 음성 대조 (INV-10): 두 번째 절이 진짜 소극 판시('무효라고 볼 수 없다')이면
+        // 첫 절 이중부정에도 불구하고 문장 전체가 소극 판시로 억제돼야 한다.
+        for (tag, yoji) in [
+            (
+                "two_clause_neg_second_passive",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다 할 것인바, 가시험법 시행령 제5조 제2항은 모법의 위임범위를 벗어나 무효라고 볼 수 없다.",
+            ),
+            (
+                "two_clause_neg_second_negative",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다 할 것인바, 가시험법 시행령 제5조 제2항은 모법의 위임범위를 벗어나 무효가 아니다.",
+            ),
+        ] {
+            assert!(
+                prec(tag, yoji).is_empty(),
+                "{tag}: 소극 절이 섞인 문장은 억제돼야 한다"
+            );
+        }
+    }
 }
