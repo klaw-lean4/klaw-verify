@@ -819,6 +819,28 @@ fn strip_neg_adverbs(mut pred: &str) -> &str {
     }
 }
 
+/// 스코프 전체에서 극성을 바꾸지 않는 부사 어절·부사구(`어떤 경우에도`·`거리낌 없이`·형태상 부사
+/// `완전히`·`절대적으로`)를 모두 걷어낸 정규화 문자열을 돌려준다 (#94 r21 validNB-2).
+/// `strip_neg_adverbs` 와 같은 판정을 문자열 앞에서부터 반복 적용한다.
+fn strip_neg_adverbs_all(s: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut rest = s.trim_start();
+    while !rest.is_empty() {
+        let next = strip_neg_adverbs(rest);
+        if next.len() < rest.len() {
+            rest = next;
+            continue;
+        }
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        if tok.is_empty() {
+            break;
+        }
+        kept.push(tok);
+        rest = rest[tok.len()..].trim_start();
+    }
+    kept.join(" ")
+}
+
 fn is_anira_litotes(after_anira: &str) -> bool {
     // `아니라 할 수 없다`·`아니라 볼 수 없다`·`아니라 보기 어렵다`·`아니라 단정할 수 없다`·`아니라 하기 어렵다` 등
     // 판단·인용 용언의 정확한 활용형 + 부정/곤란 결합(곡언법 이중부정 = 위임 긍정)만 양성으로 보존하고,
@@ -1168,6 +1190,7 @@ const ANAPHORIC: &[&str] = &[
     "기존",
     "기존의",
     "전술한",
+    "상술한",
     "종전",
     "종전의",
     "당초",
@@ -1237,6 +1260,48 @@ fn is_adverbial_token(tok: &str) -> bool {
     NEG_POLARITY_ADVERBS.contains(&tok) || is_adverb_shaped(tok)
 }
 
+/// 명사술어형 반박의 논항 명사(`근거`·`이유`·`타당성`·`사실`)인가 (#94 r21 validNB-3).
+fn noun_rejection_subject(tok: &str) -> Option<&str> {
+    const NOUNS: &[&str] = &["근거", "이유", "타당성", "사실"];
+    if NOUNS.contains(&tok) {
+        return Some(tok);
+    }
+    for n in NOUNS {
+        for p in ["가", "이", "은", "는", "도", "조차", "마저", "까지", "만"] {
+            if tok.strip_suffix(p) == Some(*n) {
+                return Some(*n);
+            }
+        }
+    }
+    None
+}
+
+/// 명사술어형 반박(`근거가 (전혀) 없다`·`이유 없다`·`타당성이 없다`·`사실이 (결코) 아니다`)인가
+/// (#94 r21 validNB-3). 논항 명사 뒤 부사 개재(`전혀`·`결코` 등)를 허용하고 `없…`·`아니…` 술어를 본다.
+fn noun_predicate_rejection_at(all: &[&str], idx: usize) -> bool {
+    if noun_rejection_subject(all[idx]).is_none() {
+        return false;
+    }
+    let mut j = idx + 1;
+    while let Some(&t) = all.get(j) {
+        if is_adverbial_token(t) {
+            j += 1;
+            continue;
+        }
+        return t.starts_with("없") || t.starts_with("아니");
+    }
+    false
+}
+
+/// 스코프 안에 명사술어형 반박이 있는가 (#94 r21 validNB-3).
+fn has_noun_predicate_rejection(seg: &str) -> bool {
+    let toks: Vec<&str> = seg
+        .split_whitespace()
+        .map(|t| t.trim_end_matches([',', '.', '·']))
+        .collect();
+    (0..toks.len()).any(|i| noun_predicate_rejection_at(&toks, i))
+}
+
 /// 닫힌 목록 밖의 일반 반박 술어 어절(`찬성할 수 없다`·`따를 수 없다`·`지지할 수 없다`·`공감하기 어렵다` …)인가
 /// (#94 r20 validNB-4). `-ㄹ` 받침 관형사형 + `수(는/도) 없…` 또는 `-기` + `어렵/곤란/힘들` 결합을 본다.
 fn is_generic_rejection_predicate_at(all: &[&str], idx: usize) -> bool {
@@ -1256,11 +1321,9 @@ fn is_generic_rejection_predicate_at(all: &[&str], idx: usize) -> bool {
             return true;
         }
     }
-    // 명사술어형 반박(`근거가 없다`·`사실이 아니다`)도 반박 술어로 본다 (#94 r20 gemini validNB-3③).
-    if matches!(tok, "근거가" | "근거는") && next.starts_with("없") {
-        return true;
-    }
-    if matches!(tok, "사실이" | "사실은") && next.starts_with("아니") {
+    // 명사술어형 반박(`근거가 없다`·`이유가 없다`·`타당성이 없다`·`근거도 없다`·`근거가 전혀 없다`·
+    // `사실이 결코 아니다`)도 반박 술어로 본다 (#94 r20 gemini validNB-3③, #94 r21 validNB-3).
+    if noun_predicate_rejection_at(all, idx) {
         return true;
     }
     if tok.ends_with('기') && tok.chars().count() >= 2 {
@@ -1414,8 +1477,10 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         return false;
     }
     // 수식어 없는 단독 논항(`…않고 주장은 받아들일 수 없다`)은 지시 관형어 없이도 앞 주장을 되받으므로
-    // 같은 주장으로 본다 (#94 r20 validNB-7). 단 `주장`·`해석`류 논증 명사에 한정한다.
-    if i == 0 {
+    // 같은 주장으로 본다 (#94 r20 validNB-7). 절 선두에 부사만 놓인 단독 논항(`결국 주장은`·
+    // `오히려 해석은`·`결국 주장 역시`)도 같다 (#94 r21 validNB-4).
+    // 단 `주장`·`해석`류 논증 명사에 한정한다.
+    if i == 0 || all[..i].iter().all(|t| is_adverbial_token(t)) {
         let stem = if with_yeoksi {
             all[i]
         } else {
@@ -1450,6 +1515,7 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
             "이전에",
             "당초",
             "당초에",
+            "이미",
         ]
         .contains(&all[i - 2])
             && (all[i - 1].ends_with("한")
@@ -1677,11 +1743,9 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     // 계사 부정 앞에 개재한 부사(`…바는 결코 아니다`·`…바는 도무지 아니다`·`…것은 분명히 아니다`)와
     // 존댓말 종결(`…바는 아닙니다`·`…것은 아닙니다`)을 부사 없는 평서형(`…바는 아니다`)으로 되돌린
     // 문자열로 대조한다. 부사 집합은 `NEG_POLARITY_ADVERBS` 를 공유한다.
-    let triple_seg = seg
-        .split_whitespace()
-        .filter(|w| !NEG_POLARITY_ADVERBS.contains(w))
-        .collect::<Vec<_>>()
-        .join(" ")
+    // #94 r21 validNB-2: 보조사 결합형(`어렵지는`·`곤란하지도`)을 정규화한 `seg_particle` 에서 만들고,
+    // 형태상 부사(`완전히`·`절대적으로`)와 공백 포함 다어절 부사(`어떤 경우에도`·`거리낌 없이`)도 모두 제거한다.
+    let triple_seg = strip_neg_adverbs_all(&seg_particle)
         .replace("아닙니다", "아니다")
         .replace("아닙니까", "아니다");
     if [
@@ -1769,6 +1833,7 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "않지 않",
         "않지 아니",
         "곤란하지 않",
+        "곤란하지 아니",
     ]
     .iter()
     .any(|p| triple_seg.contains(p))
@@ -1810,6 +1875,10 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "부인할수 없",
         "부인할 수는 없",
         "부인하기 어렵",
+        "부정되지 않",
+        "부정되지 아니",
+        "부인되지 않",
+        "부인되지 아니",
         "단정할 수 없",
         "단정할수 없",
         "단정할 수는 없",
@@ -1843,6 +1912,42 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     ]
     .iter()
     .any(|p| seg.contains(p) || seg_particle.contains(p))
+        || has_noun_predicate_rejection(&seg_particle)
+}
+
+/// 명사화 계사 부정(`아님` + 조사: `아님은`·`아님이`·`아님조차` …)의 논항 꼬리 (#94 r21 validNB-1).
+fn nominalized_copula_negation_tail(s: &str) -> Option<&str> {
+    let r = s.strip_prefix("아님")?;
+    for part in [
+        "으로써",
+        "으로서는",
+        "으로는",
+        "으로도",
+        "으로",
+        "으로서",
+        "에도",
+        "까지도",
+        "까지는",
+        "까지",
+        "만은",
+        "만도",
+        "조차",
+        "마저",
+        "을",
+        "은",
+        "이",
+        "가",
+        "도",
+        "에",
+        "만",
+    ] {
+        if let Some(after) = r.strip_prefix(part) {
+            if has_post_particle_boundary(after) {
+                return Some(after.trim_start());
+            }
+        }
+    }
+    None
 }
 
 /// 명사화·인용 계사 부정 주장의 꼬리 (`아니라는 주장은 …` → `주장은 …`) (#94 r20 gemini validNB-4).
@@ -1882,35 +1987,9 @@ fn is_direct_copula_negation(rest: &str) -> bool {
     if let Some(claim_tail) = reported_copula_negation_tail(s) {
         return !is_negation_claim_rejected(claim_tail);
     }
-    if let Some(r) = s.strip_prefix("아님") {
-        for part in [
-            "으로써",
-            "으로서는",
-            "으로는",
-            "으로도",
-            "으로",
-            "으로서",
-            "에도",
-            "까지도",
-            "까지는",
-            "만은",
-            "만도",
-            "조차",
-            "마저",
-            "을",
-            "은",
-            "이",
-            "가",
-            "도",
-            "에",
-            "만",
-        ] {
-            if let Some(after) = r.strip_prefix(part) {
-                if has_post_particle_boundary(after) {
-                    return !is_negation_claim_rejected(after.trim_start());
-                }
-            }
-        }
+    // 0-1) 명사화 계사 부정(`아님은`·`아님이`·`아님조차` …)도 꼬리의 반박 여부로 같은 극성을 본다 (#94 r21 validNB-1).
+    if let Some(claim_tail) = nominalized_copula_negation_tail(s) {
+        return !is_negation_claim_rejected(claim_tail);
     }
     // 1) 이중부정·필연형 선행 제외 (방어 심층 유지: invalidNB-1).
     if [
@@ -2545,9 +2624,13 @@ pub(crate) fn ord_deleg_prohibited(after: &str) -> bool {
         if is_direct_copula_negation(cr) {
             return true;
         }
-        // 명사화·인용 계사 부정 주장(`아니라는 주장은 …`)이 반박되면(이중부정=위임 보존) 비계사 불허 분기
-        // (`DISALLOWANCE_VERBS`의 `인정할 수 없다` 등)로 흘려 재억제하지 않는다 (#94 r20 gemini validNB-4).
-        if let Some(claim_tail) = reported_copula_negation_tail(strip_neg_adverbs(cr)) {
+        // 명사화·인용 계사 부정 주장(`아니라는 주장은 …`·`아님은/아님이/아님조차 …`)이 반박되면(이중부정=위임 보존)
+        // 비계사 불허 분기(`DISALLOWANCE_VERBS`의 `인정할 수 없다` 등)로 흘려 재억제하지 않는다
+        // (#94 r20 gemini validNB-4, r21 validNB-1).
+        let cr_adv = strip_neg_adverbs(cr);
+        if let Some(claim_tail) = reported_copula_negation_tail(cr_adv)
+            .or_else(|| nominalized_copula_negation_tail(cr_adv))
+        {
             if is_negation_claim_rejected(claim_tail) {
                 return false;
             }
