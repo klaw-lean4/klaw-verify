@@ -1043,32 +1043,62 @@ fn is_non_clausal_go_token(bare: &str) -> bool {
 /// `…이와 별개로 다른 주장은`, `…그와 무관한 다른 주장은`처럼 별개 주관 수식어를 둔 구간(4어절)까지 본다 (#94 r15 validNB-3).
 /// 반면 `타당하지 않고 그 주장은/이는 받아들일 수 없다`의 지시어(`그`·`이`·`해당`…)로 앞 주장을 다시
 /// 가리키는 주어는 새 절이 아니라 같은 주장에 대한 반박이므로 자르지 않는다 (#94 r15 validNB-4).
+/// 같은 지시어가 `역시`/`또한`과 함께 오거나(`그 주장 역시`·`이는 역시`), 지시 관형사 `같은`이
+/// 직접 주어를 수식하면(`같은 주장은/도/역시`) 역시 같은 주장의 반박이므로 자르지 않는다 (#94 r16 validNB-3/5).
+/// 별개 주관 수식어(`별개`·`다른`…)는 반박 술어와 5어절 이상 떨어져도(`…명백하지 않고 이에 따라
+/// 그 이후 별개 주장도 받아들일 수 없다`) 새 절로 본다 (#94 r16 validNB-4).
+/// 단 `다른 한편(으로는)`·`다른 말(로 하면)`은 대조·부연 연결어이지 별개 주관 수식어가 아니다 (#94 r16 validNB-3).
 fn neg_connective_opens_new_clause(after: &str) -> bool {
-    let toks: Vec<&str> = after
+    let all: Vec<&str> = after
         .split_whitespace()
-        .take(4)
         .map(|t| t.trim_end_matches([',', '.', '·']))
         .collect();
     // 1) 별개의 주관을 표시하는 수식어(`별개`·`별도`·`다른`·`무관한`·`제3의`)는 새 절의 주어를 연다.
-    for bare in &toks {
+    //    거리 8어절까지 본다. `다른 한편(으로는)`·`다른 말(로 하면)`은 수식어가 아니라 연결어이므로 제외한다.
+    for (i, bare) in all.iter().take(8).enumerate() {
         if ["별개", "별도", "다른", "무관", "제3"]
             .iter()
             .any(|m| bare.starts_with(m))
         {
-            return true;
-        }
-    }
-    // 2) 주어 표지(은/는/이/가/도/역시)가 붙은 새 어절. 단 지시 대명사(`이는`…)나 지시 관형사가 앞에
-    //    붙은 주어(`그 주장은`…)는 앞 주장을 다시 가리키므로 새 주어가 아니다.
-    const ANAPHORIC: [&str; 8] = ["그", "이", "저", "해당", "위", "본", "같은", "동"];
-    let mut prev: Option<&str> = None;
-    for bare in &toks {
-        let cur_prev = prev;
-        prev = Some(bare);
-        if *bare == "역시" || *bare == "또한" {
-            if cur_prev.is_some_and(|p| !ANAPHORIC.contains(&p) && p.chars().count() >= 2) {
+            let connective = bare.starts_with("다른")
+                && all
+                    .get(i + 1)
+                    .is_some_and(|n| n.starts_with("한편") || n.starts_with("말"));
+            if !connective {
                 return true;
             }
+        }
+    }
+    // 2) 주어 표지(은/는/이/가/도/역시)가 붙은 새 어절(4어절 창). 단 지시 대명사(`이는`…)나 지시 관형사가
+    //    앞에 붙은 주어(`그 주장은`·`같은 주장은`…)·역시(`그 주장 역시`·`이는 역시`…)는 앞 주장을 다시
+    //    가리키므로 새 주어가 아니다.
+    const ANAPHORIC: [&str; 8] = ["그", "이", "저", "해당", "위", "본", "같은", "동"];
+    const ANAPHORIC_PRON: [&str; 8] = [
+        "이는",
+        "그는",
+        "이것은",
+        "그것은",
+        "이것도",
+        "그것도",
+        "이를",
+        "그를",
+    ];
+    let toks = &all[..all.len().min(4)];
+    for (i, bare) in toks.iter().enumerate() {
+        let cur_prev = if i > 0 { Some(toks[i - 1]) } else { None };
+        let cur_prev2 = if i > 1 { Some(toks[i - 2]) } else { None };
+        if *bare == "역시" || *bare == "또한" {
+            let anaphoric = cur_prev.is_some_and(|p| {
+                ANAPHORIC.contains(&p)
+                    || ANAPHORIC_PRON.contains(&p)
+                    || cur_prev2.is_some_and(|pp| ANAPHORIC.contains(&pp))
+            });
+            if cur_prev.is_some_and(|p| p.chars().count() >= 2) && !anaphoric {
+                return true;
+            }
+            continue;
+        }
+        if ANAPHORIC.contains(bare) || ANAPHORIC_PRON.contains(bare) {
             continue;
         }
         if bare.chars().count() < 2 {
@@ -1088,7 +1118,11 @@ fn neg_connective_opens_new_clause(after: &str) -> bool {
         if ["이", "그", "저", "이것", "그것", "해당", "위"].contains(&stem) {
             continue;
         }
-        if cur_prev.is_some_and(|p| ANAPHORIC.contains(&p)) {
+        // 부사(`한편으로는` 등)의 어간이 조사 `로/으로`로 끝나면 주어 표지가 아니다 (#94 r16 validNB-3).
+        if stem.ends_with("로") || stem.ends_with("으로") {
+            continue;
+        }
+        if cur_prev.is_some_and(|p| ANAPHORIC.contains(&p) || ANAPHORIC_PRON.contains(&p)) {
             continue;
         }
         return true;
@@ -1183,9 +1217,57 @@ fn is_rejection_requoted_negated(after_rejection: &str) -> bool {
             ] {
                 if let Some(after_aux) = rest.strip_prefix(aux) {
                     if after_aux.starts_with(char::is_whitespace) {
-                        return is_anira_litotes(after_aux);
+                        return is_anira_litotes(after_aux)
+                            || is_generic_rejection_negated(after_aux);
                     }
                 }
+            }
+        }
+    }
+    false
+}
+
+/// 재인용된 부정(`-다고만은/조차도/마저도`) 뒤 2차 반박 술어를 닫힌 목록 밖까지 본다 (#94 r16 validNB-1):
+/// `찬성할 수 없다`·`공감하기 어렵다`·`따를 수 없다`처럼 관형사형(`-ㄹ` 종성) + `수 없다` 또는
+/// `-기` + `어렵다/곤란하다/힘들다` 결합이면 용언 종류와 상관없이 삼중부정이다.
+fn is_generic_rejection_negated(after: &str) -> bool {
+    let s = strip_neg_adverbs(after);
+    let Some(tok) = s.split_whitespace().next() else {
+        return false;
+    };
+    let rest = s[tok.len()..].trim_start();
+    let last_has_rieul_jongseong = tok
+        .chars()
+        .last()
+        .and_then(|c| (c as u32).checked_sub(0xAC00))
+        .is_some_and(|d| d < 11172 && d % 28 == 8);
+    if last_has_rieul_jongseong {
+        let tail = strip_neg_adverbs(rest);
+        return ["수 없", "수없", "수는 없", "수는없", "수도 없", "수도없"]
+            .iter()
+            .any(|neg| tail.starts_with(neg));
+    }
+    if tok.chars().count() < 2 {
+        return false;
+    }
+    for suf in [
+        "하기가",
+        "하기는",
+        "하기도",
+        "하기란",
+        "하기",
+        "기가",
+        "기는",
+        "기도",
+        "기란",
+        "기",
+    ] {
+        if let Some(base) = tok.strip_suffix(suf) {
+            if !base.is_empty() {
+                let tail = strip_neg_adverbs(rest);
+                return ["어렵", "어려우", "곤란", "힘들", "쉽지 아니", "쉽지 않"]
+                    .iter()
+                    .any(|neg| tail.starts_with(neg));
             }
         }
     }
@@ -1232,6 +1314,15 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "수 없다는 것까지 아니",
         "수 없다는 것까지는 아니",
         "수 없다는 것까지도 아니",
+        "수 없다는 바조차 아니",
+        "수 없다는 바조차는 아니",
+        "수 없다는 바조차도 아니",
+        "수 없다는 바마저 아니",
+        "수 없다는 바마저는 아니",
+        "수 없다는 바마저도 아니",
+        "수 없다는 바까지 아니",
+        "수 없다는 바까지는 아니",
+        "수 없다는 바까지도 아니",
         "수 없지는 않",
         "수 없지도 않",
         "수 없지는 아니",
@@ -1251,6 +1342,15 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "어렵다는 것까지 아니",
         "어렵다는 것까지는 아니",
         "어렵다는 것까지도 아니",
+        "어렵다는 바조차 아니",
+        "어렵다는 바조차는 아니",
+        "어렵다는 바조차도 아니",
+        "어렵다는 바마저 아니",
+        "어렵다는 바마저는 아니",
+        "어렵다는 바마저도 아니",
+        "어렵다는 바까지 아니",
+        "어렵다는 바까지는 아니",
+        "어렵다는 바까지도 아니",
         "수 없지 않",
         "수 없지 아니",
         "않지 않",
