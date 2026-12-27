@@ -4655,7 +4655,7 @@ macro_rules! prec_adnom_head {
     () => {
         concat!(
             prec_adv_opt!(),
-            r"(?:정한|정해진|정해놓은|규정한|규정된|예정한|허용한|마련한|마련된|설정한|설정된|본|둔|(?:정하여서|규정하여서|마련하여서|설정하여서|정하여|규정하여|마련하여|설정하여|정해|규정해|마련해|설정해)\s*",
+            r"(?:정한|정해진|정해놓은|규정한|규정된|예정한|허용한|마련한|마련된|설정한|설정된|본|둔|놓은|(?:정하여서|규정하여서|마련하여서|설정하여서|정하여|규정하여|마련하여|설정하여|정해|규정해|마련해|설정해)\s*",
             prec_adv_opt!(),
             r"(?:놓은|둔))"
         )
@@ -4812,7 +4812,22 @@ fn prec_is_basis_after(tail: &str) -> bool {
 fn prec_affirm_void_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| {
-        frx(r"(?:무효(?:이다|다|라고\s*본다|라고\s*판단한다|라고\s*할\s*것이다|라\s*할\s*것이다|로\s*보아야\s*한다|라고\s*보아야\s*한다|(?:임을|를|라는\s*점을|라는\s*것을)\s*면할\s*수(?:는|도)?\s*없다|(?:라고|라|로|인\s*것으로)?\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|임을\s*확인한다|로\s*된다|가\s*된다|이고|이며|이면서|이어서|이므로|여서|라\s*할\s*것이므로|라고\s*할\s*것이므로|라\s*할\s*것이어서|인\s*(?:규정|조항)(?:이다|이므로|이어서|이라\s*할\s*것))|(?:그\s*|법규명령으로서의\s*|대외적\s*구속력\s*있는\s*)?효력이\s*없(?:다|다고\s*본다|다고\s*판단한다|다고\s*할\s*것이다|다고\s*보아야\s*한다|음을\s*면할\s*수(?:는|도)?\s*없다|다고\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|고|으며|이면서|이어서|으므로|어서))(?!\s*(?:고|라고|며|면서|는\s*(?:취지|주장|원심|전제)))")
+        frx(r"(?:무효(?:이다|다|라고\s*본다|라고\s*판단한다|라고\s*할\s*것이다|라\s*할\s*것이다|로\s*보아야\s*한다|라고\s*보아야\s*한다|(?:임을|를|라는\s*점을|라는\s*것을)\s*면할\s*수(?:는|도)?\s*없다|(?:임을|를|라고|라|라는\s*점을|라는\s*것을)\s*(?:부인|부정)할\s*수(?:는|도)?\s*없다|가\s*아니라고\s*(?:할|볼|보기|단정할|인정할|판단할)\s*수(?:는|도)?\s*없다|(?:라고|라|로|인\s*것으로)?\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|임을\s*확인한다|로\s*된다|가\s*된다|이고|이며|이면서|이어서|이므로|여서|라\s*할\s*것이므로|라고\s*할\s*것이므로|라\s*할\s*것이어서|인\s*(?:규정|조항)(?:이다|이므로|이어서|이라\s*할\s*것))|(?:그\s*|법규명령으로서의\s*|대외적\s*구속력\s*있는\s*)?효력이\s*없(?:다|다고\s*본다|다고\s*판단한다|다고\s*할\s*것이다|다고\s*보아야\s*한다|음을\s*면할\s*수(?:는|도)?\s*없다|(?:음을|다고)\s*(?:부인|부정)할\s*수(?:는|도)?\s*없다|다고\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|고|으며|이면서|이어서|으므로|어서))(?!\s*(?:고|라고|며|면서|는\s*(?:취지|주장|원심|전제)))")
+    })
+}
+
+fn prec_double_neg_affirm_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r"무효가\s*아니라고\s*(?:할|볼|보기|단정할|인정할|판단할)\s*수(?:는|도)?\s*없다(?!\s*(?:고|라고|며|면서|는\s*(?:취지|주장|원심|전제)))")
+    })
+}
+
+fn prec_is_neg_void(sent: &str) -> bool {
+    let dn = prec_double_neg_affirm_rx().find(sent).ok().flatten();
+    prec_neg_void_rx().find_iter(sent).any(|m| match &dn {
+        Some(d) => m.start() < d.start() || m.end() > d.end(),
+        None => true,
     })
 }
 
@@ -5051,7 +5066,7 @@ fn prec_is_minority_sent(sent: &str) -> bool {
 }
 
 fn prec_ruling_of(sent: &str, sec: PrecSec) -> Option<&'static str> {
-    if prec_neg_void_rx().is_match(sent) || prec_is_minority_sent(sent) {
+    if prec_is_neg_void(sent) || prec_is_minority_sent(sent) {
         return None;
     }
     let has_basis = prec_basis_cue_rx().is_match(sent);
@@ -9955,6 +9970,35 @@ mod tests {
         ] {
             assert!(prec(tag, yoji).is_empty(), "{tag}");
         }
+        // #98 validNB(7fe7da77) 1·2: 부인/부정·아니라고 이중부정 양성/음성 대조 (INV-10)
+        for (tag, yoji) in [
+            ("vnb6_pos_buin_im", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다."),
+            ("vnb6_pos_buin_rago", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 부인할 수 없다."),
+            ("vnb6_pos_bujeong_im", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부정할 수 없다."),
+            ("vnb6_pos_buin_reul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효를 부인할 수 없다."),
+            ("vnb6_pos_bujeong_ra", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라 부정할 수 없다."),
+            ("vnb6_pos_hyo_buin", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없음을 부인할 수 없다."),
+            ("vnb6_pos_hyo_dago_bujeong", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없다고 부정할 수 없다."),
+            ("vnb6_pos_anirago_hal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다."),
+            ("vnb6_pos_anirago_bol", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다."),
+        ] {
+            let f = prec(tag, yoji);
+            assert_eq!(f.len(), 1, "{tag}: {f:?}");
+            assert_eq!((f[0]["law"].as_str(), f[0]["art"].as_i64()), (Some("002000"), Some(5000)), "{tag}");
+        }
+        for (tag, yoji) in [
+            ("vnb6_neg_buin_hal_su_itda", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 있다."),
+            ("vnb6_neg_anirago_hal_su_itda", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 있다."),
+            ("vnb6_neg_anirago_buin", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 부인할 수 없다."),
+            ("vnb6_neg_anirago_haji_aneul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 하지 않을 수 없다."),
+            ("vnb6_neg_anirago_triple", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다고 볼 수 없다."),
+            ("vnb6_neg_anirago_claim", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다고 주장하나 받아들이지 아니한다."),
+            ("vnb6_neg_buin_triple", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다고 볼 수 없다."),
+            ("vnb6_neg_buin_claim", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다고 주장하나 받아들이지 아니한다."),
+            ("vnb6_neg_anida", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니다."),
+        ] {
+            assert!(prec(tag, yoji).is_empty(), "{tag}");
+        }
         for (tag, frag) in [
             ("vnb2_ga_jeonghagoseo_dun", "가 정하고서 둔"),
             ("vnb2_eseo_gyujeonghagoseo_dun", "에서 규정하고서 둔"),
@@ -10013,6 +10057,17 @@ mod tests {
             ("vnb5_eseo_byeoldoro_gyujeonghan", "에서 별도로 규정한"),
             ("vnb5_ga_ttaroi_dun", "가 따로이 둔"),
             ("vnb5_eseo_byeoldo_maryeonhan", "에서 별도 마련한"),
+            ("vnb6_eseo_gyujeonghamyeonseo_ttaroi_noeun", "에서 규정하면서 따로이 놓은"),
+            ("vnb6_ga_jeonghamyeonseo_ttaroi_noeun", "가 정하면서 따로이 놓은"),
+            ("vnb6_eseo_maryeonhamyeonseo_ttaroi_noeun", "에서 마련하면서 따로이 놓은"),
+            ("vnb6_eseo_gyujeonghamyeo_ttaroi_noeun", "에서 규정하며 따로이 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_ttaro_noeun", "에서 규정하면서 따로 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_byeoldoro_noeun", "에서 규정하면서 별도로 놓은"),
+            ("vnb6_eseo_seoljeonghamyeonseo_ttaroi_noeun", "에서 설정하면서 따로이 놓은"),
+            ("vnb6_ga_gyujeonghamyeo_byeoldo_noeun", "가 규정하며 별도 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_noeun", "에서 규정하면서 놓은"),
+            ("vnb6_ga_noeun", "가 놓은"),
+            ("vnb6_eseo_ttaroi_noeun", "에서 따로이 놓은"),
         ] {
             let b_yoji = format!("가시험법 시행규칙 제4조는 가시험법 시행령 제3조{frag} 기준을 넘어 모법의 위임범위를 벗어나 무효이다.");
             let bf = prec(&format!("basis_{tag}"), &b_yoji);
