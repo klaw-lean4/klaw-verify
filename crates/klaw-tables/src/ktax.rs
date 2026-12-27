@@ -27,10 +27,14 @@ const BOX_PRINT_LIMIT: usize = 10;
 static BAD_NUMBERS: AtomicUsize = AtomicUsize::new(0);
 const BAD_NUMBER_PRINT_LIMIT: usize = 10;
 
-/// 잘못된 숫자 표기를 건너뛰었다는 경고와 통계. 요약 JSON 의 `tax.bad_numbers` 로 나간다.
-/// 세는 곳은 본문 추출 경계(`kmirror::extract_numbers`)와 개정문(`kamend::number`)뿐이다.
+/// 잘못된 숫자 표기를 건너뛰었다는 경고와 통계 (#105).
+/// - 본문·표 추출 경계(`kmirror::extract_numbers`)가 센 수는 요약 JSON 의 `tax.bad_numbers`
+///   (`all` 의 `run.tax.bad_numbers`)로 나간다. `ktax` 서브패스 캐시 키에 `hashes.kmirror` 를
+///   포함해 `ktax` 만 재실행돼도 같은 수가 기록된다 (validNB-1).
+/// - 개정문(`kamend::number`)이 센 수는 `amend.bad_numbers` 로 따로 나간다. `tax.bad_numbers`
+///   스냅샷 뒤에 도는 개정문 몫을 섞지 않기 위해서다 (validNB-3).
 /// 표 칸 파서(`parse_range`·`parse_formula`·`item_formula`)는 강등만 하고 세지 않아
-/// 같은 표기가 두 번 계수되지 않는다 (#105 validNB-1).
+/// 같은 표기가 두 번 계수되지 않는다.
 pub fn bad_number_count() -> i64 {
     BAD_NUMBERS.load(Ordering::Relaxed) as i64
 }

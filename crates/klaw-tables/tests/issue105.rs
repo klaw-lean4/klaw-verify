@@ -297,6 +297,13 @@ fn bad_comma_rate_in_amendment_is_not_fatal() {
         "개정문 금액의 건너뛴 표기 경고가 없음: {}",
         err(&o)
     );
+    // validNB-3: `amend` 요약에도 건너뛴 개정문 표기 수가 딸려야 한다(비율 1 + 금액 1).
+    let s = summary(&o);
+    assert_eq!(
+        s["bad_numbers"].as_i64(),
+        Some(2),
+        "개정문 잘못된 표기 2건이 amend.bad_numbers 로 나와야 함: {s}"
+    );
 }
 
 #[test]
@@ -331,6 +338,13 @@ fn bad_comma_money_in_amendment_is_counted_and_neighbour_kept() {
         err(&o).contains("31,0000"),
         "건너뛴 금액 표기 경고·집계가 없음: {}",
         err(&o)
+    );
+    // validNB-3: `amend` 요약의 `bad_numbers` 가 건너뛴 개정문 표기 1건을 정확히 센다.
+    let s = summary(&o);
+    assert_eq!(
+        s["bad_numbers"].as_i64(),
+        Some(1),
+        "개정문 잘못된 금액 1건이 amend.bad_numbers 로 나와야 함: {s}"
     );
     let items: Vec<Value> = fs::read_to_string(d.path("out/amend_impact.jsonl"))
         .expect("amend_impact.jsonl")
@@ -442,4 +456,188 @@ fn bad_comma_in_item_table_rows_is_counted_once_and_neighbour_kept() {
         "잘못된 비율 수식은 값을 만들지 않아야 함: {bad_formula}"
     );
     assert_eq!(bad_formula["den"], json!(1), "{bad_formula}");
+}
+
+fn tree_bytes(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &std::path::Path, cur: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut ents: Vec<PathBuf> = fs::read_dir(cur)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        ents.sort();
+        for p in ents {
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((rel, fs::read(&p).expect("read")));
+            }
+        }
+    }
+    let mut v = Vec::new();
+    walk(dir, dir, &mut v);
+    v
+}
+
+fn warn_lines(o: &Output) -> usize {
+    err(o)
+        .lines()
+        .filter(|l| l.contains("잘못된 숫자 표기를 건너뜁니다"))
+        .count()
+}
+
+#[test]
+fn all_cache_cold_warm_selective_keep_bad_numbers_zero_diff() {
+    // validNB-1: `all` 캐시 모드에서 콜드/웜/선택(ktax 팩만 미스, kmirror 팩 히트) 실행 모두
+    // `run.tax.bad_numbers` 가 본문·표 추출 스캔 값 그대로 3 이고 요약·산출물이 0-Diff 여야 한다.
+    let d = Dir::new("all-cache");
+    let box_text = "┌──────────────────────┬────────────────────────────────────────┐\n\
+                    │과세표준              │세율                                    │\n\
+                    ├──────────────────────┼────────────────────────────────────────┤\n\
+                    │1,0000만원 이하       │과세표준의 100분의 10                   │\n\
+                    ├──────────────────────┼────────────────────────────────────────┤\n\
+                    │1천만원 초과 5천만원 이하│100만원 + (1천만원을 초과하는 금액의 1,0000분의 20)│\n\
+                    ├──────────────────────┼────────────────────────────────────────┤\n\
+                    │5천만원 초과          │200만원 + (5천만원을 초과하는 금액의 100분의 30)│\n\
+                    └──────────────────────┴────────────────────────────────────────┘";
+    let law = json!({
+        "id": "009901",
+        "name": "시험세법",
+        "kind": "법률",
+        "articles": [{
+            "code": 386000,
+            "title": "세율",
+            "text": "제386조(세율)",
+            "deleted": false,
+            "paras": [
+                {"no": 1, "text": "수수료는 31,0000원 이상으로 한다. 정상 금액 1,000원도 있다.", "items": [], "deleted": false},
+                {"no": 2, "text": box_text, "items": [], "deleted": false}
+            ]
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let cache = d.s("cache");
+
+    // 1) 비캐시 기준 실행
+    let o_ref = cmd(&["all", "--laws", &laws, "--out", &d.s("out_ref"), "--no-lean"]);
+    assert_eq!(o_ref.status.code(), Some(0), "비캐시 all 실패: {}", err(&o_ref));
+    let s_ref = summary(&o_ref);
+    assert_eq!(
+        s_ref["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(3),
+        "본문 1 + 표 2 = 3 이어야 함: {s_ref}"
+    );
+    let tree_ref = tree_bytes(&d.path("out_ref"));
+
+    // 2) 콜드 캐시 실행: 비캐시와 0-Diff
+    let o_cold = cmd(&["all", "--laws", &laws, "--out", &d.s("out_cold"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_cold.status.code(), Some(0), "콜드 all 실패: {}", err(&o_cold));
+    assert_eq!(summary(&o_cold), s_ref, "콜드 캐시 요약이 비캐시와 달라짐");
+    assert_eq!(tree_bytes(&d.path("out_cold")), tree_ref, "콜드 캐시 산출물이 비캐시와 달라짐");
+    assert_eq!(summary(&o_cold)["run"]["tax"]["bad_numbers"].as_i64(), Some(3));
+
+    // 3) 웜 캐시 실행: 0-Diff
+    let o_warm = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_warm.status.code(), Some(0), "웜 all 실패: {}", err(&o_warm));
+    assert_eq!(summary(&o_warm), s_ref, "웜 캐시 요약이 비캐시와 달라짐");
+    assert_eq!(tree_bytes(&d.path("out_warm")), tree_ref, "웜 캐시 산출물이 비캐시와 달라짐");
+    assert_eq!(summary(&o_warm)["run"]["tax"]["bad_numbers"].as_i64(), Some(3));
+
+    // 4) 선택 실행: ktax 팩만 지워 ktax 서브패스만 미스로 만든다(kmirror 팩은 히트).
+    //    ktax 패에 bad_numbers 0 이 기록되면 요약이 0 으로 떨어지고 다음 웜 실행도 0 이 된다.
+    let tdir = d.path("cache/tables_v1");
+    let mut removed = 0usize;
+    for ent in fs::read_dir(&tdir).expect("tables_v1").flatten() {
+        let nm = ent.file_name().to_string_lossy().into_owned();
+        if nm.starts_with("ktax_") && nm.ends_with(".pack") {
+            fs::remove_file(ent.path()).expect("ktax pack 삭제");
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1, "ktax 캐시 팩 하나를 지워야 함");
+    let o_sel = cmd(&["all", "--laws", &laws, "--out", &d.s("out_sel"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_sel.status.code(), Some(0), "선택 all 실패: {}", err(&o_sel));
+    assert_eq!(summary(&o_sel), s_ref, "ktax 단독 재실행 요약이 비캐시와 달라짐");
+    assert_eq!(
+        summary(&o_sel)["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(3),
+        "선택 실행에서 bad_numbers 가 0 으로 떨어짐: {}",
+        summary(&o_sel)
+    );
+    assert_eq!(warn_lines(&o_sel), 3, "선택 실행에서 본문·표 경고 3줄이 나와야 함: {}", err(&o_sel));
+    assert_eq!(tree_bytes(&d.path("out_sel")), tree_ref, "선택 실행 산출물이 비캐시와 달라짐");
+    let ktax_after = fs::read_dir(&tdir)
+        .expect("tables_v1")
+        .flatten()
+        .filter(|e| {
+            let nm = e.file_name().to_string_lossy().into_owned();
+            nm.starts_with("ktax_") && nm.ends_with(".pack")
+        })
+        .count();
+    assert_eq!(ktax_after, 1, "선택 실행이 ktax 캐시 팩을 다시 썼어야 함");
+
+    // 5) 선택 실행 이후 웜 실행: 다시 쓴 ktax 팩이 3 을 담고 있어야 0-Diff 가 유지된다.
+    let o_warm2 = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm2"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_warm2.status.code(), Some(0), "선택 후 웜 all 실패: {}", err(&o_warm2));
+    assert_eq!(summary(&o_warm2), s_ref, "선택 실행 뒤 웜 요약이 비캐시와 달라짐(ktax 팩 오염)");
+    assert_eq!(
+        summary(&o_warm2)["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(3),
+        "선택 실행이 기록한 ktax 팩의 bad_numbers 가 0 으로 오염됨"
+    );
+    assert_eq!(tree_bytes(&d.path("out_warm2")), tree_ref);
+}
+
+#[test]
+fn all_amendment_bad_numbers_go_to_amend_summary_and_cache_zero_diff() {
+    // validNB-3: 개정문의 잘못된 표기는 `amend.bad_numbers` 로 요약에 남고, `run.tax.bad_numbers`
+    // (본문 추출 스냅샷)에는 섞이지 않는다. 콜드/웜 캐시에서도 비캐시와 0-Diff.
+    let d = Dir::new("all-amend-bad");
+    let law = json!({
+        "id": "009101",
+        "name": "소득세법",
+        "kind": "법률",
+        "amendment": "제10조 중 \"1,000원\"을 \"31,0000원\"으로, \"100분의 10\"을 \"1,0000분의 10\"으로 한다.",
+        "articles": [{
+            "code": 10000,
+            "title": "",
+            "text": "제10조(세금) 수수료는 31,0000원 이상으로 한다.",
+            "deleted": false,
+            "paras": []
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let cache = d.s("cache");
+
+    let o_ref = cmd(&["all", "--laws", &laws, "--out", &d.s("out_ref"), "--no-lean"]);
+    assert_eq!(o_ref.status.code(), Some(0), "비캐시 all 실패: {}", err(&o_ref));
+    let s_ref = summary(&o_ref);
+    assert_eq!(
+        s_ref["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(1),
+        "tax.bad_numbers 는 본문 표기 1건만 센다: {s_ref}"
+    );
+    assert_eq!(
+        s_ref["amend"]["bad_numbers"].as_i64(),
+        Some(2),
+        "개정문 잘못된 표기 2건이 amend.bad_numbers 로 나와야 함: {s_ref}"
+    );
+    assert!(err(&o_ref).contains("31,0000"), "본문·개정문 경고가 없음: {}", err(&o_ref));
+    assert!(err(&o_ref).contains("1,0000"), "개정문 비율 경고가 없음: {}", err(&o_ref));
+    let tree_ref = tree_bytes(&d.path("out_ref"));
+
+    let o_cold = cmd(&["all", "--laws", &laws, "--out", &d.s("out_cold"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_cold.status.code(), Some(0), "콜드 all 실패: {}", err(&o_cold));
+    assert_eq!(summary(&o_cold), s_ref, "콜드 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)");
+    assert_eq!(tree_bytes(&d.path("out_cold")), tree_ref);
+
+    let o_warm = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm"), "--cache-dir", &cache, "--no-lean"]);
+    assert_eq!(o_warm.status.code(), Some(0), "웜 all 실패: {}", err(&o_warm));
+    assert_eq!(summary(&o_warm), s_ref, "웜 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)");
+    assert_eq!(
+        summary(&o_warm)["amend"]["bad_numbers"].as_i64(),
+        Some(2),
+        "웜 캐시에서 amend.bad_numbers 가 유지돼야 함"
+    );
+    assert_eq!(tree_bytes(&d.path("out_warm")), tree_ref);
 }
