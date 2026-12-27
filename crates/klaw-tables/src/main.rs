@@ -713,6 +713,7 @@ fn work_all(line: &str, linen: usize) -> Result<AllItem, String> {
 #[derive(Clone, Copy, Default)]
 struct CounterBase {
     box_before: i64,
+    bad_before: i64,
     unk_before: i64,
     code_before: i64,
     empty_before: i64,
@@ -722,6 +723,7 @@ impl CounterBase {
     fn capture() -> Self {
         Self {
             box_before: ktax::box_problem_count(),
+            bad_before: ktax::bad_number_count(),
             unk_before: law::unknown_key_count(),
             code_before: law::code_problem_count(),
             empty_before: law::empty_law_count(),
@@ -774,6 +776,11 @@ fn finish_run_summary(
         (
             "box_problems",
             J::I(ktax::box_problem_count() - cbase.box_before),
+        ),
+        // 잘못된 숫자 표기라 값을 만들지 않고 건너뛴 수 (#105).
+        (
+            "bad_numbers",
+            J::I(ktax::bad_number_count() - cbase.bad_before),
         ),
     ]);
 
@@ -1412,6 +1419,7 @@ pub(crate) fn run_all_with_hashes(
             keep: HashMap<String, Law>,
             seen: Seen,
             box_problems: i64,
+            bad_numbers: i64,
             unknown_keys: i64,
             code_problems: i64,
             empty_law: i64,
@@ -1427,6 +1435,7 @@ pub(crate) fn run_all_with_hashes(
             });
             let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
             let box_before = ktax::box_problem_count();
+            let bad_before = ktax::bad_number_count();
             let unk_before = law::unknown_key_count();
             let code_before = law::code_problem_count();
             let empty_before = law::empty_law_count();
@@ -1494,6 +1503,7 @@ pub(crate) fn run_all_with_hashes(
                 keep,
                 seen,
                 box_problems: ktax::box_problem_count() - box_before,
+                bad_numbers: ktax::bad_number_count() - bad_before,
                 unknown_keys: law::unknown_key_count() - unk_before,
                 code_problems: law::code_problem_count() - code_before,
                 empty_law: law::empty_law_count() - empty_before,
@@ -1570,6 +1580,7 @@ pub(crate) fn run_all_with_hashes(
                             J::I(c.tables.iter().map(|t| t.faults.len() as i64).sum()),
                         ),
                         ("box_problems", J::I(c.box_problems)),
+                        ("bad_numbers", J::I(c.bad_numbers)),
                     ]);
                     let tax_grades = J::Arr(
                         grades

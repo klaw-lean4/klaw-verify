@@ -9,7 +9,7 @@
 use crate::frac::{dec_int, ValueError, Q};
 use crate::json::J;
 use crate::kmirror::{comparison_candidates, corr, law_numbers, title_key, Num};
-use crate::ktax::{rate, NUMK};
+use crate::ktax::{note_bad_number, rate, NUMK};
 use crate::law::{truthy, units, Law};
 use crate::lean::write_if_changed;
 use crate::py::{is_decimal, is_space, strip};
@@ -301,7 +301,16 @@ fn number(text: &str) -> Result<Option<(&'static str, Q)>, ValueError> {
         return Ok(crate::ktax::krw(&m[1]).ok().map(|v| ("won", Q::from_integer(v))));
     }
     if let Some(m) = r.rate_full.captures(s) {
-        return Ok(rate(&m)?.map(|(n, d)| ("rate", Q::new(n, d))));
+        // 잘못된 쉼표 비율은 금액과 마찬가지로 값을 만들지 않는다. 예전에는
+        // 비율만 `?` 로 전파돼 개정문 하나의 오타가 전체를 실패시켰다 (#105).
+        // 부르는 쪽이 `numeric_value_not_scalar` 사유로 남긴다.
+        return Ok(match rate(&m) {
+            Ok(v) => v.map(|(n, d)| ("rate", Q::new(n, d))),
+            Err(e) => {
+                note_bad_number(&e);
+                None
+            }
+        });
     }
     Ok(None)
 }
