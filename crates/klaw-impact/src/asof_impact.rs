@@ -1233,6 +1233,69 @@ fn has_exceed_negation(t: &str) -> bool {
     .any(|neg| t.contains(neg))
 }
 
+/// The slice of `t` in which a negation marker attaches to the exceed predicate: up to the
+/// first clause boundary (`경우`, `때`, `이후`, `다음`, `후`, `날부터`). A negation in a later
+/// predicate (`45일을 초과할 경우 보고할 수 없다`) therefore does not turn the exceed clause
+/// into an inclusive upper bound, which it still is for `초과할 수 없다`/`초과하면 안 된다`.
+fn exceed_negation_scope(t: &str) -> &str {
+    let mut end = t.len();
+    for boundary in ["경우", "때", "이후", "다음", "후", "날부터"] {
+        if let Some(pos) = t.find(boundary) {
+            end = end.min(pos);
+        }
+    }
+    &t[..end]
+}
+
+/// True when the tail after an adnominal exceed form (`초과할`, `초과한`, `넘을`, `넘은`)
+/// continues as a bound noun or clause continuation (`초과할 경우`, `초과할 수 있다`,
+/// `초과한경우`, `넘을 때`) rather than a compound noun (`초과할인`, `초과할부`,
+/// `초과한도`, `초과한계`).
+fn exceed_adnominal_continuation_ok(rest: &str) -> bool {
+    if rest.is_empty()
+        || rest.starts_with(char::is_whitespace)
+        || rest.chars().next().is_some_and(|c| !is_hangul_syllable(c))
+    {
+        return true;
+    }
+    [
+        "경우",
+        "때문",
+        "때",
+        "수록",
+        "지라도",
+        "망정",
+        "만큼",
+        "뿐",
+        "듯",
+        "것",
+        "수",
+        "지",
+        "바",
+        "날",
+        "기간",
+        "부분",
+        "비율",
+        "금액",
+        "수량",
+        "인원",
+    ]
+    .iter()
+    .any(|form| {
+        rest.strip_prefix(form).is_some_and(|tail| {
+            tail.is_empty()
+                || tail.starts_with(char::is_whitespace)
+                || tail.starts_with("까지")
+                || tail.starts_with("부터")
+                || tail
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !is_hangul_syllable(c) || is_allowed_unit_particle_start(c))
+                || (*form == "수" && (tail.starts_with("있") || tail.starts_with("없")))
+        })
+    })
+}
+
 /// Passive `초과되-` inflections (`초과된`, `초과되는`, `초과됨`, `초과되어`, `초과될`) and
 /// their contracted forms (`초과돼야`, `초과돼도`, `초과됐을`).
 fn is_chogwa_passive_doe(r: &str) -> bool {
@@ -1290,16 +1353,43 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         "을 초과할",
         "를 초과할",
         "초과할",
+        "을 초과한",
+        "를 초과한",
+        "초과한",
+        "을 초과했",
+        "를 초과했",
+        "초과했",
         "을 넘는",
         "를 넘는",
         "을 넘을",
         "를 넘을",
         "넘을",
+        "을 넘은",
+        "를 넘은",
+        "넘은",
+        "을 넘었",
+        "를 넘었",
+        "넘었",
+        "을 넘게",
+        "를 넘게",
+        "넘게",
         "을 넘어",
         "를 넘어",
     ] {
-        if t.starts_with(exceed_prefix) {
-            return if has_exceed_negation(t) {
+        if let Some(rest) = t.strip_prefix(exceed_prefix) {
+            // Adnominal forms can also begin compound nouns (`초과할인`, `초과할부`,
+            // `초과한도`), so require a bound-noun/verb continuation unless the form is
+            // followed by whitespace or punctuation.
+            let form = exceed_prefix
+                .strip_prefix("을 ")
+                .or_else(|| exceed_prefix.strip_prefix("를 "))
+                .unwrap_or(exceed_prefix);
+            if matches!(form, "초과할" | "초과한" | "넘을" | "넘은")
+                && !exceed_adnominal_continuation_ok(rest)
+            {
+                continue;
+            }
+            return if has_exceed_negation(exceed_negation_scope(t)) {
                 BoundPolarity::Upper { strict: false }
             } else {
                 BoundPolarity::Lower { strict: true }
@@ -1317,12 +1407,16 @@ fn classify_polarity(after: &str) -> BoundPolarity {
         // `초과쯤`/`초과가량`/`초과근처`), passive forms (`초과된`, `초과되는`, `초과됨`, unless
         // negated as in `초과되지 않는`), or the conditional suffix `-시` (`초과시`, `초과시에`,
         // `초과시부터`, excluding compound nouns like `초과시간`/`초과액`).
-        // `초과하여`/`초과하는`/`초과하면` are handled by `초과하`, and the future adnominal
-        // `초과할`/`넘을` (`초과할 경우`, `초과할 때`, `초과할 수 있다`, `넘을 경우`) by the
-        // future forms above; negated `초과할 수 없다`/`넘을 수 없다` stay inclusive upper via
-        // `has_exceed_negation`.
+        // `초과하여`/`초과하는`/`초과하면` are handled by `초과하`, the adnominal forms
+        // `초과할`/`초과한`/`넘을`/`넘은` (`초과할 경우`, `초과할 때`, `초과할 수 있다`,
+        // `초과한 경우`, `넘을 경우`) and the past/connective forms `초과했-`/`넘었-`/`넘게`
+        // by the forms above; adnominal forms require a bound-noun/verb continuation so
+        // `초과할인`/`초과할부`/`초과한도` stay fixed values. Negated `초과할 수 없다`/
+        // `넘을 수 없다` stay inclusive upper via `has_exceed_negation`, scoped to the
+        // exceed clause so a later predicate's negation (`초과할 경우 보고할 수 없다`)
+        // does not flip it.
         if is_chogwa_passive_doe(r) {
-            return if has_exceed_negation(t) {
+            return if has_exceed_negation(exceed_negation_scope(t)) {
                 BoundPolarity::Upper { strict: false }
             } else {
                 BoundPolarity::Lower { strict: true }
@@ -1441,7 +1535,11 @@ fn extract_all_bounds(
         if let Some(den) = parse_korean_number(&caps[1]) {
             if let Some((num_scaled, scale)) = parse_decimal_i128(&caps[2]) {
                 if let Some(r) = Rational128::new(num_scaled, den * scale) {
-                    let pol = classify_polarity(&masked[m0.end()..]);
+                    let after = &masked[m0.end()..];
+                    if quantity_tail_rejected(after) {
+                        continue;
+                    }
+                    let pol = classify_polarity(after);
                     record_bound(&mut out, LimitDimension::Ratio, r, pol);
                 }
             }
@@ -1456,7 +1554,11 @@ fn extract_all_bounds(
         }
         if let Some((num_scaled, scale)) = parse_decimal_i128(&caps[1]) {
             if let Some(r) = Rational128::new(num_scaled, 100 * scale) {
-                let pol = classify_polarity(&ratio_masked[m0.end()..]);
+                let after = &ratio_masked[m0.end()..];
+                if quantity_tail_rejected(after) {
+                    continue;
+                }
+                let pol = classify_polarity(after);
                 record_bound(&mut out, LimitDimension::Ratio, r, pol);
             }
         }
@@ -1479,7 +1581,11 @@ fn extract_all_bounds(
             continue;
         }
         if let Some(r) = parse_korean_number_rational(&caps[1]) {
-            let pol = classify_polarity(&ratio_masked[m0.end()..]);
+            let after = &ratio_masked[m0.end()..];
+            if quantity_tail_rejected(after) {
+                continue;
+            }
+            let pol = classify_polarity(after);
             record_bound(&mut out, LimitDimension::CurrencyKrw, r, pol);
         }
     }
@@ -1513,7 +1619,11 @@ fn extract_all_bounds(
             None
         };
         if let Some(r) = months {
-            let pol = classify_polarity(&ratio_masked[m0.end()..]);
+            let after = &ratio_masked[m0.end()..];
+            if quantity_tail_rejected(after) {
+                continue;
+            }
+            let pol = classify_polarity(after);
             record_bound(&mut out, LimitDimension::DurationMonths, r, pol);
         }
     }
@@ -1566,7 +1676,7 @@ fn extract_all_bounds(
             None
         };
         if let Some(r) = mins {
-            if is_rejected_polarity_compound(after) {
+            if quantity_tail_rejected(after) {
                 continue;
             }
             let pol = classify_polarity(after);
@@ -1683,12 +1793,18 @@ fn is_allowed_unit_particle_start(c: char) -> bool {
 }
 
 fn is_unit_suffix_boundary(rest: &str) -> bool {
+    // `조차` is the additive particle after the hedge/polarity nominal
+    // (`12명쯤조차`, `12명정도조차`, `45일초과임조차`, `45일초과함조차`).
+    if rest.starts_with("조차") {
+        return true;
+    }
     match rest.chars().next() {
         None => true,
         Some(c) if !is_hangul_syllable(c) => true,
-        // `과` is the comitative/connective particle after a consonant-final nominal
-        // (`초과임과`, `초과함과`, `12명쯤과`), so it closes the word like `이`/`을`.
-        Some(c) => is_allowed_unit_particle_start(c) || c == '인' || c == '과',
+        // `과` is the consonant-final connective particle (`초과임과`, `초과함과`,
+        // `12명가량과`, `12명안팎과`) and `와` its vowel-final counterpart (`12명정도와`,
+        // `12명근처와`, `12명내외와`), so both close the word like `이`/`을`.
+        Some(c) => is_allowed_unit_particle_start(c) || c == '인' || c == '과' || c == '와',
     }
 }
 
@@ -1704,6 +1820,15 @@ fn is_rejected_polarity_compound(after: &str) -> bool {
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
         && classify_polarity(trimmed) == BoundPolarity::Fixed
+}
+
+/// True when the continuation after a quantity is not a bound/fixed value at all: a
+/// polarity-prefixed compound or unbound hedge (`초과임대`, `미만족`, `이하가량계`,
+/// `초과시간`, `초과함수`) or a standalone hedge compound without a word boundary
+/// (`가량계로`, `근처계로`, `정도계로`, `쯤계로`) on any unit path (days, counts,
+/// minutes, months, currency, ratio).
+fn quantity_tail_rejected(after: &str) -> bool {
+    is_rejected_polarity_compound(after) || !hedge_tail_boundary_ok(after.trim_start())
 }
 
 /// Hedging suffixes attached without a space (`15명쯤`, `15명내외`, `15명내외쯤`,
@@ -1729,6 +1854,7 @@ fn strip_hedge_suffix(rest: &str) -> Option<&str> {
 /// (`쯤`/`내외`/`정도`/`안팎`/`남짓`/`가량`/`근처`) that does not end at a word/particle
 /// boundary (e.g. `쯤계`, `정도계`, `남짓계`, `가량계`, `근처계`).
 fn hedge_tail_boundary_ok(tail: &str) -> bool {
+    let tail = tail.trim_start();
     let hedge_start = tail.starts_with('쯤')
         || ["내외", "정도", "안팎", "남짓", "가량", "근처"]
             .iter()
@@ -1743,6 +1869,16 @@ fn unit_continuation_tail(after: &str) -> Option<&str> {
     // quantity instead of recording it as a fixed value.
     if is_rejected_polarity_compound(after) {
         return None;
+    }
+    let trimmed = after.trim_start();
+    if trimmed.len() != after.len() {
+        // Spaced continuation: a standalone hedge must still end at a word/particle
+        // boundary (`12명 가량으로` is a fixed value, while `12명 가량계로`,
+        // `12명 근처계로`, `12명 정도계로` are compounds and rejected).
+        if !hedge_tail_boundary_ok(trimmed) {
+            return None;
+        }
+        return Some(after);
     }
     let Some(first) = after.chars().next() else {
         return Some(after);
@@ -5435,6 +5571,356 @@ mod tests {
             assert!(
                 check_pair("보존기간은 46일 이하로 한다.", sub_txt).is_empty(),
                 "compliant ceiling must admit chogwa-im/ham + 과: {sub_txt}"
+            );
+        }
+    }
+
+    #[test]
+    fn inv10_validnb_r11_past_exceed_hal_compound_remote_negation_wa_jocha_and_spaced_hedge_guards()
+    {
+        let check_pair = |parent_txt: &str, sub_txt: &str| -> Vec<FindingRecord> {
+            let p = mk_unit(
+                CorpusKind::Law,
+                1,
+                "LAW-R11",
+                "1",
+                "2027-01-01",
+                "제10조",
+                None,
+                parent_txt,
+                Lifecycle::Future,
+                "2027-01-01",
+                None,
+            );
+            let s = mk_unit(
+                CorpusKind::Law,
+                2,
+                "DEC-R11",
+                "1",
+                "2025-01-01",
+                "제5조",
+                None,
+                sub_txt,
+                Lifecycle::Live,
+                "2025-01-01",
+                None,
+            );
+            let cit = [mk_citation(s.coord.clone(), p.coord.clone(), "제10조")];
+            analyze_as_of_impact(&[p, s], &cit, &[], None, date("2027-06-01"))
+                .unwrap()
+                .target_findings
+        };
+
+        // 1) Past adnominal `초과한`/`넘은`, completed `초과했-`/`넘었-`, and `넘게`
+        //    exceed clauses are strict lower bounds: at the tie value they invert a
+        //    `<= 45일` ceiling, matching `초과하였을 경우`/`초과하게 될 경우`/`초과할 경우`.
+        for sub_txt in [
+            "보존기간은 45일을 초과한 경우 보고한다.",
+            "보존기간은 45일을 넘은 경우 보고한다.",
+            "보존기간은 45일을 초과했을 경우 보고한다.",
+            "보존기간은 45일을 넘었을 경우 보고한다.",
+            "보존기간은 45일을 넘게 될 경우 보고한다.",
+            "보존기간은 45일을 초과한경우 보고한다.",
+            "보존기간은 45일을 초과했다.",
+            "보존기간은 45일을 넘었다.",
+            "보존기간은 45일을 넘게 된다.",
+            "보존기간은 45일을 초과하였을 경우 보고한다.",
+            "보존기간은 45일을 초과하게 될 경우 보고한다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "past/completed/future exceed tie must be detected: {sub_txt}"
+            );
+        }
+        // Negative controls: a `<= 46일` ceiling admits `> 45일`, while a `>= 46일`
+        // floor is violated by `> 45일`; `초과한도`/`초과한계` are compound nouns.
+        for sub_txt in [
+            "보존기간은 45일을 초과한 경우 보고한다.",
+            "보존기간은 45일을 초과했을 경우 보고한다.",
+            "보존기간은 45일을 넘게 될 경우 보고한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 46일 이하로 한다.", sub_txt).is_empty(),
+                "compliant ceiling must admit past exceed form: {sub_txt}"
+            );
+            assert_eq!(
+                check_pair("보존기간은 46일 이상으로 한다.", sub_txt).len(),
+                1,
+                "past exceed form below a floor must be detected: {sub_txt}"
+            );
+        }
+        for sub_txt in [
+            "보존기간은 45일 초과한도로 한다.",
+            "보존기간은 45일 초과한계로 한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).is_empty(),
+                "chogwa-han compound noun must stay a fixed value: {sub_txt}"
+            );
+        }
+
+        // 2) `초과할` before compound nouns (`초과할인`, `초과할부`) is not a strict lower
+        //    bound, on the day, minutes, and currency paths alike.
+        for (parent_txt, sub_txt) in [
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과할인으로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일 초과할부로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일을 초과할인으로 산정한다.",
+            ),
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 45분 초과할인으로 산정한다.",
+            ),
+            (
+                "예산은 45만원 이하로 한다.",
+                "예산은 45만원 초과할인으로 산정한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "chogwa-hal compound noun must not be a strict lower bound: {sub_txt}"
+            );
+        }
+        assert_eq!(
+            check_pair(
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일을 초과할 경우 보고한다."
+            )
+            .len(),
+            1,
+            "real chogwa-hal control must remain detected"
+        );
+
+        // 3) A negation in a later predicate after a clause boundary (`경우`) does not
+        //    turn the exceed clause into an inclusive upper bound.
+        for sub_txt in [
+            "보존기간은 45일을 초과할 경우 보고할 수 없다.",
+            "보존기간은 45일을 초과하는 경우 보고할 수 없다.",
+            "보존기간은 45일을 넘을 경우 보고하지 않는다.",
+            "보존기간은 45일을 초과한 경우 보고할 수 없다.",
+        ] {
+            assert_eq!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).len(),
+                1,
+                "remote negation in a later predicate must not flip the exceed bound: {sub_txt}"
+            );
+        }
+        // Controls: a negation attached to the exceed predicate stays an inclusive upper
+        // bound (`≤ 45일`), so it complies with a `<= 45일` ceiling.
+        for sub_txt in [
+            "보존기간은 45일을 초과할 수 없다.",
+            "보존기간은 45일을 넘을 수 없다.",
+            "보존기간은 45일을 초과하면 안 된다.",
+            "보존기간은 45일을 초과하지 않는다.",
+            "보존기간은 45일을 초과할 수 없도록 한다.",
+        ] {
+            assert!(
+                check_pair("보존기간은 45일 이하로 한다.", sub_txt).is_empty(),
+                "attached negation must remain an inclusive upper bound: {sub_txt}"
+            );
+        }
+
+        // 4) Boundary particles `와` (vowel-final counterpart of `과`) and `조차` after a
+        //    hedge/nominal close the word so the quantity stays a fixed value.
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명정도와 같이 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명근처와 같이 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명내외와 같이 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명쯤조차 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명정도조차 구성한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 46일근처와 같이 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과임조차 허용한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일초과함조차 허용한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "와/조차 particle boundary must keep the fixed value: {sub_txt}"
+            );
+        }
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명가량과 같이 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명안팎과 같이 구성한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "과 particle control must remain a fixed value: {sub_txt}"
+            );
+        }
+
+        // 5) Spaced standalone hedge compounds (`12명 가량계로`, `12명 근처계로`,
+        //    `12명 정도계로`, `46일 가량계로`) are rejected like their spaceless forms,
+        //    while a real spaced hedge (`12명 가량으로`) stays a fixed value.
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 가량계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 근처계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 정도계로 구성한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 46일 가량계로 한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명정도계로 구성한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "spaced hedge compound must stay rejected: {sub_txt}"
+            );
+        }
+        for (parent_txt, sub_txt) in [
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 가량으로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 정도로 구성한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "real spaced hedge must remain a fixed value: {sub_txt}"
+            );
+        }
+
+        // 6) Other unit paths (minutes, months, currency, ratio) reject the same
+        //    hedge compounds and polarity compounds instead of leaking fixed values.
+        for (parent_txt, sub_txt) in [
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 46분가량계로 산정한다.",
+            ),
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 46분근처계로 산정한다.",
+            ),
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 46분쯤계로 산정한다.",
+            ),
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 46분정도계로 산정한다.",
+            ),
+            (
+                "보존기간은 12개월 이하로 한다.",
+                "보존기간은 13개월가량계로 한다.",
+            ),
+            (
+                "보존기간은 12개월 이하로 한다.",
+                "보존기간은 13개월근처계로 한다.",
+            ),
+            ("예산은 45만원 이하로 한다.", "예산은 46만원가량계로 한다."),
+            (
+                "지원율은 50퍼센트 이하로 한다.",
+                "지원율은 60퍼센트가량계로 한다.",
+            ),
+            (
+                "예산은 44만원 이하로 한다.",
+                "예산은 45만원 초과임대로 한다.",
+            ),
+            (
+                "예산은 44만원 이하로 한다.",
+                "예산은 45만원 미만족으로 한다.",
+            ),
+            (
+                "예산은 45만원 이하로 한다.",
+                "예산은 46만원 이하가량계로 한다.",
+            ),
+            (
+                "보존기간은 12개월 이하로 한다.",
+                "보존기간은 13개월 초과시간으로 한다.",
+            ),
+            (
+                "보존기간은 14개월 이상으로 한다.",
+                "보존기간은 13개월 이상쯤계로 한다.",
+            ),
+            (
+                "지원율은 50퍼센트 이하로 한다.",
+                "지원율은 60퍼센트 초과함수로 한다.",
+            ),
+            ("예산은 45만원 이하로 한다.", "예산은 46만원 가량계로 한다."),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "cross-unit hedge/polarity compound must stay rejected: {sub_txt}"
+            );
+        }
+        for (parent_txt, sub_txt) in [
+            (
+                "대기시간은 45분 이하로 한다.",
+                "대기시간은 46분가량으로 산정한다.",
+            ),
+            (
+                "보존기간은 12개월 이하로 한다.",
+                "보존기간은 13개월가량으로 한다.",
+            ),
+            ("예산은 45만원 이하로 한다.", "예산은 46만원가량으로 한다."),
+            (
+                "지원율은 50퍼센트 이하로 한다.",
+                "지원율은 60퍼센트가량으로 한다.",
+            ),
+            ("예산은 44만원 이하로 한다.", "예산은 45만원 초과로 한다."),
+            (
+                "보존기간은 12개월 이하로 한다.",
+                "보존기간은 12개월 초과로 한다.",
+            ),
+        ] {
+            assert_eq!(
+                check_pair(parent_txt, sub_txt).len(),
+                1,
+                "cross-unit real bound/hedge control must remain detected: {sub_txt}"
             );
         }
     }
