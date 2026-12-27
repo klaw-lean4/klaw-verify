@@ -154,66 +154,9 @@ fn ord_deleg_rx() -> &'static fancy_regex::Regex {
         // 표준 조례 위임 표현과 그 금지 문장을 가른다 (#587): '조례에서/조례로/조례가 … 정하는·정한·정할 수 있다·정한다'는
         // 위임이고, '조례로 정하여서는 아니 된다'·'조례로 정할 수 없다'·'조례로 정하지 못한다' 같은 금지는 위임이 아니다.
         // `조례에서 정하는`(#579) 도 포함한다.
-        // `조례에서 정하는`(#579), `조례로써 정하는`·`조례에 의하여 정하는`(#821) 도 포함한다.
-        fancy_regex::Regex::new(r"조례(?:에서는|에서|로써|로|가|에\s*의하여|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
+        // `조례에서 정하는`(#579), `조례로써 정하는`·`조례에 의하여/의해서/의해 정하는`(#821), 한정 연결(`조례로만`·`조례만으로`·`조례에서만`·`조례로써만`·`조례에 의하여만`·`조례에 의해서만`), 병렬 체인(`조례 또는 규칙…`), 부사 개재(`따로`·`별도로`·`직접`)도 포함한다 (#93).
+        fancy_regex::Regex::new(r"조례(?:(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침|[가-힣]*조례|[가-힣]*규칙))+[ \t]*(?:으로써만|으로써|으로만|으로|로써만|로써|로만|로|만으로써|만으로|만이|이|가|에서는|에서만|에서|에\s*의하여서만|에\s*의하여서는|에\s*의하여만|에\s*의하여는|에\s*의하여서|에\s*의하여|에\s*의해서만|에\s*의해서는|에\s*의해만|에\s*의해서|에\s*의해|에)|(?:에서는|에서만|에서|로써만|로써|로만|로|만으로써|만으로|만이|가|에\s*의하여서만|에\s*의하여서는|에\s*의하여만|에\s*의하여는|에\s*의하여서|에\s*의하여|에\s*의해서만|에\s*의해서는|에\s*의해만|에\s*의해서|에\s*의해|에))\s*(?:(?:따로|별도로|직접)\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
     })
-}
-
-/// 위임 표현 뒤가 그 위임 자체를 금지하는 문장인가 (`조례로 정하는 것을 금지한다`) (#821).
-/// 뒤 절의 금지 대상 언급(`정하는 사항은 금지행위와 구분한다`·`정하는 바에 따라 금지한다`)과
-/// 이중부정(`정하는 것을 금지하지 아니한다`)은 위임 금지가 아니다 (#22 리뷰).
-fn ord_deleg_prohibited(after: &str) -> bool {
-    let a = after.trim_start();
-    let Some(rest) = ["것을", "것은", "것이", "것도", "바를", "바는"]
-        .iter()
-        .find_map(|p| a.strip_prefix(p))
-    else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    if let Some(pos) = rest.find("금지") {
-        let tail = &rest[pos..];
-        // 금지행위·금지사항 같은 명사 합성과 이중부정은 위임 금지가 아니다.
-        if [
-            "금지행위",
-            "금지사항",
-            "금지대상",
-            "금지규정",
-            "금지하지 아니",
-            "금지하지 않",
-            "금지되지 아니",
-            "금지되지 않",
-        ]
-        .iter()
-        .any(|w| tail.starts_with(w))
-        {
-            return false;
-        }
-        // `것을` 과 `금지` 사이에 다른 절의 주어·목적어가 끼면 뒤 절의 금지다.
-        let between = &rest[..pos];
-        return !between.contains(['을', '를', '은', '는', '이', '가']);
-    }
-    [
-        "아니 된다",
-        "아니된다",
-        "못한다",
-        "하지 못한다",
-        "하지못한다",
-        "수 없다",
-        "수없다",
-        "할 수 없다",
-        "할 수없다",
-        "할수 없다",
-        "할수없다",
-        "허용하지 아니",
-        "허용하지 않",
-        "허용되지 아니",
-        "허용되지 않",
-        "않는다",
-        "불가",
-    ]
-    .iter()
-    .any(|w| rest.starts_with(w))
 }
 
 /// 정규식 적중 가운데 위임 자체를 금지하는 문장을 뺀 첫 적중의 시작 위치 (#821).
@@ -222,8 +165,7 @@ fn ord_deleg_match(rx: &fancy_regex::Regex, t: &str) -> R<Option<usize>> {
     for m in rx.captures_iter(t) {
         let m = m.map_err(|e| format!("ord-deleg regex: {e}"))?;
         let m0 = m.get(0).unwrap();
-        let after: String = t[m0.end()..].chars().take(30).collect();
-        if !ord_deleg_prohibited(&after) {
+        if !ord_deleg_prohibited(&t[m0.end()..]) {
             return Ok(Some(m0.start()));
         }
     }
@@ -437,6 +379,26 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
     let expired = parse_expired(l.get("expired"))?;
     let od = if level >= 5 { ord_deleg.cloned() } else { None };
     Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: doc_name, case_atom: None, fams: None, ord_deleg: od })
+}
+
+/// 자치법규(지방자치단체 조례·자치규칙) 여부 (verify#3 M1, blk-1).
+/// def·dl 레코드에 `ordinance: true` 표지로 실려 `fam@지자체명` 격리 해제 대상이 된다.
+/// `klaw_xml::ast_v1` 의 LocalOrdinance 분류(자치법규 종류 코드 C0001/C0002, 종류에
+/// 조례·자치·교육규칙, 이름이 조례로 끝남)를 따르되, 행정규칙에도 있는 level 6 같은 위계
+/// 수치만으로는 판정하지 않는다.
+/// 자치법규종류 실측값 `규칙`(자치규칙)은 종류만으로 일반 `규칙`(학교·기관)과 구별되지
+/// 않으므로, 제목이 지자체명으로 시작하는 자치규칙 모양(`성남시 … 규칙`, `서울특별시 조례
+/// 시행규칙`)일 때만 자치법규로 본다 (#605 `starts_with_local_gov_name` 재사용).
+pub fn is_autonomous_law(kind: &str, name: &str) -> bool {
+    let kd = kind.trim();
+    let nm = name.trim();
+    kd == "C0001"
+        || kd == "C0002"
+        || kd.contains("조례")
+        || kd.contains("자치")
+        || kd.contains("교육규칙")
+        || nm.ends_with("조례")
+        || (kd == "규칙" && starts_with_local_gov_name(nm))
 }
 
 /// 비정형 하위법령(`공무원보수규정`, 고시 등)의 상위 모법 법령군을 위임 사슬 또는 제1조 유일 모법에서 추론한다 (#579).
@@ -1099,8 +1061,8 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
     Ok(res)
 }
 
-/// `deadlines(law, fam, ext, res)`
-fn deadlines(law: &Value, fam: &str, ext: bool, res: &[Cow<Value>]) -> R<Vec<Value>> {
+/// `deadlines(law, fam, ext, ordinance, res)`
+fn deadlines(law: &Value, fam: &str, ext: bool, ordinance: bool, res: &[Cow<Value>]) -> R<Vec<Value>> {
     let x = rx();
     let mut out = vec![];
     for r in res.iter().map(|c| c.as_ref()) {
@@ -1140,6 +1102,9 @@ fn deadlines(law: &Value, fam: &str, ext: bool, res: &[Cow<Value>]) -> R<Vec<Val
                 o.insert("e_to".into(), s(b));
                 o.insert("w".into(), json!(w));
                 o.insert("text".into(), s(prefix(t, 240)));
+                if ordinance {
+                    o.insert("ordinance".into(), Value::Bool(true));
+                }
                 out.push(Value::Object(o));
             }
         }
@@ -1498,6 +1463,11 @@ pub fn law_records_with_knp_sig(
     let lv = ctx.level;
     let law_id = req(law, "id")?.clone();
     let law_name = req(law, "name")?.clone();
+    // 자치법규 표지: `fam@지자체명` 격리 해제(def·dl)는 자치법규 레코드에만 적용한다 (verify#3 M1, blk-1).
+    let ordinance = is_autonomous_law(
+        law.get("kind").and_then(Value::as_str).unwrap_or(""),
+        law_name.as_str().unwrap_or(""),
+    ) && fam.contains('@');
     let mut exempt: HashMap<(i64, i64, i64, i64), Vec<String>> = HashMap::new();
     let mut art_basis: HashSet<i64> = HashSet::new();
     let mut art_refs: HashMap<i64, Vec<String>> = HashMap::new();
@@ -1684,6 +1654,9 @@ pub fn law_records_with_knp_sig(
                     o.insert("para".into(), r.get("para").cloned().unwrap_or(json!(0)));
                     o.insert("item".into(), r.get("item").cloned().unwrap_or(json!(0)));
                     o.insert("text".into(), s(prefix(text, 240)));
+                    if ordinance {
+                        o.insert("ordinance".into(), Value::Bool(true));
+                    }
                     defs.push(Value::Object(o));
                 }
                 continue;
@@ -1947,7 +1920,7 @@ pub fn law_records_with_knp_sig(
         }
     }
     let is_ext = truthy(law.get("context")) || truthy(law.get("ext"));
-    let mut dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, is_ext, &res)? };
+    let mut dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, is_ext, ordinance, &res)? };
     for d in &mut dls {
         let a = gi_or(d, "art", 0)?;
         let p = gi_or(d, "para", 0)?;
@@ -2164,11 +2137,16 @@ mod tests {
         let rx = ord_deleg_rx();
         for t in [
             "조례에서 정하는 바에 따른다",
+            "조례에서는 정하는 바에 따른다",
+            "조례에서만 정하는 사항",
+            "조례로만 정하는 기준",
             "조례로 정할 수 있다",
             "조례로 정한 기준",
             "조례로 정한다",
             "조례가 정하는 바에 따른다",
             "조례로 정하여야 한다",
+            "조례로 별도로 정하는 사항",
+            "조례로 직접 정하는 사항",
         ] {
             assert!(rx.is_match(t).unwrap(), "조례 위임 표현을 놓침: {t}");
         }
@@ -2587,5 +2565,142 @@ mod tests {
         assert_eq!(by_term.get("본문인용"), Some(&("법", "")), "defs: {:?}", recs.defs);
         assert_eq!(by_term.get("조전용"), Some(&("조", "L1:3000:0")), "defs: {:?}", recs.defs);
         assert_eq!(by_term.get("전역상쇄"), Some(&("법", "")), "defs: {:?}", recs.defs);
+    }
+
+    #[test]
+    fn autonomous_law_marker_on_def_and_dl_records_only() {
+        // 표지 판정 기준: 자치법규 종류 코드·조례 표지가 있을 때만 참이고, 위계 수치만으로는 참이 아니다.
+        assert!(is_autonomous_law("C0001", ""));
+        assert!(is_autonomous_law("C0002", ""));
+        assert!(is_autonomous_law("조례", "시험 조례"));
+        assert!(is_autonomous_law("고시", "어떤 조례"));
+        assert!(!is_autonomous_law("지침", "운영지침"));
+        assert!(!is_autonomous_law("학칙", "학위수여규정"));
+        // 행정규칙에도 level 6 은 있다: 종류·이름에 자치법규 표지가 없으면 거짓이다.
+        assert!(!is_autonomous_law("규칙", "국립대학교 규칙"));
+
+        let def_row = json!({
+            "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"건축물\"이란 주거용 외의 용도로 쓰이는 공작물을 말한다.",
+            "refs": [],
+            "ir": [{"mod": "DEF", "term": "건축물", "body": "주거용 외의 용도로 쓰이는 공작물"}]
+        });
+        let dl_row = json!({
+            "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+            "refs": [], "ir": []
+        });
+        let res0 = vec![def_row, dl_row];
+
+        // 자치법규(조례): kind C0001·org 지자체 → fam `고성군건축조례@경상남도 고성군`, def·dl 에 ordinance: true.
+        let ordin = json!({
+            "id": "ORD001",
+            "name": "고성군 건축 조례",
+            "kind": "C0001",
+            "org": "경상남도 고성군",
+            "articles": []
+        });
+        let octx = law_ctx(&ordin, None, None).unwrap();
+        assert_eq!(octx.level, 5);
+        assert_eq!(octx.fam, "고성군건축조례@경상남도 고성군");
+        let orecs = law_records(&ordin, &res0, &octx, None).unwrap();
+        assert_eq!(orecs.defs.len(), 1, "defs: {:?}", orecs.defs);
+        assert_eq!(orecs.defs[0]["ordinance"], true, "defs: {:?}", orecs.defs);
+        assert_eq!(orecs.dls.len(), 1, "dls: {:?}", orecs.dls);
+        assert_eq!(orecs.dls[0]["ordinance"], true, "dls: {:?}", orecs.dls);
+
+        // 행정규칙(level 6 이어도): 부모법률 fam@부처, 자치법규가 아니므로 표지 없음.
+        let adm = json!({
+            "id": "ADM001",
+            "name": "부패방지 및 국민권익위원회의 설치와 운영에 관한 법률 운영지침",
+            "kind": "규칙",
+            "level": 6,
+            "org": "재외동포청",
+            "fam": "부패방지및국민권익위원회의설치와운영에관한법률",
+            "articles": []
+        });
+        let actx = law_ctx(&adm, None, None).unwrap();
+        assert_eq!(actx.fam, "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청");
+        let arecs = law_records(&adm, &res0, &actx, None).unwrap();
+        assert_eq!(arecs.defs.len(), 1, "defs: {:?}", arecs.defs);
+        assert!(arecs.defs[0].get("ordinance").is_none(), "행정규칙 def 에 표지가 붙으면 안 된다: {:?}", arecs.defs);
+        assert_eq!(arecs.dls.len(), 1, "dls: {:?}", arecs.dls);
+        assert!(arecs.dls[0].get("ordinance").is_none(), "행정규칙 dl 에 표지가 붙으면 안 된다: {:?}", arecs.dls);
+
+        // 학교 규정: org 가 학교명이고 자치법규가 아니므로 표지 없음.
+        let school = json!({
+            "id": "SCH001",
+            "name": "학위수여규정",
+            "kind": "학칙",
+            "org": "서울대학교",
+            "articles": []
+        });
+        let sctx = law_ctx(&school, None, None).unwrap();
+        assert_eq!(sctx.fam, "학위수여규정@서울대학교");
+        let srecs = law_records(&school, &res0, &sctx, None).unwrap();
+        assert!(srecs.defs[0].get("ordinance").is_none(), "{:?}", srecs.defs);
+        assert!(srecs.dls[0].get("ordinance").is_none(), "{:?}", srecs.dls);
+    }
+
+    #[test]
+    fn plain_rule_kind_is_autonomous_only_for_local_gov_title_m1() {
+        // 자치법규종류 실측값은 `조례`·`규칙` 두 가지다(법제처 자치법규 API). 종류 `규칙`(자치규칙)은
+        // 제목이 지자체명으로 시작하는 자치법규 모양일 때만 자치법규로 본다 (INV-10 양성).
+        assert!(is_autonomous_law("규칙", "성남시 공유재산 관리 규칙"));
+        assert!(is_autonomous_law("규칙", "서울특별시 조례 시행규칙"));
+        assert!(is_autonomous_law("규칙", "경기도교육청 소속 공무원 징계 규칙"));
+        assert!(is_autonomous_law("규칙", "성남시공유재산관리규칙"));
+        // 같은 종류 `규칙` 이라도 지자체명으로 시작하지 않는 일반 규칙은 자치법규가 아니다 (INV-10 음성).
+        assert!(!is_autonomous_law("규칙", "국립대학교 규칙"));
+        assert!(!is_autonomous_law("규칙", "도로의 구조·시설 기준에 관한 규칙"));
+        assert!(!is_autonomous_law("규칙", "부패방지 및 국민권익위원회의 설치와 운영에 관한 법률 운영지침"));
+
+        let def_row = json!({
+            "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.",
+            "refs": [], "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]
+        });
+        let dl_row = json!({
+            "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+            "sent": 0, "clause": 0, "role": "main", "unit": "para",
+            "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+            "refs": [], "ir": []
+        });
+        let res0 = vec![def_row, dl_row];
+
+        // 양성: 자치규칙(종류 `규칙` + 지자체명 제목) → def·dl 레코드에 ordinance: true 표지.
+        let sigun = json!({
+            "id": "SIGC2",
+            "name": "성남시 공유재산 관리 규칙",
+            "kind": "규칙",
+            "org": "경기도 성남시",
+            "articles": []
+        });
+        let sctx = law_ctx(&sigun, None, None).unwrap();
+        assert_eq!(sctx.level, 6);
+        assert_eq!(sctx.fam, "성남시공유재산관리규칙@경기도 성남시");
+        let srecs = law_records(&sigun, &res0, &sctx, None).unwrap();
+        assert_eq!(srecs.defs.len(), 1, "defs: {:?}", srecs.defs);
+        assert_eq!(srecs.defs[0]["ordinance"], true, "defs: {:?}", srecs.defs);
+        assert_eq!(srecs.dls.len(), 1, "dls: {:?}", srecs.dls);
+        assert_eq!(srecs.dls[0]["ordinance"], true, "dls: {:?}", srecs.dls);
+
+        // 음성: 같은 종류 `규칙` 이지만 지자체명 제목이 아닌 일반 규칙 → 표지 없음(격리 유지).
+        let univ = json!({
+            "id": "UNIVC2",
+            "name": "국립대학교 규칙",
+            "kind": "규칙",
+            "level": 6,
+            "org": "국립대학교",
+            "articles": []
+        });
+        let uctx = law_ctx(&univ, None, None).unwrap();
+        assert_eq!(uctx.fam, "국립대학교규칙@국립대학교");
+        let urecs = law_records(&univ, &res0, &uctx, None).unwrap();
+        assert!(urecs.defs[0].get("ordinance").is_none(), "일반 규칙 def 에 표지가 붙으면 안 된다: {:?}", urecs.defs);
+        assert!(urecs.dls[0].get("ordinance").is_none(), "일반 규칙 dl 에 표지가 붙으면 안 된다: {:?}", urecs.dls);
     }
 }

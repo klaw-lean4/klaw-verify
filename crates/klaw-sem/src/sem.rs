@@ -2661,18 +2661,24 @@ pub fn shard_lines(
     }
     for d in &r.defs {
         if !is_exp(d) {
+            let fam = g(d, "fam")?;
             out.push((
                 "def",
-                klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)),
+                klaw_rec::shard_of(&format!(
+                    "{}|{}",
+                    klaw_rec::fam_shard_base_ordinance(&fam, klaw_rec::record_ordinance(d)),
+                    g(d, "term")?
+                )),
                 pyjson::line(d, style),
             ));
         }
     }
     for d in &r.dls {
         if !is_exp(d) {
+            let fam = g(d, "fam")?;
             out.push((
                 "dl",
-                klaw_rec::shard_of(&g(d, "fam")?),
+                klaw_rec::shard_of(klaw_rec::fam_shard_base_ordinance(&fam, klaw_rec::record_ordinance(d))),
                 pyjson::line(d, style),
             ));
         }
@@ -4281,24 +4287,43 @@ mod tests {
         );
     }
 
-    /// verify#3 M1: 생산자 샤드 열쇠가 자치법규의 `@지자체` 접미를 떼어 국가법령과
-    /// 같은 샤드 번호로 모은다.
+    /// verify#3 M1: 생산자 샤드 열쇠가 자치법규(`ordinance: true`)의 `@지자체` 접미를 떼어 국가법령과
+    /// 같은 샤드 번호로 모으고, 자치법규가 아닌 `fam@부처`(행정규칙) def·dl 은 원본 fam 샤드를 지킨다.
     #[test]
     fn m1_shard_lines_group_national_and_ordinance_by_base_fam() {
-        let rec = |fam: &str| klaw_rec::rec::Records {
-            norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
-            qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
-            defs: vec![],
-            typing: vec![],
-            dls: vec![],
-            qty_dropped: 0,
-            local_reserve: indexmap::IndexMap::new(),
+        let rec = |fam: &str, ordinance: bool| {
+            let def = if ordinance {
+                json!({"fam": fam, "term": "공직자", "ordinance": true})
+            } else {
+                json!({"fam": fam, "term": "공직자"})
+            };
+            let dl = if ordinance {
+                json!({"fam": fam, "ordinance": true})
+            } else {
+                json!({"fam": fam})
+            };
+            klaw_rec::rec::Records {
+                norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
+                qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+                defs: vec![def],
+                typing: vec![],
+                dls: vec![dl],
+                qty_dropped: 0,
+                local_reserve: indexmap::IndexMap::new(),
+            }
         };
-        let a = shard_lines(&rec("임기시험법"), Style::Std).unwrap().0;
-        let b = shard_lines(&rec("임기시험법@서울특별시"), Style::Std).unwrap().0;
-        assert_eq!(a.len(), 2, "norm+qty");
+        let a = shard_lines(&rec("임기시험법", false), Style::Std).unwrap().0;
+        let b = shard_lines(&rec("임기시험법@서울특별시", true), Style::Std).unwrap().0;
+        assert_eq!(a.len(), 4, "norm+qty+def+dl");
         assert_eq!(a[0].1, b[0].1, "norm 샤드 번호가 같아야 한다");
         assert_eq!(a[1].1, b[1].1, "qty 샤드 번호가 같아야 한다");
+        assert_eq!(a[2].1, b[2].1, "def 샤드 번호가 같아야 한다");
+        assert_eq!(a[3].1, b[3].1, "dl 샤드 번호가 같아야 한다");
+        let admin = shard_lines(&rec("임기시험법@재외동포청", false), Style::Std).unwrap().0;
+        assert_eq!(admin[2].1, klaw_rec::shard_of("임기시험법@재외동포청|공직자"), "행정규칙 def 는 원본 fam 샤드");
+        assert_eq!(admin[3].1, klaw_rec::shard_of("임기시험법@재외동포청"), "행정규칙 dl 은 원본 fam 샤드");
+        assert_ne!(admin[2].1, a[2].1);
+        assert_ne!(admin[3].1, a[3].1);
     }
 
     /// #760: 샤드 단계는 `expired` 키의 존재만으로 만료를 판정해 `expired: false` 행을 뺐다.

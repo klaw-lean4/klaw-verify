@@ -9,7 +9,7 @@
 use crate::frac::{dec_int, ValueError, Q};
 use crate::json::J;
 use crate::kmirror::{comparison_candidates, corr, law_numbers, title_key, Num};
-use crate::ktax::{rate, NUMK};
+use crate::ktax::{note_bad_number, rate, NUMK};
 use crate::law::{truthy, units, Law};
 use crate::lean::write_if_changed;
 use crate::py::{is_decimal, is_space, strip};
@@ -298,10 +298,28 @@ fn number(text: &str) -> Result<Option<(&'static str, Q)>, ValueError> {
     let r = rxs();
     let s = strip(text);
     if let Some(m) = r.money_full.captures(s) {
-        return Ok(crate::ktax::krw(&m[1]).ok().map(|v| ("won", Q::from_integer(v))));
+        // 잘못된 쉼표 금액도 비율과 마찬가지로 값을 만들지 않되 경고·통계에
+        // 남긴다. 예전에는 금액만 `.ok()` 로 침묵 흡수돼 bad_numbers 집계에서
+        // 빠졌다 (#105 NB-1). 부르는 쪽이 `numeric_value_not_scalar` 로 남긴다.
+        return Ok(match crate::ktax::krw(&m[1]) {
+            Ok(v) => Some(("won", Q::from_integer(v))),
+            Err(e) => {
+                note_bad_number(&e);
+                None
+            }
+        });
     }
     if let Some(m) = r.rate_full.captures(s) {
-        return Ok(rate(&m)?.map(|(n, d)| ("rate", Q::new(n, d))));
+        // 잘못된 쉼표 비율은 금액과 마찬가지로 값을 만들지 않는다. 예전에는
+        // 비율만 `?` 로 전파돼 개정문 하나의 오타가 전체를 실패시켰다 (#105).
+        // 부르는 쪽이 `numeric_value_not_scalar` 사유로 남긴다.
+        return Ok(match rate(&m) {
+            Ok(v) => v.map(|(n, d)| ("rate", Q::new(n, d))),
+            Err(e) => {
+                note_bad_number(&e);
+                None
+            }
+        });
     }
     Ok(None)
 }
@@ -534,7 +552,7 @@ pub fn main(args: &[String]) {
 }
 
 pub fn run_with_kept(kept: &[Law], out: &Path, no_lean: bool) -> Result<J, ValueError> {
-    let (items, bad, stats) = scan(kept)?;
+    let (items, bad, stats, bad_numbers) = scan(kept)?;
     {
         let f = File::create(out.join("amend_impact.jsonl"))
             .map_err(|e| ValueError(format!("amend_impact.jsonl 생성 실패: {e}")))?;
@@ -551,10 +569,12 @@ pub fn run_with_kept(kept: &[Law], out: &Path, no_lean: bool) -> Result<J, Value
         ("ais", J::I(items.len() as i64)),
         ("ast", stats),
         ("amods", J::Arr(mods.iter().map(|s| J::s(s)).collect())),
+        // 개정문 숫자 치환에서 건너뛴 잘못된 표기 수 (#105 validNB-3).
+        ("bad_numbers", J::I(bad_numbers)),
     ]))
 }
 
-fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
+fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
     let national: Vec<&Law> = laws.iter().filter(|l| is_national(&l.lname())).collect();
     let local_laws: Vec<&Law> = laws.iter().filter(|l| LOCAL.contains(&l.lname().as_str())).collect();
     // number_rows = {l["id"]: law_numbers(l) for l in national + local_laws}: 같은 id 면 뒤의 것
@@ -578,6 +598,10 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
         })
         .collect();
     let details: Vec<Detail> = national.par_iter().map(|l| parse_amendments_detailed(&l.amendment)).collect::<Result<_, _>>()?;
+
+    // 개정문 숫자 치환(`numeric_replacements` -> `number`)에서 건너뛴 표기만 센다.
+    // 위 `law_numbers` 재추출이 본문·표 표기를 다시 세더라도 개정문 몫에는 넣지 않는다 (#105 validNB-3).
+    let bad_before = crate::ktax::bad_number_count();
 
     let mut items: Vec<J> = Vec::new();
     let mut bad: Vec<LeanBad> = Vec::new();
@@ -756,13 +780,14 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
     for s in &statuses {
         classes.add(s, 1);
     }
+    let bad_numbers = crate::ktax::bad_number_count() - bad_before;
     let stats = J::Obj(vec![
         ("classifications", classes.json()),
         ("reasons", reasons.json()),
         ("laws", J::Obj(per_law.into_iter().map(|(k, v)| (leak(&k), v.json())).collect())),
         ("numeric_replacements", J::I(items.len() as i64)),
     ]);
-    Ok((items, bad, stats))
+    Ok((items, bad, stats, bad_numbers))
 }
 
 fn lean_pos(p: &[BigInt; 4]) -> String {

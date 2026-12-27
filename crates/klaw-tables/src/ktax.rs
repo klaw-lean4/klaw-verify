@@ -20,6 +20,36 @@ pub const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?
 static BOX_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
 const BOX_PRINT_LIMIT: usize = 10;
 
+/// 원문 숫자 표기가 잘못돼 값을 만들지 않고 건너뛴 수 (#105).
+/// 예: 계량기구조령 제386조제2항 `1,0000분의 1` 은 선행 판본 `1,000분의 1` 에
+/// 0 이 하나 추가된 오타라 숫자열 그대로 10,000분의 1 로 읽으면 의미가 달라진다.
+/// `krw` 의 엄격 검증은 유지하고, 추출 경계에서만 항목 단위로 강등해 기록한다.
+static BAD_NUMBERS: AtomicUsize = AtomicUsize::new(0);
+const BAD_NUMBER_PRINT_LIMIT: usize = 10;
+
+/// 잘못된 숫자 표기를 건너뛰었다는 경고와 통계 (#105).
+/// - 본문·표 추출 경계(`kmirror::extract_numbers`)가 센 수는 요약 JSON 의 `tax.bad_numbers`
+///   (`all` 의 `run.tax.bad_numbers`)로 나간다. `ktax` 서브패스 캐시 키에 `hashes.kmirror` 를
+///   포함해 `ktax` 만 재실행돼도 같은 수가 기록된다 (validNB-1).
+/// - 개정문(`kamend::number`)이 센 수는 `amend.bad_numbers` 로 따로 나간다. `tax.bad_numbers`
+///   스냅샷 뒤에 도는 개정문 몫을 섞지 않기 위해서다 (validNB-3).
+/// 표 칸 파서(`parse_range`·`parse_formula`·`item_formula`)는 강등만 하고 세지 않아
+/// 같은 표기가 두 번 계수되지 않는다.
+pub fn bad_number_count() -> i64 {
+    BAD_NUMBERS.load(Ordering::Relaxed) as i64
+}
+
+pub fn note_bad_number(e: &ValueError) {
+    let n = BAD_NUMBERS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= BAD_NUMBER_PRINT_LIMIT {
+        eprintln!("경고: 잘못된 숫자 표기를 건너뜁니다: {}", e.0);
+    } else if n == BAD_NUMBER_PRINT_LIMIT + 1 {
+        eprintln!(
+            "경고: 잘못된 숫자 표기가 더 있습니다 (앞 {BAD_NUMBER_PRINT_LIMIT}개만 알렸습니다)"
+        );
+    }
+}
+
 fn deny_num(c: char) -> bool {
     is_decimal(c) || c == ',' || c == '.'
 }
@@ -259,7 +289,19 @@ pub struct Range {
     pub hi_kind: String,
 }
 
+/// 구간 칸 파싱. 잘못된 쉼표 금액(`1,0000만원 이하`)은 전체 오류가 아니라
+/// 구간 없음으로 강등한다 (#105). 부르는 쪽은 이를 `failed` 행으로 기록하므로
+/// 침묵 유실이 아니다. 집계(`tax.bad_numbers`)와 경고는 본문 추출 스캔
+/// (`kmirror::extract_numbers`)이 같은 표기를 한 번만 세므로 여기서는 세지
+/// 않는다 (표 칸 본문도 그 스캔에 들어가 이중 계수되던 문제, #105 validNB-1).
 pub fn parse_range(cell: &str) -> Result<Option<Range>, ValueError> {
+    match parse_range_inner(cell) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_range_inner(cell: &str) -> Result<Option<Range>, ValueError> {
     let r = rxs();
     let bs = r.bound.finditer(cell);
     if bs.is_empty() || bs.len() > 2 {
@@ -333,7 +375,17 @@ fn has_operator(t: &str) -> bool {
 
 pub type Formula = (BigInt, BigInt, BigInt, BigInt);
 
+/// 수식 칸 파싱. 잘못된 숫자 표기는 전체 오류가 아니라 `badNumber` 실패
+/// 사유로 강등한다 (#105). 집계·경고는 본문 추출 스캔이 한 번만 센다
+/// (#105 validNB-1).
 pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<Formula, &'static str>, ValueError> {
+    match parse_formula_inner(cell, header, lo) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(Err("badNumber")),
+    }
+}
+
+fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<Formula, &'static str>, ValueError> {
     let r = rxs();
     let t = norm_formula(cell);
     let t = t.as_str();
@@ -937,7 +989,16 @@ fn rate_fullmatch(s: &str) -> Option<Captures<'_>> {
     }
 }
 
+/// 호 나열 수식 파싱. 잘못된 숫자 표기는 `badNumber` 실패 사유로 강등한다 (#105).
+/// 집계·경고는 본문 추출 스캔이 한 번만 센다 (#105 validNB-1).
 fn item_formula(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
+    match item_formula_inner(f_in, rg) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok((None, "badNumber")),
+    }
+}
+
+fn item_formula_inner(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
     let r = rxs();
     let f0 = f_in.replace('＋', "+");
     let mut f = strip(&r.f_trail_dot.replace(&f0, "")).to_string();
@@ -1064,8 +1125,12 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         let rate_str = if why == "rate" {
             let cleaned = r.f_trail_dot.replace(&f, "");
             let rc = rate_fullmatch(strip(&cleaned)).unwrap();
-            let (rn, rd) = rate(&rc)?.unwrap();
-            Some(format!("{rn}/{rd}"))
+            // `item_formula` 가 이미 읽은 비율이라 여기서 실패할 수 없지만,
+            // 패닉·전체 오류 대신 표기만 비운다 (#105).
+            match rate(&rc) {
+                Ok(Some((rn, rd))) => Some(format!("{rn}/{rd}")),
+                _ => None,
+            }
         } else {
             None
         };

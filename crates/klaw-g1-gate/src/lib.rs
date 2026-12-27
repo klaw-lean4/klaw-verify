@@ -90,6 +90,28 @@ pub fn speedup_milli(clean_elapsed_us: u64, incremental_elapsed_us: u64) -> u64 
     milli.min(u64::MAX as u128) as u64
 }
 
+/// 준용 줄 집합을 refs 안 **위치(줄 번호)가 아니라 내용**으로 맞춘다 (#2).
+///
+/// 준용 목록은 refs 의 부분집합(같은 dict)이라, 줄 번호 색인으로 가리키면 refs
+/// 차례가 바뀌는 순간 다른 인용을 준용으로 오인한다. 내용 집합으로 맞추면 차례와
+/// 무관하고(INV-06), refs 에 없는 준용 줄은 침묵 통과하지 않고 오류로 낸다
+/// (INV-03). 같은 내용의 refs 줄이 여럿이면 호출 쪽이 첫 등장만 준용으로 표시해
+/// 기존 첫 위치 의미론을 그대로 지킨다.
+fn junyong_line_set<'a>(
+    jun_lines: &[&'a str],
+    ref_lines: &[&'a str],
+) -> Result<HashSet<&'a str>, String> {
+    let refs: HashSet<&str> = ref_lines.iter().copied().collect();
+    let mut out: HashSet<&str> = HashSet::with_capacity(jun_lines.len());
+    for ln in jun_lines {
+        if !refs.contains(ln) {
+            return Err(format!("junyong line missing from refs: {ln}"));
+        }
+        out.insert(ln);
+    }
+    Ok(out)
+}
+
 fn sha256_hex(parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for p in parts {
@@ -292,21 +314,9 @@ fn run_pipeline_snapshot_opts(
     }
 
     let jlines: Vec<&str> = jun_buf.lines().filter(|l| !l.trim().is_empty()).collect();
-    let want_j: HashSet<&str> = jlines.iter().copied().collect();
-    let mut by_line: HashMap<&str, usize> = HashMap::new();
     let ref_lines: Vec<&str> = refs_buf.lines().filter(|l| !l.trim().is_empty()).collect();
-    for (idx, &ln) in ref_lines.iter().enumerate() {
-        if want_j.contains(ln) && !by_line.contains_key(ln) {
-            by_line.insert(ln, idx);
-        }
-    }
-    let mut junyong_idx = Vec::with_capacity(jlines.len());
-    for ln in &jlines {
-        let idx = *by_line
-            .get(ln)
-            .ok_or_else(|| format!("junyong line missing from refs: {ln}"))?;
-        junyong_idx.push(idx);
-    }
+    // #2: 준용은 refs 줄 번호가 아니라 내용으로 맞춘다.
+    let jun_set = junyong_line_set(&jlines, &ref_lines)?;
 
     // 2. Check (CachedLaw 골격 캐시 + 11개 결함 섹션 순서 + 시행령 역 1-hop deleg_fault)
     let chk_cache_dir = cache_dir.map(|c| c.join("check"));
@@ -364,14 +374,17 @@ fn run_pipeline_snapshot_opts(
         }
     }
 
-    let need_j: HashSet<usize> = junyong_idx.iter().copied().collect();
-    let mut jun_at: HashMap<usize, (Node, Node)> = HashMap::new();
+    let mut jun_seen: HashSet<&str> = HashSet::new();
+    let mut jun_by_line: HashMap<&str, (Node, Node)> = HashMap::new();
+    let mut checked_by_line: HashMap<&str, String> = HashMap::new();
     let mut received: HashSet<(String, String, Code)> = HashSet::new();
     let mut refs_checked_lines: Vec<String> = Vec::with_capacity(ref_lines.len());
 
-    for (idx, &ln) in ref_lines.iter().enumerate() {
+    for &ln in &ref_lines {
         let mut r_obj: Map<String, Value> = serde_json::from_str(ln).map_err(|e| e.to_string())?;
-        let out = ck.check_ref(&mut r_obj, need_j.contains(&idx))?;
+        // 같은 내용의 refs 줄이 여럿이면 첫 등장만 준용이다(기존 첫 위치 의미론).
+        let is_jun = jun_set.contains(ln) && jun_seen.insert(ln);
+        let out = ck.check_ref(&mut r_obj, is_jun)?;
         let checked_ln = check_obj_line(&r_obj);
         if let Some(f) = out.fault {
             faults_buf.push_str(&check_obj_line(&f));
@@ -380,7 +393,10 @@ fn run_pipeline_snapshot_opts(
             received.insert(recv);
         }
         if let Some(jn) = out.jun {
-            jun_at.insert(idx, jn);
+            jun_by_line.insert(ln, jn);
+        }
+        if is_jun {
+            checked_by_line.insert(ln, checked_ln.clone());
         }
         refs_checked_lines.push(checked_ln);
     }
@@ -396,9 +412,9 @@ fn run_pipeline_snapshot_opts(
     for f in ck.addendum_faults() {
         faults_buf.push_str(&check_obj_line(&f));
     }
-    let mut j_edges = Vec::with_capacity(junyong_idx.len());
-    for i in &junyong_idx {
-        if let Some(e) = jun_at.get(i) {
+    let mut j_edges = Vec::with_capacity(jlines.len());
+    for ln in &jlines {
+        if let Some(e) = jun_by_line.get(ln) {
             j_edges.push(e.clone());
         }
     }
@@ -574,9 +590,14 @@ fn run_pipeline_snapshot_opts(
     }
 
     // Checked junyong lines 추출 후 propagate_with_stats 실행
-    let checked_jy: Vec<Value> = junyong_idx
+    let checked_jy: Vec<Value> = jlines
         .iter()
-        .map(|&i| serde_json::from_str::<Value>(&refs_checked_lines[i]).map_err(|e| e.to_string()))
+        .map(|ln| {
+            let checked = checked_by_line
+                .get(ln)
+                .ok_or_else(|| format!("junyong line missing from refs: {ln}"))?;
+            serde_json::from_str::<Value>(checked).map_err(|e| e.to_string())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let byid: HashSet<String> = briefs
         .iter()
@@ -1171,6 +1192,24 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue2_junyong_matching_is_content_based_not_line_number() {
+        // 양성: 준용 줄은 refs 안 위치(줄 번호)가 아니라 내용으로 찾는다.
+        // refs 차례를 바꿔도 같은 준용 집합이어야 한다(INV-06).
+        let jun = ["{\"src\":\"A\"}", "{\"src\":\"B\"}"];
+        let refs1 = ["{\"src\":\"X\"}", "{\"src\":\"A\"}", "{\"src\":\"B\"}"];
+        let refs2 = ["{\"src\":\"B\"}", "{\"src\":\"X\"}", "{\"src\":\"A\"}"];
+        let a = junyong_line_set(&jun, &refs1).unwrap();
+        let b = junyong_line_set(&jun, &refs2).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 2);
+        // 음성: refs 에 없는 준용 줄은 침묵 통과하지 않고 오류다(INV-03).
+        let err = junyong_line_set(&["{\"src\":\"Z\"}"], &refs1).unwrap_err();
+        assert!(err.contains("junyong line missing from refs"), "{err}");
+        // 음성: 준용이 비면 빈 집합이다(없는 준용을 만들지 않는다).
+        assert!(junyong_line_set(&[], &refs1).unwrap().is_empty());
+    }
 
     #[test]
     fn gate_g1_all_8_mutation_scenarios_produce_byte_zero_diff() {

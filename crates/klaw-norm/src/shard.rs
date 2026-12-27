@@ -76,8 +76,8 @@ fn is_key_field(kind: Kind, k: &str) -> bool {
     match kind {
         Kind::Norm => matches!(k, "subj" | "act"),
         Kind::Qty => matches!(k, "subj" | "act" | "kind"),
-        Kind::Def => matches!(k, "term" | "scope" | "scope_key"),
-        Kind::Dl => false,
+        Kind::Def => matches!(k, "term" | "scope" | "scope_key" | "ordinance"),
+        Kind::Dl => matches!(k, "ordinance"),
     }
 }
 
@@ -192,7 +192,7 @@ fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
 
 /// 규범·수치 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
 /// 그룹에 합류시킨다 (M1 국가↔조례 통합 검증, verify#3). 지자체가 다른 조례끼리의
-/// 쌍은 각 검사 루프가 fam 원본으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
+/// 쌍·군집·순환은 각 검사 루프가 fam 원본(관할권 슬라이스)으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
 /// 침묵 통과시키지 않는다.
 fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     let fam = match fields.get("fam") {
@@ -209,6 +209,31 @@ fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     };
     assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
     crate::py::js(base)
+}
+
+/// 정의·기한 그룹 열쇠의 fam: 자치법규 표지(`ordinance: true`)가 있는 레코드만 `fam@지자체명`
+/// 격리를 해제해 base fam 으로 접는다. 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌
+/// `@기관` fam 은 원본 fam 을 유지해 격리를 지킨다 (verify#3 M1, blk-1). 표지가 없으면 거짓이다.
+fn fam_group_key_ordinance(fields: &HashMap<String, Value>) -> String {
+    let fam = match fields.get("fam") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(x) => panic!("키 \"fam\" 가 문자열이 아니다: {x}"),
+        None => panic!("레코드에 키 \"fam\" 가 없다"),
+    };
+    let ordinance = match fields.get("ordinance") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(x) => panic!("키 \"ordinance\" 가 불리언이 아니다: {x}"),
+    };
+    let base = match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            base
+        }
+        None => fam,
+    };
+    assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+    crate::py::js(if ordinance { base } else { fam })
 }
 
 /// 정의 레코드의 scope 와 scope_key 가 생산자 계약에 맞는지 검사한다 (#886).
@@ -305,7 +330,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             parts.push(need_str(fields, "kind"));
         }
         Kind::Def => {
-            parts.push(need_str(fields, "fam"));
+            parts.push(fam_group_key_ordinance(fields));
             parts.push(need_str(fields, "term"));
             let scope = match fields.get("scope") {
                 None | Some(Value::Null) => None,
@@ -314,8 +339,8 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             };
             // scope·scope_key 누락과 null 은 전역 범위와 같은 빈 키로 본다(기존 생산자
             // 계약: 범위 없는 정의는 위계 간 비교 그룹에 합류한다). 있으면 문자열이어야 한다.
-            // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (fam, term) 그룹에서 위계 간
-            // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886).
+            // 전역 범위(법·영·규칙·조례)는 모두 빈 scope_key 를 써 같은 (base_fam, term) 그룹에서 위계·국가↔자치 간
+            // 정의 충돌을 견주고, 지역 범위는 "{law}:{art}:{para|0}" 로 갈라 묶는다 (#886, verify#3).
             let sk = match fields.get("scope_key") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
@@ -324,7 +349,7 @@ fn key_of(kind: Kind, line: &[u8]) -> String {
             check_def_scope(fields, &scope, &sk);
             parts.push(crate::py::js(&sk));
         }
-        Kind::Dl => parts.push(need_str(fields, "fam")),
+        Kind::Dl => parts.push(fam_group_key_ordinance(fields)),
     }
     // 각 조각이 JSON 문자열이라 이어 붙여도 경계가 모호하지 않다
     parts.join("\u{0}")
@@ -457,5 +482,68 @@ mod tests {
             r.is_err(),
             "같은 길이·복원된 mtime 의 제자리 덮어쓰기도 ctime 으로 탐지해야 한다"
         );
+    }
+
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    fn write_temp_shard(tag: &str, body: &str) -> TempFileGuard {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "klaw_norm_shard_{tag}_{}_{}_{}.jsonl",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&p, body).unwrap();
+        TempFileGuard(p)
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn grouped_open_def_rejects_non_bool_ordinance_strict_typing() {
+        let row = r#"{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"ORD1","art":2000,"para":1,"ordinance":"true"}"#;
+        let g = write_temp_shard("def_nonbool", &format!("{row}\n"));
+        let _ = Grouped::open(g.0.to_str().unwrap(), Kind::Def);
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn grouped_open_dl_rejects_non_bool_ordinance_strict_typing() {
+        let row = r#"{"fam":"건축법@서울특별시","law":"ORD1","art":4000,"para":1,"ordinance":1}"#;
+        let g = write_temp_shard("dl_nonbool", &format!("{row}\n"));
+        let _ = Grouped::open(g.0.to_str().unwrap(), Kind::Dl);
+    }
+
+    #[test]
+    fn grouped_open_def_and_dl_accept_bool_or_absent_and_reject_non_bool_json_types() {
+        let def_lines = [
+            r#"{"fam":"건축법","term":"건축물","scope":"법","scope_key":"","law":"N1","art":2000,"para":1}"#,
+            r#"{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":true}"#,
+            r#"{"fam":"건축법@국토교통부","term":"건축물","scope":"법","scope_key":"","law":"A1","art":2000,"para":1,"ordinance":false}"#,
+            r#"{"fam":"건축법@행정안전부","term":"건축물","scope":"법","scope_key":"","law":"A2","art":2000,"para":1}"#,
+        ];
+        let gd = write_temp_shard("def_pos", &format!("{}\n", def_lines.join("\n")));
+        let od = Grouped::open(gd.0.to_str().unwrap(), Kind::Def);
+        assert_eq!((od.groups.len(), od.groups[0].len()), (3, 2));
+
+        let dl_lines = [
+            r#"{"fam":"건축법","law":"N1","art":4000,"para":1}"#,
+            r#"{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":true}"#,
+            r#"{"fam":"건축법@국토교통부","law":"A1","art":4000,"para":1,"ordinance":false}"#,
+        ];
+        let gl = write_temp_shard("dl_pos", &format!("{}\n", dl_lines.join("\n")));
+        let ol = Grouped::open(gl.0.to_str().unwrap(), Kind::Dl);
+        assert_eq!((ol.groups.len(), ol.groups[0].len()), (2, 2));
+
+        for bad in [r#""false""#, "0", "null", "[]", "{}"] {
+            let bd = format!(r#"{{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":{bad}}}"#);
+            let f1 = write_temp_shard("def_bad", &format!("{bd}\n"));
+            assert!(std::panic::catch_unwind(|| Grouped::open(f1.0.to_str().unwrap(), Kind::Def)).is_err());
+            let bl = format!(r#"{{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":{bad}}}"#);
+            let f2 = write_temp_shard("dl_bad", &format!("{bl}\n"));
+            assert!(std::panic::catch_unwind(|| Grouped::open(f2.0.to_str().unwrap(), Kind::Dl)).is_err());
+        }
     }
 }
