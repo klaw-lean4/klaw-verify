@@ -713,6 +713,7 @@ fn work_all(line: &str, linen: usize) -> Result<AllItem, String> {
 #[derive(Clone, Copy, Default)]
 struct CounterBase {
     box_before: i64,
+    bad_before: i64,
     unk_before: i64,
     code_before: i64,
     empty_before: i64,
@@ -722,6 +723,7 @@ impl CounterBase {
     fn capture() -> Self {
         Self {
             box_before: ktax::box_problem_count(),
+            bad_before: ktax::bad_number_count(),
             unk_before: law::unknown_key_count(),
             code_before: law::code_problem_count(),
             empty_before: law::empty_law_count(),
@@ -774,6 +776,11 @@ fn finish_run_summary(
         (
             "box_problems",
             J::I(ktax::box_problem_count() - cbase.box_before),
+        ),
+        // 잘못된 숫자 표기라 값을 만들지 않고 건너뛴 수 (#105).
+        (
+            "bad_numbers",
+            J::I(ktax::bad_number_count() - cbase.bad_before),
         ),
     ]);
 
@@ -1333,6 +1340,9 @@ pub(crate) fn run_all_with_hashes(
         };
         // 서브패스 간 전이적 코드 의존 그래프 반영 (#51 B1: INV-06)
         // kequiv <- ktax, kmirror <- ktax, ksurch <- ktax, kamend <- ktax + kmirror
+        // ktax 패의 `tax.bad_numbers` 는 본문 추출 스캔(kmirror::extract_numbers)이 센 값이므로
+        // kmirror 코드 해시도 ktax 패 키에 넣는다 (#105 validNB-1).
+        let ktax_code = format!("{}|{}", hashes.ktax, hashes.kmirror);
         let kequiv_code = format!("{}|{}", hashes.ktax, hashes.kequiv);
         let kmirror_code = format!("{}|{}", hashes.ktax, hashes.kmirror);
         let ksurch_code = format!("{}|{}", hashes.ktax, hashes.ksurch);
@@ -1347,7 +1357,7 @@ pub(crate) fn run_all_with_hashes(
         }
         // 실행 순서(ksurch 후 annexes 해제, kamend 후 amendment 해제)를 그대로 유지해 부분 히트에서도 100% 0-Diff 보장
         let keys = vec![
-            ("ktax", subpass_key("ktax", hashes.ktax, &base_in)),
+            ("ktax", subpass_key("ktax", &ktax_code, &base_in)),
             ("kequiv", subpass_key("kequiv", &kequiv_code, &base_in)),
             ("kmirror", subpass_key("kmirror", &kmirror_code, &base_in)),
             ("ksurch", subpass_key("ksurch", &ksurch_code, &base_in)),
@@ -1412,6 +1422,7 @@ pub(crate) fn run_all_with_hashes(
             keep: HashMap<String, Law>,
             seen: Seen,
             box_problems: i64,
+            bad_numbers: i64,
             unknown_keys: i64,
             code_problems: i64,
             empty_law: i64,
@@ -1427,6 +1438,7 @@ pub(crate) fn run_all_with_hashes(
             });
             let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
             let box_before = ktax::box_problem_count();
+            let bad_before = ktax::bad_number_count();
             let unk_before = law::unknown_key_count();
             let code_before = law::code_problem_count();
             let empty_before = law::empty_law_count();
@@ -1494,6 +1506,7 @@ pub(crate) fn run_all_with_hashes(
                 keep,
                 seen,
                 box_problems: ktax::box_problem_count() - box_before,
+                bad_numbers: ktax::bad_number_count() - bad_before,
                 unknown_keys: law::unknown_key_count() - unk_before,
                 code_problems: law::code_problem_count() - code_before,
                 empty_law: law::empty_law_count() - empty_before,
@@ -1517,7 +1530,10 @@ pub(crate) fn run_all_with_hashes(
                 .map_err(|e| format!("mkdir {}: {e}", sub_dir.display()))?;
 
             let req_ktax = hint_ktax || matches!(subpass, "ktax" | "kequiv");
-            let req_kmirror = hint_kmirror || subpass == "kmirror";
+            // ktax 패의 `tax.bad_numbers` 는 본문 추출 스캔(kmirror)이 센 값이다. ktax 만
+            // 재실행되는 선택 실행에서도 같은 스캔을 켜 0 이 기록되지 않게 한다. 이미 적재한
+            // 코퍼스는 다시 읽지 않으므로 kmirror 서브패스와 이중 집계되지 않는다 (#105 validNB-1).
+            let req_kmirror = hint_kmirror || matches!(subpass, "kmirror" | "ktax");
             let must_reload = match corpus_opt.as_ref() {
                 None => true,
                 Some(ex) => {
@@ -1570,6 +1586,7 @@ pub(crate) fn run_all_with_hashes(
                             J::I(c.tables.iter().map(|t| t.faults.len() as i64).sum()),
                         ),
                         ("box_problems", J::I(c.box_problems)),
+                        ("bad_numbers", J::I(c.bad_numbers)),
                     ]);
                     let tax_grades = J::Arr(
                         grades
@@ -2333,6 +2350,10 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// 같은 프로세스 안에서 전역 `BAD_NUMBERS` 원자 카운터를 쓰는 테스트끼리 겹치지 않게 한다.
+    /// (통합 시험은 별도 프로세스라 무관하다.)
+    static INPROC_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(unix)]
     #[test]
     fn stage_new_does_not_delete_or_follow_preexisting_symlink_at_slot_zero() {
@@ -2973,6 +2994,9 @@ checksum = "aaaa"
 
     #[test]
     fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
             "klaw_tables_e2e_cache_{}_{}",
@@ -3162,7 +3186,8 @@ checksum = "aaaa"
         );
         assert_eq!(sum_tax.dumps(), sum_ref.dumps());
 
-        // 5b) kmirror 서브해시 변경 시 kmirror -> kamend 2개 의존 연쇄 무효화 (8 히트 2 미스, #51 B1)
+        // 5b) kmirror 서브해시 변경 시 kmirror -> kamend 의존 연쇄 + ktax 패 키(kmirror 해시 포함,
+        //     #105 validNB-1: ktax 패의 tax.bad_numbers 는 kmirror 스캔이 센 값)까지 7 히트 3 미스
         let mut h_tax_v2 = h_tax_v2;
         h_tax_v2.kmirror = "KLW_TBL_KMIRROR_mutated_v2";
         let (sum_mir, st_mir) = run_all_with_hashes(
@@ -3177,8 +3202,8 @@ checksum = "aaaa"
         );
         assert_eq!(
             st_mir,
-            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 }),
-            "kmirror change must invalidate both kmirror and dependent kamend"
+            Some(subpass_cache::SubpassStats { hits: 7, misses: 3 }),
+            "kmirror change must invalidate ktax (bad_numbers key), kmirror, and dependent kamend"
         );
         assert_eq!(sum_mir.dumps(), sum_ref.dumps());
 
@@ -3261,6 +3286,9 @@ checksum = "aaaa"
 
     #[test]
     fn inv10_issue51_cross_subpass_deps_gt4mib_gt512_files_and_probe_race() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "klaw_tables_51_guards_{}_{}",
             std::process::id(),
@@ -3684,7 +3712,11 @@ checksum = "aaaa"
                 let laws_sha = super::sha256_file_streaming(&many_laws_path).unwrap();
                 let base_in = format!("{laws_sha}|no_lean=0");
                 match target {
-                    "ktax" => subpass_cache::subpass_key("ktax", base_h.ktax, &base_in),
+                    // ktax 패 키에는 kmirror 해시가 함께 들어간다 (#105 validNB-1).
+                    "ktax" => {
+                        let ktax_code = format!("{}|{}", base_h.ktax, base_h.kmirror);
+                        subpass_cache::subpass_key("ktax", &ktax_code, &base_in)
+                    }
                     "kamend" => {
                         let kamend_code =
                             format!("{}|{}|{}", base_h.ktax, base_h.kmirror, base_h.kamend);
@@ -3939,6 +3971,222 @@ checksum = "aaaa"
             );
             assert_eq!(sum_mat_recover.dumps(), sum_race_ref.dumps());
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_validnb1_bad_numbers_cache_key_and_selective_zero_diff() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "klaw_tables_badnum_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 본문 잘못된 표기 1건(31,0000원) + 상자 표 잘못된 표기 2건(1,0000만원 이하,
+        // 1,0000분의 20). `all` 의 tax.bad_numbers 는 정확히 3 이어야 한다.
+        let box_text = "┌──────────────────────┬────────────────────────────────────────┐\n\
+                        │과세표준              │세율                                    │\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │1,0000만원 이하       │과세표준의 100분의 10                   │\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │1천만원 초과 5천만원 이하│100만원 + (1천만원을 초과하는 금액의 1,0000분의 20)│\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │5천만원 초과          │200만원 + (5천만원을 초과하는 금액의 100분의 30)│\n\
+                        └──────────────────────┴────────────────────────────────────────┘";
+        let laws_jsonl = root.join("laws.jsonl");
+        let law = serde_json::json!({
+            "id": "009901",
+            "name": "시험세법",
+            "kind": "법률",
+            "effective": "20260101",
+            "context": false,
+            "amendment": "",
+            "annexes": [],
+            "articles": [{
+                "code": 386000,
+                "title": "세율",
+                "text": "제386조(세율)",
+                "deleted": false,
+                "paras": [
+                    {"no": 1, "text": "수수료는 31,0000원 이상으로 한다. 정상 금액 1,000원도 있다.", "deleted": false, "items": []},
+                    {"no": 2, "text": box_text, "deleted": false, "items": []}
+                ]
+            }]
+        });
+        std::fs::write(&laws_jsonl, format!("{law}\n")).unwrap();
+        let laws_str = laws_jsonl.to_string_lossy().into_owned();
+        let files: Vec<String> = Vec::new();
+        let base_hashes = SubHashes::compiled();
+        let bad_numbers_of = |sum: &J| -> i64 {
+            let v: serde_json::Value = serde_json::from_str(&sum.dumps()).unwrap();
+            v["run"]["tax"]["bad_numbers"].as_i64().unwrap()
+        };
+
+        // 1) 비캐시 기준 실행
+        let out_ref = root.join("out_ref");
+        let (sum_ref, st_ref) = run_all_with_hashes(
+            &laws_str,
+            &out_ref,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            None,
+            base_hashes,
+        );
+        assert!(st_ref.is_none());
+        assert_eq!(bad_numbers_of(&sum_ref), 3, "본문 1 + 표 2 = 3");
+        let ref_tree = subpass_cache::harvest_stage_files(&out_ref).unwrap();
+
+        // 2) 콜드 캐시: 10 미스 + 비캐시와 요약·산출물 바이트 0-Diff
+        let cache_dir = root.join("cache");
+        let out_cold = root.join("out_cold");
+        let (sum_cold, st_cold) = run_all_with_hashes(
+            &laws_str,
+            &out_cold,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_cold,
+            Some(subpass_cache::SubpassStats { hits: 0, misses: 10 })
+        );
+        assert_eq!(sum_cold.dumps(), sum_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_cold).unwrap(),
+            ref_tree
+        );
+        assert_eq!(bad_numbers_of(&sum_cold), 3);
+
+        // 3) 웜 캐시: 10 히트 + 0-Diff
+        let out_warm = root.join("out_warm");
+        let (sum_warm, st_warm) = run_all_with_hashes(
+            &laws_str,
+            &out_warm,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_warm,
+            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+        );
+        assert_eq!(sum_warm.dumps(), sum_ref.dumps());
+        assert_eq!(bad_numbers_of(&sum_warm), 3);
+
+        // 4) 선택 실행: ktax 팩만 지운 상태(kmirror 팩은 히트)에서 ktax 만 재실행된다.
+        //    ktax 패의 tax.bad_numbers 가 0 으로 떨어지지 않고, 다시 쓴 팩으로 이어지는
+        //    다음 웜 실행까지 0-Diff 여야 한다 (#105 validNB-1).
+        let tdir = cache_dir.join("tables_v1");
+        let mut removed_ktax = 0usize;
+        for ent in std::fs::read_dir(&tdir).unwrap().flatten() {
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if nm.starts_with("ktax_") && nm.ends_with(".pack") {
+                std::fs::remove_file(ent.path()).unwrap();
+                removed_ktax += 1;
+            }
+        }
+        assert_eq!(removed_ktax, 1, "ktax 캐시 팩 하나를 지워 선택 실행을 만든다");
+        let out_sel = root.join("out_sel");
+        let (sum_sel, st_sel) = run_all_with_hashes(
+            &laws_str,
+            &out_sel,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_sel,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+        );
+        assert_eq!(
+            sum_sel.dumps(),
+            sum_ref.dumps(),
+            "ktax 단독 재실행이 요약을 바꾸면 안 된다"
+        );
+        assert_eq!(
+            bad_numbers_of(&sum_sel),
+            3,
+            "선택 실행에서 bad_numbers 가 0 으로 떨어짐"
+        );
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_sel).unwrap(),
+            ref_tree
+        );
+        let out_sel_warm = root.join("out_sel_warm");
+        let (sum_sel_warm, st_sel_warm) = run_all_with_hashes(
+            &laws_str,
+            &out_sel_warm,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_sel_warm,
+            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+        );
+        assert_eq!(
+            sum_sel_warm.dumps(),
+            sum_ref.dumps(),
+            "선택 실행이 다시 쓴 ktax 팩이 0-Diff 여야 함"
+        );
+        assert_eq!(bad_numbers_of(&sum_sel_warm), 3);
+
+        // 5) kmirror 서브해시만 바뀐 경우: ktax 패의 bad_numbers 는 kmirror 스캔이 세므로
+        //    ktax 키도 함께 무효화돼야 한다 (ktax·kmirror·kamend 3 미스, 7 히트).
+        let mut h_mir = base_hashes;
+        h_mir.kmirror = "KLW_TBL_KMIRROR_mutated_badnum";
+        let out_ref_mir = root.join("out_ref_mir");
+        let (sum_ref_mir, st_ref_mir) = run_all_with_hashes(
+            &laws_str,
+            &out_ref_mir,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            None,
+            h_mir,
+        );
+        assert!(st_ref_mir.is_none());
+        let out_mir = root.join("out_mir");
+        let (sum_mir, st_mir) = run_all_with_hashes(
+            &laws_str,
+            &out_mir,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            h_mir,
+        );
+        assert_eq!(
+            st_mir,
+            Some(subpass_cache::SubpassStats { hits: 7, misses: 3 }),
+            "kmirror 해시 변경은 ktax 패의 bad_numbers 도 다시 세야 한다 (ktax·kmirror·kamend 미스)"
+        );
+        assert_eq!(sum_mir.dumps(), sum_ref_mir.dumps());
+        assert_eq!(bad_numbers_of(&sum_mir), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }
