@@ -41,11 +41,15 @@ pub fn shard_of(key: &str) -> u32 {
 
 /// 규범·수치(Norm·Qty) 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명`
 /// 접미를 첫 `@` 앞 base fam 으로 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1).
-/// 소비자 `klaw-norm` 의 `fam_group_key` 와 같은 기준이며 빈 base·빈 지자체 접미도 같은 기준으로 거부한다(fail-closed).
+/// 소비자 `klaw-norm` 의 `fam_group_key` 와 같은 기준이다: 기관명 앞뒤 공백을 벗긴 뒤
+/// 빈 base·빈 지자체 접미를 거부한다(fail-closed, verify#104 2차 validNB-2).
 pub fn fam_shard_base(fam: &str) -> &str {
     let base = match fam.split_once('@') {
         Some((base, org)) => {
-            assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
+            assert!(
+                !org.trim().is_empty(),
+                "fam 지자체 접미가 비어 있다: {fam:?}"
+            );
             base
         }
         None => fam,
@@ -66,14 +70,19 @@ pub fn record_ordinance(v: &Value) -> bool {
 }
 
 /// def·dl 샤드 열쇠에 쓰는 fam: 자치법규(`ordinance`) 레코드만 `fam@지자체명` 접미를 base fam 으로
-/// 접고, 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌 `@기관` fam 은 원본 fam 을 유지해
-/// 격리를 지킨다. 소비자 `klaw-norm` 의 def·dl 그룹 열쇠와 같은 기준이며 빈 base·빈 접미는 거부한다.
-pub fn fam_shard_base_ordinance<'a>(fam: &'a str, ordinance: bool) -> &'a str {
+/// 접고, 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌 `@기관` fam 은 기관명 앞뒤 공백만 벗긴
+/// `fam@기관` 으로 유지해 격리를 지킨다. 소비자 `klaw-norm` 의 def·dl 그룹 열쇠
+/// (`fam_group_key_ordinance`)와 같은 기준·같은 열쇠 모양이며, 공백 변형 레코드도 같은 샤드로 모인다
+/// (verify#104 2차 validNB-2). 빈 base·빈 접미는 거부한다(fail-closed).
+pub fn fam_shard_base_ordinance(fam: &str, ordinance: bool) -> String {
     let base = fam_shard_base(fam);
     if ordinance {
-        base
+        base.to_string()
     } else {
-        fam
+        match fam.split_once('@') {
+            Some((base, org)) => format!("{base}@{}", org.trim()),
+            None => fam.to_string(),
+        }
     }
 }
 
@@ -293,7 +302,7 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
         if !flag_on(d.get("expired")) {
             let fam = g(d, "fam")?;
             let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
-            out.push(("dl", shard_of(base), dumps_line(d)));
+            out.push(("dl", shard_of(&base), dumps_line(d)));
         }
     }
     Ok(out)
@@ -710,9 +719,46 @@ mod tests {
     }
 
     #[test]
+    fn fam_shard_base_trims_org_whitespace_matching_consumer_contract() {
+        // verify#104 2차 validNB-2: 소비자 fam_group_key 는 org 앞뒤 공백을 벗긴 뒤 빈 접미를 거부한다.
+        // 생산자도 같은 기준을 써서 공백 변형 기관명이 같은 base 를 내고 공백뿐 접미는 거부된다.
+        assert_eq!(fam_shard_base("임기시험법@ 서울특별시 "), "임기시험법");
+        assert_eq!(fam_shard_base("임기시험법@서울특별시\t"), "임기시험법");
+    }
+
+    #[test]
+    fn fam_shard_base_ordinance_normalizes_non_autonomous_org_whitespace_104() {
+        // verify#104 2차 validNB-2: 비자치 def·dl 은 소비자 fam_group_key_ordinance 와 같은
+        // `base@trim(org)` 열쇠로 샤딩해 공백 변형 레코드가 같은 샤드에서 비교된다.
+        assert_eq!(
+            fam_shard_base_ordinance("근로자참여법@ 국립과천과학관 ", false),
+            "근로자참여법@국립과천과학관"
+        );
+        assert_eq!(
+            fam_shard_base_ordinance("근로자참여법@국립과천과학관", false),
+            "근로자참여법@국립과천과학관"
+        );
+        assert_eq!(
+            fam_shard_base_ordinance("임기시험법@ 서울특별시 ", true),
+            "임기시험법"
+        );
+        // 안쪽 공백은 소비자처럼 그대로 둔다(과잉 병합 방지).
+        assert_eq!(
+            fam_shard_base_ordinance("건축법@경상남도  고성군", false),
+            "건축법@경상남도  고성군"
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "fam 지자체 접미가 비어 있다")]
     fn fam_shard_base_rejects_empty_org_suffix() {
         let _ = fam_shard_base("임기시험법@");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 지자체 접미가 비어 있다")]
+    fn fam_shard_base_rejects_whitespace_only_org_suffix() {
+        let _ = fam_shard_base("임기시험법@  ");
     }
 
     #[test]

@@ -413,6 +413,23 @@ fn autonomous_rule_scope_and_admin_rule_name_validnb_104() {
         "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
     );
     assert_eq!(run_scope("scope104e", plain_no_org), "상위법 충돌");
+    // 2차 validNB-1 (M10 통합 고정): 자치단체명 제목 접두 단독 분기 — 지자체 org 가 아닌
+    // 국가기관 org·@ 없음 양성과, 제목 접두·지자체 기관 모두 없는 음성 대조.
+    let title_prefix_agency_org = norm_row(
+        "공유재산법@국토교통부", 6, "A0006", "성남시 공유재산 관리 규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104f", title_prefix_agency_org), "국가-자치 충돌");
+    let title_prefix_no_org = norm_row(
+        "공유재산법", 6, "A0007", "성남시 공유재산 관리 규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104g", title_prefix_no_org), "국가-자치 충돌");
+    let plain_agency_org = norm_row(
+        "공유재산법@국토교통부", 6, "A0008", "공유재산 관리 규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104h", plain_agency_org), "상위법 충돌");
 }
 
 #[test]
@@ -1361,5 +1378,147 @@ fn def_and_dl_org_whitespace_trim_and_whitespace_only_reject_validnb_104() {
         let err = String::from_utf8_lossy(&r.stderr);
         assert!(err.contains("fam 지자체 접미가 비어 있다"), "{kind}: stderr={err}");
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn producer_matches_consumer_shard_fam_criteria_validnb_104() {
+    // verify#104 2차 validNB-2 (INV-10 양성·음성 쌍):
+    // 1) 공백뿐인 기관 접미는 생산자 klaw-rec 도 소비자 klaw-norm 과 같은 기준으로
+    //    네 샤드 종류 모두 거부한다(fail-closed).
+    // 2) 자치법규가 아닌 def·dl 은 `fam@trim(기관)` 열쇠로 샤딩되어 기관명 공백 변형
+    //    레코드가 같은 샤드에서 비교된다.
+    let bad = [
+        records(
+            vec![norm_row(
+                "임기시험법@  ", 4, "A1", "규정", 1000, "OBL", "시장", "허가", 1,
+                json!([]), json!([]), json!([]), json!([]),
+            )],
+            vec![],
+        ),
+        records(
+            vec![],
+            vec![qty_row("임기시험법@  ", 4, "A1", "규정", 1000, 2)],
+        ),
+        records_def_dl(
+            vec![def_row(
+                "임기시험법@ \t", "용어", "법", "", "O1", "조례", 2000, "본문", false, false,
+            )],
+            vec![],
+        ),
+        records_def_dl(
+            vec![],
+            vec![dl_row(
+                "임기시험법@  ", "O1", "조례", 3000, "신청", "통보", 5, false, false,
+            )],
+        ),
+    ];
+    for (i, r) in bad.iter().enumerate() {
+        let err = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            klaw_rec::shard_lines(r)
+        })) {
+            Ok(_) => panic!("kind={i}: 공백뿐인 기관 접미는 생산자도 거부해야 한다"),
+            Err(e) => e,
+        };
+        let msg = err
+            .downcast_ref::<String>()
+            .map(|s| s.as_str())
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("fam 지자체 접미가 비어 있다"),
+            "kind={i} msg={msg:?}"
+        );
+    }
+
+    // 양성: 비자치 def 두 건의 기관명 공백 변형은 같은 샤드로 모여 정의 충돌 1건.
+    let root = tmpdir("prod_consumer_104");
+    let def_pos = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "근로자참여법@국립과천과학관", "전담기구", "법", "", "A0001", "노사협의회 운영규정",
+                2000, "본청 기획조정실 산하 상설 행정과", false, false,
+            ),
+            def_row(
+                "근로자참여법@ 국립과천과학관 ", "전담기구", "법", "", "A0002",
+                "노사협의회 운영규정", 2000, "외부 민간 위탁 출연 연구원 센터", false, false,
+            ),
+        ],
+        vec![],
+    ))
+    .unwrap();
+    assert_eq!(def_pos.len(), 2);
+    assert_eq!(
+        def_pos[0].1,
+        klaw_rec::shard_of("근로자참여법@국립과천과학관|전담기구"),
+        "비자치 def 샤드 열쇠"
+    );
+    assert_eq!(def_pos[0].1, def_pos[1].1, "공백 변형 def 가 같은 샤드로 모여야 한다");
+    let shards_pos = root.join("def_pos_shards");
+    let out_pos = root.join("def_pos_out");
+    write_lines(&shards_pos, &def_pos);
+    run(&shards_pos, &out_pos, false);
+    assert_eq!(stats(&out_pos)["definition_conflicts"], 1, "비자치 def 양성");
+    let dconf = fs::read_to_string(out_pos.join("definition_conflicts.jsonl")).unwrap();
+    let drow: Value = serde_json::from_str(dconf.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], "근로자참여법@국립과천과학관", "{dconf}");
+
+    // 양성: 비자치 dl 두 건의 기관명 공백 변형도 같은 샤드로 모여 기한 순환 1건.
+    let dl_pos = klaw_rec::shard_lines(&records_def_dl(
+        vec![],
+        vec![
+            dl_row(
+                "근로자참여법@국립과천과학관", "A0001", "노사협의회 운영규정", 3000, "신청", "통보",
+                -10, false, false,
+            ),
+            dl_row(
+                "근로자참여법@ 국립과천과학관 ", "A0002", "노사협의회 운영규정", 4000, "통보",
+                "신청", 5, false, false,
+            ),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(dl_pos.len(), 2);
+    assert_eq!(
+        dl_pos[0].1,
+        klaw_rec::shard_of("근로자참여법@국립과천과학관"),
+        "비자치 dl 샤드 열쇠"
+    );
+    assert_eq!(dl_pos[0].1, dl_pos[1].1, "공백 변형 dl 이 같은 샤드로 모여야 한다");
+    let shards_dl = root.join("dl_pos_shards");
+    let out_dl = root.join("dl_pos_out");
+    write_lines(&shards_dl, &dl_pos);
+    run(&shards_dl, &out_dl, false);
+    assert_eq!(stats(&out_dl)["farkas_conflicts"], 1, "비자치 dl 양성");
+    let fconf = fs::read_to_string(out_dl.join("farkas_conflicts.jsonl")).unwrap();
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], "근로자참여법@국립과천과학관", "{fconf}");
+
+    // 음성: trim 뒤에도 다른 기관이면 다른 샤드로 가고 충돌 0건.
+    let other_org = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "근로자참여법@국립과천과학관", "전담기구", "법", "", "A0001", "노사협의회 운영규정",
+                2000, "본청 기획조정실 산하 상설 행정과", false, false,
+            ),
+            def_row(
+                "근로자참여법@국립식량과학원 ", "전담기구", "법", "", "A0003",
+                "노사협의회 운영규정", 2000, "외부 민간 위탁 출연 연구원 센터", false, false,
+            ),
+        ],
+        vec![dl_row(
+            "근로자참여법@국립식량과학원 ", "A0003", "노사협의회 운영규정", 4000, "통보",
+            "신청", 5, false, false,
+        )],
+    ))
+    .unwrap();
+    assert_ne!(other_org[0].1, other_org[1].1, "다른 기관 def 는 다른 샤드");
+    let shards_neg = root.join("neg_shards");
+    let out_neg = root.join("neg_out");
+    write_lines(&shards_neg, &other_org);
+    run(&shards_neg, &out_neg, false);
+    let st_neg = stats(&out_neg);
+    assert_eq!(st_neg["definition_conflicts"], 0, "다른 기관 def 제외: {st_neg}");
+    assert_eq!(st_neg["farkas_conflicts"], 0, "다른 기관 dl 제외: {st_neg}");
     let _ = fs::remove_dir_all(&root);
 }

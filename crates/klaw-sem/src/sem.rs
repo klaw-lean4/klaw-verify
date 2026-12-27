@@ -2678,7 +2678,7 @@ pub fn shard_lines(
             let fam = g(d, "fam")?;
             out.push((
                 "dl",
-                klaw_rec::shard_of(klaw_rec::fam_shard_base_ordinance(&fam, klaw_rec::record_ordinance(d))),
+                klaw_rec::shard_of(&klaw_rec::fam_shard_base_ordinance(&fam, klaw_rec::record_ordinance(d))),
                 pyjson::line(d, style),
             ));
         }

@@ -193,7 +193,8 @@ fn need_str(fields: &HashMap<String, Value>, k: &str) -> String {
 /// 규범·수치 그룹 열쇠의 fam: 자치법규의 `fam@지자체명` 격리를 해제해 모법 fam
 /// 그룹에 합류시킨다 (M1 국가↔조례 통합 검증, verify#3). 지자체가 다른 조례끼리의
 /// 쌍·군집·순환은 각 검사 루프가 fam 원본(관할권 슬라이스)으로 걸러 오탐을 막는다. 빈 fam·빈 지자체 접미는
-/// 침묵 통과시키지 않는다.
+/// 침묵 통과시키지 않는다. 생산자 `klaw_rec::fam_shard_base` 도 기관명 앞뒤 공백을 벗긴
+/// 같은 기준으로 공백뿐 접미를 거부한다(verify#104 2차 validNB-2).
 fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     let fam = match fields.get("fam") {
         Some(Value::String(s)) => s.as_str(),
@@ -214,7 +215,9 @@ fn fam_group_key(fields: &HashMap<String, Value>) -> String {
 
 /// 정의·기한 그룹 열쇠의 fam: 자치법규 표지(`ordinance: true`)가 있는 레코드만 `fam@지자체명`
 /// 격리를 해제해 base fam 으로 접는다. 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌
-/// `@기관` fam 은 원본 fam 을 유지해 격리를 지킨다 (verify#3 M1, blk-1). 표지가 없으면 거짓이다.
+/// `@기관` fam 은 기관명 앞뒤 공백만 벗긴 `fam@기관` 으로 유지해 격리를 지킨다 (verify#3 M1, blk-1).
+/// 표지가 없으면 거짓이다. 생산자 `klaw_rec::fam_shard_base_ordinance` 도 같은 열쇠 모양으로
+/// 샤딩해 공백 변형 레코드가 같은 샤드에서 만난다(verify#104 2차 validNB-2).
 fn fam_group_key_ordinance(fields: &HashMap<String, Value>) -> String {
     let fam = match fields.get("fam") {
         Some(Value::String(s)) => s.as_str(),
