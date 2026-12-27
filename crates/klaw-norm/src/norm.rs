@@ -1992,6 +1992,11 @@ mod tests {
         assert!(is_ordinance(&mk(6, "성남시 공유재산 관리 규칙", "공유재산법@성남시")));
         assert!(is_ordinance(&mk(6, "공유재산 관리 규칙", "공유재산법@성남시")));
         assert!(is_ordinance(&mk(6, "서울특별시 조례 시행규칙", "시험법@서울특별시")));
+        // 2차 validNB-1 (M8 고정): 지자체명 접두·지자체 기관·doc 없이 조례시행규칙 접미만으로 판정되는 양성 및 음성 쌍
+        assert!(is_ordinance(&mk(6, "공유재산 관리 조례 시행규칙", "공유재산법")));
+        assert!(is_ordinance(&mk(6, "공유재산관리조례시행규칙", "공유재산법")));
+        assert!(!is_ordinance(&mk(4, "공유재산 관리 조례 시행규칙", "공유재산법@행정안전부")));
+        assert!(!is_ordinance(&mk(6, "공유재산 관리 규칙", "공유재산법")));
         // validNB-1 음성: level 6 국가기관 규칙은 자치법규가 아니다.
         assert!(!is_ordinance(&mk(6, "청문회 운영규칙", "과거사정리법@과거사정리위원회")));
         assert!(!is_ordinance(&mk(6, "도로의 구조·시설 기준에 관한 규칙", "도로법@국토교통부")));

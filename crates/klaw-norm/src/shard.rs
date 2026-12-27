@@ -202,6 +202,7 @@ fn fam_group_key(fields: &HashMap<String, Value>) -> String {
     };
     let base = match fam.split_once('@') {
         Some((base, org)) => {
+            let org = org.trim();
             assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
             base
         }
@@ -225,15 +226,22 @@ fn fam_group_key_ordinance(fields: &HashMap<String, Value>) -> String {
         Some(Value::Bool(b)) => *b,
         Some(x) => panic!("키 \"ordinance\" 가 불리언이 아니다: {x}"),
     };
-    let base = match fam.split_once('@') {
+    let (base, trimmed_org) = match fam.split_once('@') {
         Some((base, org)) => {
+            let org = org.trim();
             assert!(!org.is_empty(), "fam 지자체 접미가 비어 있다: {fam:?}");
-            base
+            (base, Some(org))
         }
-        None => fam,
+        None => (fam, None),
     };
     assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
-    crate::py::js(if ordinance { base } else { fam })
+    if ordinance {
+        crate::py::js(base)
+    } else if let Some(org) = trimmed_org {
+        crate::py::js(&format!("{base}@{org}"))
+    } else {
+        crate::py::js(fam)
+    }
 }
 
 /// 정의 레코드의 scope 와 scope_key 가 생산자 계약에 맞는지 검사한다 (#886).
@@ -545,5 +553,51 @@ mod tests {
             let f2 = write_temp_shard("dl_bad", &format!("{bl}\n"));
             assert!(std::panic::catch_unwind(|| Grouped::open(f2.0.to_str().unwrap(), Kind::Dl)).is_err());
         }
+    }
+
+    #[test]
+    fn grouped_open_rejects_whitespace_only_org_and_trims_valid_org_across_all_kinds_104() {
+        let bad_rows = [
+            (
+                Kind::Norm,
+                r#"{"fam":"건축법@  ","subj":"시장","act":"허가","law":"A1","art":1000,"para":1}"#,
+            ),
+            (
+                Kind::Qty,
+                r#"{"fam":"건축법@\t ","subj":"위원","act":"임기","kind":"년","law":"A1","art":1000,"para":1}"#,
+            ),
+            (
+                Kind::Def,
+                r#"{"fam":"건축법@  ","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":true}"#,
+            ),
+            (
+                Kind::Dl,
+                r#"{"fam":"건축법@ \t","law":"O1","art":4000,"para":1,"ordinance":false}"#,
+            ),
+        ];
+        for (idx, (kind, row)) in bad_rows.iter().enumerate() {
+            let f = write_temp_shard(&format!("ws_org_bad_{idx}"), &format!("{row}\n"));
+            let err = match std::panic::catch_unwind(|| Grouped::open(f.0.to_str().unwrap(), *kind)) {
+                Ok(_) => panic!("공백뿐인 기관 접미는 거부돼야 한다"),
+                Err(e) => e,
+            };
+            let msg = err
+                .downcast_ref::<String>()
+                .map(|s| s.as_str())
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                msg.contains("fam 지자체 접미가 비어 있다"),
+                "kind={idx} msg={msg:?}"
+            );
+        }
+        let def_admin = [
+            r#"{"fam":"건축법@국토교통부","term":"건축물","scope":"법","scope_key":"","law":"A1","art":2000,"para":1,"ordinance":false}"#,
+            r#"{"fam":"건축법@ 국토교통부 ","term":"건축물","scope":"법","scope_key":"","law":"A2","art":2000,"para":1,"ordinance":false}"#,
+            r#"{"fam":"건축법@행정안전부 ","term":"건축물","scope":"법","scope_key":"","law":"A3","art":2000,"para":1,"ordinance":false}"#,
+        ];
+        let gd = write_temp_shard("ws_org_pos_def", &format!("{}\n", def_admin.join("\n")));
+        let od = Grouped::open(gd.0.to_str().unwrap(), Kind::Def);
+        assert_eq!((od.groups.len(), od.groups[0].len(), od.groups[1].len()), (2, 2, 1));
     }
 }

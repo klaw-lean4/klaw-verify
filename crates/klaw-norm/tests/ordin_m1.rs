@@ -397,6 +397,22 @@ fn autonomous_rule_scope_and_admin_rule_name_validnb_104() {
         "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
     );
     assert_ne!(run_scope("scope104b", admin), "국가-자치 충돌");
+    // 2차 validNB-1 (M8 통합 고정): 조례시행규칙 접미 단독 분기 양성 및 level 4·무접미 음성 대조
+    let suffix_only = norm_row(
+        "공유재산법", 6, "A0003", "공유재산 관리 조례 시행규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104c", suffix_only), "국가-자치 충돌");
+    let suffix_level4 = norm_row(
+        "공유재산법@행정안전부", 4, "A0004", "공유재산 관리 조례 시행규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104d", suffix_level4), "상위법 충돌");
+    let plain_no_org = norm_row(
+        "공유재산법", 6, "A0005", "공유재산 관리 규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104e", plain_no_org), "상위법 충돌");
 }
 
 #[test]
@@ -1252,5 +1268,98 @@ fn plain_rule_kind_autonomous_gets_marker_and_folds_def_dl_into_base_fam_m1() {
     assert_ne!(udef.1, def_line.1);
     assert_ne!(udl.1, dl_line.1);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn def_and_dl_org_whitespace_trim_and_whitespace_only_reject_validnb_104() {
+    let root = tmpdir("def_dl_trim104");
+    let pos_lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법@성남시", "전담기구", "조례", "", "O0001", "성남 제1조례", 2000,
+                "본청 기획조정실 산하 상설 행정과", false, true,
+            ),
+            def_row(
+                "임기시험법@성남시 ", "전담기구", "조례", "", "O0002", "성남 제2조례", 2000,
+                "외부 민간 위탁 출연 연구원 센터", false, true,
+            ),
+        ],
+        vec![
+            dl_row("임기시험법@성남시", "O0001", "성남 제1조례", 3000, "신청", "통보", -10, false, true),
+            dl_row("임기시험법@ 성남시\t", "O0002", "성남 제2조례", 4000, "통보", "신청", 5, false, true),
+        ],
+    ))
+    .unwrap();
+    let shards_pos = root.join("shards_pos");
+    let out_pos = root.join("out_pos");
+    write_lines(&shards_pos, &pos_lines);
+    run(&shards_pos, &out_pos, false);
+    let st_pos = stats(&out_pos);
+    assert_eq!(st_pos["definition_conflicts"], 1, "{st_pos}");
+    assert_eq!(st_pos["farkas_conflicts"], 1, "{st_pos}");
+    let dconf = fs::read_to_string(out_pos.join("definition_conflicts.jsonl")).unwrap();
+    let drow: Value = serde_json::from_str(dconf.lines().next().unwrap()).unwrap();
+    assert_eq!(drow["family"], "임기시험법@성남시", "{dconf}");
+    let fconf = fs::read_to_string(out_pos.join("farkas_conflicts.jsonl")).unwrap();
+    let frow: Value = serde_json::from_str(fconf.lines().next().unwrap()).unwrap();
+    assert_eq!(frow["fam"], "임기시험법@성남시", "{fconf}");
+
+    let neg_lines = klaw_rec::shard_lines(&records_def_dl(
+        vec![
+            def_row(
+                "임기시험법@성남시 ", "전담기구", "조례", "", "O0001", "성남 조례", 2000,
+                "본청 기획조정실 산하 상설 행정과", false, true,
+            ),
+            def_row(
+                "임기시험법@수원시\t", "전담기구", "조례", "", "O0003", "수원 조례", 2000,
+                "외부 민간 위탁 출연 연구원 센터", false, true,
+            ),
+            def_row(
+                "건축법@경상남도 고성군", "건축물", "조례", "", "O0010", "고성 제1조례", 2000,
+                "주거용 외의 용도로 쓰이는 공작물", false, true,
+            ),
+            def_row(
+                "건축법@경상남도  고성군", "건축물", "조례", "", "O0011", "고성 제2조례", 2000,
+                "농업용 창고를 뺀 모든 공작물", false, true,
+            ),
+        ],
+        vec![
+            dl_row("임기시험법@성남시 ", "O0001", "성남 조례", 3000, "신청", "통보", -10, false, true),
+            dl_row("임기시험법@수원시\t", "O0003", "수원 조례", 4000, "통보", "신청", 5, false, true),
+            dl_row("건축법@경상남도 고성군", "O0010", "고성 제1조례", 3000, "접수", "심의", -10, false, true),
+            dl_row("건축법@경상남도  고성군", "O0011", "고성 제2조례", 4000, "심의", "접수", 5, false, true),
+        ],
+    ))
+    .unwrap();
+    let shards_neg = root.join("shards_neg");
+    let out_neg = root.join("out_neg");
+    write_lines(&shards_neg, &neg_lines);
+    run(&shards_neg, &out_neg, false);
+    let st_neg = stats(&out_neg);
+    assert_eq!(st_neg["definition_conflicts"], 0, "{st_neg}");
+    assert_eq!(st_neg["farkas_conflicts"], 0, "{st_neg}");
+
+    let bad_cases: [(&str, Value); 4] = [
+        ("norm", norm_row("임기시험법@  ", 4, "A1", "규정", 1000, "OBL", "시장", "허가", 1, json!([]), json!([]), json!([]), json!([]))),
+        ("qty", qty_row("임기시험법@  ", 4, "A1", "규정", 1000, 2)),
+        ("def", def_row("임기시험법@  ", "용어", "조례", "", "O1", "조례", 2000, "본문", false, true)),
+        ("dl", dl_row("임기시험법@  ", "O1", "조례", 3000, "신청", "통보", 5, false, true)),
+    ];
+    for (kind, row) in bad_cases {
+        let sdir = root.join(format!("bad_{kind}_shards"));
+        let odir = root.join(format!("bad_{kind}_out"));
+        write_lines(&sdir, &[(kind, 0u32, format!("{row}\n").into_bytes())]);
+        let r = Command::new(bin())
+            .args(["check", "--shards"])
+            .arg(&sdir)
+            .arg("--out")
+            .arg(&odir)
+            .output()
+            .unwrap();
+        assert!(!r.status.success(), "{kind}: 공백뿐인 기관 접미는 거부돼야 한다");
+        let err = String::from_utf8_lossy(&r.stderr);
+        assert!(err.contains("fam 지자체 접미가 비어 있다"), "{kind}: stderr={err}");
+    }
     let _ = fs::remove_dir_all(&root);
 }
