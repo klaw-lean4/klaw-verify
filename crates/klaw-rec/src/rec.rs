@@ -1303,10 +1303,20 @@ fn local_law_name(n: &str, org: &str) -> bool {
 /// 자치법규명 `n` 이 자치단체명(행정구역명)으로 시작하는지 판정한다 (#605).
 /// 자치규칙의 제목은 자치단체명으로 시작하므로(`성남시 공유재산 관리 규칙`,
 /// `충청남도 사무위임 규칙`), 이런 제목의 `...규칙`은 국가 법령이 아니라 자치규칙이다.
-fn starts_with_local_gov_name(n: &str) -> bool {
+/// 소비자 `klaw-norm` 의 단위 시험에서 생산자–소비자 drift 0 동치를 검증할 수 있도록 공개한다.
+pub fn starts_with_local_gov_name(n: &str) -> bool {
     const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
     const AREA_SUFS: &[&str] = &[
         "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    // 대한민국 기초자치단체 가운데 2글자 행정구역명은 방위·중앙 자치구 5곳뿐이고,
+    // 4글자 도·시·군·구는 아래 20곳뿐이며 나머지 단일 어근 도·시·군·구는 3글자다
+    // (`해군…`·`반구…`·`교도…` 2글자 오탐 및 `도로의구조…`·`재판연구원…` 4글자 오탐 차단).
+    const TWO_CHAR_GU: &[&str] = &["남구", "동구", "북구", "서구", "중구"];
+    const FOUR_CHAR_AREA: &[&str] = &[
+        "경상남도", "경상북도", "남양주시", "남제주군", "동대문구", "동두천시", "미추홀구",
+        "부산진구", "북제주군", "서귀포시", "서대문구", "영등포구", "의정부시", "일산동구",
+        "일산서구", "전라남도", "전라북도", "충청남도", "충청북도", "해운대구",
     ];
     // 자치단체명 뒤에 기관 표지가 이어 붙는다: `경기도교육감 소속 … 인사규칙`,
     // `서울특별시의회 회의 규칙`. 표지를 벗긴 뒤 행정구역명인지 본다 (#605).
@@ -1330,7 +1340,9 @@ fn starts_with_local_gov_name(n: &str) -> bool {
     let toks: Vec<&str> = n.split_whitespace().collect();
     let is_area = |s: &str| {
         let s = strip_org(s);
-        s.chars().count() >= 2 && !is_non_area(s) && AREA_SUFS.iter().any(|x| s.ends_with(x))
+        !is_non_area(s)
+            && (TWO_CHAR_GU.contains(&s)
+                || (s.chars().count() >= 3 && AREA_SUFS.iter().any(|x| s.ends_with(x))))
     };
     if toks.len() >= 2 {
         // 띄어 쓴 제목은 첫 낱말이 행정구역명인지만 본다.
@@ -1347,9 +1359,13 @@ fn starts_with_local_gov_name(n: &str) -> bool {
         if MUNI_SUFS.iter().any(|s| head.ends_with(s)) {
             return true;
         }
-        // `도`·`시`·`군`·`구` 한 글자 접미어는 2~4글자 행정구역명일 때만 경계로 본다.
-        // (기초자치단체명은 모두 2~4글자다. `도로의구조…규칙` 같은 국가 법령 제목을 막는다.)
-        if (2..=4).contains(&head.chars().count()) && AREA_SUFS.iter().any(|s| head.ends_with(s)) {
+        // `도`·`시`·`군`·`구` 한 글자 접미어는 2글자 자치구 5곳, 3글자 행정구역명, 또는
+        // 4글자 행정구역명 20곳일 때만 경계로 본다 (`해군…`·`반구…`·`도로의구조…규칙` 차단).
+        let len = head.chars().count();
+        if TWO_CHAR_GU.contains(&head)
+            || FOUR_CHAR_AREA.contains(&head)
+            || (len == 3 && AREA_SUFS.iter().any(|s| head.ends_with(s)))
+        {
             return true;
         }
     }
@@ -2424,9 +2440,22 @@ mod tests {
         }
         assert!(local_basis(&["「도시철도운전규칙」 제3조".into()], 5, "경기도 수원시"));
         assert!(local_basis(&["「철도건설규칙」 제3조".into()], 5, "경기도 수원시"));
-        // 붙여 쓴 자치규칙 판정은 그대로다.
+        // 붙여 쓴 자치규칙 판정은 그대로다 (2글자 5대 자치구 포함).
         assert!(is_non_statutory_name("성남시공유재산관리규칙"));
         assert!(is_non_statutory_name("충청남도사무위임규칙"));
+        assert!(is_non_statutory_name("중구공유재산관리규칙"));
+        assert!(is_non_statutory_name("동구 공유재산 관리 규칙"));
+        // 2·4글자 비자치 한자어 접두(`해군…`·`반구…`·`교도…`·`도로의구…`·`재판연구…`)는 자치단체명으로 오인하지 않는다.
+        assert!(!starts_with_local_gov_name("해군사관학교설치조례"));
+        assert!(!starts_with_local_gov_name("반구대암각화보존조례"));
+        assert!(!is_non_statutory_name("해군사관학교운영규칙"));
+        assert!(!is_non_statutory_name("반구대암각화보존규칙"));
+        assert!(!is_non_statutory_name("교도관직무규칙"));
+        assert!(!is_non_statutory_name("재판연구원규칙"));
+        assert!(!is_non_statutory_name("도로의구조·시설기준에관한규칙"));
+        assert!(!is_non_statutory_name("도시군계획시설규칙"));
+        assert!(is_non_statutory_name("동대문구공유재산관리규칙"));
+        assert!(is_non_statutory_name("남양주시공유재산관리규칙"));
     }
 
     /// #605 재검토: 자치단체명 뒤에 기관 표지가 붙은 자치규칙도 근거로 인정하지 않는다.

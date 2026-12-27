@@ -438,14 +438,26 @@ fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
 }
 
 /// 자치단체명(행정구역명)으로 시작하는 제목인가. 생산자 klaw-rec 의
-/// `starts_with_local_gov_name`(#605)과 같은 판정을 옮긴 것이다: 자치규칙의
+/// `starts_with_local_gov_name`(#605)과 같은 판정을 유지한다: 자치규칙의
 /// 제목은 자치단체명으로 시작하므로(`성남시 공유재산 관리 규칙`,
 /// `서울특별시 조례 시행규칙`) 이런 제목의 `...규칙`은 국가 법령이 아니다.
-/// klaw-rec 는 이 크레이트의 dev-dependency 라 생산자 함수를 직접 부를 수 없다.
+/// klaw-rec 는 이 크레이트의 dev-dependency(역방향 의존 시 Cargo 순환)이고,
+/// 정방향 일반 의존으로 빼면 `build.rs` 의 로컬 `src/` 토큰 해시(`KLAW_NORM_SRC_HASH`)가
+/// 외부 크레이트 본문 변경에 회전하지 않는 과소 무효화(INV-03)가 생기므로 본문을 유지하되
+/// 단위 시험에서 `klaw_rec::rec::starts_with_local_gov_name` 과 전 표본 동치를 강제한다.
 fn starts_with_local_gov_name(name: &str) -> bool {
     const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
     const AREA_SUFS: &[&str] = &[
         "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    // 대한민국 기초자치단체 가운데 2글자 행정구역명은 방위·중앙 자치구 5곳뿐이고,
+    // 4글자 도·시·군·구는 아래 20곳뿐이며 나머지 단일 어근 도·시·군·구는 3글자다
+    // (`해군…`·`반구…`·`교도…` 2글자 오탐 및 `도로의구조…`·`재판연구원…` 4글자 오탐 차단).
+    const TWO_CHAR_GU: &[&str] = &["남구", "동구", "북구", "서구", "중구"];
+    const FOUR_CHAR_AREA: &[&str] = &[
+        "경상남도", "경상북도", "남양주시", "남제주군", "동대문구", "동두천시", "미추홀구",
+        "부산진구", "북제주군", "서귀포시", "서대문구", "영등포구", "의정부시", "일산동구",
+        "일산서구", "전라남도", "전라북도", "충청남도", "충청북도", "해운대구",
     ];
     // 자치단체명 뒤에 기관 표지가 이어 붙는다: `경기도교육감 소속 … 인사규칙`,
     // `서울특별시의회 회의 규칙`. 표지를 벗긴 뒤 행정구역명인지 본다 (#605).
@@ -469,7 +481,9 @@ fn starts_with_local_gov_name(name: &str) -> bool {
     let toks: Vec<&str> = name.split_whitespace().collect();
     let is_area = |s: &str| {
         let s = strip_org(s);
-        s.chars().count() >= 2 && !is_non_area(s) && AREA_SUFS.iter().any(|x| s.ends_with(x))
+        !is_non_area(s)
+            && (TWO_CHAR_GU.contains(&s)
+                || (s.chars().count() >= 3 && AREA_SUFS.iter().any(|x| s.ends_with(x))))
     };
     if toks.len() >= 2 {
         // 띄어 쓴 제목은 첫 낱말이 행정구역명인지만 본다.
@@ -486,9 +500,13 @@ fn starts_with_local_gov_name(name: &str) -> bool {
         if MUNI_SUFS.iter().any(|s| head.ends_with(s)) {
             return true;
         }
-        // `도`·`시`·`군`·`구` 한 글자 접미어는 2~4글자 행정구역명일 때만 경계로 본다.
-        // (기초자치단체명은 모두 2~4글자다. `도로의구조…규칙` 같은 국가 법령 제목을 막는다.)
-        if (2..=4).contains(&head.chars().count()) && AREA_SUFS.iter().any(|s| head.ends_with(s)) {
+        // `도`·`시`·`군`·`구` 한 글자 접미어는 2글자 자치구 5곳, 3글자 행정구역명, 또는
+        // 4글자 행정구역명 20곳일 때만 경계로 본다 (`해군…`·`반구…`·`도로의구조…규칙` 차단).
+        let len = head.chars().count();
+        if TWO_CHAR_GU.contains(&head)
+            || FOUR_CHAR_AREA.contains(&head)
+            || (len == 3 && AREA_SUFS.iter().any(|s| head.ends_with(s)))
+        {
             return true;
         }
     }
@@ -2041,6 +2059,118 @@ mod tests {
         // 공백뿐인 기관 접미는 기관 미상으로 접는다 (빈 접미와 같은 취급).
         assert_eq!(org_of_fam("건축법@  "), None);
         assert_eq!(org_of_fam("건축법@ 고성군 "), Some("고성군"));
+    }
+
+    #[test]
+    fn spaced_and_compact_local_gov_prefix_and_rec_parity_validnb_104() {
+        // verify#104 3차 validNB-1·2·3 (INV-10 양성·음성 대조 + 생산자↔소비자 동치 구속):
+        let mk = |level: i128, law_name: &str, fam: &str| {
+            let mut n = mk_norm("PROH", &[], &[]);
+            n.level = level;
+            n.law_name = law_name.into();
+            set_fam(&mut n, fam);
+            n
+        };
+
+        // validNB-1 양성 (띄어쓰기 strip_org 구속): 지자체명+기관 표지로 시작하는 띄어쓰기 제목.
+        let pos_spaced = [
+            "경기도교육감 소속 지방공무원 인사규칙",
+            "서울특별시의회 회의 규칙",
+            "성남시교육청 공무원 행동 규칙",
+            "종로구 공유재산 관리 규칙",
+            "중구 공유재산 관리 규칙",
+            "동구 행정기구 설치 규칙",
+        ];
+        for title in pos_spaced {
+            assert!(starts_with_local_gov_name(title), "spaced pos: {title}");
+            assert!(
+                is_ordinance(&mk(6, title, "시험법@국토교통부")),
+                "level6 spaced pos: {title}"
+            );
+        }
+
+        // validNB-1 음성 (띄어쓰기 !is_non_area 및 비행정구역 구속):
+        let neg_spaced = [
+            "도시철도 운전규칙",
+            "도시철도 건설규칙",
+            "철도시설 안전규칙",
+            "수도시설 관리 규칙",
+            "제도개선 위원회 운영규칙",
+            "교육감 소속 공무원 인사규칙",
+            "해군 사관학교 설치 조례",
+            "반구대암각화 보존 조례",
+            "공군 비행안전 규칙",
+        ];
+        for title in neg_spaced {
+            assert!(!starts_with_local_gov_name(title), "spaced neg: {title}");
+            assert!(
+                !is_ordinance(&mk(6, title, "시험법@국토교통부")),
+                "level6 spaced neg: {title}"
+            );
+        }
+
+        // validNB-2 음성 (붙여쓰기 2·4글자 비자치 접두 오탐 제거 + 3글자 NON_AREA 구속):
+        let neg_compact = [
+            "해군사관학교설치조례",
+            "해군사관학교운영규칙",
+            "반구대암각화보존조례",
+            "반구대암각화보존규칙",
+            "교도관직무규칙",
+            "재판연구원규칙",
+            "의회지도자상건립등에관한규칙",
+            "육군사관학교운영규칙",
+            "공군비행안전규칙",
+            "도시군계획시설규칙",
+            "도시철도운전규칙",
+            "철도구난규칙",
+            "철도건설규칙",
+            "도로의구조·시설기준에관한규칙",
+        ];
+        for title in neg_compact {
+            assert!(!starts_with_local_gov_name(title), "compact neg: {title}");
+            assert!(
+                !is_ordinance(&mk(6, title, "시험법@국토교통부")),
+                "level6 compact neg: {title}"
+            );
+        }
+
+        // validNB-2 양성 대조 (붙여쓰기 2글자 5대 자치구·3~4자 시군구·광역지자체 회귀 금지):
+        let pos_compact = [
+            "중구공유재산관리규칙",
+            "동구행정기구설치규칙",
+            "서구사무인계인수규칙",
+            "남구지방공무원근무규칙",
+            "북구통반설치규칙",
+            "성남시공유재산관리규칙",
+            "충청남도사무위임규칙",
+            "양평군공유재산관리규칙",
+            "종로구공유재산관리규칙",
+            "남양주시공유재산관리규칙",
+            "대구광역시공유재산관리규칙",
+            "청도군공유재산관리규칙",
+            "세종특별자치시공유재산관리규칙",
+        ];
+        for title in pos_compact {
+            assert!(starts_with_local_gov_name(title), "compact pos: {title}");
+            assert!(
+                is_ordinance(&mk(6, title, "시험법@국토교통부")),
+                "level6 compact pos: {title}"
+            );
+        }
+
+        // validNB-3 drift=0 교차 단언: 생산자 klaw-rec 와 소비자 klaw-norm 판정이 전 표본 일치해야 한다.
+        for title in pos_spaced
+            .into_iter()
+            .chain(neg_spaced)
+            .chain(neg_compact)
+            .chain(pos_compact)
+        {
+            assert_eq!(
+                starts_with_local_gov_name(title),
+                klaw_rec::rec::starts_with_local_gov_name(title),
+                "starts_with_local_gov_name drift on {title:?}"
+            );
+        }
     }
 
     #[test]

@@ -430,6 +430,37 @@ fn autonomous_rule_scope_and_admin_rule_name_validnb_104() {
         "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
     );
     assert_eq!(run_scope("scope104h", plain_agency_org), "상위법 충돌");
+    // 3차 validNB-1·2 (띄어쓰기 strip_org·NON_AREA 및 붙여쓰기 2글자 접두 오탐/양성 통합 고정):
+    let spaced_org_suf = norm_row(
+        "공유재산법@교육부", 6, "A0009", "경기도교육감 소속 지방공무원 인사규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104i", spaced_org_suf), "국가-자치 충돌");
+    let spaced_non_area = norm_row(
+        "공유재산법@국토교통부", 6, "A0010", "도시철도 운전규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104j", spaced_non_area), "상위법 충돌");
+    let compact_false_pos_gun = norm_row(
+        "공유재산법@국방부", 6, "A0011", "해군사관학교운영규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104k", compact_false_pos_gun), "상위법 충돌");
+    let compact_false_pos_gu = norm_row(
+        "공유재산법@국가유산청", 6, "A0012", "반구대암각화보존규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104l", compact_false_pos_gu), "상위법 충돌");
+    let compact_false_pos_do = norm_row(
+        "공유재산법@법무부", 6, "A0013", "교도관직무규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104m", compact_false_pos_do), "상위법 충돌");
+    let compact_two_char_gu = norm_row(
+        "공유재산법@국토교통부", 6, "A0014", "중구공유재산관리규칙", 3000, "PROH",
+        "시장", "허가", 2, json!([]), json!([]), json!([]), json!([]),
+    );
+    assert_eq!(run_scope("scope104n", compact_two_char_gu), "국가-자치 충돌");
 }
 
 #[test]
