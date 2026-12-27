@@ -28,6 +28,9 @@ static BAD_NUMBERS: AtomicUsize = AtomicUsize::new(0);
 const BAD_NUMBER_PRINT_LIMIT: usize = 10;
 
 /// 잘못된 숫자 표기를 건너뛰었다는 경고와 통계. 요약 JSON 의 `tax.bad_numbers` 로 나간다.
+/// 세는 곳은 본문 추출 경계(`kmirror::extract_numbers`)와 개정문(`kamend::number`)뿐이다.
+/// 표 칸 파서(`parse_range`·`parse_formula`·`item_formula`)는 강등만 하고 세지 않아
+/// 같은 표기가 두 번 계수되지 않는다 (#105 validNB-1).
 pub fn bad_number_count() -> i64 {
     BAD_NUMBERS.load(Ordering::Relaxed) as i64
 }
@@ -283,15 +286,14 @@ pub struct Range {
 }
 
 /// 구간 칸 파싱. 잘못된 쉼표 금액(`1,0000만원 이하`)은 전체 오류가 아니라
-/// 구간 없음으로 강등하고 경고·통계에 남긴다 (#105). 부르는 쪽은 이를
-/// `failed` 행으로 기록하므로 침묵 유실이 아니다.
+/// 구간 없음으로 강등한다 (#105). 부르는 쪽은 이를 `failed` 행으로 기록하므로
+/// 침묵 유실이 아니다. 집계(`tax.bad_numbers`)와 경고는 본문 추출 스캔
+/// (`kmirror::extract_numbers`)이 같은 표기를 한 번만 세므로 여기서는 세지
+/// 않는다 (표 칸 본문도 그 스캔에 들어가 이중 계수되던 문제, #105 validNB-1).
 pub fn parse_range(cell: &str) -> Result<Option<Range>, ValueError> {
     match parse_range_inner(cell) {
         Ok(v) => Ok(v),
-        Err(e) => {
-            note_bad_number(&e);
-            Ok(None)
-        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -370,14 +372,12 @@ fn has_operator(t: &str) -> bool {
 pub type Formula = (BigInt, BigInt, BigInt, BigInt);
 
 /// 수식 칸 파싱. 잘못된 숫자 표기는 전체 오류가 아니라 `badNumber` 실패
-/// 사유로 강등하고 경고·통계에 남긴다 (#105).
+/// 사유로 강등한다 (#105). 집계·경고는 본문 추출 스캔이 한 번만 센다
+/// (#105 validNB-1).
 pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<Formula, &'static str>, ValueError> {
     match parse_formula_inner(cell, header, lo) {
         Ok(v) => Ok(v),
-        Err(e) => {
-            note_bad_number(&e);
-            Ok(Err("badNumber"))
-        }
+        Err(_) => Ok(Err("badNumber")),
     }
 }
 
@@ -986,13 +986,11 @@ fn rate_fullmatch(s: &str) -> Option<Captures<'_>> {
 }
 
 /// 호 나열 수식 파싱. 잘못된 숫자 표기는 `badNumber` 실패 사유로 강등한다 (#105).
+/// 집계·경고는 본문 추출 스캔이 한 번만 센다 (#105 validNB-1).
 fn item_formula(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
     match item_formula_inner(f_in, rg) {
         Ok(v) => Ok(v),
-        Err(e) => {
-            note_bad_number(&e);
-            Ok((None, "badNumber"))
-        }
+        Err(_) => Ok((None, "badNumber")),
     }
 }
 

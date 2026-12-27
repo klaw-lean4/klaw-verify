@@ -179,9 +179,22 @@ fn bad_comma_in_tax_table_rows_is_failed_row_not_fatal() {
         err(&o)
     );
     let s = summary(&o);
-    assert!(
-        s["tax"]["bad_numbers"].as_i64().unwrap_or(0) >= 2,
-        "건너뛴 표기가 요약 통계에 남아야 함: {s}"
+    // validNB-1: 표 칸 본문도 `extract_numbers` 스캔에 들어가므로 `parse_range`·
+    // `parse_formula` 가 같은 표기를 다시 세면 2건이 4로 이중 계수된다.
+    // 잘못된 표기 2건은 정확히 2로 세어져야 한다.
+    assert_eq!(
+        s["tax"]["bad_numbers"].as_i64(),
+        Some(2),
+        "건너뛴 잘못된 표기 2건이 정확히 한 번씩만 집계돼야 함: {s}"
+    );
+    let e = err(&o);
+    let warn_lines = e
+        .lines()
+        .filter(|l| l.contains("잘못된 숫자 표기를 건너뜁니다"))
+        .count();
+    assert_eq!(
+        warn_lines, 2,
+        "경고도 표기당 한 번씩(2줄)만 나와야 함: {e}"
     );
     let tables: Vec<Value> = fs::read_to_string(d.path("out/brackets.jsonl"))
         .expect("brackets.jsonl")
@@ -343,4 +356,90 @@ fn bad_comma_money_in_amendment_is_counted_and_neighbour_kept() {
     assert_eq!(good["unit"], "won", "인접 정상 금액 추출 유지: {good}");
     assert_eq!(good["old_value"], json!([2000, 1]), "{good}");
     assert_eq!(good["new_value"], json!([3000, 1]), "{good}");
+}
+
+#[test]
+fn bad_comma_in_item_table_rows_is_counted_once_and_neighbour_kept() {
+    // validNB-1 의 호 나열(items) 표 경로 대조: 잘못된 구간 표기 1건은
+    // 구간 없음 실패 행(`noMoneyRange`)으로 강등되고, 잘못된 비율 수식 1건은
+    // 값을 만들지 않고 통계에 남으며, 인접한 정상 호는 그대로 읽힌다.
+    // 두 표기가 각각 정확히 한 번씩만 집계돼 `tax.bad_numbers == 2` 여야 한다
+    // (INV-02·INV-10).
+    let d = Dir::new("items");
+    let item = |no: i64, text: &str| json!({"no": no, "text": text, "subs": [], "deleted": false});
+    let law = json!({
+        "id": "009203",
+        "name": "소득세법",
+        "kind": "법률",
+        "articles": [{
+            "code": 55002,
+            "title": "세율",
+            "text": "제55조(세율)",
+            "deleted": false,
+            "paras": [{
+                "no": 1,
+                "text": "",
+                "deleted": false,
+                "items": [
+                    item(1, "1. 과세표준이 1,0000만원 이하인 경우: 100분의 10"),
+                    item(2, "2. 과세표준이 1,000만원 초과 2,000만원 이하인 경우: 1,0000분의 20"),
+                    item(3, "3. 과세표준이 2,000만원 초과 3,000만원 이하인 경우: 100분의 30")
+                ]
+            }]
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "호 나열 표의 잘못된 쉼표가 샤드 전체를 실패시킴: {}",
+        err(&o)
+    );
+    let s = summary(&o);
+    assert_eq!(
+        s["tax"]["bad_numbers"].as_i64(),
+        Some(2),
+        "호 나열 표의 잘못된 표기 2건이 정확히 한 번씩만 집계돼야 함: {s}"
+    );
+    let e = err(&o);
+    let warn_lines = e
+        .lines()
+        .filter(|l| l.contains("잘못된 숫자 표기를 건너뜁니다"))
+        .count();
+    assert_eq!(warn_lines, 2, "경고는 표기당 한 번씩만 나와야 함: {e}");
+    let tables: Vec<Value> = fs::read_to_string(d.path("out/brackets.jsonl"))
+        .expect("brackets.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("표 JSON"))
+        .collect();
+    assert_eq!(tables.len(), 1, "호 나열 표가 남아야 함: {tables:?}");
+    let failed = tables[0]["failed"].as_array().expect("failed");
+    assert!(
+        failed
+            .iter()
+            .any(|f| f["reason"] == "noMoneyRange"),
+        "잘못된 구간 호가 failed 에 남아야 함: {failed:?}"
+    );
+    let rows = tables[0]["rows"].as_array().expect("rows");
+    assert!(
+        rows.iter().any(|r| r["rate"] == "3/10"),
+        "인접 정상 비율 행이 유지돼야 함: {rows:?}"
+    );
+    let bad_formula = rows
+        .iter()
+        .find(|r| r["formula_text"] == "1,0000분의 20")
+        .expect("잘못된 비율 수식 행");
+    assert!(
+        !bad_formula["rate"]
+            .as_str()
+            .unwrap_or("")
+            .contains("10000"),
+        "1,0000분의 20 을 1/10000 로 만들면 안 됨: {bad_formula}"
+    );
+    assert_eq!(
+        bad_formula["num"], json!(0),
+        "잘못된 비율 수식은 값을 만들지 않아야 함: {bad_formula}"
+    );
+    assert_eq!(bad_formula["den"], json!(1), "{bad_formula}");
 }
