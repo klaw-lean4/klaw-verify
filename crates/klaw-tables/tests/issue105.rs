@@ -285,3 +285,62 @@ fn bad_comma_rate_in_amendment_is_not_fatal() {
         err(&o)
     );
 }
+
+#[test]
+fn bad_comma_money_in_amendment_is_counted_and_neighbour_kept() {
+    // NB-1: 개정문 금액 분기도 비율 분기와 같은 집계 경로(note_bad_number)를
+    // 거쳐야 한다. 잘못된 금액 표기는 경고·bad_numbers 집계에 남고 값을
+    // 만들지 않으며, 인접한 정상 금액 치환은 그대로 추출된다 (INV-02·INV-10).
+    let d = Dir::new("amend-money");
+    let law = json!({
+        "id": "009101",
+        "name": "소득세법",
+        "kind": "법률",
+        "amendment": "제10조 중 \"1,000원\"을 \"31,0000원\"으로, \"2,000원\"을 \"3,000원\"으로 한다.",
+        "articles": [{
+            "code": 10000,
+            "title": "",
+            "text": "제10조 본문",
+            "deleted": false,
+            "paras": []
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    let o = cmd(&["amend", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "개정문의 잘못된 쉼표 금액이 전체를 실패시킴: {}",
+        err(&o)
+    );
+    // note_bad_number 가 남기는 경고가 곧 bad_numbers 집계 경로의 증거다.
+    assert!(
+        err(&o).contains("31,0000"),
+        "건너뛴 금액 표기 경고·집계가 없음: {}",
+        err(&o)
+    );
+    let items: Vec<Value> = fs::read_to_string(d.path("out/amend_impact.jsonl"))
+        .expect("amend_impact.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("amend_impact JSON"))
+        .collect();
+    assert_eq!(items.len(), 2, "두 치환이 모두 남아야 함: {items:?}");
+    let bad = items
+        .iter()
+        .find(|it| it["new_text"] == "31,0000원")
+        .expect("잘못된 금액 치환 항목");
+    assert_eq!(
+        bad["unit"],
+        Value::Null,
+        "잘못된 금액은 값을 만들면 안 됨: {bad}"
+    );
+    assert_eq!(bad["new_value"], Value::Null, "{bad}");
+    assert_eq!(bad["reason"], "numeric_value_not_scalar", "{bad}");
+    let good = items
+        .iter()
+        .find(|it| it["new_text"] == "3,000원")
+        .expect("정상 금액 치환 항목");
+    assert_eq!(good["unit"], "won", "인접 정상 금액 추출 유지: {good}");
+    assert_eq!(good["old_value"], json!([2000, 1]), "{good}");
+    assert_eq!(good["new_value"], json!([3000, 1]), "{good}");
+}
