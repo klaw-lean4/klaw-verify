@@ -1683,7 +1683,7 @@ fn is_unit_suffix_boundary(rest: &str) -> bool {
 /// consume `쯤` alone or `내외`/`정도`/`안팎`/`남짓`/`가량`/`근처` with an optional
 /// trailing `쯤`, then require a word/particle boundary so unrelated compounds
 /// (`15명내외부`, `15명정도계`, `15명안팎부`, `15명남짓계`, `3일분량계`,
-/// `45일초과가량계`, `45일초과근처계`) stay rejected.
+/// `45일초과가량계`, `45일초과근처계`, `45일미만가량계`, `45일 이하근처계`) stay rejected.
 fn strip_hedge_suffix(rest: &str) -> Option<&str> {
     if let Some(tail) = rest.strip_prefix('쯤') {
         return is_unit_suffix_boundary(tail).then_some(tail);
@@ -5055,6 +5055,76 @@ mod tests {
             assert!(
                 check_pair(parent_txt, sub_txt).is_empty(),
                 "compliant/compound/unrelated 가량·근처 form must not be detected: {sub_txt}"
+            );
+        }
+
+        // 3) `미만`-side compound negatives and hedged-boundary guards: a spaceless hedge
+        //    compound that lacks a word/particle boundary after `미만`/`이하`/`이상` must stay
+        //    rejected on both the duration (`일`) and headcount (`명`) paths — including
+        //    `미만가량계로`, where the `가` particle collision alone would let the unit
+        //    continuation through, and `이하근처계로`/`이상근처계로`, where the hedge boundary
+        //    guard (`hedge_tail_boundary_ok`) is the only thing stopping an inversion.
+        for (parent_txt, sub_txt) in [
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일미만가량계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이상으로 한다.",
+                "보존기간은 45일미만가량계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이하로 한다.",
+                "보존기간은 45일미만근처계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이상으로 한다.",
+                "보존기간은 45일미만근처계로 한다.",
+            ),
+            (
+                "보존기간은 44일 이하로 한다.",
+                "보존기간은 45일 이하가량계로 한다.",
+            ),
+            (
+                "보존기간은 44일 이하로 한다.",
+                "보존기간은 45일 이하근처계로 한다.",
+            ),
+            (
+                "보존기간은 46일 이상으로 한다.",
+                "보존기간은 45일 이상가량계로 한다.",
+            ),
+            (
+                "보존기간은 46일 이상으로 한다.",
+                "보존기간은 45일 이상근처계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이상으로 한다.",
+                "보존기간은 45일미만가량쯤계로 한다.",
+            ),
+            (
+                "보존기간은 45일 이상으로 한다.",
+                "보존기간은 45일미만근처쯤계로 한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명미만가량계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명미만근처계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 이하가량계로 구성한다.",
+            ),
+            (
+                "위원은 10명 이하로 구성한다.",
+                "위원은 12명 이하근처계로 구성한다.",
+            ),
+        ] {
+            assert!(
+                check_pair(parent_txt, sub_txt).is_empty(),
+                "miman/iha/isang hedge compound without a word/particle boundary must not be detected: {sub_txt}"
             );
         }
     }
