@@ -1206,3 +1206,288 @@ fn cli_cache_dir_tier_b_envelopes_roundtrip_and_evict_zero_byte_annex_and_compac
         "0-byte KLWCA01 pack must be immediately evicted on read"
     );
 }
+
+
+#[test]
+fn m2s4_expc_cli_cross_verify_cache_roundtrip_prom_date_invalidation_and_guards() {
+    let c = Case::new("m2s4_expc");
+
+    let mut base_no_expc = c.base();
+    arg(&mut base_no_expc, "--refs-out", &c.s("no_expc_refs.jsonl"));
+    arg(&mut base_no_expc, "--ok-out", &c.s("no_expc_ok.jsonl"));
+    arg(&mut base_no_expc, "--stats-out", &c.s("no_expc_stats.json"));
+    let out_no = c.run(&base_no_expc);
+    assert_eq!(code(&out_no), 0, "stderr={}", stderr(&out_no));
+    let st_no: serde_json::Value =
+        serde_json::from_str(c.read("no_expc_stats.json").trim()).unwrap();
+    assert_eq!(st_no["expc_seen"], 0);
+    assert_eq!(st_no["expc_faults"], 0);
+    assert_eq!(st_no["expc_unreadable"], 0);
+    assert_eq!(st_no["expc_skipped"], 0);
+    assert_eq!(st_no["expc_dup_dirs"], 0);
+
+    let expc_d1 = c.mkdir("expc_d1");
+    let expc_d2 = c.mkdir("expc_d2");
+
+    let mut bad_empty = c.base();
+    arg(&mut bad_empty, "--expc", &format!("{expc_d1},,{expc_d2}"));
+    let r_empty = c.run(&bad_empty);
+    assert_ne!(code(&r_empty), 0);
+    assert!(stderr(&r_empty).contains("--expc 에 빈 항목이 있다"));
+
+    let mut bad_out_inside = c.base();
+    let idx_fo = bad_out_inside
+        .iter()
+        .position(|x| x == "--faults-out")
+        .unwrap();
+    bad_out_inside[idx_fo + 1] = format!("{expc_d1}/inside_faults.jsonl");
+    arg(&mut bad_out_inside, "--expc", &expc_d1);
+    let r_inside = c.run(&bad_out_inside);
+    assert_ne!(code(&r_inside), 0);
+    assert!(stderr(&r_inside).contains("--expc 디렉터리 안이다"));
+
+    let mut bad_cache_overlap = c.base();
+    arg(&mut bad_cache_overlap, "--expc", &expc_d1);
+    arg(&mut bad_cache_overlap, "--cache-dir", &expc_d1);
+    let r_overlap = c.run(&bad_cache_overlap);
+    assert_ne!(code(&r_overlap), 0);
+    assert!(stderr(&r_overlap).contains("--cache-dir 가 --expc 디렉터리와 겹친다"));
+
+    let laws_v1 = concat!(
+        r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#, "\n",
+        r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":5000,"text":"제5조(제한) 법령 위임 없는 제한."}]}"#, "\n",
+        r#"{"id":"A2","name":"나시험 훈령","kind":"훈령","doc":"admrul","effective":"","prom_date":"20240210","articles":[{"code":3000,"text":"제3조(거부) 내부 지침 거부 사유를 적용한다. <개정 2026. 3. 1.>"}]}"#, "\n"
+    );
+    let laws_p = c.write("laws_expc.jsonl", laws_v1);
+    let refs_p = c.write("refs_expc.jsonl", "");
+    let deleg_p = c.write("deleg_expc.jsonl", "");
+    let jidx_p = c.write("jidx_expc.txt", "");
+
+    let xml_moleg = r#"<ExpcService>
+        <안건번호>25-0888</안건번호>
+        <해석일자>20250601</해석일자>
+        <해석기관명>법제처</해석기관명>
+        <회답>「가시험 고시」 제5조는 「가시험법」 제1조의 위임범위를 벗어나 효력이 없습니다.</회답>
+    </ExpcService>"#;
+    let xml_cgm = r#"<CgmExpcService>
+        <법령해석일련번호>500111</법령해석일련번호>
+        <회신일자>20250615</회신일자>
+        <해석기관명>환경부</해석기관명>
+        <질의요지>「가시험법」 제1조가 무효인지?</질의요지>
+        <회답>「나시험 훈령」 제3조 중 '내부 지침 거부 사유' 부분은 상위법령에 위반되어 적용할 수 없습니다.</회답>
+    </CgmExpcService>"#;
+    c.write("expc_d1/01.xml", xml_moleg);
+    c.write("expc_d2/01_dup.xml", xml_moleg);
+    c.write("expc_d2/02_cgm.xml", xml_cgm);
+
+    let cache_dir = c.mkdir("expc_cache");
+    let run_expc = |tag: &str| {
+        let mut args = vec![
+            "--laws".to_string(),
+            laws_p.clone(),
+            "--refs".into(),
+            refs_p.clone(),
+            "--deleg".into(),
+            deleg_p.clone(),
+            "--junyong-idx".into(),
+            jidx_p.clone(),
+            "--expc".into(),
+            format!("{expc_d1},{expc_d2},{expc_d1}"),
+            "--snapshot".into(),
+            "20261218".into(),
+            "--cache-dir".into(),
+            cache_dir.clone(),
+            "--faults-out".into(),
+            c.s(&format!("{tag}_faults.jsonl")),
+            "--stats-out".into(),
+            c.s(&format!("{tag}_stats.json")),
+        ];
+        let o = c.run(&mut args);
+        assert_eq!(code(&o), 0, "{tag} failed: {}", stderr(&o));
+    };
+
+    run_expc("cold");
+    let cold_faults = c.read("cold_faults.jsonl");
+    let cold_lines: Vec<serde_json::Value> = cold_faults
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(cold_lines.len(), 2, "cold_faults={cold_faults}");
+    assert_eq!(cold_lines[0]["law"], "A1");
+    assert_eq!(cold_lines[0]["kind"], "expcConflictInForce");
+    assert_eq!(cold_lines[0]["ruling"], "위임범위일탈");
+    assert_eq!(cold_lines[1]["law"], "A2");
+    assert_eq!(cold_lines[1]["kind"], "expcConflictAmendedAfter");
+    assert_eq!(cold_lines[1]["amended"], "20260301");
+    assert_eq!(
+        cold_lines[1]["phrases_present"],
+        serde_json::json!(["내부 지침 거부 사유"])
+    );
+    assert_eq!(cold_lines[1]["ruling"], "상위법령위반");
+
+    let cold_st: serde_json::Value =
+        serde_json::from_str(c.read("cold_stats.json").trim()).unwrap();
+    assert_eq!(cold_st["expc_seen"], 3);
+    assert_eq!(cold_st["expc_faults"], 2);
+    assert_eq!(cold_st["check_faults"], 2);
+    assert_eq!(cold_st["expc_dup_dirs"], 1);
+
+    let vdir = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("check_v_"))
+        })
+        .expect("check_v_<HASH> dir");
+    let expc_packs = collect_packs_under(&vdir.join("expc").join("env1"));
+    assert_eq!(expc_packs.len(), 3);
+    assert_eq!(&std::fs::read(&expc_packs[0]).unwrap()[..8], b"KLWCX01\0");
+
+    run_expc("warm");
+    assert_eq!(c.read("cold_faults.jsonl"), c.read("warm_faults.jsonl"));
+    assert_eq!(c.read("cold_stats.json"), c.read("warm_stats.json"));
+
+    let laws_v2 = laws_v1.replace(r#""prom_date":"20240110""#, r#""prom_date":"20260901""#);
+    c.write("laws_expc.jsonl", &laws_v2);
+    run_expc("mutated_prom");
+    let mut_lines: Vec<serde_json::Value> = c
+        .read("mutated_prom_faults.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mut_lines.len(), 2);
+    assert_eq!(mut_lines[0]["law"], "A1");
+    assert_eq!(mut_lines[0]["kind"], "expcConflictAmendedAfter");
+    assert_eq!(mut_lines[0]["amended"], "20260901");
+    assert_eq!(mut_lines[1]["law"], "A2");
+    assert_eq!(mut_lines[1]["kind"], "expcConflictAmendedAfter");
+    assert_eq!(mut_lines[1]["amended"], "20260301");
+}
+
+#[test]
+fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10() {
+    let c = Case::new("m2s4_expc_dedup_r2");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    let cache_dir = c.mkdir("cache");
+
+    let laws = concat!(
+        r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+        "\n",
+        r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":6000,"text":"제6조(수수료) 수수료를 부과한다. <개정 2026. 2. 1.>"},{"code":5000,"text":"제5조(제한) 신청을 제한한다."}]}"#,
+        "\n"
+    );
+    let laws_p = c.write("laws.jsonl", laws);
+    let refs_p = c.write("refs.jsonl", "");
+    let deleg_p = c.write("deleg.jsonl", "");
+    let jidx_p = c.write("jidx.txt", "");
+
+    // (1) validNB-3 (P7): 사건번호 태그가 없는 동명 파일(01.xml)의 서로 다른 해석일자(AmendedAfter vs InForce)가 침묵 병합되면 안 된다.
+    c.write(
+        "d1/01.xml",
+        r#"<ExpcService><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/01.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
+    // (2) 사건번호 태그가 없는 동명 파일(02.xml)은 해석일자가 같아도 공식 사건번호가 없으므로 디렉터리 간 병합하지 않는다.
+    c.write(
+        "d1/02.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/02.xml",
+        r#"<ExpcService><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 무효입니다.</회답></ExpcService>"#,
+    );
+
+    // (3) 명시적 사건번호·기관·해석일자가 동일한 중복 사본은 1건으로 접되, 기관 또는 해석일자가 다른 별개 안건은 모두 보존한다.
+    let same_case = r#"<ExpcService><안건번호>25-0999</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 상위법령에 위반되어 적용할 수 없습니다.</회답></ExpcService>"#;
+    c.write("d1/03_a.xml", same_case);
+    c.write("d2/03_b.xml", same_case);
+
+    c.write(
+        "d1/04_env.xml",
+        r#"<CgmExpcService><법령해석일련번호>100</법령해석일련번호><회신일자>20261201</회신일자><해석기관명>환경부</해석기관명><회답>「가시험 고시」 제6조는 상위법령에 위반되어 적용할 수 없습니다.</회답></CgmExpcService>"#,
+    );
+    c.write(
+        "d2/04_molit.xml",
+        r#"<CgmExpcService><법령해석일련번호>100</법령해석일련번호><회신일자>20261201</회신일자><해석기관명>국토교통부</해석기관명><회답>「가시험 고시」 제6조는 상위법령에 위반되어 적용할 수 없습니다.</회답></CgmExpcService>"#,
+    );
+
+    c.write(
+        "d1/05_old.xml",
+        r#"<ExpcService><안건번호>25-0800</안건번호><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/05_new.xml",
+        r#"<ExpcService><안건번호>25-0800</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제6조는 법령의 위임 없이 수수료를 부과하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
+    // (4) validNB-3: 명시 사건번호·기관·해석일자가 같아도 부분(`partial=true`) 결함과
+    //     전부(`partial=false`) 결함은 서로 다른 결함이라 침묵 병합하면 안 된다 (INV-03).
+    c.write(
+        "d1/06_partial.xml",
+        r#"<ExpcService><안건번호>25-0700</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조 중 신청 제한 부분은 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+    c.write(
+        "d2/06_full.xml",
+        r#"<ExpcService><안건번호>25-0700</안건번호><해석일자>20261201</해석일자><해석기관명>법제처</해석기관명><회답>「가시험 고시」 제5조는 법령의 위임 없이 신청을 제한하여 효력이 없습니다.</회답></ExpcService>"#,
+    );
+
+    for tag in ["cold", "warm"] {
+        let args = vec![
+            "--laws".to_string(),
+            laws_p.clone(),
+            "--refs".into(),
+            refs_p.clone(),
+            "--deleg".into(),
+            deleg_p.clone(),
+            "--junyong-idx".into(),
+            jidx_p.clone(),
+            "--expc".into(),
+            format!("{d1},{d2}"),
+            "--snapshot".into(),
+            "20261218".into(),
+            "--cache-dir".into(),
+            cache_dir.clone(),
+            "--faults-out".into(),
+            c.s(&format!("{tag}_faults.jsonl")),
+            "--stats-out".into(),
+            c.s(&format!("{tag}_stats.json")),
+        ];
+        let o = c.run(&args);
+        assert_eq!(code(&o), 0, "{tag} failed: {}", stderr(&o));
+    }
+
+    assert_eq!(c.read("cold_faults.jsonl"), c.read("warm_faults.jsonl"));
+    assert_eq!(c.read("cold_stats.json"), c.read("warm_stats.json"));
+
+    let st: serde_json::Value = serde_json::from_str(c.read("cold_stats.json").trim()).unwrap();
+    assert_eq!(st["expc_seen"], 12);
+    // (1) 2건 + (2) 2건 + (3-same) 1건 + (3-org-distinct) 2건 + (3-decided-distinct) 2건
+    // + (4-partial/full-distinct) 2건 = 총 11건
+    assert_eq!(
+        st["expc_faults"],
+        11,
+        "faults={}",
+        c.read("cold_faults.jsonl")
+    );
+    // (4) 부분/전부 쌍이 둘 다 살아 있어야 한다 (양성 대조, INV-10).
+    let partial_flags: Vec<bool> = c
+        .read("cold_faults.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["case"] == "25-0700")
+        .map(|v| v["partial"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        partial_flags,
+        vec![true, false],
+        "partial/full 쌍 보존 필수: {}",
+        c.read("cold_faults.jsonl")
+    );
+}

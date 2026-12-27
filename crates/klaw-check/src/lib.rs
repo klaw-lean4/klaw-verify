@@ -5,9 +5,12 @@
 //! 같은 입력에서 파이썬과 같은 결함 목록(키·키 순서·값·형·차례)과, `check` 가 인용 dict 에 남기는 변경
 //! (`status`, 대안 법령으로 바꾼 `dst`·`dst_name`·`status_note`)을 낸다. 결정적 코드만 쓴다.
 
+pub mod expc;
 pub mod nonprint;
 pub mod py;
 pub mod signals;
+
+pub use expc::{expc_bytes_tracked, expc_file, ExpcBynameHit, ExpcFileOut, ExpcWitness};
 
 use indexmap::{IndexMap, IndexSet};
 use py::*;
@@ -22,7 +25,7 @@ use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 pub type R<T> = Result<T, String>;
-type Obj = Map<String, Value>;
+pub(crate) type Obj = Map<String, Value>;
 
 const GANADA: &[&str] = &[
     "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하",
@@ -31,13 +34,19 @@ const GANADA: &[&str] = &[
 
 // ------------------------------------------------------------ 정규식 (klawc.py 와 같은 이름)
 
-fn rx(pat: &str) -> Regex {
+pub(crate) fn rx(pat: &str) -> Regex {
     regex::RegexBuilder::new(&pyre(pat)).size_limit(1 << 26).build().unwrap_or_else(|e| panic!("{pat}: {e}"))
 }
 
 macro_rules! re_static {
     ($name:ident, $pat:expr) => {
         fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| rx($pat))
+        }
+    };
+    (pub(crate) $name:ident, $pat:expr) => {
+        pub(crate) fn $name() -> &'static Regex {
             static R: OnceLock<Regex> = OnceLock::new();
             R.get_or_init(|| rx($pat))
         }
@@ -64,19 +73,19 @@ re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
 re_static!(amend_mark, r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]");
 re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
 re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)");
-re_static!(detc_art_rx, r"제(\d+)조(?:의(\d+))?");
+re_static!(pub(crate) detc_art_rx, r"제(\d+)조(?:의(\d+))?");
 re_static!(detc_phrase_rx, r#"[‘“"']([^’”"'\n]{2,200})[’”"']"#);
-re_static!(detc_old_rx, r"^\s*\([^()]*전의\s*것");
+re_static!(pub(crate) detc_old_rx, r"^\s*\([^()]*전의\s*것");
 re_static!(
-    detc_rel_head_rx,
+    pub(crate) detc_rel_head_rx,
     r"^\s*(?:같은\s*(?:조|항|호)\s*)?(?:제\s*(\d+)\s*항(?:\s*(?:전문|후문|본문|단서|전단|후단))?)?\s*(?:제\s*(\d+)\s*호(?:\s*의\s*(\d+))?)?"
 );
 re_static!(
     detc_rel_step_rx,
     r"^\s*(?:까지\s*)?(?P<sep>부터|에서|내지|~|∼|～|–|—|-|및|또는|와|과|이나|나|,|·|ㆍ)\s*(?:같은\s*(?:조|항|호)\s*)?(?:제\s*(?P<p>\d+)\s*항(?:\s*(?:전문|후문|본문|단서|전단|후단))?(?:\s*제\s*(?P<pi>\d+)\s*호(?:\s*의\s*(?P<pib>\d+))?)?|제\s*(?P<i>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?|(?P<monly>[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)"
 );
-re_static!(detc_partial_rx, r"중|가운데|부분|전단|후단|전문|후문|본문|단서");
-re_static!(detc_addenda_rx, r"부칙\s*\z");
+re_static!(pub(crate) detc_partial_rx, r"중|가운데|부분|전단|후단|전문|후문|본문|단서");
+re_static!(pub(crate) detc_addenda_rx, r"부칙\s*\z");
 re_static!(detc_interim_stop, r"적용을\s*중지");
 re_static!(detc_interim_cont, r"계속\s*적용");
 re_static!(case_no_rx, r"\d{2,4}헌[가-힣]{1,2}\d+");
@@ -84,7 +93,7 @@ re_static!(item_prefix_rx, r"^\s*\d+(?:의\d+)?\.\s*");
 re_static!(mok_prefix_rx, r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*");
 re_static!(deleted_rx, r"^\s*(?:제\d+조(?:의\d+)?\s*)?삭제\s*(?:<[^>]*>|\[[^\]]*\]|\([^)]*\)|\s)*\z");
 
-fn frx(pat: &str) -> fancy_regex::Regex {
+pub(crate) fn frx(pat: &str) -> fancy_regex::Regex {
     fancy_regex::RegexBuilder::new(&pyre(pat))
         .backtrack_limit(10_000_000)
         .build()
@@ -123,17 +132,17 @@ fn detc_sent_rx() -> &'static fancy_regex::Regex {
     })
 }
 
-fn detc_gu_rx() -> &'static fancy_regex::Regex {
+pub(crate) fn detc_gu_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| frx(r"(?<![가-힣])구\s*\z"))
 }
 
-fn detc_qual_rx() -> &'static fancy_regex::Regex {
+pub(crate) fn detc_qual_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| frx(r"(?<![가-힣])(?:중|가운데)(?![가-힣])"))
 }
 
-fn detc_unit_rx() -> &'static fancy_regex::Regex {
+pub(crate) fn detc_unit_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
     R.get_or_init(|| frx(r",|[·ㆍ]|(?<![가-힣])및(?![가-힣])|(?<=[조항호목0-9]|부분)(?:과|와)(?=\s)"))
 }
@@ -629,14 +638,14 @@ pub struct Para {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Art {
-    deleted: bool,
+    pub(crate) deleted: bool,
     /// `_after(a.get("effective"))` (기준일이 없으면 "")
     aeff: String,
     paras: Vec<Para>,
-    /// `last_amend_date(a)` (헌재결정례 대조를 켰을 때만)
-    amend: String,
-    /// `_art_text(a)` (헌재결정례 대조를 켰을 때만)
-    body: String,
+    /// `last_amend_date(a)` (헌재결정례·유권해석 대조를 켰을 때만)
+    pub(crate) amend: String,
+    /// `_art_text(a)` (헌재결정례·유권해석 대조를 켰을 때만)
+    pub(crate) body: String,
     /// `note_detc` 에 실린 사건번호 집합 (헌재결정례 대조를 켰을 때만)
     note_detc_cases: Vec<String>,
 }
@@ -700,8 +709,8 @@ pub struct CachedLaw {
 }
 
 pub struct Law {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     context: bool,
     /// `_after(l.get("effective"))`
     leff: String,
@@ -717,19 +726,19 @@ pub struct Law {
     pub periods: Vec<Obj>,
     /// `expiry_faults` 가 이 법령에서 내는 결함 (#214)
     pub expiries: Vec<Obj>,
-    base_date: String,
-    doc: Option<String>,
+    pub(crate) base_date: String,
+    pub(crate) doc: Option<String>,
     doc_date: String,
     reg_date: String,
-    old_version: bool,
+    pub(crate) old_version: bool,
     eff_digits: String,
     /// 정체성 칸: `kind`·`mst`와 접기 전 판본 원본(`effective`·`doc_date`·`prom_date`).
     /// `doc_date`·`eff_digits`는 숫자만 남긴 파생값이라 정체성 해시에는 원본을 쓴다 (#2).
-    kind: String,
+    pub(crate) kind: String,
     mst: String,
     effective_raw: String,
     doc_date_raw: String,
-    prom_date: String,
+    pub(crate) prom_date: String,
 }
 
 /// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
@@ -1025,7 +1034,7 @@ fn last_amend_date(a: &ArtIn) -> R<String> {
     Ok(best)
 }
 
-fn phrase_key(t: &str) -> String {
+pub(crate) fn phrase_key(t: &str) -> String {
     t.chars()
         .filter(|&c| !is_space(c) && !"「」『』<>〈〉.,ㆍ·".contains(c))
         .collect()
@@ -1792,9 +1801,9 @@ pub struct Checker {
     /// `laws[i]` 별 구조·시효·메타 결정적 SHA-256 지문 (`#39`, `nb-2`: 캐시 활성 경로에서만 지연 1회 계산)
     law_structural_shas: Vec<std::sync::OnceLock<String>>,
     /// `byid`: 법령 ID → 위치 (같은 ID 가 둘이면 나중 것, 파이썬 dict 와 같다)
-    byid: HashMap<String, usize>,
+    pub(crate) byid: HashMap<String, usize>,
     /// `byname`·`byname_chk`: norm(이름) → 위치 (나중 것)
-    byname: HashMap<String, usize>,
+    pub(crate) byname: HashMap<String, usize>,
     /// 정리한 기준일 (YYYYMMDD 또는 "")
     pub date: String,
     /// 같은 ID 로 두 번 온 법령 (#766: 침묵으로 하나로 접히지 않게 알린다)
@@ -1886,14 +1895,14 @@ fn opt_str<'a>(o: &'a Obj, k: &str) -> R<Option<&'a str>> {
     }
 }
 
-fn obj(pairs: Vec<(&str, Value)>) -> Obj {
+pub(crate) fn obj(pairs: Vec<(&str, Value)>) -> Obj {
     let mut m = Obj::new();
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
     }
     m
 }
-fn s(x: &str) -> Value {
+pub(crate) fn s(x: &str) -> Value {
     Value::String(x.to_string())
 }
 
@@ -2012,7 +2021,7 @@ impl Checker {
     }
 
     /// `idx[id]` (= byid 가 가리키는 법령의 조 표)
-    fn idx(&self, id: &str) -> Option<&IndexMap<Code, Vec<Art>>> {
+    pub(crate) fn idx(&self, id: &str) -> Option<&IndexMap<Code, Vec<Art>>> {
         self.byid.get(id).map(|&i| &self.laws[i].arts)
     }
 
@@ -2880,7 +2889,7 @@ pub fn glob_xml(d: &str) -> R<Globbed> {
     Ok(out)
 }
 
-fn basename(p: &str) -> &str {
+pub(crate) fn basename(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
@@ -2897,17 +2906,17 @@ struct DetcTarget {
     interim: &'static str,
 }
 
-fn char_bytes(s: &str) -> Vec<usize> {
+pub(crate) fn char_bytes(s: &str) -> Vec<usize> {
     let mut b: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
     b.push(s.len());
     b
 }
 
-fn ci_of(bmap: &[usize], byte_pos: usize) -> usize {
+pub(crate) fn ci_of(bmap: &[usize], byte_pos: usize) -> usize {
     bmap.binary_search(&byte_pos).unwrap()
 }
 
-fn detc_mask(t: &str, tb: &[usize]) -> (String, Vec<usize>) {
+pub(crate) fn detc_mask(t: &str, tb: &[usize]) -> (String, Vec<usize>) {
     let mut out: Vec<char> = t.chars().collect();
     for rx in detc_mask_rxs() {
         for m in rx.find_iter(t) {
@@ -3127,7 +3136,7 @@ fn detc_law_before(
     (None, false, pos_c)
 }
 
-fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize, end_c: usize) -> Vec<String> {
+pub(crate) fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize, end_c: usize) -> Vec<String> {
     let stop_c = detc_art_rx()
         .find(&ms[mb[start_c]..mb[end_c]])
         .map(|m| ci_of(mb, mb[start_c] + m.start()))
@@ -3147,7 +3156,7 @@ fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize
     out
 }
 
-fn detc_same_law_before(s: &str) -> bool {
+pub(crate) fn detc_same_law_before(s: &str) -> bool {
     let t = s.trim_end();
     [
         "같은 법",
@@ -3188,7 +3197,7 @@ fn is_detc_mok_after_ok(rest: &str) -> bool {
     false
 }
 
-fn detc_take_mok(s: &str) -> Option<usize> {
+pub(crate) fn detc_take_mok(s: &str) -> Option<usize> {
     let trimmed = s.trim_start();
     let ws = s.len() - trimmed.len();
     let mut ch = trimmed.chars();
@@ -3224,7 +3233,7 @@ fn mid_detc_items(lo: &Code, hi: &Code) -> Vec<Code> {
     Vec::new()
 }
 
-fn parse_detc_subunits(seg_ms: &str, init_para: i64, init_item: &Code, require_subunit: bool) -> R<Vec<(i64, Code, bool)>> {
+pub(crate) fn parse_detc_subunits(seg_ms: &str, init_para: i64, init_item: &Code, require_subunit: bool) -> R<Vec<(i64, Code, bool)>> {
     let Some(sub) = detc_rel_head_rx().captures(seg_ms) else {
         return Ok(if require_subunit { vec![] } else { vec![(0, Code::S(0), false)] });
     };
@@ -3320,7 +3329,7 @@ fn parse_detc_subunits(seg_ms: &str, init_para: i64, init_item: &Code, require_s
     Ok(out)
 }
 
-fn detc_elem_text(el: roxmltree::Node) -> String {
+pub(crate) fn detc_elem_text(el: roxmltree::Node) -> String {
     let mut out = String::new();
     for n in el.descendants() {
         if n.is_text() {
@@ -3599,7 +3608,7 @@ fn detc_targets(
     Ok(out)
 }
 
-fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
+pub(crate) fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
     if para == 0 && *item == Code::S(0) {
         return false;
     }
