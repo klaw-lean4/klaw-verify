@@ -252,7 +252,21 @@ fn bad_comma_rate_in_amendment_is_not_fatal() {
             "paras": []
         }]
     });
-    let laws = d.write("laws.jsonl", &format!("{law}\n"));
+    // 잘못된 쉼표 금액도 비율과 마찬가지로 경고·집계 경로를 타야 한다 (NB-1).
+    let law_money = json!({
+        "id": "009102",
+        "name": "소득세법",
+        "kind": "법률",
+        "amendment": "제10조 중 \"1,000원\"을 \"31,0000원\"으로 한다.",
+        "articles": [{
+            "code": 10000,
+            "title": "",
+            "text": "제10조 본문",
+            "deleted": false,
+            "paras": []
+        }]
+    });
+    let laws = d.write("laws.jsonl", &format!("{law}\n{law_money}\n"));
     let o = cmd(&["amend", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
     assert_eq!(
         o.status.code(),
@@ -263,6 +277,11 @@ fn bad_comma_rate_in_amendment_is_not_fatal() {
     assert!(
         err(&o).contains("1,0000"),
         "건너뛴 표기 경고가 없음: {}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("31,0000"),
+        "개정문 금액의 건너뛴 표기 경고가 없음: {}",
         err(&o)
     );
 }

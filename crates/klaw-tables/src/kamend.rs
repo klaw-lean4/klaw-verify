@@ -298,7 +298,16 @@ fn number(text: &str) -> Result<Option<(&'static str, Q)>, ValueError> {
     let r = rxs();
     let s = strip(text);
     if let Some(m) = r.money_full.captures(s) {
-        return Ok(crate::ktax::krw(&m[1]).ok().map(|v| ("won", Q::from_integer(v))));
+        // 잘못된 쉼표 금액도 비율과 마찬가지로 값을 만들지 않되 경고·통계에
+        // 남긴다. 예전에는 금액만 `.ok()` 로 침묵 흡수돼 bad_numbers 집계에서
+        // 빠졌다 (#105 NB-1). 부르는 쪽이 `numeric_value_not_scalar` 로 남긴다.
+        return Ok(match crate::ktax::krw(&m[1]) {
+            Ok(v) => Some(("won", Q::from_integer(v))),
+            Err(e) => {
+                note_bad_number(&e);
+                None
+            }
+        });
     }
     if let Some(m) = r.rate_full.captures(s) {
         // 잘못된 쉼표 비율은 금액과 마찬가지로 값을 만들지 않는다. 예전에는
