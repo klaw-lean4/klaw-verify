@@ -342,6 +342,8 @@ fn strip_prohib_head(a: &str) -> Option<&str> {
             "조차는",
             "조차",
             "마저도",
+            "마저는",
+            "마저를",
             "마저",
             "만",
             "을",
@@ -370,6 +372,8 @@ fn strip_prohib_head(a: &str) -> Option<&str> {
             "조차는",
             "조차",
             "마저도",
+            "마저는",
+            "마저를",
             "마저",
             "만",
             "를",
@@ -1313,47 +1317,81 @@ fn noun_predicate_rejection_negated(tail: &str) -> bool {
             .replace("아닙니다", "아니다")
             .replace("아닙니까", "아니다"),
     );
-    [
+    if [
         "없지 않",
         "없지 아니",
         "아니지 않",
         "아니지 아니",
-        "없는 것은 아니",
-        "없는 것이 아니",
-        "없는 것도 아니",
-        "없는 바는 아니",
-        "없는 바도 아니",
-        "없는 바가 아니",
-        "없는 바 아니",
-        "없다는 것은 아니",
-        "없다는 것이 아니",
-        "없다는 것도 아니",
-        "없다는 바는 아니",
-        "없다는 바도 아니",
-        "없다는 바가 아니",
         "없다고 할 수 없",
         "없다고 말할 수 없",
+        "없다고 볼 수 없",
+        "없다고 보기 어렵",
+        "없다고 보기 곤란",
+        "없다고 단정할 수 없",
+        "없다고 단정하기 어렵",
         "없다 할 수 없",
         "없어서는 아니",
         "없어서는 안 ",
         "없어서는 안된",
         "없으면 아니",
-        "아닌 것은 아니",
-        "아닌 것이 아니",
-        "아닌 것도 아니",
-        "아닌 바는 아니",
-        "아닌 바도 아니",
-        "아닌 바가 아니",
-        "아닌 바 아니",
-        "아니라는 것은 아니",
-        "아니라는 것이 아니",
-        "아니라는 바는 아니",
         "아니라고 할 수 없",
         "아니라고 말할 수 없",
+        "아니라고 볼 수 없",
+        "아니라고 보기 어렵",
+        "아니라고 보기 곤란",
+        "아니라고 단정할 수 없",
+        "아니라고 단정하기 어렵",
         "아니라 할 수 없",
     ]
     .iter()
     .any(|p| norm.starts_with(p))
+    {
+        return true;
+    }
+    // `없는/없다는/아닌/아니라는` + `것/바` + (`은`·`이`·`도`·복합 보조사 `조차(는/도)`·`마저(는/도)`·
+    // `까지(는/도)`) + `아니…` (#94 r22 gemini validNB-1, #94 r23 gemini validNB-2①):
+    // `근거가 없는 것조차도 아니다`·`이유가 없는 바조차 아니다`·`없는 것마저도 아니다`.
+    for head in [
+        "없는 것",
+        "없는 바",
+        "없다는 것",
+        "없다는 바",
+        "아닌 것",
+        "아닌 바",
+        "아니라는 것",
+        "아니라는 바",
+    ] {
+        let Some(r) = norm.strip_prefix(head) else {
+            continue;
+        };
+        let r = r.trim_start();
+        if r.starts_with("아니") {
+            return true;
+        }
+        for p in [
+            "은",
+            "는",
+            "이",
+            "가",
+            "도",
+            "조차는",
+            "조차도",
+            "조차",
+            "마저는",
+            "마저도",
+            "마저",
+            "까지는",
+            "까지도",
+            "까지",
+        ] {
+            if let Some(after) = r.strip_prefix(p) {
+                if after.trim_start().starts_with("아니") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 명사술어형 반박의 논항 명사(`근거`·`이유`·`타당성`·`사실`)를 수식하는 반박·배제 관형사형인가
@@ -1389,8 +1427,35 @@ fn has_rejection_adnominal_before(all: &[&str], idx: usize) -> bool {
         if is_rejection_adnominal(t) {
             return true;
         }
-        // 관형성 수식어(`만한`·`합리적`·`객관적인` …)는 한 칸 더 건너본다.
-        if t.ends_with("한") || t.ends_with('적') || t.ends_with("적인") {
+        // 관형성 수식어(`만한`·`합리적`·`객관적인` …)와 당위 보조관형사 `할`(`배척하여야 할`·`배척해야 할`),
+        // 부정·지시 관형사(`아무런`·`별다른`·`다른` …)는 한 칸 더 건너본다 (#94 r23 gemini validNB-2②).
+        if t.ends_with("한")
+            || t.ends_with('적')
+            || t.ends_with("적인")
+            || [
+                "할",
+                "아무런",
+                "아무",
+                "별다른",
+                "별",
+                "다른",
+                "어떠한",
+                "어떤",
+                "어느",
+                "무슨",
+                "그런",
+                "이런",
+                "저런",
+                "그러한",
+                "이러한",
+                "모든",
+                "온갖",
+                "여러",
+                "각",
+                "그",
+            ]
+            .contains(&t)
+        {
             continue;
         }
         return false;
@@ -1912,6 +1977,8 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
         "수 없지도 않",
         "수 없지는 아니",
         "수 없지도 아니",
+        "수도 없지 않",
+        "수도 없지 아니",
         "어렵지 않",
         "어렵지는 않",
         "어렵지 아니",
@@ -1967,6 +2034,18 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     .iter()
     .any(|p| triple_seg.contains(p))
     {
+        return false;
+    }
+    // 피동·형용 반박 술어가 관형형 부정으로 다시 부정되는 삼중부정 (`수긍되지 않는 것은 아니다`·
+    // `부정되지 아니하는 것은 아니다`·`인정되지 아니하는 바는 아니다`·`타당하지 않은 것은 아니다`)
+    // (#94 r23 gemini validNB-1②).
+    if has_adnominal_negated_rejection(&triple_seg) {
+        return false;
+    }
+    // `사실이 아니라고 볼 수 없다`·`근거가 없다고 단정할 수 없다`처럼 명사술어 부정(`아니라고`·`없다고`)을
+    // 판단·인용 술어로 다시 부정하는 곡언법은 부정의 부정이므로 반박으로 세지 않는다
+    // (#94 r23 gemini validNB-2①).
+    if has_quoted_fact_negation_litotes(&seg_particle) {
         return false;
     }
     // 반박 자체가 인용되어 다시 부정되는 삼중부정은 보존하지 않는다 (#94 validNB-3).
@@ -2056,7 +2135,198 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
     ]
     .iter()
     .any(|p| rejection_pattern_hit(p, seg, &seg_particle))
+        || has_rejection_predicate_variant(seg, &seg_particle)
         || has_noun_predicate_rejection(&seg_particle)
+}
+
+/// `사실이 아니라고 볼 수 없다`·`근거가 없다고 단정할 수 없다`처럼 명사술어 부정(`아니라고`·`없다고`)을
+/// `볼 수 없`·`보기 어렵`·`단정할 수 없`·`단정하기 어렵` 같은 판단·인용 술어로 다시 부정하는 곡언법인가
+/// (#94 r23 gemini validNB-2①). 이는 부정 주장의 반박이 아니라 부정의 부정이므로 반박으로 세지 않는다.
+fn has_quoted_fact_negation_litotes(seg: &str) -> bool {
+    let toks: Vec<&str> = seg.split_whitespace().collect();
+    for i in 0..toks.len() {
+        if !matches!(toks[i], "아니라고" | "없다고") {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < toks.len() && is_adverbial_token(toks[j]) {
+            j += 1;
+        }
+        let Some(&v) = toks.get(j) else {
+            continue;
+        };
+        if !matches!(v, "볼" | "보기" | "단정할" | "단정하기") {
+            continue;
+        }
+        let after_v = toks.get(j + 1).copied().unwrap_or("");
+        let after_v2 = toks.get(j + 2).copied().unwrap_or("");
+        let impossible_neg = matches!(v, "볼" | "단정할")
+            && matches!(after_v, "수" | "수는" | "수도")
+            && after_v2.starts_with("없");
+        let impossible_neg_nospace = matches!(v, "볼" | "단정할") && after_v.starts_with("수없");
+        let difficulty_neg = matches!(v, "보기" | "단정하기")
+            && ["어렵", "어려우", "곤란", "힘들"]
+                .iter()
+                .any(|e| after_v.starts_with(e));
+        if impossible_neg || impossible_neg_nospace || difficulty_neg {
+            return true;
+        }
+    }
+    false
+}
+
+/// 피동·판단 반박 술어가 관형형 부정(`-지 않는/아니하는/않은/아니한`·`-는다는`)을 받아
+/// 다시 부정되는 삼중부정인가 (#94 r23 gemini validNB-1②): `수긍되지 않는 것은 아니다`·
+/// `부정되지 아니하는 것은 아니다`·`인정되지 아니하는 바는 아니다`·`타당하지 않은 것은 아니다`.
+/// 부정 관형형(`않는`·`아니하는`·`않은`·`아니한` …) 뒤 `것/바` 2차 부정 프레임이 오면 반박 자체가
+/// 다시 부정된 것이므로 반박으로 세지 않는다.
+fn has_adnominal_negated_rejection(seg: &str) -> bool {
+    let toks: Vec<&str> = seg.split_whitespace().collect();
+    for i in 1..toks.len() {
+        if ![
+            "것은",
+            "것이",
+            "것도",
+            "것조차",
+            "것조차는",
+            "것조차도",
+            "것마저",
+            "것마저는",
+            "것마저도",
+            "것까지",
+            "것까지는",
+            "것까지도",
+            "바는",
+            "바도",
+            "바가",
+            "바조차",
+            "바조차는",
+            "바조차도",
+            "바마저",
+            "바마저는",
+            "바마저도",
+            "바까지",
+            "바까지는",
+            "바까지도",
+        ]
+        .contains(&toks[i])
+        {
+            continue;
+        }
+        let next = toks.get(i + 1).copied().unwrap_or("");
+        if !next.starts_with("아니") {
+            continue;
+        }
+        if [
+            "않는",
+            "않는다는",
+            "않은",
+            "않았다는",
+            "않았는",
+            "않았던",
+            "않던",
+            "아니하는",
+            "아니한다는",
+            "아니한",
+            "아니했다는",
+            "아니었다는",
+            "아니었는",
+            "아니었던",
+            "아니했던",
+        ]
+        .iter()
+        .any(|e| toks[i - 1].ends_with(e))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 직접 반박 술어를 피동·보조사 결합까지 대칭 확장해 대조한다 (#94 r23 gemini validNB-1①).
+/// `수긍될/납득될/수용될/인정될/받아들여질/성립될` 등이 `수 없` 단일형만 보유해
+/// `…인정될 수는 없다`·`…받아들여질 수도 없다`가 거짓 억제되던 비대칭을 없애고,
+/// `수긍하기/납득하기/수용하기 어렵(곤란)`·피동 `-지 않/아니` 결합도 함께 대조한다.
+fn has_rejection_predicate_variant(seg: &str, seg_particle: &str) -> bool {
+    const RIEUL_STEMS: &[&str] = &[
+        "수긍할",
+        "수긍될",
+        "납득할",
+        "납득될",
+        "수용할",
+        "수용될",
+        "인정할",
+        "인정될",
+        "받아들일",
+        "받아들여질",
+        "동의할",
+        "성립할",
+        "성립될",
+        "부정할",
+        "부정될",
+        "부인할",
+        "부인될",
+        "단정할",
+    ];
+    for stem in RIEUL_STEMS {
+        for suf in [
+            " 수 없",
+            "수 없",
+            " 수는 없",
+            "수는 없",
+            " 수도 없",
+            "수도 없",
+        ] {
+            if rejection_pattern_hit(&format!("{stem}{suf}"), seg, seg_particle) {
+                return true;
+            }
+        }
+    }
+    const GI_STEMS: &[&str] = &[
+        "수긍하기",
+        "수긍되기",
+        "납득하기",
+        "납득되기",
+        "수용하기",
+        "수용되기",
+        "인정하기",
+        "인정되기",
+        "받아들이기",
+        "받아들여지기",
+        "동의하기",
+        "성립하기",
+        "성립되기",
+        "부정하기",
+        "부정되기",
+        "부인하기",
+        "부인되기",
+        "단정하기",
+    ];
+    for stem in GI_STEMS {
+        for suf in [" 어렵", "어렵", " 곤란", "곤란", " 힘들", "힘들"] {
+            if rejection_pattern_hit(&format!("{stem}{suf}"), seg, seg_particle) {
+                return true;
+            }
+        }
+    }
+    const JI_STEMS: &[&str] = &[
+        "수긍되지",
+        "납득되지",
+        "수용되지",
+        "인정되지",
+        "받아들여지지",
+        "성립되지",
+        "부정되지",
+        "부인되지",
+    ];
+    for stem in JI_STEMS {
+        for suf in [" 않", "않", " 아니", "아니"] {
+            if rejection_pattern_hit(&format!("{stem}{suf}"), seg, seg_particle) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 반박 패턴 `p` 가 스코프 문자열에 2차 부정된 명사술어(`없는 것은 아니`·`아닌 것은 아니` 등)의 일부가
@@ -2064,6 +2334,21 @@ fn is_negation_claim_rejected(tail: &str) -> bool {
 /// 위에 붙은 `것은 아니`/`것이 아니`/`바는 아니` 는 반박의 2차 부정이므로 반박 패턴으로 세지 않는다.
 fn rejection_pattern_hit(p: &str, seg: &str, seg_particle: &str) -> bool {
     let hit = |s: &str| -> bool {
+        // 반박 관형사형 `부정하여야 할 이유가 없다`·`부인해야 할 근거가 없다`의 `부정하여야`/`부인해야`는
+        // 명사술어형 반박 판정(`has_rejection_adnominal_before`)이 따로 뒤집으므로 직접 반박 패턴으로 세지 않는다
+        // (#94 r23 gemini validNB-2②).
+        if matches!(p, "부정하여야" | "부인하여야" | "부정해야" | "부인해야") {
+            let mut from = 0;
+            while let Some(rel) = s[from..].find(p) {
+                let pos = from + rel;
+                let after = &s[pos + p.len()..];
+                if !(after.starts_with(" 할") || after.starts_with("할")) {
+                    return true;
+                }
+                from = pos + p.len();
+            }
+            return false;
+        }
         if !matches!(p, "것은 아니" | "것이 아니" | "바는 아니") {
             return s.contains(p);
         }
