@@ -1289,13 +1289,14 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         }
                     });
                 let m1 = m.get(1).unwrap().as_str();
-                let mut cur_art: Option<(Code, Option<i64>, bool)> = None;
+                let mut cur_art: Option<(Code, Option<i64>, i64, bool)> = None;
                 let mut cur_pn = String::new();
                 let mut cur_item_s = String::new();
                 let mut prev_unit: Option<(
                     usize,
                     Code,
                     Option<i64>,
+                    i64,
                     bool,
                     String,
                     String,
@@ -1303,7 +1304,8 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                 )> = None;
                 for am in add_unit_rx().captures_iter(m1) {
                     let am0 = am.get(0).unwrap();
-                    let (code, cur_main, plain_art, pn, item_s, mok_s) = if let Some(g1) = am.get(1)
+                    let (code, cur_main, cur_branch, plain_art, pn, item_s, mok_s) =
+                        if let Some(g1) = am.get(1)
                     {
                         let main_s = g1.as_str();
                         let sub_s = am.get(2).map_or("", |x| x.as_str());
@@ -1315,21 +1317,21 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         };
                         let mok_s = am.get(6).map_or("", |x| x.as_str()).to_string();
                         let code = artnum(main_s, sub_s)?;
-                        let plain_art = sub_s.is_empty()
-                            && pn.is_empty()
-                            && item_s.is_empty()
-                            && mok_s.is_empty();
-                        let cm = if sub_s.is_empty() {
-                            main_s.parse::<i64>().ok()
+                        // 가지조(제5조의2) 끝점도 조 범위 전개 대상이다 (#24 blk).
+                        // 항·호·목이 붙은 단위만 조 범위에서 제외한다.
+                        let plain_art = pn.is_empty() && item_s.is_empty() && mok_s.is_empty();
+                        let cm = main_s.parse::<i64>().ok();
+                        let cb = if sub_s.is_empty() {
+                            0
                         } else {
-                            None
+                            sub_s.parse::<i64>().unwrap_or(i64::MAX)
                         };
-                        cur_art = Some((code.clone(), cm, plain_art));
+                        cur_art = Some((code.clone(), cm, cb, plain_art));
                         cur_pn = pn.clone();
                         cur_item_s = item_s.clone();
-                        (code, cm, plain_art, pn, item_s, mok_s)
+                        (code, cm, cb, plain_art, pn, item_s, mok_s)
                     } else if let Some(g7) = am.get(7) {
-                        let Some((ref c, _, _)) = cur_art else {
+                        let Some((ref c, _, _, _)) = cur_art else {
                             continue;
                         };
                         let pn = g7.as_str().to_string();
@@ -1341,9 +1343,9 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         let mok_s = am.get(10).map_or("", |x| x.as_str()).to_string();
                         cur_pn = pn.clone();
                         cur_item_s = item_s.clone();
-                        (c.clone(), None, false, pn, item_s, mok_s)
+                        (c.clone(), None, 0, false, pn, item_s, mok_s)
                     } else if let Some(g11) = am.get(11) {
-                        let Some((ref c, _, _)) = cur_art else {
+                        let Some((ref c, _, _, _)) = cur_art else {
                             continue;
                         };
                         let item_s = match (Some(g11), am.get(12)) {
@@ -1353,15 +1355,16 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         };
                         let mok_s = am.get(13).map_or("", |x| x.as_str()).to_string();
                         cur_item_s = item_s.clone();
-                        (c.clone(), None, false, cur_pn.clone(), item_s, mok_s)
+                        (c.clone(), None, 0, false, cur_pn.clone(), item_s, mok_s)
                     } else if let Some(g14) = am.get(14) {
-                        let Some((ref c, _, _)) = cur_art else {
+                        let Some((ref c, _, _, _)) = cur_art else {
                             continue;
                         };
                         let mok_s = g14.as_str().to_string();
                         (
                             c.clone(),
                             None,
+                            0,
                             false,
                             cur_pn.clone(),
                             cur_item_s.clone(),
@@ -1378,6 +1381,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         pe,
                         ref p_code,
                         p_main,
+                        p_branch,
                         p_plain,
                         ref p_pn,
                         ref p_item,
@@ -1389,31 +1393,69 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                             matches!(sep, "부터" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-")
                                 || (sep == "에서" && strip(&m1[am0.end()..]).starts_with("까지"));
                         if is_rng {
-                            if let (true, true, Some(pm), Some(cm)) =
-                                (p_plain, plain_art, p_main, cur_main)
-                            {
-                                if cm > pm {
-                                    if cm - pm > MAX_ADDENDUM_ART_RANGE {
-                                        return Err(format!(
-                                            "부칙 조 범위 전개 상한 초과: 제{pm}조부터 제{cm}조까지 (상한 {MAX_ADDENDUM_ART_RANGE}개)"
-                                        ));
+                            if p_plain && plain_art {
+                                let (Some(pm), Some(cm)) = (p_main, cur_main) else {
+                                    return Err(
+                                        "부칙 조 범위 끝점 번호가 너무 커서 전개할 수 없다"
+                                            .to_string(),
+                                    );
+                                };
+                                if (cm, cur_branch) < (pm, p_branch) {
+                                    return Err(format!(
+                                        "부칙 조 범위가 역방향이다: {}부터 {}까지",
+                                        artlabel(p_code),
+                                        artlabel(&code)
+                                    ));
+                                }
+                                if cm - pm > MAX_ADDENDUM_ART_RANGE
+                                    || (pm == cm
+                                        && cur_branch - p_branch > MAX_ADDENDUM_ART_RANGE)
+                                {
+                                    return Err(format!(
+                                        "부칙 조 범위 전개 상한 초과: {}부터 {}까지 (허용 폭 {MAX_ADDENDUM_ART_RANGE} 이하)",
+                                        artlabel(p_code),
+                                        artlabel(&code)
+                                    ));
+                                }
+                                if cm > i64::MAX / 1000 - 1 {
+                                    return Err(format!(
+                                        "부칙 조 범위 끝점 번호가 너무 크다: {}부터 {}까지",
+                                        artlabel(p_code),
+                                        artlabel(&code)
+                                    ));
+                                }
+                                // 끝점 사이에 엄격히 끼는 본조를 전개한다. 가지조
+                                // 끝점(제2조~제5조의2)이면 제3·4·5조가 중간이다.
+                                // 다른 본조의 가지조 중간(제3조의2 등)은 범위만으로
+                                // 존재를 열거할 수 없어 끝점 등록으로 남긴다.
+                                let mut mids: Vec<Code> = Vec::new();
+                                if pm == cm {
+                                    for b in (p_branch + 1)..cur_branch {
+                                        mids.push(Code::S(pm * 1000 + b));
                                     }
-                                    for n in (pm + 1)..cm {
-                                        let mid = Code::S(n * 1000);
-                                        if let Some(d) = dm {
-                                            ad.dates
-                                                .entry((
-                                                    mid.clone(),
-                                                    String::new(),
-                                                    String::new(),
-                                                    String::new(),
-                                                ))
-                                                .or_default()
-                                                .insert(d.to_string());
+                                } else {
+                                    for n in pm..=cm {
+                                        if (pm, p_branch) < (n, 0)
+                                            && (n, 0) < (cm, cur_branch)
+                                        {
+                                            mids.push(Code::S(n * 1000));
                                         }
-                                        if seen_refs.insert(mid.clone()) {
-                                            ad.refs.push((mid, q));
-                                        }
+                                    }
+                                }
+                                for mid in mids {
+                                    if let Some(d) = dm {
+                                        ad.dates
+                                            .entry((
+                                                mid.clone(),
+                                                String::new(),
+                                                String::new(),
+                                                String::new(),
+                                            ))
+                                            .or_default()
+                                            .insert(d.to_string());
+                                    }
+                                    if seen_refs.insert(mid.clone()) {
+                                        ad.refs.push((mid, q));
                                     }
                                 }
                             } else if *p_code == code && p_mok.is_empty() && mok_s.is_empty() {
@@ -1421,10 +1463,17 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     if let (Ok(pp), Ok(cp)) =
                                         (p_pn.parse::<i64>(), pn.parse::<i64>())
                                     {
+                                        if cp < pp {
+                                            return Err(format!(
+                                                "부칙 항 범위가 역방향이다: {}제{pp}항부터 제{cp}항까지",
+                                                artlabel(&code)
+                                            ));
+                                        }
                                         if cp > pp {
                                             if cp - pp > MAX_ADDENDUM_SUB_RANGE {
                                                 return Err(format!(
-                                                    "부칙 항 범위 전개 상한 초과: 제{pp}항부터 제{cp}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)"
+                                                    "부칙 항 범위 전개 상한 초과: {}제{pp}항부터 제{cp}항까지 (허용 폭 {MAX_ADDENDUM_SUB_RANGE} 이하)",
+                                                    artlabel(&code)
                                                 ));
                                             }
                                             if let Some(d) = dm {
@@ -1446,10 +1495,17 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     if let (Ok(pi), Ok(ci)) =
                                         (p_item.parse::<i64>(), item_s.parse::<i64>())
                                     {
+                                        if ci < pi {
+                                            return Err(format!(
+                                                "부칙 호 범위가 역방향이다: {}제{pn}항제{pi}호부터 제{ci}호까지",
+                                                artlabel(&code)
+                                            ));
+                                        }
                                         if ci > pi {
                                             if ci - pi > MAX_ADDENDUM_SUB_RANGE {
                                                 return Err(format!(
-                                                    "부칙 호 범위 전개 상한 초과: 제{pi}호부터 제{ci}호까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)"
+                                                    "부칙 호 범위 전개 상한 초과: {}제{pn}항제{pi}호부터 제{ci}호까지 (허용 폭 {MAX_ADDENDUM_SUB_RANGE} 이하)",
+                                                    artlabel(&code)
                                                 ));
                                             }
                                             if let Some(d) = dm {
@@ -1480,7 +1536,16 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                     if seen_refs.insert(code.clone()) {
                         ad.refs.push((code.clone(), q));
                     }
-                    prev_unit = Some((am0.end(), code, cur_main, plain_art, pn, item_s, mok_s));
+                    prev_unit = Some((
+                        am0.end(),
+                        code,
+                        cur_main,
+                        cur_branch,
+                        plain_art,
+                        pn,
+                        item_s,
+                        mok_s,
+                    ));
                 }
             }
             if let Some(&(_, last_other)) = heads.last() {
@@ -7015,6 +7080,63 @@ mod tests {
             compact_law(law_in, "20260101", false).is_err(),
             "상한 초과 범위는 명시 오류로 거부되어야 함"
         );
+
+        // 가지조 끝점 범위도 중간 본조를 전개한다 (적대 리뷰 blk).
+        let branch_end = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의2까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for want in [
+            "addendumDangling:2000",
+            "addendumDangling:3000",
+            "addendumDangling:4000",
+            "addendumDangling:5000",
+            "addendumDangling:5002",
+        ] {
+            assert!(
+                branch_end.iter().any(|k| k == want),
+                "가지조 끝점 범위 중간 결함 {want} 누락: {branch_end:?}"
+            );
+        }
+        let branch_start = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조의2부터 제5조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for want in [
+            "addendumDangling:2002",
+            "addendumDangling:3000",
+            "addendumDangling:4000",
+            "addendumDangling:5000",
+        ] {
+            assert!(
+                branch_start.iter().any(|k| k == want),
+                "가지조 시작 범위 중간 결함 {want} 누락: {branch_start:?}"
+            );
+        }
+        assert!(
+            !branch_start.iter().any(|k| k == "addendumDangling:2000"),
+            "범위 시작 제2조의2보다 앞인 제2조는 중간이 아니다: {branch_start:?}"
+        );
+
+        // 역방향 범위와 가지조 상한 초과도 침묵이 아니라 명시 오류다.
+        for bad in [
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제100조부터 제2조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조의2부터 제20000조의2까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        ] {
+            let law_in: LawIn = serde_json::from_value(serde_json::json!({
+                "id": "ADDRANGE4",
+                "name": "범위시험법",
+                "effective": "20260101",
+                "addendum_date": "20260101",
+                "addendum": bad,
+                "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+            }))
+            .unwrap();
+            assert!(
+                compact_law(law_in, "20260101", false).is_err(),
+                "역방향·가지조 상한 초과 범위는 명시 오류여야 함: {bad}"
+            );
+        }
     }
 
     #[test]
