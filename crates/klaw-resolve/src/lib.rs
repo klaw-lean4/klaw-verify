@@ -1047,6 +1047,235 @@ impl CachedLawHead {
     }
 }
 
+/// 오타 나면 기본값으로 침묵 접히는 법령 정체성·판본 칸 (#21).
+/// `contex: true` 처럼 한 글자 틀리면 모르는 칸으로 버려져 문맥 전용 법령이
+/// 풀 대상이 되고, `old_version`·`kind`·판본 칸도 같은 방식으로 뒤집힌다.
+/// 생산자가 내는 칸이 20여 개라 `deny_unknown_fields` 는 못 쓰므로,
+/// 알려진 칸이 아니면서 이 칸들과 근접한 이름만 오타로 보고 거부한다.
+const LAW_IDENTITY_KEYS: &[&str] = &[
+    "context", "old_version", "kind", "doc", "org", "own_name", "annex_known",
+    "alias_text", "effective", "doc_date", "mst", "prom_date", "expired",
+];
+
+/// 생산자(`klaw-xml parse`)가 내는 그 밖의 알려진 법령 칸. 오타 판정에서 제외한다.
+/// `expiry` 는 `expired` 와 거리 2라 이 목록이 없으면 정상 입력이 거부된다.
+const LAW_KNOWN_EXTRA_KEYS: &[&str] = &[
+    "id", "name", "articles", "annexes", "annex_unsure", "addendum",
+    "addendum_date", "base_date", "add_signals", "eff_clause", "expiry",
+    "reg_date", "file", "sha256", "amendment", "level", "structure",
+    "ratified", "doc_stats", "case_atom",
+];
+
+/// 두 이름의 Damerau–Levenshtein(인접 전위 포함) 거리.
+fn key_edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (la, lb) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; lb + 1]; la + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=lb {
+        d[0][j] = j;
+    }
+    for i in 1..=la {
+        for j in 1..=lb {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[la][lb]
+}
+
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    while matches!(b.get(*i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *i += 1;
+    }
+}
+
+/// JSON 문자열 하나를 읽어 디코드한 값을 돌려준다. 모양이 깨지면 `None`.
+fn scan_json_string(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    loop {
+        let c = *b.get(*i)?;
+        *i += 1;
+        match c {
+            b'"' => return Some(out),
+            b'\\' => {
+                let e = *b.get(*i)?;
+                *i += 1;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = |b: &[u8], i: &mut usize| -> Option<u32> {
+                            let s = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+                            *i += 4;
+                            u32::from_str_radix(s, 16).ok()
+                        };
+                        let hi = hex(b, i)?;
+                        if (0xD800..0xDC00).contains(&hi) {
+                            if b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
+                                *i += 2;
+                                let lo = hex(b, i)?;
+                                let cp = 0x10000 + ((hi - 0xD800) << 10) + lo.checked_sub(0xDC00)?;
+                                out.push(char::from_u32(cp)?);
+                            } else {
+                                return None;
+                            }
+                        } else {
+                            out.push(char::from_u32(hi)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                // UTF-8 한 글자를 통째로 옮긴다.
+                let start = *i - 1;
+                let mut end = *i;
+                while end < b.len() && (b[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
+                out.push_str(std::str::from_utf8(&b[start..end]).ok()?);
+                *i = end;
+            }
+        }
+    }
+}
+
+/// JSON 값 하나를 건너뛴다. 모양이 깨지면 `false`.
+/// 깊은 중첩에서도 스택이 넘치지 않게 명시적 스택으로 반복한다 (#21 blk-1).
+/// 깊이 상한에서 조기 반환하면 그 뒤의 오타 키를 놓치므로 상한을 두지 않는다.
+fn skip_json_value(b: &[u8], i: &mut usize) -> bool {
+    skip_json_ws(b, i);
+    match b.get(*i) {
+        Some(b'"') => scan_json_string(b, i).is_some(),
+        Some(b'{' | b'[') => {
+            let mut stack: Vec<u8> = Vec::new();
+            loop {
+                skip_json_ws(b, i);
+                match b.get(*i) {
+                    Some(b'"') => {
+                        if scan_json_string(b, i).is_none() {
+                            return false;
+                        }
+                    }
+                    Some(c @ (b'{' | b'[')) => {
+                        stack.push(*c);
+                        *i += 1;
+                    }
+                    Some(c @ (b'}' | b']')) => {
+                        let want = if *c == b'}' { b'{' } else { b'[' };
+                        if stack.pop() != Some(want) {
+                            return false;
+                        }
+                        *i += 1;
+                        if stack.is_empty() {
+                            return true;
+                        }
+                    }
+                    Some(b',' | b':') => *i += 1,
+                    Some(_) => {
+                        // 숫자·true·false·null: 구분자까지 읽는다.
+                        let start = *i;
+                        while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b':' | b' ' | b'\t' | b'\n' | b'\r')) {
+                            *i += 1;
+                        }
+                        if *i == start {
+                            return false;
+                        }
+                    }
+                    None => return false,
+                }
+            }
+        }
+        Some(_) => {
+            let start = *i;
+            while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')) {
+                *i += 1;
+            }
+            *i > start
+        }
+        None => false,
+    }
+}
+
+/// 법령 JSON 최상위 칸 이름 중 정체성·판본 칸의 오타로 보이는 것을 거부한다 (#21).
+/// 알려진 칸과, 어떤 정체성 칸과도 근접하지 않은 새 칸(생산자 확장)은 통과시킨다.
+/// JSON 모양이 깨진 입력은 여기서 판단하지 않고 serde 오류에 맡긴다.
+pub fn check_law_identity_key_typos(raw: &str) -> Result<(), String> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    skip_json_ws(b, &mut i);
+    if b.get(i) != Some(&b'{') {
+        return Ok(());
+    }
+    i += 1;
+    skip_json_ws(b, &mut i);
+    if b.get(i) == Some(&b'}') {
+        return Ok(());
+    }
+    loop {
+        skip_json_ws(b, &mut i);
+        let Some(key) = scan_json_string(b, &mut i) else {
+            return Ok(());
+        };
+        if !LAW_IDENTITY_KEYS.contains(&key.as_str())
+            && !LAW_KNOWN_EXTRA_KEYS.contains(&key.as_str())
+        {
+            let mut best: Option<(usize, &str)> = None;
+            let key_len = key.chars().count();
+            for known in LAW_IDENTITY_KEYS {
+                let limit = if known.len() <= 4 { 1 } else { 2 };
+                // 길이 차가 한계를 넘으면 거리도 한계를 넘으므로 행렬을 만들지 않는다.
+                if key_len.abs_diff(known.len()) > limit {
+                    continue;
+                }
+                let dist = if key.eq_ignore_ascii_case(known) {
+                    1
+                } else {
+                    key_edit_distance(&key, known)
+                };
+                if dist <= limit && best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, known));
+                }
+            }
+            if let Some((_, known)) = best {
+                return Err(format!(
+                    "법령 칸 이름 오타로 보입니다: '{key}' (혹시 '{known}'?) — 모르는 칸은 버려져 기본값으로 접히므로 거부합니다"
+                ));
+            }
+        }
+        skip_json_ws(b, &mut i);
+        if b.get(i) != Some(&b':') {
+            return Ok(());
+        }
+        i += 1;
+        if !skip_json_value(b, &mut i) {
+            return Ok(());
+        }
+        skip_json_ws(b, &mut i);
+        match b.get(i) {
+            Some(b',') => i += 1,
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// klaw-xml parse 의 한 줄 `{"file", "law", "err"}`.
 #[derive(Deserialize)]
 pub struct Wrapped<L> {
@@ -9514,5 +9743,58 @@ mod tests {
             "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
             "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
         );
+    }
+
+    #[test]
+    fn law_identity_key_typos_are_rejected_but_known_and_new_keys_pass() {
+        // 음성: 정체성·판본 칸 오타는 기본값으로 접히지 않고 거부된다 (#21).
+        for (raw, want) in [
+            (r#"{"id":"B","contex":true,"articles":[]}"#, "context"),
+            (r#"{"id":"B","conetxt":true,"articles":[]}"#, "context"),
+            (r#"{"id":"B","Context":true,"articles":[]}"#, "context"),
+            (r#"{"id":"B","CONTEXT":true,"articles":[]}"#, "context"),
+            (r#"{"id":"B","old_versoin":true,"articles":[]}"#, "old_version"),
+            (r#"{"id":"B","knd":"법률","articles":[]}"#, "kind"),
+            (r#"{"id":"B","prom_dat":"20260101","articles":[]}"#, "prom_date"),
+            ("{\"id\":\"B\",\"conte\\u0078\":true,\"articles\":[]}", "context"),
+            // 짧은 칸(한계 1)은 인접 전위 오타도 거부된다.
+            (r#"{"id":"B","dco":"x","articles":[]}"#, "doc"),
+            (r#"{"id":"B","odc":"x","articles":[]}"#, "doc"),
+            (r#"{"id":"B","mts":"1","articles":[]}"#, "mst"),
+            (r#"{"id":"B","ogr":"x","articles":[]}"#, "org"),
+        ] {
+            let e = check_law_identity_key_typos(raw).unwrap_err();
+            assert!(e.contains(want), "{raw} -> {e}");
+        }
+        // 양성: 바른 칸, 생산자 칸(`expiry` 는 `expired` 와 거리 2), 새 칸, 중첩 칸은 통과한다.
+        for raw in [
+            r#"{"id":"B","context":true,"old_version":false,"kind":"법률","articles":[]}"#,
+            r#"{"id":"B","expiry":null,"annexes":[],"addendum":null,"level":1,"articles":[]}"#,
+            r#"{"id":"B","future_producer_field":1,"articles":[]}"#,
+            r#"{"id":"B","articles":[{"code":1000,"contex":true}]}"#,
+            "{\"id\":\"B\",\"conte\\u0078t\":true,\"articles\":[]}",
+            r#"{"id":"B","name":"제1조 \"contex\" 인용","articles":[]}"#,
+            // 짧은 칸 거리 2는 오타로 보지 않는다(한계 1 고정).
+            r#"{"id":"B","dk":1,"kd":1,"ox":1,"err":null,"articles":[]}"#,
+            "not json",
+            "{}",
+        ] {
+            assert!(check_law_identity_key_typos(raw).is_ok(), "{raw}");
+        }
+        // 모르는 컨테이너 안 문자열에 닫힘 괄호가 들어도 뒤 오타 키를 놓치지 않는다.
+        for raw in [
+            r#"{"id":"B","junk":["a]b"],"contex":true,"articles":[]}"#,
+            r#"{"id":"B","junk":{"a":"a}b"},"contex":true,"articles":[]}"#,
+        ] {
+            let e = check_law_identity_key_typos(raw).unwrap_err();
+            assert!(e.contains("context"), "{raw} -> {e}");
+        }
+        // 깊은 중첩 값(50,000)도 스택 오버플로 없이 건너뛰고, 그 뒤 오타 키는 거부한다.
+        let deep = "[".repeat(50_000) + &"]".repeat(50_000);
+        let ok = format!(r#"{{"id":"B","junk":{deep},"articles":[]}}"#);
+        assert!(check_law_identity_key_typos(&ok).is_ok());
+        let typo = format!(r#"{{"id":"B","junk":{deep},"contex":true,"articles":[]}}"#);
+        let e = check_law_identity_key_typos(&typo).unwrap_err();
+        assert!(e.contains("context"), "{e}");
     }
 }

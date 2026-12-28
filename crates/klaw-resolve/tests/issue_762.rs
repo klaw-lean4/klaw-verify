@@ -375,3 +375,51 @@ fn bare_law_line_with_law_and_err_fields_is_not_read_as_a_wrapper() {
     assert_eq!(read(&t.path("out/refs.jsonl")).lines().count(), 1);
     assert!(stderr(&o).contains("법령 1 (풀 대상 1)"), "{}", stderr(&o));
 }
+
+#[test]
+fn context_key_typo_is_rejected_instead_of_unmarking_context_law() {
+    // `contex: true` 오타는 모르는 칸으로 버려져 문맥 전용 법령이 풀 대상으로 바뀌면 안 된다 (#21).
+    let t = Tmp::new("contex");
+    let full = LAWS[1].replace(
+        "{\"code\":1000,\"deleted\":false}",
+        "{\"code\":1000,\"deleted\":false,\"text\":\"제1조(본문) 본문\",\"paras\":[]}",
+    );
+    let typo = full.replace("\"context\"", "\"contex\"");
+    let body = format!("{}\n{}\n", wrapped(&typo), wrapped(LAWS[2]));
+    let input = t.write("laws.jsonl", &body);
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("context"), "{}", stderr(&o));
+
+    // 양성 대조: 바른 `context: true` 와 생산자 칸(`expiry` 등)은 그대로 통과한다.
+    let ok_law = full.replace(
+        "\"articles\"",
+        "\"expiry\":null,\"annexes\":[],\"articles\"",
+    );
+    let body = format!("{}\n{}\n", wrapped(&ok_law), wrapped(LAWS[2]));
+    let input = t.write("ok.jsonl", &body);
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+
+    // 깊은 중첩(50,000) 모르는 칸도 abort 없이 건너뛰고, 그 뒤 오타 키는 거부한다 (#21 blk-1).
+    let deep = "[".repeat(50_000) + &"]".repeat(50_000);
+    let deep_ok = LAWS[2].replace("\"articles\"", &format!("\"junk\":{},\"articles\"", deep));
+    let input = t.write("deep.jsonl", &format!("{}\n", wrapped(&deep_ok)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    // 오타 키는 깊은 값 뒤에 둔다(앞에 두면 깊은 값을 건너뛰기 전에 거부돼 경로를 안 지난다).
+    let deep_typo = deep_ok.replace("\"articles\"", "\"contex\":true,\"articles\"");
+    let junk_bracket = LAWS[2].replace(
+        "\"articles\"",
+        "\"junk\":[\"a]b\"],\"contex\":true,\"articles\"",
+    );
+    let input = t.write("junk_bracket.jsonl", &format!("{}\n", wrapped(&junk_bracket)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
+    let input = t.write("deep_typo.jsonl", &format!("{}\n", wrapped(&deep_typo)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
+}
