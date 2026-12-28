@@ -114,6 +114,26 @@ fn de_old_version<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
     strict_flag(d, "old_version")
 }
 
+/// 생산자(`klaw-xml`)가 실은 법령 위계 `level` (#20). 결정례 9·별표 강제 위계처럼
+/// 종류·이름 재계산으로는 복원할 수 없는 값이 있어, 있으면 그대로 쓴다.
+/// 없거나 null 이면 `None`(소비자가 생산자 계산과 같은 폴백으로 다시 계산한다).
+/// 문자열·실수·범위 밖 정수는 손상 입력이라 조용히 접지 않고 오류로 낸다(INV-03·INV-04).
+fn de_level<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let v = Value::deserialize(d)?;
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) if (0..=9).contains(&i) => Ok(Some(i)),
+            _ => Err(D::Error::custom(format!(
+                "법령 level 은 0..=9 정수여야 한다: {n}"
+            ))),
+        },
+        other => Err(D::Error::custom(format!(
+            "법령 level 은 0..=9 정수여야 한다: {other}"
+        ))),
+    }
+}
+
 /// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null은 빈 문자열, 문자열은 그대로,
 /// 정수는 십진 문자열로 접는다. 그 밖의 형은 손상 입력이라 읽기 오류로 낸다(#83 규약).
 fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -333,6 +353,9 @@ pub struct Law {
     /// 효력 기한이 지난 단위 행 (#840). 덮인 단위는 현행 표에 넣지 않는다.
     #[serde(default, deserialize_with = "de_expired")]
     pub expired: Vec<ExpRow>,
+    /// 생산자 위계 `level` (#20). 없으면 소비자가 생산자 계산 폴백으로 구한다.
+    #[serde(default, deserialize_with = "de_level")]
+    pub level: Option<i64>,
     pub articles: Vec<Article>,
 }
 
@@ -616,6 +639,9 @@ pub struct LawHead {
     pub doc: String,
     #[serde(default, deserialize_with = "de_old_version")]
     pub old_version: Flag,
+    /// 생산자 위계 `level` (#20). 골격 빠른 경로에서도 잃지 않는다.
+    #[serde(default, deserialize_with = "de_level")]
+    pub level: Option<i64>,
     /// `compact` 빠른 경로에서도 `articles`·`annexes` 누락·비배열·원소 스키마 위반을 놓치지 않는다 (#765).
     #[serde(rename = "articles", deserialize_with = "de_articles")]
     _articles: (),
@@ -874,6 +900,7 @@ impl Law {
                     doc: h.doc,
                     old_version: h.old_version,
                     expired: Vec::new(),
+                    level: h.level,
                     articles: Vec::new(),
                 };
                 l.check()?;
@@ -1214,7 +1241,7 @@ pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), Stri
 
 /// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
 /// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
-const READ_KEYS: [&str; 21] = [
+const READ_KEYS: [&str; 22] = [
     "name",
     "kind",
     "file",
@@ -1233,6 +1260,7 @@ const READ_KEYS: [&str; 21] = [
     "doc",
     "no_sem",
     "old_version",
+    "level",
     "paras",
     "items",
     "subs",
@@ -1700,6 +1728,27 @@ mod tests {
         let mut l = base_law_json();
         l["doc"] = json!("eflaw_upcoming");
         assert!(!units(&law_from(l)).is_empty(), "시행예정 법령(현행 국가법령)은 스캔한다");
+    }
+
+    /// #20: 생산자 level 은 그대로 읽고, 모양·범위 오류는 읽기에서 오류로 낸다.
+    #[test]
+    fn issue_20_producer_level_is_read_strictly() {
+        let mut l = base_law_json();
+        l["level"] = json!(9);
+        assert_eq!(law_from(l).level, Some(9), "결정례 level 9 보존");
+        // level 이 없거나 null 이면 None(소비자 폴백 계산).
+        assert_eq!(law_from(base_law_json()).level, None);
+        let mut l = base_law_json();
+        l["level"] = json!(null);
+        assert_eq!(law_from(l).level, None);
+        for bad in [json!("9"), json!(9.0), json!(-1), json!(10), json!(true)] {
+            let mut l = base_law_json();
+            l["level"] = bad.clone();
+            assert!(
+                serde_json::from_value::<Law>(l).is_err(),
+                "level {bad} 는 오류다"
+            );
+        }
     }
 
     /// #840: 모양·달력 오류가 있는 expired 행은 읽기에서 오류로 낸다.
