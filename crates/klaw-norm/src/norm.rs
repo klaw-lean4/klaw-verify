@@ -1,5 +1,5 @@
 //! check_norm_shard 와 그 도우미(resolved, ref_points_to, cited_parent_arts, deleg_basis, covers_detail, brief …) 포팅.
-use crate::py::{arr, dumps, js, py_strip, pyre, strip_all_ws, truthy, Obj};
+use crate::py::{arr, dumps, js, py_strip, pyre, strip_all_ws, Obj};
 use crate::qty::{iv_intersect, iv_sub, iv_witness_nat, qual_template, quantities_ex, Iv, Win};
 use crate::rec::{
     bool_field, dumps_get, field, get_truthy, head_chars, i, int_of, item_of, ksem_label, s,
@@ -651,7 +651,12 @@ impl Norm {
                         c[0].as_str()
                             .expect("조건 원자가 문자열이 아니다")
                             .to_string(),
-                        truthy(Some(&c[1])),
+                        // 부정 표시는 bool 이어야 한다. "false"·1·[] 를 참거짓으로 접으면
+                        // 조건 극성이 침묵으로 뒤집힌다 (#23). mod·expired 와 같은 경계다.
+                        match &c[1] {
+                            Value::Bool(b) => *b,
+                            x => panic!("conds 부정 표시가 참거짓이 아니다: {x}"),
+                        },
                     )
                 })
                 .collect(),
@@ -670,8 +675,17 @@ impl Norm {
             Some(Value::Array(a)) => a
                 .iter()
                 .map(|x| match x.as_str() {
-                    Some(s) if !s.is_empty() => s.to_string(),
-                    _ => panic!("deleg 원소가 비어 있지 않은 문자열이 아니다: {x}"),
+                    // 위임 원자는 레코드 생성 시점에 형식·종류를 검증한다 (#23).
+                    // 해소 경로에서만 보면 양상·위계가 맞지 않는 쌍에서는 검증 없이
+                    // 침묵 무효가 된다. 종류 집합은 생산자(klaw-rec deleg_atoms)와
+                    // deleg_level 이 공유하는 8종이다 (규칙은 생산자가 방출하지 않는다).
+                    Some(s)
+                        if s.strip_prefix("위임:")
+                            .is_some_and(|k| deleg_level(k).is_some()) =>
+                    {
+                        s.to_string()
+                    }
+                    _ => panic!("deleg 원자가 위임:<종류> 형식이 아니다: {x}"),
                 })
                 .collect(),
             Some(x) => panic!("deleg 가 목록이 아니다: {x}"),
@@ -793,8 +807,11 @@ impl Norm {
             deleg,
             fit,
             ext: bool_field(&v, "ext"),
+            // doc·obj_raw 는 부재·null·빈 값을 모두 없음으로 통일한다 (#23).
+            // 생산자는 doc 이 비면 칸 자체를 빼고 obj_raw 는 빈 문자열로 내므로
+            // 세 표기가 같은 뜻이다. 그 밖의 타입은 드러낸다.
             doc: match v.get("doc") {
-                None => String::new(),
+                None | Some(Value::Null) => String::new(),
                 Some(Value::String(x)) => x.clone(),
                 Some(x) => panic!("doc 가 문자열이 아니다: {x}"),
             },
@@ -2943,6 +2960,112 @@ mod tests {
         let refs2 = vec!["「초·중등교육법」 제12조".to_string()];
         assert!(ref_points_to(&refs2, 12000, "초ㆍ중등교육법", false));
         assert!(cited_parent_arts(&refs2, "초ㆍ중등교육법").contains(&12000));
+    }
+
+    fn norm_record() -> Value {
+        serde_json::json!({
+            "law": "L1", "law_name": "시험법", "level": 1, "fam": "시험법",
+            "art": 5000, "para": 1, "item": 0, "sent": 0, "role": "main",
+            "subj": "장관", "act": "공탁", "obj_raw": "보상금", "qual": [],
+            "text": "장관은 보상금을 공탁한다.", "readings": 1, "idx": 0,
+            "mod": "OBL", "conds": [["조건", false], ["예외조건", true]],
+            "deleg": ["위임:대통령령"], "overrides": [], "excs": [],
+            "refs": [], "art_refs": [], "para_refs": []
+        })
+    }
+
+    #[test]
+    fn norm_new_accepts_bool_conds_known_deleg_and_absent_doc_23() {
+        // INV-10 양성: bool 부정 표시와 생산자 위임 종류 8종은 그대로 통과한다 (#23)
+        let n = Norm::new(norm_record());
+        assert_eq!(
+            n.conds,
+            vec![("조건".to_string(), false), ("예외조건".to_string(), true)]
+        );
+        assert_eq!(n.deleg, vec!["위임:대통령령".to_string()]);
+        assert_eq!(n.doc, "");
+        for kind in ["대통령령", "총리령", "부령", "고시", "훈령", "예규", "지침", "조례"] {
+            let mut v = norm_record();
+            v["deleg"] = serde_json::json!([format!("위임:{kind}")]);
+            assert_eq!(Norm::new(v).deleg.len(), 1, "{kind}");
+        }
+        // doc·obj_raw 의 부재·null·빈 값은 모두 없음으로 통일한다 (#23)
+        for absent in [None, Some(Value::Null), Some(Value::String(String::new()))] {
+            let mut v = norm_record();
+            match &absent {
+                None => {
+                    v.as_object_mut().unwrap().remove("obj_raw");
+                }
+                Some(x) => {
+                    v["obj_raw"] = x.clone();
+                    v["doc"] = x.clone();
+                }
+            }
+            let n = Norm::new(v);
+            assert_eq!(n.obj_raw, None, "{absent:?}");
+            assert_eq!(n.doc, "", "{absent:?}");
+        }
+        let mut v = norm_record();
+        v["doc"] = serde_json::json!("prec");
+        assert_eq!(Norm::new(v).doc, "prec");
+    }
+
+    #[test]
+    fn norm_new_rejects_non_bool_conds_negation_23() {
+        // INV-10 음성: "false"·1·[] 가 부정/긍정으로 접히면 조건 극성이 뒤집힌다 (#23)
+        for bad in [
+            serde_json::json!("false"),
+            serde_json::json!(1),
+            serde_json::json!(0),
+            serde_json::json!([]),
+            Value::Null,
+        ] {
+            let mut v = norm_record();
+            v["conds"] = serde_json::json!([["조건", bad]]);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Norm::new(v)));
+            assert!(r.is_err(), "conds 부정 표시 {bad} 를 받아들였다");
+        }
+    }
+
+    #[test]
+    fn norm_new_rejects_unknown_deleg_atoms_23() {
+        // INV-10 음성: 형식·종류가 어긋난 위임 원자는 해소 경로에서 침묵 무효가 되면 안 된다 (#23)
+        for bad in [
+            "위임:대통령령:추가",
+            "위임:규칙",
+            "위임:시행령",
+            "위임:",
+            "대통령령",
+            "위임:부령 ",
+            "",
+        ] {
+            let mut v = norm_record();
+            v["deleg"] = serde_json::json!([bad]);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Norm::new(v)));
+            assert!(r.is_err(), "위임 원자 {bad:?} 를 받아들였다");
+        }
+    }
+    #[test]
+    fn norm_new_rejects_non_string_doc_obj_raw_and_non_array_deleg_23() {
+        // INV-10 음성: doc·obj_raw 비문자열과 deleg 비배열/비문자열 원소도
+        // 없음·빈 목록으로 접지 않고 드러낸다 (#23 적대 리뷰 nb-1·nb-2)
+        for (key, bad) in [
+            ("doc", serde_json::json!(0)),
+            ("doc", serde_json::json!(false)),
+            ("doc", serde_json::json!([])),
+            ("obj_raw", serde_json::json!(0)),
+            ("obj_raw", serde_json::json!(false)),
+            ("obj_raw", serde_json::json!({})),
+            ("deleg", Value::Null),
+            ("deleg", serde_json::json!("위임:부령")),
+            ("deleg", serde_json::json!([null])),
+            ("deleg", serde_json::json!([1])),
+        ] {
+            let mut v = norm_record();
+            v[key] = bad.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Norm::new(v)));
+            assert!(r.is_err(), "{key} 값 {bad} 를 받아들였다");
+        }
     }
 }
 
