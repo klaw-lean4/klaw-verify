@@ -5110,6 +5110,13 @@ mod tests {
         });
         assert!(!volatile(&law2));
         assert!(!sem_law(&law2).expect("sem_law false future").is_empty());
+        // 모양이 깨진 하위 목록은 volatile 순회가 건너뛰어도 분석 형검증이
+        // 명시 오류로 드러내 침묵 통과하지 않는다.
+        let law3 = json!({
+            "id": "F19S3", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": "not_a_list"}]
+        });
+        assert!(sem_law(&law3).is_err());
     }
 
     #[test]
