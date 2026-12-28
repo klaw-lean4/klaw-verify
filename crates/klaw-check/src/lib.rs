@@ -1963,11 +1963,30 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
     };
     // 기준일이 없어도 대상 칸은 먼저 검증한다. 무효 expires·prom·mark 를 만료 아님/
     // 개정 표시 없음으로 접어 침묵 통과시키지 않는다.
+    // 대상 칸은 생산자 계약(art·para·item·expires·prom·mark·quote)만 받는다.
+    // grade·kind·law·law_name 같은 결함 정체성 칸이나 모르는 칸이 섞이면 결함
+    // 객체에 그대로 덮어써져 등급·종류·법령이 변조되므로 명시 오류다 (#24).
+    const TARGET_KEYS: [&str; 7] = ["art", "para", "item", "expires", "prom", "mark", "quote"];
     let mut checked = Vec::with_capacity(targets.len());
     for t in targets {
         let tobj = t
             .as_object()
             .ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        for k in tobj.keys() {
+            if !TARGET_KEYS.contains(&k.as_str()) {
+                return Err(format!(
+                    "expiry.targets 항목에 허용되지 않은 칸 '{k}'가 있다(결함 등급·종류·법령 칸은 덮어쓸 수 없다)"
+                ));
+            }
+        }
+        let art = Code::from_value(tobj.get("art").ok_or("expiry.art")?)?;
+        let para = Code::from_value(tobj.get("para").ok_or("expiry.para")?)?;
+        let item = Code::from_value(tobj.get("item").ok_or("expiry.item")?)?;
+        if let Some(q) = tobj.get("quote") {
+            if !q.is_string() {
+                return Err(format!("expiry.quote 가 문자열이 아니다: {q}"));
+            }
+        }
         let expires = ymd_valid_from_val(
             tobj.get("expires").ok_or("expiry.expires")?,
             "expiry.expires",
@@ -1981,21 +2000,18 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
             Some(Value::String(s)) if s.is_empty() => true,
             Some(mv) => !p_before(prom, ymd_valid_from_val(mv, "expiry.mark")?),
         };
-        checked.push((tobj, expires, prom, mark_ok));
+        checked.push((tobj, expires, prom, mark_ok, art, para, item));
     }
     let Some(basis) = d8_tuple(date) else {
         return Ok(out);
     };
-    for (tobj, expires, prom, mark_ok) in checked {
+    for (tobj, expires, prom, mark_ok, art, para, item) in checked {
         if !p_before(expires, basis) {
             continue;
         }
         if !mark_ok {
             continue;
         }
-        let art = Code::from_value(tobj.get("art").ok_or("expiry.art")?)?;
-        let para = Code::from_value(tobj.get("para").ok_or("expiry.para")?)?;
-        let item = Code::from_value(tobj.get("item").ok_or("expiry.item")?)?;
         let mut lab = artlabel(&art);
         if para.nz() {
             lab.push_str(&format!("제{}항", para));
@@ -2009,8 +2025,12 @@ fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) 
             ("law", s(law_id)),
             ("law_name", s(law_name)),
         ]);
+        // 위에서 허용 칸만 남겼음을 검증했지만, 복사도 허용 목록으로 한 번 더
+        // 좁혀 결함 정체성 칸이 어떤 경로로도 덮어써지지 않게 한다.
         for (k, v) in tobj {
-            m.insert(k.clone(), v.clone());
+            if TARGET_KEYS.contains(&k.as_str()) {
+                m.insert(k.clone(), v.clone());
+            }
         }
         m.insert("basis".into(), ymd_val(basis));
         m.insert(
@@ -7778,6 +7798,68 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn issue_24_expiry_target_cannot_overwrite_fault_identity() {
+        // 양성 대조: 정상 대상은 등급·종류·법령이 검사기가 정한 값 그대로이고
+        // 대상 칸(art·expires·prom·mark·quote)은 결함에 실린다.
+        let good = serde_json::json!({"targets": [{
+            "art": 1000, "para": 0, "item": 0,
+            "expires": [2020, 12, 31], "prom": [2020, 1, 1], "mark": null,
+            "quote": "2020년 12월 31일까지 효력을 가진다."
+        }]});
+        let out = expiry_faults_for_law("000003", "시험법", &good, "20261218").unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0]["grade"], serde_json::json!("M"));
+        assert_eq!(out[0]["kind"], serde_json::json!("provisionExpired"));
+        assert_eq!(out[0]["law"], serde_json::json!("000003"));
+        assert_eq!(out[0]["law_name"], serde_json::json!("시험법"));
+        assert_eq!(out[0]["art"], serde_json::json!(1000));
+        assert_eq!(out[0]["quote"], serde_json::json!("2020년 12월 31일까지 효력을 가진다."));
+
+        // 음성 대조: 대상에 결함 정체성 칸이나 모르는 칸이 있으면 변조로 보지 않고
+        // 명시 오류다. 만료 전 대상·기준일 없음에서도 검증을 건너뛰지 않는다.
+        for key in ["grade", "kind", "law", "law_name", "basis", "msg", "unknown_field"] {
+            for (what, expires, date) in [
+                ("만료", serde_json::json!([2020, 12, 31]), "20261218"),
+                ("만료 전", serde_json::json!([2999, 12, 31]), "20261218"),
+                ("기준일 없음", serde_json::json!([2020, 12, 31]), ""),
+            ] {
+                let mut target = serde_json::json!({
+                    "art": 1000, "para": 0, "item": 0,
+                    "expires": expires, "prom": [2020, 1, 1], "mark": null,
+                    "quote": "효력을 가진다."
+                });
+                target[key] = serde_json::json!("A");
+                let exp = serde_json::json!({"targets": [target]});
+                assert!(
+                    expiry_faults_for_law("000003", "시험법", &exp, date).is_err(),
+                    "{key} ({what})"
+                );
+            }
+        }
+        // 인용 칸 타입과 좌표 칸은 만료 여부와 무관하게 검증한다.
+        for (what, target) in [
+            ("quote 숫자", serde_json::json!({"art": 1000, "para": 0, "item": 0,
+                "expires": [2999, 12, 31], "prom": [2020, 1, 1], "mark": null, "quote": 123})),
+            ("quote null", serde_json::json!({"art": 1000, "para": 0, "item": 0,
+                "expires": [2020, 12, 31], "prom": [2020, 1, 1], "mark": null, "quote": null})),
+            ("미래 대상 art 없음", serde_json::json!({"para": 0, "item": 0,
+                "expires": [2999, 12, 31], "prom": [2020, 1, 1], "mark": null})),
+            ("미래 대상 art 문자열", serde_json::json!({"art": "1000", "para": 0, "item": 0,
+                "expires": [2999, 12, 31], "prom": [2020, 1, 1], "mark": null})),
+        ] {
+            let exp = serde_json::json!({"targets": [target]});
+            assert!(
+                expiry_faults_for_law("000003", "시험법", &exp, "20261218").is_err(),
+                "{what}"
+            );
+            assert!(
+                expiry_faults_for_law("000003", "시험법", &exp, "").is_err(),
+                "{what} (기준일 없음)"
+            );
+        }
     }
 
     #[test]
