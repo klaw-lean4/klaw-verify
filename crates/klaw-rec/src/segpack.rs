@@ -2368,6 +2368,15 @@ mod tests {
                 ]
             }),
             json!({
+                "id": "TERM_1",
+                "name": "용어 문서",
+                "kind": "용어",
+                "doc": "lstrm",
+                "level": 9,
+                "fams": ["갑법", "을법", "갑법", ""],
+                "articles": []
+            }),
+            json!({
                 "id": "PREC_1",
                 "name": "판례 2025다1",
                 "kind": "판례",

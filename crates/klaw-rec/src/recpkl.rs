@@ -209,6 +209,10 @@ pub fn recs_pickle(r: &Records) -> P {
     P::Tuple(vec![P::List(norms), list(&r.qtys), list(&r.defs), list(&r.typing), list(&r.dls)])
 }
 
+/// `fams` 팬아웃이 수량·정의·기한 행까지 넓어진 뒤의 ctx_sig 표지 (#20).
+/// 표지가 없는 옛 캐시 항목과는 서명이 갈려 재분석된다 (과소 무효화 방지).
+pub const FAMS_FANOUT_SIG: &str = "fams-fanout:qty-def-dl-v1";
+
 /// `_ctx_sig(law_ctx(l, chains, ord_deleg))`
 pub fn ctx_sig(
     law: &Value,
@@ -249,7 +253,13 @@ pub fn ctx_sig(
             Some(a) => P::Str(a),
             None => P::None,
         });
-        items.push(P::Tuple(c.fams.unwrap_or_default().into_iter().map(P::Str).collect()));
+        let fams = c.fams.unwrap_or_default();
+        let has_fams = !fams.is_empty();
+        items.push(P::Tuple(fams.into_iter().map(P::Str).collect()));
+        if has_fams {
+            // #20: 수량·정의·기한 행까지 fams 팬아웃이 넓어져 옛 캐시 행과 산출이 다르다.
+            items.push(P::Str(FAMS_FANOUT_SIG.into()));
+        }
     }
     if let Some(od) = c.ord_deleg {
         items.push(P::Str(od.sig.clone()));
