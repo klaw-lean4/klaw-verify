@@ -483,9 +483,33 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 }
             }
         }
+        // 목적 인용 꼬리 판정: `의 목적을/에/달성/부합`, `의 취지에/를`,
+        // `목적을 달성`만 목적 인용이다. `의 목적물·목적사업·목적 외`는 아니다.
+        let purpose_tail = |rest: &str| -> bool {
+            let tail: String = rest
+                .trim_start_matches([')', '）', ']', '］'])
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .take(10)
+                .collect();
+            let after_mokjeok = tail.strip_prefix("의목적");
+            let mokjeok = match after_mokjeok {
+                Some(t) => t.is_empty() || t.starts_with(['을', '에', '달', '부', '과', '위']),
+                None => tail.starts_with("목적을달성") || tail.starts_with("목적달성") || tail.starts_with("목적에부합"),
+            };
+            let chwiji = match tail.strip_prefix("의취지") {
+                Some(t) => t.is_empty() || t.starts_with(['에', '를', '와', '부']),
+                None => false,
+            };
+            mokjeok || chwiji
+        };
         for c in arx.captures_iter(&body).flatten() {
             // `이하 이 조에서 "법"` 같은 한정 약칭은 모법 선언이 아니다.
             if matches!(c.get(2).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
+                continue;
+            }
+            // 제1조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
+            if code == 1000 && purpose_tail(&body[c.get(0).unwrap().end()..]) {
                 continue;
             }
             if let Some(m) = c.get(1) {
@@ -494,7 +518,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     if !alias_fams.contains(&fk) {
                         alias_fams.push(fk.clone());
                     }
-                    if (1000..=2000).contains(&code) && !early_alias_fams.contains(&fk) {
+                    if (1000..3000).contains(&code) && !early_alias_fams.contains(&fk) {
                         early_alias_fams.push(fk);
                     }
                 }
@@ -509,13 +533,13 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     // 그 뒤를 보고, 조·항·호·목·장·절·관·편 한정 약칭이 붙은
                     // 인용은 목적 구절이 없어도 제1조 후보에서 뺀다 (#123 blk-1).
                     let after = body[c.get(0).unwrap().end()..].trim_start();
-                    let (paren_inner, rest) = if after.starts_with(['(', '（']) {
+                    let (paren_inner, rest) = if after.starts_with(['(', '（', '[', '［']) {
                         let mut depth = 0i32;
                         let mut end = None;
                         for (i, ch) in after.char_indices() {
                             match ch {
-                                '(' | '（' => depth += 1,
-                                ')' | '）' => {
+                                '(' | '（' | '[' | '［' => depth += 1,
+                                ')' | '）' | ']' | '］' => {
                                     depth -= 1;
                                     if depth == 0 {
                                         end = Some(i + ch.len_utf8());
@@ -545,15 +569,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                             continue;
                         }
                     }
-                    let tail: String = rest
-                        .chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .take(8)
-                        .collect();
-                    // `의 목적물` 같은 다른 낱말은 목적 인용이 아니다.
-                    let purpose_tail = (tail.starts_with("의목적") && !tail.starts_with("의목적물"))
-                        || tail.starts_with("의취지");
-                    if purpose_tail {
+                    if purpose_tail(rest) {
                         continue;
                     }
                     let fk = family_key(m.as_str());
@@ -565,6 +581,10 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         }
     }
     if alias_fams.len() == 1 {
+        // 제1조 유일 인용(위임 등)과 뒤 조 단독 약칭이 충돌하면 제1조가 우선한다.
+        if cands.len() == 1 && cands[0] != alias_fams[0] && early_alias_fams.is_empty() {
+            return cands.into_iter().next();
+        }
         return alias_fams.into_iter().next();
     }
     if alias_fams.len() > 1 {

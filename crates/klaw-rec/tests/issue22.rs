@@ -542,4 +542,36 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
     assert_eq!(law_ctx(&tie, None, None).unwrap().fam, "국가공무원법");
+    // 음성 (pickle blk-1 잔여): 대괄호 삽입·목적 전용 약칭 선언도 모법 확정이 아니다.
+    for text in [
+        "이 영은 「국가공무원법」[이하 \"법\"이라 한다]의 목적을 달성하기 위하여 필요한 사항을 규정한다.",
+        "이 영은 「지방공무원법」(이하 \"법\"이라 한다)의 목적을 달성하기 위하여 필요한 사항을 규정한다.",
+        "이 영은 「국가공무원법」 목적을 달성하기 위하여 필요한 사항을 규정한다.",
+    ] {
+        let law = mk(json!([art(1000, text)]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "시험보수규정", "{text}");
+    }
+    // 양성: 목적 약칭과 위임 인용이 함께 있으면 위임 쪽이 모법이다.
+    let purpose_alias_deleg = mk(json!([
+        art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다)의 목적을 달성하고 「국가공무원법」에서 위임된 사항을 규정한다.")
+    ]));
+    assert_eq!(law_ctx(&purpose_alias_deleg, None, None).unwrap().fam, "국가공무원법");
+    // 양성: 제2조의2 정의 약칭도 조기 정의로 우선한다.
+    let early_branch = mk(json!([
+        art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+        art(2002, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."),
+        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+    ]));
+    assert_eq!(law_ctx(&early_branch, None, None).unwrap().fam, "국가공무원법");
+    // 양성: 제1조 위임 인용이 뒤 조 단독 약칭보다 우선한다.
+    let deleg_vs_alias = mk(json!([
+        art(1000, "이 영은 「국가공무원법」에서 위임된 사항을 규정한다."),
+        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+    ]));
+    assert_eq!(law_ctx(&deleg_vs_alias, None, None).unwrap().fam, "국가공무원법");
+    // 양성: `의 목적사업`은 목적 인용이 아니다.
+    let purpose_biz = mk(json!([
+        art(1000, "이 영은 「국가공무원법」의 목적사업을 지원하기 위하여 필요한 사항을 규정한다.")
+    ]));
+    assert_eq!(law_ctx(&purpose_biz, None, None).unwrap().fam, "국가공무원법");
 }
