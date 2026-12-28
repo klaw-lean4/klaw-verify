@@ -9781,6 +9781,14 @@ mod tests {
         ] {
             assert!(check_law_identity_key_typos(raw).is_ok(), "{raw}");
         }
+        // 모르는 컨테이너 안 문자열에 닫힘 괄호가 들어도 뒤 오타 키를 놓치지 않는다.
+        for raw in [
+            r#"{"id":"B","junk":["a]b"],"contex":true,"articles":[]}"#,
+            r#"{"id":"B","junk":{"a":"a}b"},"contex":true,"articles":[]}"#,
+        ] {
+            let e = check_law_identity_key_typos(raw).unwrap_err();
+            assert!(e.contains("context"), "{raw} -> {e}");
+        }
         // 깊은 중첩 값(50,000)도 스택 오버플로 없이 건너뛰고, 그 뒤 오타 키는 거부한다.
         let deep = "[".repeat(50_000) + &"]".repeat(50_000);
         let ok = format!(r#"{{"id":"B","junk":{deep},"articles":[]}}"#);

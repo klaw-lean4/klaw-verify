@@ -408,7 +408,16 @@ fn context_key_typo_is_rejected_instead_of_unmarking_context_law() {
     let input = t.write("deep.jsonl", &format!("{}\n", wrapped(&deep_ok)));
     let o = resolve(t.dir(), &[input.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
-    let deep_typo = deep_ok.replace("\"context\"", "\"contex\"");
+    // 오타 키는 깊은 값 뒤에 둔다(앞에 두면 깊은 값을 건너뛰기 전에 거부돼 경로를 안 지난다).
+    let deep_typo = deep_ok.replace("\"articles\"", "\"contex\":true,\"articles\"");
+    let junk_bracket = LAWS[2].replace(
+        "\"articles\"",
+        "\"junk\":[\"a]b\"],\"contex\":true,\"articles\"",
+    );
+    let input = t.write("junk_bracket.jsonl", &format!("{}\n", wrapped(&junk_bracket)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
     let input = t.write("deep_typo.jsonl", &format!("{}\n", wrapped(&deep_typo)));
     let o = resolve(t.dir(), &[input.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
