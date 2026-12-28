@@ -625,6 +625,7 @@ fn main() {
                 cfg.kiwi_lib.as_deref(),
                 cfg.knp_collect.is_some(),
                 cfg.ord_deleg.as_deref(),
+                cfg.knp_keep.as_deref(),
             )
             .unwrap_or_else(|e| die(&format!("rec-opt: {e}"))),
         ),

@@ -253,6 +253,97 @@ fn issue_760_option_signature_tracks_file_contents() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+
+/// #19: 서명 경계 — 없는 경로/빈 디렉터리, 빈 구간, --knp-keep 내용, version 경계가
+/// 서로 다른 입력인데 같은 서명으로 접히면 낡은 레코드 캐시가 재사용된다 (INV-03).
+#[test]
+fn issue_19_signature_boundaries_do_not_collide() {
+    let d = tmp_dir("sig19");
+    let model = d.join("model");
+    let sig_of = |extra: &[&str]| {
+        let mut a = vec!["--laws", "a", "--out", "o", "--version", "v"];
+        a.extend_from_slice(extra);
+        rec_opt_sig(&opts(&args(&a), run_spec()).unwrap(), "v").unwrap()
+    };
+    // 없는 경로 vs 빈 디렉터리 (같은 경로 문자열)
+    let missing = sig_of(&["--kiwi-model", &model.to_string_lossy()]);
+    std::fs::create_dir_all(&model).unwrap();
+    let empty_dir = sig_of(&["--kiwi-model", &model.to_string_lossy()]);
+    assert_ne!(missing, empty_dir, "없는 모델 경로와 빈 디렉터리가 같은 서명");
+    // 양성: 같은 상태 재계산은 같은 서명
+    assert_eq!(empty_dir, sig_of(&["--kiwi-model", &model.to_string_lossy()]));
+    // --ord-deleg 빈 구간만 있는 값 vs 옵션 부재
+    assert_ne!(sig_of(&[]), sig_of(&["--ord-deleg", ","]), "빈 구간 --ord-deleg 가 부재와 같은 서명");
+    assert_ne!(sig_of(&["--ord-deleg", ""]), sig_of(&["--ord-deleg", ","]));
+    // --knp-keep 파일 내용 교체
+    let keep = d.join("keep.json");
+    std::fs::write(&keep, "[\"L1\"]").unwrap();
+    let k1 = sig_of(&["--kiwi-model", &model.to_string_lossy(), "--knp-keep", &keep.to_string_lossy()]);
+    std::fs::write(&keep, "[\"L2\"]").unwrap();
+    let k2 = sig_of(&["--kiwi-model", &model.to_string_lossy(), "--knp-keep", &keep.to_string_lossy()]);
+    assert_ne!(k1, k2, "--knp-keep 내용 교체가 서명에 반영되지 않음");
+    assert_ne!(k2, empty_dir, "--knp-keep 유무가 서명에 반영되지 않음");
+    // version_from_dir: 파일 경계 이동과 _ksem_fast.c 부재/빈 파일
+    let ksem = d.join("ksem");
+    std::fs::create_dir_all(&ksem).unwrap();
+    std::fs::write(ksem.join("ksem.py"), "ab").unwrap();
+    std::fs::write(ksem.join("_ksem_fast.c"), "c").unwrap();
+    let v1 = klaw_sem::version_from_dir(&ksem).unwrap();
+    std::fs::write(ksem.join("ksem.py"), "a").unwrap();
+    std::fs::write(ksem.join("_ksem_fast.c"), "bc").unwrap();
+    let v2 = klaw_sem::version_from_dir(&ksem).unwrap();
+    assert_ne!(v1, v2, "ksem.py/_ksem_fast.c 경계 이동이 같은 버전");
+    std::fs::remove_file(ksem.join("_ksem_fast.c")).unwrap();
+    let v_absent = klaw_sem::version_from_dir(&ksem).unwrap();
+    std::fs::write(ksem.join("_ksem_fast.c"), "").unwrap();
+    let v_empty = klaw_sem::version_from_dir(&ksem).unwrap();
+    assert_ne!(v_absent, v_empty, "_ksem_fast.c 부재와 빈 파일이 같은 버전");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #19: 디렉터리 해시는 심볼릭 링크 별칭을 먼저 만난 쪽 경로로 기록해
+/// `read_dir` 순서에 따라 같은 내용의 서명이 달라질 수 있었다. 별칭 이름은
+/// 남기되(모델 파일 이름은 의미가 있다) 순서에는 의존하지 않아야 한다.
+#[cfg(unix)]
+#[test]
+fn issue_19_dir_signature_is_alias_order_independent() {
+    let d = tmp_dir("sig19_alias");
+    let model = d.join("model");
+    let sig_of = || {
+        let o = opts(
+            &args(&["--laws", "a", "--out", "o", "--version", "v", "--kiwi-model", &model.to_string_lossy()]),
+            run_spec(),
+        )
+        .unwrap();
+        rec_opt_sig(&o, "v").unwrap()
+    };
+    // 실제 하위 디렉터리 z + 별칭 a -> z
+    std::fs::create_dir_all(model.join("z")).unwrap();
+    std::fs::write(model.join("z").join("m.bin"), "m1").unwrap();
+    std::os::unix::fs::symlink(model.join("z"), model.join("a")).unwrap();
+    let s1 = sig_of();
+    assert_eq!(s1, sig_of(), "같은 상태 재계산 서명이 달라짐");
+    // 생성 순서를 바꿔 같은 구조를 다시 만들면 같은 서명
+    std::fs::remove_dir_all(&model).unwrap();
+    std::fs::create_dir_all(model.join("z")).unwrap();
+    std::os::unix::fs::symlink(model.join("z"), model.join("a")).unwrap();
+    std::fs::write(model.join("z").join("m.bin"), "m1").unwrap();
+    assert_eq!(s1, sig_of(), "생성 순서가 서명을 바꿈");
+    // 별칭 이름 교체는 의미 변경이라 서명이 달라져야 한다
+    std::fs::remove_file(model.join("a")).unwrap();
+    std::os::unix::fs::symlink(model.join("z"), model.join("b")).unwrap();
+    assert_ne!(s1, sig_of(), "별칭 이름 교체가 서명에 반영되지 않음");
+    // 자기 참조 별칭은 순환 없이 끝나고, 유무가 서명에 반영된다
+    let s2 = sig_of();
+    std::os::unix::fs::symlink(&model, model.join("self")).unwrap();
+    assert_ne!(s2, sig_of(), "자기 참조 별칭 유무가 서명에 반영되지 않음");
+    // 빈 하위 디렉터리 유무도 반영된다
+    let s3 = sig_of();
+    std::fs::create_dir_all(model.join("empty")).unwrap();
+    assert_ne!(s3, sig_of(), "빈 하위 디렉터리 유무가 서명에 반영되지 않음");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #760: 샤드 정리는 확장자 `jsonl` 소문자만 지워 `.JSONL` 잔류물이 남았다.
 #[test]
 fn issue_760_shard_cleanup_is_case_insensitive() {
