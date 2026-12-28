@@ -967,58 +967,147 @@ impl Index {
     }
 }
 
+/// 길이 프레임으로 한 칸을 해시에 넣는다 (#19): 경계 없는 이어붙임은
+/// 바이트를 칸 사이로 옮겨도 같은 서명이 되는 과소 무효화다.
+fn framed(h: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    h.update((tag.len() as u64).to_le_bytes());
+    h.update(tag);
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+/// 파일 하나(또는 디렉터리 전체)의 종류·이름·내용을 해시에 넣는다 (#19).
+///
+/// - 없는 경로 / 빈 디렉터리 / 빈 파일은 서로 다른 태그로 구분한다. 예전에는
+///   없는 경로와 빈 디렉터리가 경로 글만 해시해 같은 서명이 됐다.
+/// - 디렉터리는 상대 경로 집합으로 기록한다. 심볼릭 링크 별칭으로 같은
+///   파일에 닿으면 닿은 상대 경로를 전부 집합으로 남기므로, `read_dir`
+///   순서나 어느 별칭을 먼저 만났는지에 따라 서명이 달라지지 않으면서
+///   파일 이름 교체도 서명에 반영된다. 빈 하위 디렉터리도 남는다.
+/// - 있는 경로를 읽지 못하면 오류다: 읽기 실패를 빼면 내용 교체가 서명에
+///   반영되지 않아 낡은 레코드 캐시를 재사용한다 (#760 리뷰).
 fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
-    h.update(p.as_bytes());
     let md = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if std::fs::symlink_metadata(p).is_ok() {
                 return Err(format!("{p}: {e}"));
             }
+            framed(h, b"path:missing", p.as_bytes());
             return Ok(());
         }
         Err(e) => return Err(format!("{p}: {e}")),
     };
-    if md.is_dir() {
-        let mut files: Vec<PathBuf> = vec![];
-        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
-        let mut stack = vec![PathBuf::from(p)];
-        while let Some(d) = stack.pop() {
-            let canon = std::fs::canonicalize(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            if !seen.insert(canon) {
-                continue;
-            }
-            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-            for e in rd {
-                let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
-                let path = e.path();
-                let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                if m.is_dir() {
-                    stack.push(path);
-                } else if m.is_file() {
-                    files.push(path);
-                } else {
-                    return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
-                }
-            }
-        }
-        files.sort();
-        for f in files {
-            h.update(f.to_string_lossy().as_bytes());
-            let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
-            h.update(Sha256::digest(&bytes));
-        }
-    } else if md.is_file() {
+    if md.is_file() {
         let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
-        h.update(Sha256::digest(&bytes));
-    } else {
+        framed(h, b"path:file", p.as_bytes());
+        framed(h, b"content", &Sha256::digest(&bytes));
+        return Ok(());
+    }
+    if !md.is_dir() {
         return Err(format!("{p}: 정규 파일이 아닙니다"));
+    }
+    // 상대 경로(바이트, `/` 구분) 집합으로 모은다. 같은 정규 파일(canonical)에
+    // 별칭 여러 개로 닿으면 닿은 상대 경로를 전부 남긴다.
+    // (상대 경로, 순환 절단된 조상 별칭이면 그 조상의 상대 경로)
+    let mut dirs: std::collections::BTreeSet<(Vec<u8>, Option<Vec<u8>>)> = Default::default();
+    let mut files: std::collections::BTreeMap<
+        PathBuf,
+        (std::collections::BTreeSet<Vec<u8>>, [u8; 32]),
+    > = Default::default();
+    // (실제 경로, 상대 경로, 조상 canonical 집합) — 별칭 디렉터리는 조상이
+    // 아닐 때만 내려가 순환을 끊되, 별칭 이름 자체는 dirs 에 남긴다.
+    let root_canon = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
+    let mut stack: Vec<(PathBuf, Vec<u8>, Vec<(PathBuf, Vec<u8>)>)> =
+        vec![(PathBuf::from(p), Vec::new(), vec![(root_canon, Vec::new())])];
+    let mut expansions = 0usize;
+    while let Some((dir, rel, ancestors)) = stack.pop() {
+        expansions += 1;
+        if expansions > 262_144 {
+            return Err(format!("{p}: 디렉터리 별칭이 너무 많아 서명을 확정할 수 없습니다"));
+        }
+        let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut entries: Vec<_> = Vec::new();
+        for e in rd {
+            entries.push(e.map_err(|e| format!("{}: {e}", dir.display()))?);
+        }
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let mut child_rel = rel.clone();
+            if !child_rel.is_empty() {
+                child_rel.push(b'/');
+            }
+            child_rel.extend_from_slice(e.file_name().as_encoded_bytes());
+            let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if m.is_dir() {
+                let canon = std::fs::canonicalize(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                // 조상을 가리키는 별칭은 순환이라 내려가지 않되, 어느 조상을
+                // 가리키는지를 기록한다: 빈 디렉터리나 다른 조상 별칭과
+                // 같은 서명으로 접히면 안 된다 (PR #114 nb-1).
+                match ancestors.iter().find(|(a, _)| *a == canon) {
+                    Some((_, ancestor_rel)) => {
+                        dirs.insert((child_rel, Some(ancestor_rel.clone())));
+                    }
+                    None => {
+                        dirs.insert((child_rel.clone(), None));
+                        let mut next = ancestors.clone();
+                        next.push((canon, child_rel.clone()));
+                        stack.push((path, child_rel, next));
+                    }
+                }
+            } else if m.is_file() {
+                let canon = std::fs::canonicalize(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                match files.get_mut(&canon) {
+                    Some((names, _)) => {
+                        names.insert(child_rel);
+                    }
+                    None => {
+                        let bytes =
+                            std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        let mut names = std::collections::BTreeSet::new();
+                        names.insert(child_rel);
+                        files.insert(canon, (names, Sha256::digest(&bytes).into()));
+                    }
+                }
+            } else {
+                return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
+            }
+        }
+    }
+    framed(h, b"path:dir", p.as_bytes());
+    h.update((dirs.len() as u64).to_le_bytes());
+    for (rel, ancestor_rel) in &dirs {
+        framed(h, b"dir-entry", rel);
+        match ancestor_rel {
+            Some(a) => framed(h, b"dir-alias-target", a),
+            None => framed(h, b"dir-plain", &[]),
+        }
+    }
+    // 파일은 이름 집합 순으로 정렬해 넣는다 (canonical 순서는 기계마다 다를 수 있다).
+    let mut file_entries: Vec<&(std::collections::BTreeSet<Vec<u8>>, [u8; 32])> =
+        files.values().collect();
+    file_entries.sort();
+    h.update((file_entries.len() as u64).to_le_bytes());
+    for (names, digest) in file_entries {
+        h.update((names.len() as u64).to_le_bytes());
+        for rel in names {
+            framed(h, b"file-entry", rel);
+        }
+        framed(h, b"content", digest);
     }
     Ok(())
 }
 
 /// 레코드 캐시 옵션 서명(앞 16자). `klaw-sem` `rec_opt_sig` 와 같은 해시를 내야 단독 `--rec-dir` 이
 /// 쓴 색인 항목을 본 경로가 캐시 히트로 본다 (#22).
+///
+/// 모든 칸은 유무 태그와 길이 프레임으로 구분한다 (#19): 옵션 부재, 빈 값,
+/// 빈 구간만 있는 `--ord-deleg ","`, 없는 파일, 빈 파일이 서로 접히지 않는다.
+/// `--knp-keep` 목록 내용도 포함한다: 유지 목록이 바뀌면 법령별 명사구 분석
+/// 범위가 달라지는데 예전에는 서명에 없어 낡은 레코드 캐시가 재사용됐다.
 #[allow(clippy::too_many_arguments)]
 pub fn opt_sig(
     version: &str,
@@ -1027,37 +1116,53 @@ pub fn opt_sig(
     kiwi_lib: Option<&str>,
     knp_collect: bool,
     ord_deleg: Option<&str>,
+    knp_keep: Option<&str>,
 ) -> R<String> {
     let mut h = Sha256::new();
-    h.update(b"ver=");
-    h.update(version.as_bytes());
-    h.update(b"\nknp=");
-    if let Some(p) = knp {
-        h.update(p.as_bytes());
-        match std::fs::read(p) {
-            Ok(bytes) => {
-                h.update(b":");
-                h.update(Sha256::digest(&bytes));
+    framed(&mut h, b"ver", version.as_bytes());
+    match knp {
+        None => framed(&mut h, b"knp:absent", &[]),
+        Some(p) => {
+            framed(&mut h, b"knp:present", p.as_bytes());
+            match std::fs::read(p) {
+                Ok(bytes) => framed(&mut h, b"content", &Sha256::digest(&bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // 깨진 심볼릭 링크는 부재가 아니라 설정 오류다 (PR #114 nb-2).
+                    if std::fs::symlink_metadata(p).is_ok() {
+                        return Err(format!("knp {p}: {e}"));
+                    }
+                    framed(&mut h, b"content:missing", &[])
+                }
+                Err(e) => return Err(format!("knp {p}: {e}")),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("knp {p}: {e}")),
         }
     }
-    h.update(b"\nkiwi-model=");
-    if let Some(p) = kiwi_model {
-        hash_path_into(&mut h, p)?;
-    }
-    h.update(b"\nkiwi-lib=");
-    if let Some(p) = kiwi_lib {
-        hash_path_into(&mut h, p)?;
-    }
-    h.update(b"\nknp-collect=");
-    h.update(if knp_collect { b"1" } else { b"0" });
-    h.update(b"\nord-deleg=");
-    if let Some(extra) = ord_deleg {
-        for p in extra.split(',') {
-            if !p.is_empty() {
+    for (tag, value) in [
+        (b"kiwi-model" as &[u8], kiwi_model),
+        (b"kiwi-lib" as &[u8], kiwi_lib),
+        (b"knp-keep" as &[u8], knp_keep),
+    ] {
+        match value {
+            None => framed(&mut h, tag, b"absent"),
+            Some(p) => {
+                framed(&mut h, tag, b"present");
                 hash_path_into(&mut h, p)?;
+            }
+        }
+    }
+    framed(&mut h, b"knp-collect", if knp_collect { b"1" } else { b"0" });
+    match ord_deleg {
+        None => framed(&mut h, b"ord-deleg:absent", &[]),
+        Some(extra) => {
+            let segments: Vec<&str> = extra.split(',').collect();
+            framed(&mut h, b"ord-deleg:present", &(segments.len() as u64).to_le_bytes());
+            for seg in segments {
+                if seg.is_empty() {
+                    framed(&mut h, b"ord-deleg:empty-segment", &[]);
+                } else {
+                    framed(&mut h, b"ord-deleg:segment", seg.as_bytes());
+                    hash_path_into(&mut h, seg)?;
+                }
             }
         }
     }

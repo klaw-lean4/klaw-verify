@@ -30,12 +30,14 @@ fn write_sem(dir: &Path, id: &str, sha: &str, version: &str) {
     std::fs::create_dir_all(dir.join("sem")).unwrap();
     let mut l = law(id);
     l["sha256"] = json!(sha);
+    let row_line = format!("{}\n", serde_json::to_string(&sem_row()).unwrap());
     let body = format!(
-        "{}\n{}\n",
+        "{}\n{}",
         serde_json::to_string(&json!({"_meta": true, "sha256": sha, "version": version,
-                "ast": klaw_rec::util::law_input_sig(&l), "rows": 1}))
+                "ast": klaw_rec::util::law_input_sig(&l), "rows": 1,
+                "rows_sha256": klaw_rec::util::sem_rows_sha256([row_line.as_bytes()])}))
             .unwrap(),
-        serde_json::to_string(&sem_row()).unwrap()
+        row_line
     );
     std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
 }
@@ -569,12 +571,13 @@ fn empty_or_all_failing_laws_and_dir_out_preserve_existing_out_904() {
 fn write_sem_for(dir: &Path, l: &Value, version: &str) {
     std::fs::create_dir_all(dir.join("sem")).unwrap();
     let id = l["id"].as_str().unwrap();
-    let rows: Vec<String> = vec![serde_json::to_string(&sem_row()).unwrap()];
+    let rows: Vec<String> = vec![format!("{}\n", serde_json::to_string(&sem_row()).unwrap())];
     let body = format!(
-        "{}\n{}\n",
+        "{}\n{}",
         serde_json::to_string(&json!({"_meta": true, "sha256": l["sha256"], "version": version,
-                "ast": klaw_rec::util::law_input_sig(l), "rows": rows.len()})).unwrap(),
-        rows.join("\n")
+                "ast": klaw_rec::util::law_input_sig(l), "rows": rows.len(),
+                "rows_sha256": klaw_rec::util::sem_rows_sha256(rows.iter().map(|r| r.as_bytes()))})).unwrap(),
+        rows.concat()
     );
     std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
 }
@@ -629,7 +632,7 @@ fn rec_dir_writes_index_with_klaw_sem_signature() {
     assert!(rec_dir.join("L1.pkl").exists(), "레코드 캐시 파일");
     let ver = recpkl::ver_of(rec_ver_json).unwrap();
     let idx = recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver).expect("index");
-    let opt = recpkl::opt_sig("v1", None, None, None, false, None).unwrap();
+    let opt = recpkl::opt_sig("v1", None, None, None, false, None, None).unwrap();
     let cs = recpkl::ctx_sig(&l, None, None).unwrap();
     let sig = P::Str(format!("{}|opt:{}", klaw_rec::util::law_input_sig(&l), opt));
     assert_eq!(idx.map.get("L1"), Some(&P::Tuple(vec![P::Str("abc".into()), cs, sig])), "klaw-sem rec_hit 와 같은 항목");
@@ -709,8 +712,15 @@ fn stale_sem_meta_rows_or_ast_is_an_error() {
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(lines(&o)[0]["err"].as_str().unwrap().contains("ast"), "{}", lines(&o)[0]);
-    // 양성: rows·ast 가 맞으면 처리한다
+    // 음성 (#19): rows·ast 가 맞아도 행 내용 해시가 없으면 거부한다
     write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1}));
+    let o = run(&d, &laws, &[]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("rows_sha256"), "{}", lines(&o)[0]);
+    // 양성: rows·ast·rows_sha256 이 맞으면 처리한다
+    let row_line = format!("{}\n", serde_json::to_string(&sem_row()).unwrap());
+    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1,
+        "rows_sha256": klaw_rec::util::sem_rows_sha256([row_line.as_bytes()])}));
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(lines(&o)[0]["err"].is_null());

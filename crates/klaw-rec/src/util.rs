@@ -1,10 +1,59 @@
 //! 파이썬 값 다루기: dict.get, 참거짓, 글자 단위 자르기, 공백 split.
 
 use klaw_xml::py::{decimal_value, is_space};
+use sha2::{Digest, Sha256};
 use num_bigint::BigInt;
 use serde_json::{Map, Value};
 
 pub type Obj = Map<String, Value>;
+
+/// sem 캐시 본문 행들의 내용 해시(`_meta.rows_sha256`, #19).
+/// 행 수(`rows`)만 대조하면 같은 행 수로 교체된 다른 법령 행·복제 행이 그대로
+/// 수용되므로, 생산자가 쓴 행 줄 바이트(개행 포함)를 길이 프레임으로 해시해
+/// 메타에 싣고 소비자가 다시 계산해 대조한다. 도메인 분리·행 수까지 포함한다.
+pub struct SemRowsSha256 {
+    h: Sha256,
+    n: u64,
+}
+
+impl Default for SemRowsSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SemRowsSha256 {
+    pub fn new() -> Self {
+        let mut h = Sha256::new();
+        h.update(b"klaw.sem.rows.v1\0");
+        Self { h, n: 0 }
+    }
+
+    /// 행 줄 하나(개행 포함 원문 바이트)를 넣는다.
+    pub fn update_line(&mut self, line: &[u8]) {
+        self.h.update((line.len() as u64).to_le_bytes());
+        self.h.update(line);
+        self.n += 1;
+    }
+
+    pub fn finish_hex(mut self) -> String {
+        self.h.update(self.n.to_le_bytes());
+        self.h
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+/// 행 줄 바이트 목록의 `rows_sha256` 을 한 번에 계산한다 (시험·생산자 공용).
+pub fn sem_rows_sha256<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> String {
+    let mut h = SemRowsSha256::new();
+    for line in lines {
+        h.update_line(line);
+    }
+    h.finish_hex()
+}
 pub type R<T> = Result<T, String>;
 
 /// 파이썬 참거짓

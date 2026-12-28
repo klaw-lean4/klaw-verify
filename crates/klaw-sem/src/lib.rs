@@ -14,9 +14,10 @@ pub mod unit_cas;
 
 use sha2::{Digest, Sha256};
 
-/// `ksemcheck.VERSION`: sha256(ksem.py + _ksem_fast.c(있으면) + SEM_FORMAT) 앞 16자리
-/// #103: no_sem_paras 게이트로 이유·전문 항 레코드가 사라지므로 구 캐시를 무효화한다.
-pub const SEM_FORMAT: &[u8] = b"sem-format-4";
+/// 버전 해시 형식 표지. #103(no_sem_paras 게이트)과 #19(파일 경계 프레이밍,
+/// `_meta.rows_sha256`)가 모두 들어가 형식을 올렸다: 옛 캐시는 버전 불일치로
+/// 전면 무효화된다(과잉 무효화 허용).
+pub const SEM_FORMAT: &[u8] = b"sem-format-5";
 
 /// 법령 id 는 출력 디렉터리의 파일 이름(`sem/<id>.jsonl`, `sem/_rec/<id>.pkl`)이 된다.
 /// 경로를 벗어나는 id 는 오류로 막는다 (#760).
@@ -49,16 +50,32 @@ pub fn two_axis_version(code_ver: &str, rules_ver: &str) -> Result<String, Strin
     Ok(format!("{code_ver}::{rules_ver}"))
 }
 
+/// 길이 프레임으로 한 칸을 해시에 넣는다: 경계 없는 이어붙임은 바이트를
+/// 칸 사이로 옮겨도 같은 해시가 되는 과소 무효화다 (#19).
+fn framed(h: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    h.update((tag.len() as u64).to_le_bytes());
+    h.update(tag);
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
 pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
     let mut h = Sha256::new();
-    h.update(std::fs::read(ksem_dir.join("ksem.py"))?);
+    framed(&mut h, b"ksem.py", &std::fs::read(ksem_dir.join("ksem.py"))?);
     // 없는 것(NotFound)과 읽지 못하는 것(권한 등)을 구분한다: 뒤엣것은 캐시 버전을 조용히 바꾼다 (#760).
+    // 부재와 빈 파일도 구분한다: 둘 다 아무것도 넣지 않으면 같은 버전이 된다 (#19).
     match std::fs::read(ksem_dir.join("_ksem_fast.c")) {
-        Ok(b) => h.update(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(b) => framed(&mut h, b"_ksem_fast.c:present", &b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 깨진 심볼릭 링크는 부재가 아니라 설정 오류다 (PR #114 nb-2).
+            if std::fs::symlink_metadata(ksem_dir.join("_ksem_fast.c")).is_ok() {
+                return Err(e);
+            }
+            framed(&mut h, b"_ksem_fast.c:absent", &[])
+        }
         Err(e) => return Err(e),
     }
-    h.update(SEM_FORMAT);
+    framed(&mut h, b"sem-format", SEM_FORMAT);
     let code_hex = h
         .finalize()
         .iter()
