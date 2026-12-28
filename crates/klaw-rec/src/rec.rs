@@ -502,21 +502,146 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             }
         }
     }
-    // 인용 뒤 괄호 블록을 모두 건너뛴 꼬리를 돌려준다. 닫히지 않은 약칭 괄호는
-    // 약칭 선언 끝(`한다|함`)까지만 건너뛰어 그 뒤 목적 꼬리를 본다 (#125 BLK-1 N4).
-    fn purpose_rest<'a>(after: &'a str, alias_block_rx: &fancy_regex::Regex) -> &'a str {
-        let (blocks, rest) = skip_bracket_blocks(after);
-        if blocks.is_empty() {
-            let t = rest.trim_start();
-            if t.starts_with(['(', '（', '[', '［']) {
-                if let Ok(Some(m)) = alias_block_rx.find(t) {
+    // 문자열 전체가 한 쌍의 괄호로 감싸여 있으면 바깥 괄호 한 겹을 벗긴다.
+    // `((이하 "법"이라 한다))`처럼 이중 괄호로 감싼 약칭 선언의 바깥 겹을
+    // 벗겨 안쪽 선언을 볼 수 있게 한다 (#125 nb-1). 감싸지 않았으면 원문 유지.
+    fn peel_one_wrapping_paren(s: &str) -> &str {
+        let t = s.trim();
+        let first = match t.chars().next() {
+            Some(c) if matches!(c, '(' | '（' | '[' | '［') => c,
+            _ => return s,
+        };
+        let last = match t.chars().last() {
+            Some(c) if matches!(c, ')' | '）' | ']' | '］') => c,
+            _ => return s,
+        };
+        let mut depth = 0i32;
+        for (i, ch) in t.char_indices() {
+            match ch {
+                '(' | '（' | '[' | '［' => depth += 1,
+                ')' | '）' | ']' | '］' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if i + ch.len_utf8() == t.len()
+                            && t.len() > first.len_utf8() + last.len_utf8()
+                        {
+                            return &t[first.len_utf8()..t.len() - last.len_utf8()];
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+    // 약칭 선언의 한정 여부를 판정한다: 조·항·호 등에 한정한 선언이면 true.
+    // `이하 이 조에서 "법"이라 한다`처럼 한정 표기가 있거나, 이중 괄호로 감싼
+    // 선언도 바깥 괄호를 벗겨 판정한다 (#125 nb-1).
+    fn alias_scope_in(s: &str, alias_block_rx: &fancy_regex::Regex) -> Option<bool> {
+        let scope_words = [
+            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서", "이절에서", "이관에서",
+            "이편에서",
+        ];
+        let mut cur = s;
+        for _ in 0..4 {
+            if let Ok(Some(ac)) = alias_block_rx.captures(cur) {
+                if ac.get(0).map(|m| m.start()) == Some(0) {
+                    let compact: String = cur.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    let scoped = matches!(
+                        ac.get(1).map(|m| m.as_str()),
+                        Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")
+                    ) || scope_words.iter().any(|w| compact.contains(w));
+                    return Some(scoped);
+                }
+            }
+            let next = peel_one_wrapping_paren(cur);
+            if next.len() == cur.len() {
+                break;
+            }
+            cur = next;
+        }
+        None
+    }
+    // 닫히지 않은 괄호로 시작하는 꼬리에서 약칭 선언을 찾는다.
+    // 반환: (한정 여부, 선언 끝(`한다|함`) 이후 꼬리). 선행 중첩 여는 괄호도
+    // 한 겹씩 벗겨 본다 (#125 nb-1).
+    fn unclosed_alias<'a>(
+        rest: &'a str,
+        alias_block_rx: &fancy_regex::Regex,
+    ) -> Option<(bool, &'a str)> {
+        let t = rest.trim_start();
+        if !t.starts_with(['(', '（', '[', '［']) {
+            return None;
+        }
+        let mut peeled = 0usize;
+        loop {
+            let cand = &t[peeled..];
+            if let Ok(Some(ac)) = alias_block_rx.captures(cand) {
+                if let Some(m) = ac.get(0) {
                     if m.start() == 0 {
-                        return &t[m.end()..];
+                        let compact: String =
+                            cand.chars().filter(|ch| !ch.is_whitespace()).collect();
+                        let scoped = matches!(
+                            ac.get(1).map(|g| g.as_str()),
+                            Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")
+                        ) || [
+                            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서", "이절에서",
+                            "이관에서", "이편에서",
+                        ]
+                        .iter()
+                        .any(|w| compact.contains(w));
+                        return Some((scoped, &t[peeled + m.end()..]));
                     }
                 }
             }
+            let first_len = cand.chars().next()?.len_utf8();
+            let after_first = cand[first_len..].trim_start();
+            if after_first.starts_with(['(', '（', '[', '［']) {
+                peeled = t.len() - after_first.len();
+            } else {
+                return None;
+            }
         }
-        rest
+    }
+    // 인용 직후의 약칭 선언 판정: 닫힌 균형 괄호 블록들(이중 괄호는 벗겨서)과
+    // 닫힌 블록 뒤에 오는 미닫힘 약칭 선언을 함께 본다. 전체 약칭 선언이
+    // 하나라도 있으면 한정 선언보다 우선한다 (#125 nb-1: 한정·전체 동시 선언).
+    // 반환: (전체 약칭 여부, 한정 약칭 여부).
+    fn quote_alias(after: &str, alias_block_rx: &fancy_regex::Regex) -> (bool, bool) {
+        let (blocks, rest) = skip_bracket_blocks(after);
+        let mut full = false;
+        let mut scoped = false;
+        for blk in &blocks {
+            if let Some(is_scoped) = alias_scope_in(blk, alias_block_rx) {
+                if is_scoped {
+                    scoped = true;
+                } else {
+                    full = true;
+                }
+            }
+        }
+        if let Some((is_scoped, _)) = unclosed_alias(rest, alias_block_rx) {
+            if is_scoped {
+                scoped = true;
+            } else {
+                full = true;
+            }
+        }
+        (full, scoped)
+    }
+    // 인용 뒤 괄호 블록을 모두 건너뛴 꼬리를 돌려준다. 닫히지 않은 약칭 괄호는
+    // 선행 닫힌 블록 유무와 무관하게 선언 끝(`한다|함`)까지 건너뛰어 그 뒤
+    // 목적 꼬리를 본다 (#125 BLK-1 N4·B1·B13·B16·B18).
+    fn purpose_rest<'a>(after: &'a str, alias_block_rx: &fancy_regex::Regex) -> &'a str {
+        let mut rest = after;
+        loop {
+            let (_, r) = skip_bracket_blocks(rest);
+            match unclosed_alias(r, alias_block_rx) {
+                Some((_, tail)) => rest = tail,
+                None => return r,
+            }
+        }
     }
     let mut alias_fams: Vec<String> = Vec::new();
     let mut early_alias_fams: Vec<String> = Vec::new();
@@ -567,21 +692,11 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         };
         for c in qrx.captures_iter(&body).flatten() {
             let quote = c.get(0).unwrap();
-            let (blocks, _) = skip_bracket_blocks(&body[quote.end()..]);
-            // 약칭 선언은 닫힌 균형 괄호 블록 안에서만 인정한다. 선행 중첩
-            // 블록과 미닫힘 괄호 비대칭을 제거한다 (#125 BLK-1).
-            let mut declared = false;
-            let mut scoped = false;
-            for blk in &blocks {
-                if let Ok(Some(ac)) = alias_block_rx.captures(blk) {
-                    declared = true;
-                    // `이하 이 조에서 "법"` 같은 한정 약칭은 모법 선언이 아니다.
-                    if matches!(ac.get(1).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
-                        scoped = true;
-                    }
-                }
-            }
-            if !declared || scoped {
+            // 약칭 선언은 닫힌 균형 괄호 블록과, 닫힌 블록 뒤 미닫힘 약칭
+            // 선언(`(이하 "법"이라 한다` 처럼 닫히지 않은 것) 모두에서 인정한다.
+            // 한정·전체 선언이 함께 있으면 전체 약칭을 채택한다 (#125 nb-1).
+            let (full, _scoped) = quote_alias(&body[quote.end()..], alias_block_rx);
+            if !full {
                 continue;
             }
             // 제1·2조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
@@ -611,22 +726,13 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     // 닫는 낫표 뒤 괄호 삽입(`(이하 같다)`, 한정 약칭)이 있어도
                     // 그 뒤를 보고, 조·항·호·목·장·절·관·편 한정 약칭이 붙은
                     // 인용은 목적 구절이 없어도 제1조 후보에서 뺀다 (#123 blk-1).
-                    let (blocks, _) =
-                        skip_bracket_blocks(&body[c.get(0).unwrap().end()..]);
-                    let scoped_alias = blocks.iter().any(|inner| {
-                        let compact: String =
-                            inner.chars().filter(|ch| !ch.is_whitespace()).collect();
-                        [
-                            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서",
-                            "이절에서", "이관에서", "이편에서",
-                        ]
-                        .iter()
-                        .any(|scope| compact.contains(scope))
-                    });
-                    if scoped_alias {
+                    let after = &body[c.get(0).unwrap().end()..];
+                    let (full, scoped) = quote_alias(after, alias_block_rx);
+                    // 전체 약칭이 함께 선언됐으면 한정 약칭으로 빼지 않는다 (#125 nb-1).
+                    if !full && scoped {
                         continue;
                     }
-                    let rest = purpose_rest(&body[c.get(0).unwrap().end()..], alias_block_rx);
+                    let rest = purpose_rest(after, alias_block_rx);
                     if purpose_tail(rest) {
                         continue;
                     }
