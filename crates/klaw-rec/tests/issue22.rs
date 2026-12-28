@@ -668,3 +668,39 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
     ]));
     assert_eq!(law_ctx(&art5_purpose, None, None).unwrap().fam, "국가공무원법");
 }
+
+#[test]
+fn issue125_delta_nested_paren_and_purpose_tail_symmetry() {
+    let mk = |arts: Value| {
+        json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
+               "articles": arts})
+    };
+    let art = |code: i64, text: &str| {
+        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    };
+    // (#125 BLK-1 N6) 선행 중첩 괄호 블록 뒤 약칭 선언도 모법 전체 약칭으로 수집한다.
+    let nested = mk(json!([
+        art(1000, "이 영은 「국가공무원법」(법률 제1000호(일부개정))(이하 \"법\"이라 한다)에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
+        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+    ]));
+    assert_eq!(law_ctx(&nested, None, None).unwrap().fam, "국가공무원법");
+    // (#125 BLK-1 N4) 닫히지 않은 약칭 괄호의 목적 전용 인용은 위임 모법을 탈취하지 않는다.
+    let unclosed = mk(json!([
+        art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다 의 목적을 달성하고 「국가공무원법」에서 위임된 사항을 규정한다.")
+    ]));
+    assert_eq!(law_ctx(&unclosed, None, None).unwrap().fam, "국가공무원법");
+    // (#125 BLK-2) 목적·취지 무조사·어절 접두 대칭: 목적 전용 인용은 모법이 아니다.
+    for text in [
+        "이 영은 「지방공무원법」 목적과 취지에 부합하도록 필요한 사항을 규정한다.",
+        "이 영은 「지방공무원법」 취지에 부합하도록 필요한 사항을 규정한다.",
+        "이 영은 「지방공무원법」의 취지 구현을 위하여 필요한 사항을 규정한다.",
+    ] {
+        let law = mk(json!([art(1000, text)]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "시험보수규정", "{text}");
+    }
+    // 양성 대조: 복합명사(`취지부동산`)는 목적·취지 인용이 아니다.
+    let chwiji_obj = mk(json!([
+        art(1000, "이 영은 「국가공무원법」의 취지부동산을 관리하기 위하여 필요한 사항을 규정한다.")
+    ]));
+    assert_eq!(law_ctx(&chwiji_obj, None, None).unwrap().fam, "국가공무원법");
+}

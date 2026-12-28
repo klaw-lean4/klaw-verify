@@ -456,10 +456,12 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         }
     }
     static LAW_QUOTE_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
-    static LAW_ALIAS_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    static ALIAS_BLOCK_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
     let qrx = LAW_QUOTE_RX.get_or_init(|| fancy_regex::Regex::new(r"「([^」]{1,80})」").unwrap());
-    let arx = LAW_ALIAS_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*(?:[\(（][^)）]*[)）]\s*|[\[［][^\]］]*[\]］]\s*)*[\(\[（［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+    // 닫힌 균형 괄호 블록 안에서 시작하는 약칭 선언 (#125 BLK-1: 정규식이 블록
+    // 스캐너와 같은 문법으로만 매칭하도록 `「법」` 인용과 분리한다).
+    let alias_block_rx = ALIAS_BLOCK_RX.get_or_init(|| {
+        fancy_regex::Regex::new(r#"(?s)^\s*[\(（\[［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
     });
     // 약칭 후보는 첫 적중으로 확정하지 않는다 (#22): 조·항·호 한정 약칭은
     // 법령 전체 모법 선언이 아니고, 서로 다른 법의 법령 전체 약칭이 여럿이면
@@ -500,6 +502,22 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             }
         }
     }
+    // 인용 뒤 괄호 블록을 모두 건너뛴 꼬리를 돌려준다. 닫히지 않은 약칭 괄호는
+    // 약칭 선언 끝(`한다|함`)까지만 건너뛰어 그 뒤 목적 꼬리를 본다 (#125 BLK-1 N4).
+    fn purpose_rest<'a>(after: &'a str, alias_block_rx: &fancy_regex::Regex) -> &'a str {
+        let (blocks, rest) = skip_bracket_blocks(after);
+        if blocks.is_empty() {
+            let t = rest.trim_start();
+            if t.starts_with(['(', '（', '[', '［']) {
+                if let Ok(Some(m)) = alias_block_rx.find(t) {
+                    if m.start() == 0 {
+                        return &t[m.end()..];
+                    }
+                }
+            }
+        }
+        rest
+    }
     let mut alias_fams: Vec<String> = Vec::new();
     let mut early_alias_fams: Vec<String> = Vec::new();
     let mut cands: Vec<String> = Vec::new();
@@ -530,52 +548,47 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 .collect();
             // 단일 음절 접두(`부`·`과`·`위`)는 `목적부동산`·`목적과제`·
             // `목적위반` 같은 복합명사까지 목적 인용으로 오판하므로
-            // 어절 단위 접두만 인정한다.
-            let after_mokjeok = tail.strip_prefix("의목적");
-            let mokjeok = match after_mokjeok {
-                Some(t) => {
-                    t.is_empty()
-                        || t.starts_with(['을', '에'])
-                        || ["달성", "부합", "과취지", "및취지", "구현", "실현"]
-                            .iter()
-                            .any(|p| t.starts_with(p))
-                }
-                None => {
-                    tail.starts_with("목적을달성")
-                        || tail.starts_with("목적달성")
-                        || tail.starts_with("목적에부합")
-                        || tail.starts_with("목적및취지")
-                        || tail.starts_with("목적구현")
-                        || tail.starts_with("목적실현")
-                }
+            // 어절 단위 접두만 인정한다. `목적`·`취지` 두 갈래에 같은 후행
+            // 규칙을 적용해 무조사·어절 접두 비대칭을 없앤다 (#125 BLK-2).
+            let (has_ui, s) = match tail.strip_prefix("의") {
+                Some(r) => (true, r),
+                None => (false, tail.as_str()),
             };
-            let chwiji = match tail.strip_prefix("의취지") {
-                Some(t) => {
-                    t.is_empty()
-                        || t.starts_with(['에', '를', '와'])
-                        || ["부합", "및목적", "과목적"].iter().any(|p| t.starts_with(p))
-                }
-                None => false,
+            let follows = |t: &str| -> bool {
+                (has_ui && t.is_empty())
+                    || t.starts_with(['을', '를', '에', '와'])
+                    || ["달성", "부합", "구현", "실현", "과취지", "및취지", "와목적", "과목적", "및목적"]
+                        .iter()
+                        .any(|p| t.starts_with(p))
             };
+            let mokjeok = s.strip_prefix("목적").is_some_and(|t| follows(t) || t.starts_with("달성"));
+            let chwiji = s.strip_prefix("취지").is_some_and(follows);
             mokjeok || chwiji
         };
-        for c in arx.captures_iter(&body).flatten() {
-            // `이하 이 조에서 "법"` 같은 한정 약칭은 모법 선언이 아니다.
-            if matches!(c.get(2).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
+        for c in qrx.captures_iter(&body).flatten() {
+            let quote = c.get(0).unwrap();
+            let (blocks, _) = skip_bracket_blocks(&body[quote.end()..]);
+            // 약칭 선언은 닫힌 균형 괄호 블록 안에서만 인정한다. 선행 중첩
+            // 블록과 미닫힘 괄호 비대칭을 제거한다 (#125 BLK-1).
+            let mut declared = false;
+            let mut scoped = false;
+            for blk in &blocks {
+                if let Ok(Some(ac)) = alias_block_rx.captures(blk) {
+                    declared = true;
+                    // `이하 이 조에서 "법"` 같은 한정 약칭은 모법 선언이 아니다.
+                    if matches!(ac.get(1).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
+                        scoped = true;
+                    }
+                }
+            }
+            if !declared || scoped {
                 continue;
             }
             // 제1·2조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
-            // 약칭 정규식 매칭 끝(`한다|함`)이 아니라 닫는 낫표 뒤 연속
-            // 괄호 블록을 모두 건너뛴 꼬리로 판정한다. 제3조 이후 운용
-            // 조항의 약칭 선언은 목적 구절이 붙어도 법령 전체 약칭 근거로
-            // 유지한다(실제 모법 누락 방지).
             if (1000..3000).contains(&code) {
-                if let Some(m) = c.get(1) {
-                    let quote_end = m.end() + '」'.len_utf8();
-                    let (_, rest) = skip_bracket_blocks(&body[quote_end..]);
-                    if purpose_tail(rest) {
-                        continue;
-                    }
+                let rest = purpose_rest(&body[quote.end()..], alias_block_rx);
+                if purpose_tail(rest) {
+                    continue;
                 }
             }
             if let Some(m) = c.get(1) {
@@ -598,7 +611,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     // 닫는 낫표 뒤 괄호 삽입(`(이하 같다)`, 한정 약칭)이 있어도
                     // 그 뒤를 보고, 조·항·호·목·장·절·관·편 한정 약칭이 붙은
                     // 인용은 목적 구절이 없어도 제1조 후보에서 뺀다 (#123 blk-1).
-                    let (blocks, rest) =
+                    let (blocks, _) =
                         skip_bracket_blocks(&body[c.get(0).unwrap().end()..]);
                     let scoped_alias = blocks.iter().any(|inner| {
                         let compact: String =
@@ -613,6 +626,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     if scoped_alias {
                         continue;
                     }
+                    let rest = purpose_rest(&body[c.get(0).unwrap().end()..], alias_block_rx);
                     if purpose_tail(rest) {
                         continue;
                     }
