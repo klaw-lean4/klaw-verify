@@ -1,0 +1,31 @@
+[package]
+name = "klaw-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "구조 검사(ksem/klawc.py check, detc_check) 포팅"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-check"
+path = "src/main.rs"
+
+[dependencies]
+fancy-regex.workspace = true
+indexmap.workspace = true
+klaw-spec.workspace = true
+klaw-xml.workspace = true
+libc.workspace = true
+rayon.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true

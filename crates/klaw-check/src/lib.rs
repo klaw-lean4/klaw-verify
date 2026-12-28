@@ -1,0 +1,10170 @@
+//! klaw-check: `ksem/klawc.py` 의 3단계 구조 검사를 Rust 로 옮긴 것.
+//!
+//! 옮긴 함수: `art_matches`, `ref_resolves`, `index`, `check`(안의 `_after`, `_art_after`, `plabel` 포함),
+//! `ymd`, `last_amend_date`, `tarjan`(= `analysis.sccs`), `detc_check`.
+//! 같은 입력에서 파이썬과 같은 결함 목록(키·키 순서·값·형·차례)과, `check` 가 인용 dict 에 남기는 변경
+//! (`status`, 대안 법령으로 바꾼 `dst`·`dst_name`·`status_note`)을 낸다. 결정적 코드만 쓴다.
+
+pub mod expc;
+pub mod nonprint;
+pub mod py;
+pub mod signals;
+
+pub use expc::{expc_bytes_tracked, expc_file, ExpcBynameHit, ExpcFileOut, ExpcWitness};
+
+use indexmap::{IndexMap, IndexSet};
+use py::*;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+pub use serde_json;
+use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
+
+pub type R<T> = Result<T, String>;
+pub(crate) type Obj = Map<String, Value>;
+
+const GANADA: &[&str] = &[
+    "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하", "거", "너",
+    "더", "러", "머", "버", "서", "어", "저", "처", "커", "터", "퍼", "허",
+];
+
+// ------------------------------------------------------------ 정규식 (klawc.py 와 같은 이름)
+
+pub(crate) fn rx(pat: &str) -> Regex {
+    regex::RegexBuilder::new(&pyre(pat)).size_limit(1 << 26).build().unwrap_or_else(|e| panic!("{pat}: {e}"))
+}
+
+macro_rules! re_static {
+    ($name:ident, $pat:expr) => {
+        fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| rx($pat))
+        }
+    };
+    (pub(crate) $name:ident, $pat:expr) => {
+        pub(crate) fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| rx($pat))
+        }
+    };
+}
+
+// #583: 병렬(`와`·`과`·`또는`·`이나`·`나`)·범위(`내지`·`에서 … 까지`·`∼`·`–`)·상대 하위 단위(`제1항 및 제2항`, `제1호 및 제2호`)와 `적용한다` 지원.
+re_static!(
+    add_amend,
+    r"((?:제\s*\d+\s*조(?:\s*의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:\s*의\s*\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?(?:\s*(?:본문|단서|전단|후단|각\s*(?:호|목)(?:\s*외의\s*부분)?))?)(?:\s*(?:까지\s*)?(?:및|또는|와|과|이나|나|,|·|ㆍ|부터|에서|내지|~|∼|～|–|—|-)\s*(?:같은\s*(?:조|항|호)\s*)?(?:제\s*\d+\s*조(?:\s*의\s*\d+)?(?:\s*제\s*\d+\s*항)?(?:\s*제\s*\d+\s*호(?:\s*의\s*\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|제\s*\d+\s*항(?:\s*제\s*\d+\s*호(?:\s*의\s*\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|제\s*\d+\s*호(?:\s*의\s*\d+)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)(?:\s*(?:본문|단서|전단|후단|각\s*(?:호|목)(?:\s*외의\s*부분)?))?)*(?:\s*까지)?)\s*의\s*개정\s*규정"
+);
+re_static!(
+    add_eff,
+    r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*(?:시행|적용|\z)"
+);
+re_static!(
+    add_unit_rx,
+    r"(?:제\s*(\d+)\s*조(?:\s*의\s*(\d+))?(?:\s*제\s*(\d+)\s*항)?(?:\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?)?(?:\s*([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?|제\s*(\d+)\s*항(?:\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?)?(?:\s*([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?|제\s*(\d+)\s*호(?:\s*의\s*(\d+))?(?:\s*([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?|([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)"
+);
+re_static!(add_art_head_rx, r"제\d+조(?:의\d+)?\s*\(([^)]*)\)");
+// 부칙 조 경계 (#600): 문장·줄 첫머리의 제목 없는 조문과 새 부칙 머리.
+// 문장 중간의 조문 인용(`다만, 제99조의 개정규정은 ...`)은 첫머리가 아니라 경계가 아니고,
+// 타법 개정 지시문의 대상 조문(`제5조 중 "..."을 ...`)은 `add_art_boundaries` 가 걸러 낸다.
+re_static!(
+    add_art_bare_rx,
+    r"(?m)^[^\S\n]*(제\d+조(?:의\d+)?)(?:[^\S\n]+|$)"
+);
+re_static!(add_addendum_head_rx, r"(?m)^[^\S\n]*부칙(?:[^\S\n]|<|$)");
+re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
+re_static!(
+    amend_mark,
+    r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]"
+);
+re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
+re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)");
+re_static!(pub(crate) detc_art_rx, r"제(\d+)조(?:의(\d+))?");
+re_static!(detc_phrase_rx, r#"[‘“"']([^’”"'\n]{2,200})[’”"']"#);
+re_static!(pub(crate) detc_old_rx, r"^\s*\([^()]*전의\s*것");
+re_static!(
+    pub(crate) detc_rel_head_rx,
+    r"^\s*(?:같은\s*(?:조|항|호)\s*)?(?:제\s*(\d+)\s*항(?:\s*(?:전문|후문|본문|단서|전단|후단))?)?\s*(?:제\s*(\d+)\s*호(?:\s*의\s*(\d+))?)?"
+);
+re_static!(
+    detc_rel_step_rx,
+    r"^\s*(?:까지\s*)?(?P<sep>부터|에서|내지|~|∼|～|–|—|-|및|또는|와|과|이나|나|,|·|ㆍ)\s*(?:같은\s*(?:조|항|호)\s*)?(?:제\s*(?P<p>\d+)\s*항(?:\s*(?:전문|후문|본문|단서|전단|후단))?(?:\s*제\s*(?P<pi>\d+)\s*호(?:\s*의\s*(?P<pib>\d+))?)?|제\s*(?P<i>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?|(?P<monly>[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)"
+);
+re_static!(pub(crate) detc_partial_rx, r"중|가운데|부분|전단|후단|전문|후문|본문|단서");
+re_static!(pub(crate) detc_addenda_rx, r"부칙\s*\z");
+re_static!(detc_interim_stop, r"적용을\s*중지");
+re_static!(detc_interim_cont, r"계속\s*적용");
+re_static!(case_no_rx, r"\d{2,4}헌[가-힣]{1,2}\d+");
+re_static!(item_prefix_rx, r"^\s*\d+(?:의\d+)?\.\s*");
+re_static!(
+    mok_prefix_rx,
+    r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*"
+);
+re_static!(
+    deleted_rx,
+    r"^\s*(?:제\d+조(?:의\d+)?\s*)?삭제\s*(?:<[^>]*>|\[[^\]]*\]|\([^)]*\)|\s)*\z"
+);
+
+pub(crate) fn frx(pat: &str) -> fancy_regex::Regex {
+    fancy_regex::RegexBuilder::new(&pyre(pat))
+        .backtrack_limit(10_000_000)
+        .build()
+        .unwrap_or_else(|e| panic!("fancy_regex {pat}: {e}"))
+}
+
+fn detc_rulings() -> &'static [(&'static str, fancy_regex::Regex)] {
+    static R: OnceLock<Vec<(&'static str, fancy_regex::Regex)>> = OnceLock::new();
+    R.get_or_init(|| {
+        vec![
+            (
+                "한정위헌",
+                frx(r"해석하는\s*한\s*헌법에\s*위반(?:된다|되고|되며)(?!고)"),
+            ),
+            (
+                "한정합헌",
+                frx(r"해석하는\s*한\s*헌법에\s*위반되지\s*아니(?:한다|하고|하며)"),
+            ),
+            (
+                "위헌선언불가",
+                frx(r"헌법에\s*위반된다고\s*선언할\s*수\s*없"),
+            ),
+            ("합헌", frx(r"헌법에\s*위반되지\s*아니(?:한다|하고|하며)")),
+            ("위헌", frx(r"헌법에\s*위반(?:된다|되고|되며)(?!고)")),
+            (
+                "헌법불합치",
+                frx(r"헌법에\s*합치(?:되지|하지)\s*아니(?:한다|하나|하고|하므로|하며)"),
+            ),
+        ]
+    })
+}
+
+fn detc_jumun_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        let dh = r"[^\S\n]*";
+        let pat = format!(
+            r"(?s)(?:[\[【]{dh}주{dh}문{dh}[\]】]|(?:^|\n){dh}주{dh}문(?=[^\S\n]|\n))(.*?)(?=[\[【]{dh}이{dh}유{dh}[\]】]|\n{dh}이{dh}유(?:{dh}\n|[^\S\n]{{2,}}|[^\S\n]+\d)|\z)"
+        );
+        frx(&pat)
+    })
+}
+
+fn detc_sent_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r"(?<=다)\.(?=\s|\z)|(?<=[고며])\s*,(?=\s)|(?<=아니하고|아니하며|위반되고|위반되며)(?=\s)|;|\n(?=\s*\d+\.\s)")
+    })
+}
+
+pub(crate) fn detc_gu_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| frx(r"(?<![가-힣])구\s*\z"))
+}
+
+pub(crate) fn detc_qual_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| frx(r"(?<![가-힣])(?:중|가운데)(?![가-힣])"))
+}
+
+pub(crate) fn detc_unit_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r",|[·ㆍ]|(?<![가-힣])및(?![가-힣])|(?<=[조항호목0-9]|부분)(?:과|와)(?=\s)")
+    })
+}
+
+fn detc_mask_rxs() -> &'static [Regex] {
+    static R: OnceLock<Vec<Regex>> = OnceLock::new();
+    R.get_or_init(|| {
+        vec![
+            rx(r"‘[^’]*’"),
+            rx(r"“[^”]*”"),
+            rx(r#""[^"\n]*""#),
+            rx(r"'[^'\n]*'"),
+        ]
+    })
+}
+
+/// `re.split(r"(?<=다)\.\s*|시행하고,|시행하며,", s)` (뒤보기를 손으로)
+fn add_sent_split(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut piece_start = 0;
+    let mut prev: Option<char> = None;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let mut end = None;
+        if c == '.' && prev == Some('다') {
+            let mut e = i + 1;
+            while let Some(&(j, d)) = it.peek() {
+                if is_space(d) {
+                    e = j + d.len_utf8();
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+            end = Some(e);
+        } else if (c == '시'
+            && (s[i..].starts_with("시행하고,") || s[i..].starts_with("시행하며,")))
+            || (c == '적' && (s[i..].starts_with("적용하고,") || s[i..].starts_with("적용하며,")))
+        {
+            let e = i + "시행하고,".len();
+            while let Some(&(j, _)) = it.peek() {
+                if j < e {
+                    it.next();
+                } else {
+                    break;
+                }
+            }
+            end = Some(e);
+        }
+        if let Some(e) = end {
+            out.push(&s[piece_start..i]);
+            piece_start = e;
+            // 맞은 조각의 마지막 글자가 다음 뒤보기의 '앞 글자'다
+            prev = s[..e].chars().next_back();
+        } else {
+            prev = Some(c);
+        }
+    }
+    out.push(&s[piece_start..]);
+    out
+}
+
+/// 부칙 한 절 안의 조 경계: (문자 위치, 타법개정 조인가)
+///
+/// - 제목 있는 조문(`제1조(다른 법률의 개정)`)은 절 안 어디에 있어도 경계다.
+/// - 제목 없는 조문(`제2조 이 법은 ...`)과 새 부칙 머리(`부칙 <법률 ...>`)는 줄·절 첫머리에서만 경계다.
+///   문장 중간의 조문 인용(`다만, 제99조의 개정규정은 ...`)과 타법 개정 지시문의 대상 조문
+///   (`제5조 중 "..."을 ...`)을 조 경계로 오인하면 타법개정 상태가 엉뚱하게 끝난다 (#600).
+fn add_art_boundaries(sent: &str) -> Vec<(usize, bool)> {
+    let mut b: Vec<(usize, bool)> = Vec::new();
+    for c in add_art_head_rx().captures_iter(sent) {
+        let ttl = c.get(1).map_or("", |g| g.as_str());
+        let is_other = ttl.contains("다른") && (ttl.contains("개정") || ttl.contains("폐지"));
+        b.push((c.get(0).unwrap().start(), is_other));
+    }
+    for m in add_art_bare_rx().captures_iter(sent) {
+        // 조 번호 뒤 같은 줄 나머지가 타법 개정 지시문이면(`제5조 중 "..."을 ...`) 조 표제가 아니다
+        let tail = &sent[m.get(0).unwrap().end()..];
+        let rest = tail[..tail.find('\n').unwrap_or(tail.len())].trim_start();
+        if is_amend_directive(rest) {
+            continue;
+        }
+        b.push((m.get(0).unwrap().start(), false));
+    }
+    for m in add_addendum_head_rx().find_iter(sent) {
+        b.push((m.start(), false));
+    }
+    // 같은 자리에 겹치면 먼저 넣은 제목 있는 경계를 남긴다
+    b.sort_by_key(|&(p, _)| p);
+    b.dedup_by_key(|(p, _)| *p);
+    b
+}
+
+/// 타법 개정 지시문의 대상 조문 꼴인가: `제5조 중 "..."을 "..."로 한다`, `제5조부터 ...`
+fn is_amend_directive(rest: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "중", "부터", "까지", "및", "또는", "각", "본문", "전단", "후단", "단서",
+    ];
+    if WORDS.iter().any(|w| rest.starts_with(w)) {
+        return true;
+    }
+    let mut ch = rest.chars();
+    matches!(ch.next(), Some('제')) && ch.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+// ------------------------------------------------------------ 입력 (법령 JSON 가운데 검사에 쓰는 것만)
+
+fn null() -> Value {
+    Value::Null
+}
+fn empty_str() -> Value {
+    Value::String(String::new())
+}
+fn false_v() -> Value {
+    Value::Bool(false)
+}
+
+#[derive(Deserialize)]
+struct SubIn {
+    no: Value,
+    #[serde(default = "empty_str")]
+    text: Value,
+    #[serde(default = "false_v")]
+    deleted: Value,
+}
+#[derive(Deserialize)]
+struct ItemIn {
+    no: Value,
+    #[serde(default = "empty_str")]
+    text: Value,
+    #[serde(default)]
+    subs: Vec<SubIn>,
+    #[serde(default = "false_v")]
+    deleted: Value,
+}
+#[derive(Deserialize)]
+struct ParaIn {
+    no: Value,
+    #[serde(default = "null")]
+    deleted: Value,
+    #[serde(default = "empty_str")]
+    text: Value,
+    #[serde(default)]
+    items: Vec<ItemIn>,
+}
+#[derive(Deserialize)]
+struct ArtIn {
+    code: Value,
+    #[serde(default = "false_v")]
+    deleted: Value,
+    /// 별표·관계 문서·영문법령 조의 자리 표지 (#841). 본문 자리는 제목·영문이라 문언 신호 대상이 아니다.
+    #[serde(default = "false_v")]
+    no_sem: Value,
+    #[serde(default = "null")]
+    effective: Value,
+    #[serde(default = "empty_str")]
+    text: Value,
+    #[serde(default)]
+    paras: Vec<ParaIn>,
+    #[serde(default = "empty_str")]
+    note_date: Value,
+    #[serde(default = "null")]
+    note_detc: Value,
+}
+#[derive(Deserialize)]
+struct AnnexIn {
+    kind: Value,
+    code: Value,
+}
+#[derive(Deserialize)]
+pub struct LawIn {
+    id: String,
+    name: String,
+    #[serde(default = "null")]
+    context: Value,
+    #[serde(default = "null")]
+    effective: Value,
+    /// 조문 목록. 빠지면(오타 `artikles` 등) 조문 없는 법령으로 조용히 성공하지 않도록 필수로 받는다 (#766).
+    articles: Vec<ArtIn>,
+    #[serde(default)]
+    annexes: Vec<AnnexIn>,
+    #[serde(default = "false_v")]
+    annex_unsure: Value,
+    #[serde(default = "null")]
+    annex_known: Value,
+    #[serde(default = "null")]
+    addendum: Value,
+    #[serde(default = "empty_str")]
+    addendum_date: Value,
+    #[serde(default = "empty_str")]
+    base_date: Value,
+    /// parse_law_xml 이 모든 부칙에서 뽑은 문언 신호 (d, 종류, 내용, 원문 조각) (#142)
+    #[serde(default = "null")]
+    add_signals: Value,
+    #[serde(default = "null")]
+    eff_clause: Value,
+    #[serde(default = "null")]
+    expiry: Value,
+    #[serde(default = "null")]
+    doc: Value,
+    #[serde(default = "empty_str")]
+    doc_date: Value,
+    #[serde(default = "empty_str")]
+    reg_date: Value,
+    #[serde(default = "false_v")]
+    old_version: Value,
+    #[serde(default = "null")]
+    kind: Value,
+    #[serde(default = "null")]
+    mst: Value,
+    /// `klaw-xml` 공포일·발령일. 행정규칙의 두 판본을 가르는 실제 판본 칸 (#2 BLK-1).
+    #[serde(default = "null")]
+    prom_date: Value,
+}
+
+/// klaw-xml parse 출력 한 줄 `{"file", "law", "err"}`
+#[derive(Deserialize)]
+pub struct Wrapped {
+    pub law: Option<LawIn>,
+    #[serde(default)]
+    pub err: Option<Value>,
+}
+
+impl Wrapped {
+    /// wrapped 줄에 비어 있지 않은 `err` 가 실려 있으면 오류 메시지를 돌려준다 (#634).
+    ///
+    /// 빈 비문자열(`err: 0`, `false`, `[]`, `{}`)은 파이썬 참거짓으로 거짓이라 오류가 아니다 (#766).
+    pub fn err_message(&self) -> Option<String> {
+        match self.err.as_ref() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(v) if !truthy(v) => None,
+            Some(v) => Some(format!("err 칸의 값이 문자열이 아니다: {v}")),
+        }
+    }
+}
+
+/// JSON 한 줄의 같은 객체 안에 같은 키가 두 번 나오는지 본다 (#766).
+/// `serde_json` 은 중복 키에서 마지막 값을 조용히 쓰므로, 경계에서 먼저 드러낸다.
+/// 키를 찾으면 `Some(키)`, 없으면 None. JSON 모양이 깨졌으면 Err(그 판단은 serde 가 한다).
+pub fn dup_key(line: &str) -> R<Option<String>> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut dup = None;
+    scan_json_value(b, &mut i, &mut dup)?;
+    Ok(dup)
+}
+
+fn json_skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+/// 키 문자열의 내용 구간(따옴표 사이)만 돌려준다. 이스케이프는 그대로 둔 채 건너뛴다
+/// (같은 이스케이프 표기끼리는 바이트 비교로 충분하고, 다르면 `key_decoded` 로 견준다).
+fn json_key_span<'a>(b: &'a [u8], i: &mut usize) -> R<&'a [u8]> {
+    if b.get(*i) != Some(&b'"') {
+        return Err("JSON 키가 문자열이 아니다".into());
+    }
+    *i += 1;
+    let st = *i;
+    while *i < b.len() {
+        match b[*i] {
+            b'"' => {
+                let raw = &b[st..*i];
+                *i += 1;
+                return Ok(raw);
+            }
+            b'\\' => *i += 2,
+            _ => *i += 1,
+        }
+    }
+    Err("JSON 문자열이 닫히지 않았다".into())
+}
+
+fn json_key_decoded(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&e) = raw.get(i) else { break };
+        match e {
+            b'"' => out.push(b'"'),
+            b'\\' => out.push(b'\\'),
+            b'/' => out.push(b'/'),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                let hex = std::str::from_utf8(raw.get(i + 1..i + 5).unwrap_or(b"")).unwrap_or("");
+                let v = u32::from_str_radix(hex, 16).unwrap_or(0xFFFD);
+                // 서로게이트 쌍(\ud83d\ude00)은 실제 문자(😀)와 같은 키다.
+                let mut paired = None;
+                if (0xD800..0xDC00).contains(&v)
+                    && raw.get(i + 5) == Some(&b'\\')
+                    && raw.get(i + 6) == Some(&b'u')
+                {
+                    let hex2 =
+                        std::str::from_utf8(raw.get(i + 7..i + 11).unwrap_or(b"")).unwrap_or("");
+                    if let Ok(lo) = u32::from_str_radix(hex2, 16) {
+                        if (0xDC00..0xE000).contains(&lo) {
+                            paired = char::from_u32(0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00));
+                        }
+                    }
+                }
+                let c = paired.or_else(|| char::from_u32(v)).unwrap_or('\u{fffd}');
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                i += 4;
+                if paired.is_some() {
+                    i += 6;
+                }
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn json_key_eq(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.contains(&b'\\') && !b.contains(&b'\\') {
+        return false;
+    }
+    json_key_decoded(a) == json_key_decoded(b)
+}
+
+/// 객체 하나의 키들. 흔한 경우(적은 수의 키)에는 해시·문자열 할당 없이 선형 비교한다.
+fn key_seen<'a>(keys: &mut Vec<&'a [u8]>, raw: &'a [u8]) -> bool {
+    for k in keys.iter() {
+        if json_key_eq(k, raw) {
+            return true;
+        }
+    }
+    keys.push(raw);
+    false
+}
+
+/// 반복문으로 훑는다: 재귀 깊이 상한에서 검사를 포기하지 않는다(깊은 중첩에서도 중복 키를 본다).
+fn scan_json_value<'a>(b: &'a [u8], i: &mut usize, dup: &mut Option<String>) -> R<()> {
+    #[derive(PartialEq)]
+    enum Want {
+        /// 객체: 키 또는 `}` (첫 항목) / 키만 (쉼표 뒤)
+        Key {
+            first: bool,
+        },
+        Colon,
+        /// 값 하나 (객체 값·배열 원소·최상위)
+        Value {
+            first_in_array: bool,
+        },
+        /// 값 뒤: 쉼표 또는 닫는 괄호
+        CommaOrEnd,
+    }
+    struct Frame<'a> {
+        obj: bool,
+        keys: Vec<&'a [u8]>,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut want = Want::Value {
+        first_in_array: false,
+    };
+    loop {
+        json_skip_ws(b, i);
+        let Some(&c) = b.get(*i) else {
+            return Err("JSON 값이 잘렸다".into());
+        };
+        match want {
+            Want::Key { first } => {
+                if first && c == b'}' {
+                    *i += 1;
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(());
+                    }
+                    want = Want::CommaOrEnd;
+                    continue;
+                }
+                let raw = json_key_span(b, i)?;
+                let frame = stack.last_mut().expect("객체 프레임");
+                if key_seen(&mut frame.keys, raw) && dup.is_none() {
+                    *dup = Some(json_key_decoded(raw));
+                }
+                want = Want::Colon;
+            }
+            Want::Colon => {
+                if c != b':' {
+                    return Err("JSON 객체에 ':' 가 없다".into());
+                }
+                *i += 1;
+                want = Want::Value {
+                    first_in_array: false,
+                };
+            }
+            Want::Value { first_in_array } => {
+                if first_in_array && c == b']' {
+                    *i += 1;
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(());
+                    }
+                    want = Want::CommaOrEnd;
+                    continue;
+                }
+                match c {
+                    b'{' => {
+                        *i += 1;
+                        stack.push(Frame {
+                            obj: true,
+                            keys: Vec::new(),
+                        });
+                        want = Want::Key { first: true };
+                    }
+                    b'[' => {
+                        *i += 1;
+                        stack.push(Frame {
+                            obj: false,
+                            keys: Vec::new(),
+                        });
+                        want = Want::Value {
+                            first_in_array: true,
+                        };
+                    }
+                    b'"' => {
+                        json_key_span(b, i)?;
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
+                    _ => {
+                        let st = *i;
+                        while *i < b.len()
+                            && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            *i += 1;
+                        }
+                        if *i == st {
+                            return Err("JSON 값이 비었다".into());
+                        }
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
+                }
+            }
+            Want::CommaOrEnd => {
+                let frame = stack.last().expect("부모 프레임");
+                let close = if frame.obj { b'}' } else { b']' };
+                match c {
+                    b',' => {
+                        *i += 1;
+                        want = if frame.obj {
+                            Want::Key { first: false }
+                        } else {
+                            Want::Value {
+                                first_in_array: false,
+                            }
+                        };
+                    }
+                    c if c == close => {
+                        *i += 1;
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
+                    _ => {
+                        return Err(if frame.obj {
+                            "JSON 객체가 닫히지 않았다".into()
+                        } else {
+                            "JSON 배열이 닫히지 않았다".into()
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ 압축한 법령
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sub {
+    no: Code,
+    deleted: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Item {
+    no: Code,
+    subs: Vec<Sub>,
+    deleted: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Para {
+    no: Code,
+    deleted: bool,
+    items: Vec<Item>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Art {
+    pub(crate) deleted: bool,
+    /// `_after(a.get("effective"))` (기준일이 없으면 "")
+    aeff: String,
+    paras: Vec<Para>,
+    /// `last_amend_date(a)` (헌재결정례·유권해석 대조를 켰을 때만)
+    pub(crate) amend: String,
+    /// `_art_text(a)` (헌재결정례·유권해석 대조를 켰을 때만)
+    pub(crate) body: String,
+    /// `note_detc` 에 실린 사건번호 집합 (헌재결정례 대조를 켰을 때만)
+    note_detc_cases: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Addendum {
+    /// `l.get('addendum_date', '')` 의 str()
+    date_str: String,
+    /// 개정규정이 가리키는 조와 그 문장 앞 120자(번호)
+    refs: Vec<(Code, u32)>,
+    quotes: Vec<String>,
+    dates: IndexMap<(Code, String, String, String), BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAddendum {
+    date_str: String,
+    refs: Vec<(Code, u32)>,
+    quotes: Vec<String>,
+    dates: Vec<((Code, String, String, String), Vec<String>)>,
+}
+
+/// JSON 직렬화 안전 `Law` 스냅샷 (비문자열 맵 키 충돌 없이 `IndexMap` 삽입 순서를 보존, `#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLaw {
+    id: String,
+    name: String,
+    context: bool,
+    leff: String,
+    have: Vec<(Code, Code)>,
+    arts: Vec<(Code, Vec<Art>)>,
+    add: Option<CachedAddendum>,
+    pub signals: Vec<Obj>,
+    pub periods: Vec<Obj>,
+    pub expiries: Vec<Obj>,
+    base_date: String,
+    doc: Option<String>,
+    #[serde(default)]
+    doc_date: String,
+    #[serde(default)]
+    annex_unsure: bool,
+    #[serde(default)]
+    annex_known: bool,
+    #[serde(default)]
+    reg_date: String,
+    #[serde(default)]
+    old_version: bool,
+    #[serde(default)]
+    eff_digits: String,
+    /// 정체성 칸(`record_id`용 원본). 구 캐시는 기본값 빈 문자열로 읽힌다 (#2).
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    mst: String,
+    #[serde(default)]
+    effective_raw: String,
+    #[serde(default)]
+    doc_date_raw: String,
+    #[serde(default)]
+    prom_date: String,
+}
+
+pub struct Law {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    context: bool,
+    /// `_after(l.get("effective"))`
+    leff: String,
+    have: HashSet<(Code, Code)>,
+    annex_unsure: bool,
+    annex_known: bool,
+    /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
+    arts: IndexMap<Code, Vec<Art>>,
+    add: Option<Addendum>,
+    /// `signal_faults` 가 이 법령에서 내는 결함 (#142)
+    pub signals: Vec<Obj>,
+    /// `period_faults` 가 이 법령에서 내는 결함 (#221)
+    pub periods: Vec<Obj>,
+    /// `expiry_faults` 가 이 법령에서 내는 결함 (#214)
+    pub expiries: Vec<Obj>,
+    pub(crate) base_date: String,
+    pub(crate) doc: Option<String>,
+    doc_date: String,
+    reg_date: String,
+    pub(crate) old_version: bool,
+    eff_digits: String,
+    /// 정체성 칸: `kind`·`mst`와 접기 전 판본 원본(`effective`·`doc_date`·`prom_date`).
+    /// `doc_date`·`eff_digits`는 숫자만 남긴 파생값이라 정체성 해시에는 원본을 쓴다 (#2).
+    pub(crate) kind: String,
+    mst: String,
+    effective_raw: String,
+    doc_date_raw: String,
+    pub(crate) prom_date: String,
+}
+
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
+/// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
+/// 판본 칸(`doc_date`·`effective`·`mst`·`prom_date`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    prom_date: String,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// 판본 칸 접기(klaw-num `edition_of`와 동일): null·누락은 빈 문자열, 문자열은 그대로,
+/// 정수는 십진 문자열. 그 밖의 형은 손상 입력이라 오류로 낸다(#83·#754).
+fn edition_text(v: &Value, what: &str) -> R<String> {
+    match v {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(i.to_string()),
+            None => Err(format!("{what} 이(가) 문자열도 정수도 아니다: {n}")),
+        },
+        other => Err(format!("{what} 이(가) 문자열이 아니다: {other}")),
+    }
+}
+
+impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
+    ///
+    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst·prom_date)을
+    /// NFC 정규화해 정규 JSON 해시한다. 같은 법령이 타 크레이트에서 같은 참조를 갖고,
+    /// 다중 판본·연혁본·보조 문서·문맥 사본은 갈린다(INV-04·INV-06).
+    /// `prom_date` 는 행정규칙처럼 `mst`·`doc_date`·`effective` 가 비어도 같은 행정규칙ID 의
+    /// 두 판본을 가르는 `klaw-xml` 공포일·발령일이다 (#2 BLK-1).
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context,
+            doc: nfc(self.doc.as_deref().unwrap_or("")),
+            doc_date: nfc(&self.doc_date_raw),
+            effective: nfc(&self.effective_raw),
+            id: nfc(&self.id),
+            kind: nfc(&self.kind),
+            mst: nfc(&self.mst),
+            name: nfc(&self.name),
+            old_version: self.old_version,
+            prom_date: nfc(&self.prom_date),
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
+    pub fn to_cached(&self) -> CachedLaw {
+        let mut have: Vec<(Code, Code)> = self.have.iter().cloned().collect();
+        have.sort();
+        let arts: Vec<(Code, Vec<Art>)> = self
+            .arts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let add = self.add.as_ref().map(|a| CachedAddendum {
+            date_str: a.date_str.clone(),
+            refs: a.refs.clone(),
+            quotes: a.quotes.clone(),
+            dates: a
+                .dates
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+        });
+        CachedLaw {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            context: self.context,
+            leff: self.leff.clone(),
+            have,
+            arts,
+            add,
+            signals: self.signals.clone(),
+            periods: self.periods.clone(),
+            expiries: self.expiries.clone(),
+            base_date: self.base_date.clone(),
+            doc: self.doc.clone(),
+            doc_date: self.doc_date.clone(),
+            annex_unsure: self.annex_unsure,
+            annex_known: self.annex_known,
+            reg_date: self.reg_date.clone(),
+            old_version: self.old_version,
+            eff_digits: self.eff_digits.clone(),
+            kind: self.kind.clone(),
+            mst: self.mst.clone(),
+            effective_raw: self.effective_raw.clone(),
+            doc_date_raw: self.doc_date_raw.clone(),
+            prom_date: self.prom_date.clone(),
+        }
+    }
+
+    pub fn from_cached(c: CachedLaw) -> Self {
+        let have: HashSet<(Code, Code)> = c.have.into_iter().collect();
+        let arts: IndexMap<Code, Vec<Art>> = c.arts.into_iter().collect();
+        let add = c.add.map(|a| Addendum {
+            date_str: a.date_str,
+            refs: a.refs,
+            quotes: a.quotes,
+            dates: a
+                .dates
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        });
+        Self {
+            id: c.id,
+            name: c.name,
+            context: c.context,
+            leff: c.leff,
+            have,
+            arts,
+            add,
+            signals: c.signals,
+            periods: c.periods,
+            expiries: c.expiries,
+            base_date: c.base_date,
+            doc: c.doc,
+            doc_date: c.doc_date,
+            annex_unsure: c.annex_unsure,
+            annex_known: c.annex_known,
+            reg_date: c.reg_date,
+            old_version: c.old_version,
+            eff_digits: c.eff_digits,
+            kind: c.kind,
+            mst: c.mst,
+            effective_raw: c.effective_raw,
+            doc_date_raw: c.doc_date_raw,
+            prom_date: c.prom_date,
+        }
+    }
+
+    /// `annex_fault`·`check_ref`(`ref_resolves`·`art_after`·`date_adjust`·`doc_unverifiable` 포함)가 참조하는
+    /// 모든 구조·시효·문서 메타 필드의 결정적 SHA-256 지문 (`#39`: `dst_law_structural_sha` / `src_law_sha`).
+    pub fn structural_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        #[derive(Serialize)]
+        struct ArtStructuralView<'a> {
+            deleted: bool,
+            aeff: &'a str,
+            paras: &'a [Para],
+        }
+        #[derive(Serialize)]
+        struct LawStructuralView<'a> {
+            id: &'a str,
+            name: &'a str,
+            context: bool,
+            leff: &'a str,
+            have: Vec<(Code, Code)>,
+            arts: Vec<(&'a Code, Vec<ArtStructuralView<'a>>)>,
+            base_date: &'a str,
+            doc: &'a Option<String>,
+            doc_date: &'a str,
+            annex_unsure: bool,
+            annex_known: bool,
+            reg_date: &'a str,
+            old_version: bool,
+            eff_digits: &'a str,
+        }
+        let mut have: Vec<(Code, Code)> = self.have.iter().cloned().collect();
+        have.sort();
+        let arts: Vec<(&Code, Vec<ArtStructuralView<'_>>)> = self
+            .arts
+            .iter()
+            .map(|(code, arr)| {
+                let views = arr
+                    .iter()
+                    .map(|a| ArtStructuralView {
+                        deleted: a.deleted,
+                        aeff: &a.aeff,
+                        paras: &a.paras,
+                    })
+                    .collect();
+                (code, views)
+            })
+            .collect();
+        let view = LawStructuralView {
+            id: &self.id,
+            name: &self.name,
+            context: self.context,
+            leff: &self.leff,
+            have,
+            arts,
+            base_date: &self.base_date,
+            doc: &self.doc,
+            doc_date: &self.doc_date,
+            annex_unsure: self.annex_unsure,
+            annex_known: self.annex_known,
+            reg_date: &self.reg_date,
+            old_version: self.old_version,
+            eff_digits: &self.eff_digits,
+        };
+        let bytes = serde_json::to_vec(&view).expect("LawStructuralView JSON 직렬화");
+        let mut h = Sha256::new();
+        h.update(b"klaw-check-law-structural-v1\0");
+        h.update(&bytes);
+        let d = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+/// 참거짓 칸. 참거짓만 받고, 문자열 `"false"`·숫자 0/1 은 명시 오류로 거부한다 (#766).
+/// 파이썬 참거짓으로 읽으면 `context: "false"` 가 참이 되어 문맥 법령 검사가 통째로 사라진다.
+fn flag(v: &Value, what: &str) -> R<bool> {
+    match v {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        other => Err(format!("{what} 는 참거짓(true/false)이어야 한다: {other}")),
+    }
+}
+
+/// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
+fn after(v: &Value, date: &str) -> R<String> {
+    if date.is_empty() {
+        return Ok(String::new());
+    }
+    // 정수 시행일은 십진 문자열로 접는다(판본 칸 규약 #83). 그 밖의 형은 오류.
+    let s = edition_text(v, "시행일")?;
+    let d = digits_only(&s);
+    Ok(
+        if clen(&d) == 8 && !d.starts_with("9999") && d.as_str() > date {
+            d
+        } else {
+            String::new()
+        },
+    )
+}
+
+fn text_of(v: &Value) -> R<&str> {
+    match v {
+        Value::String(s) => Ok(s),
+        v if !truthy(v) => Ok(""),
+        v => Err(format!("본문이 문자열이 아니다: {v}")),
+    }
+}
+
+/// `last_amend_date(art)`
+fn last_amend_date(a: &ArtIn) -> R<String> {
+    let mut parts: Vec<&str> = vec![text_of(&a.text)?];
+    for p in &a.paras {
+        if flag(&p.deleted, "항의 deleted")? {
+            continue;
+        }
+        parts.push(text_of(&p.text)?);
+        for it in &p.items {
+            if flag(&it.deleted, "호의 deleted")? {
+                continue;
+            }
+            parts.push(text_of(&it.text)?);
+            for sb in &it.subs {
+                if flag(&sb.deleted, "목의 deleted")? {
+                    continue;
+                }
+                parts.push(text_of(&sb.text)?);
+            }
+        }
+    }
+    let mut best = String::new();
+    for t in parts {
+        for m in amend_mark().captures_iter(t) {
+            for d in ymd_rx().captures_iter(m.get(1).unwrap().as_str()) {
+                let s = format!(
+                    "{:04}{:02}{:02}",
+                    small_int(&d[1]),
+                    small_int(&d[2]),
+                    small_int(&d[3])
+                );
+                if s > best {
+                    best = s;
+                }
+            }
+        }
+    }
+    let nd = text_of(&a.note_date)?;
+    if nd > best.as_str() {
+        best = nd.to_string();
+    }
+    Ok(best)
+}
+
+pub(crate) fn phrase_key(t: &str) -> String {
+    t.chars()
+        .filter(|&c| !is_space(c) && !"「」『』<>〈〉.,ㆍ·".contains(c))
+        .collect()
+}
+
+fn art_body_key(a: &ArtIn) -> R<String> {
+    // 삭제된 항·호·목 본문은 본문 동일성 키에 섞지 않는다 (#839).
+    let mut parts: Vec<&str> = vec![text_of(&a.text)?];
+    for p in &a.paras {
+        if flag(&p.deleted, "항의 deleted")? {
+            continue;
+        }
+        parts.push(text_of(&p.text)?);
+        for it in &p.items {
+            if flag(&it.deleted, "호의 deleted")? {
+                continue;
+            }
+            parts.push(text_of(&it.text)?);
+            for sb in &it.subs {
+                if flag(&sb.deleted, "목의 deleted")? {
+                    continue;
+                }
+                parts.push(text_of(&sb.text)?);
+            }
+        }
+    }
+    Ok(phrase_key(&parts.join(" ")))
+}
+
+fn extract_note_detc_cases(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Value::Array(arr) = v {
+        for entry in arr {
+            if let Some(Value::Array(cases)) = entry.as_array().and_then(|e| e.get(1)) {
+                for c in cases {
+                    if let Some(s) = c.as_str() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
+    let context = flag(&l.context, "context")?;
+    let annex_unsure = flag(&l.annex_unsure, "annex_unsure")?;
+    let annex_known = flag(&l.annex_known, "annex_known")?;
+    let old_version = flag(&l.old_version, "old_version")?;
+    let mut arts: IndexMap<Code, Vec<Art>> = IndexMap::new();
+    for a in &l.articles {
+        let mut paras = Vec::with_capacity(a.paras.len());
+        for p in &a.paras {
+            let mut items = Vec::with_capacity(p.items.len());
+            for it in &p.items {
+                let mut subs = Vec::with_capacity(it.subs.len());
+                for sb in &it.subs {
+                    let stxt = text_of(&sb.text)?;
+                    let sdel = flag(&sb.deleted, "호의 하위 항목 deleted")?
+                        || (!stxt.is_empty()
+                            && deleted_rx().is_match(&mok_prefix_rx().replace(stxt, "")));
+                    subs.push(Sub {
+                        no: Code::from_value(&sb.no)?,
+                        deleted: sdel,
+                    });
+                }
+                let itxt = text_of(&it.text)?;
+                let idel = flag(&it.deleted, "호의 deleted")?
+                    || (!itxt.is_empty()
+                        && deleted_rx().is_match(&item_prefix_rx().replace(itxt, "")));
+                items.push(Item {
+                    no: Code::from_value(&it.no)?,
+                    subs,
+                    deleted: idel,
+                });
+            }
+            paras.push(Para {
+                no: Code::from_value(&p.no)?,
+                deleted: flag(&p.deleted, "항의 deleted")?,
+                items,
+            });
+        }
+        let art = Art {
+            deleted: flag(&a.deleted, "조의 deleted")?,
+            aeff: after(&a.effective, date)?,
+            paras,
+            amend: if want_amend {
+                last_amend_date(a)?
+            } else {
+                String::new()
+            },
+            body: if want_amend {
+                art_body_key(a)?
+            } else {
+                String::new()
+            },
+            note_detc_cases: if want_amend {
+                extract_note_detc_cases(&a.note_detc)
+            } else {
+                Vec::new()
+            },
+        };
+        arts.entry(Code::from_value(&a.code)?)
+            .or_default()
+            .push(art);
+    }
+    let mut have = HashSet::new();
+    for x in &l.annexes {
+        have.insert((Code::from_value(&x.kind)?, Code::from_value(&x.code)?));
+    }
+    let add_text = text_of(&l.addendum)?;
+    let add = if add_text.is_empty() {
+        None
+    } else {
+        let mut ad = Addendum {
+            date_str: py_str(&l.addendum_date)?,
+            refs: Vec::new(),
+            quotes: Vec::new(),
+            dates: IndexMap::new(),
+        };
+        let self_norm = norm(&l.name);
+        let mut other_law_art = false;
+        for sent in add_sent_split(add_text) {
+            let heads: Vec<(usize, bool)> = add_art_boundaries(sent);
+            let effs: Vec<(usize, String)> = add_eff()
+                .captures_iter(sent)
+                .map(|c| {
+                    (
+                        c.get(0).unwrap().start(),
+                        c.get(1).unwrap().as_str().to_string(),
+                    )
+                })
+                .collect();
+            let mut qi: Option<u32> = None;
+            for m in add_amend().captures_iter(sent) {
+                let m0 = m.get(0).unwrap();
+                let m_start = m0.start();
+                let m_end = m0.end();
+                let active_other = heads
+                    .iter()
+                    .rev()
+                    .find(|&&(p, _)| p <= m_start)
+                    .map(|&(_, o)| o)
+                    .unwrap_or(other_law_art);
+                if active_other {
+                    continue;
+                }
+                // 바로 앞에 타법 `「...」` 이 붙은 개정규정(예: `「타법」 제99조의 개정규정`)은 본 법이 아니다 (#559).
+                let prefix = &sent[..m_start];
+                if let Some(qc) = add_quoted_law_rx().captures_iter(prefix).last() {
+                    let q0 = qc.get(0).unwrap();
+                    let qname = norm(qc.get(1).unwrap().as_str());
+                    let between = &prefix[q0.end()..];
+                    if !qname.is_empty()
+                        && qname != self_norm
+                        && between.chars().count() <= 60
+                        && !between.contains("이 법")
+                        && !between.contains("이 영")
+                        && !between.contains("이 규칙")
+                        && !between.contains("이 조례")
+                        && !between.contains("같은 법")
+                        && !between.contains("다만")
+                    {
+                        continue;
+                    }
+                }
+                // 한 문장에 시행일이 둘 이상이면 개정규정 뒤에 오는 가장 가까운 시행일을 연결한다 (#559).
+                let dm: Option<&str> = effs
+                    .iter()
+                    .find(|&&(pos, _)| pos >= m_end)
+                    .map(|(_, d)| d.as_str())
+                    .or_else(|| {
+                        if effs.len() == 1 {
+                            Some(effs[0].1.as_str())
+                        } else {
+                            None
+                        }
+                    });
+                let m1 = m.get(1).unwrap().as_str();
+                let mut cur_art: Option<(Code, Option<i64>, bool)> = None;
+                let mut cur_pn = String::new();
+                let mut cur_item_s = String::new();
+                let mut prev_unit: Option<(
+                    usize,
+                    Code,
+                    Option<i64>,
+                    bool,
+                    String,
+                    String,
+                    String,
+                )> = None;
+                let mut seen_refs: HashSet<Code> = HashSet::new();
+                for am in add_unit_rx().captures_iter(m1) {
+                    let am0 = am.get(0).unwrap();
+                    let (code, cur_main, plain_art, pn, item_s, mok_s) = if let Some(g1) = am.get(1)
+                    {
+                        let main_s = g1.as_str();
+                        let sub_s = am.get(2).map_or("", |x| x.as_str());
+                        let pn = am.get(3).map_or("", |x| x.as_str()).to_string();
+                        let item_s = match (am.get(4), am.get(5)) {
+                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
+                            (Some(i), None) => i.as_str().to_string(),
+                            _ => String::new(),
+                        };
+                        let mok_s = am.get(6).map_or("", |x| x.as_str()).to_string();
+                        let code = artnum(main_s, sub_s)?;
+                        let plain_art = sub_s.is_empty()
+                            && pn.is_empty()
+                            && item_s.is_empty()
+                            && mok_s.is_empty();
+                        let cm = if sub_s.is_empty() {
+                            main_s.parse::<i64>().ok()
+                        } else {
+                            None
+                        };
+                        cur_art = Some((code.clone(), cm, plain_art));
+                        cur_pn = pn.clone();
+                        cur_item_s = item_s.clone();
+                        (code, cm, plain_art, pn, item_s, mok_s)
+                    } else if let Some(g7) = am.get(7) {
+                        let Some((ref c, _, _)) = cur_art else {
+                            continue;
+                        };
+                        let pn = g7.as_str().to_string();
+                        let item_s = match (am.get(8), am.get(9)) {
+                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
+                            (Some(i), None) => i.as_str().to_string(),
+                            _ => String::new(),
+                        };
+                        let mok_s = am.get(10).map_or("", |x| x.as_str()).to_string();
+                        cur_pn = pn.clone();
+                        cur_item_s = item_s.clone();
+                        (c.clone(), None, false, pn, item_s, mok_s)
+                    } else if let Some(g11) = am.get(11) {
+                        let Some((ref c, _, _)) = cur_art else {
+                            continue;
+                        };
+                        let item_s = match (Some(g11), am.get(12)) {
+                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
+                            (Some(i), None) => i.as_str().to_string(),
+                            _ => String::new(),
+                        };
+                        let mok_s = am.get(13).map_or("", |x| x.as_str()).to_string();
+                        cur_item_s = item_s.clone();
+                        (c.clone(), None, false, cur_pn.clone(), item_s, mok_s)
+                    } else if let Some(g14) = am.get(14) {
+                        let Some((ref c, _, _)) = cur_art else {
+                            continue;
+                        };
+                        let mok_s = g14.as_str().to_string();
+                        (
+                            c.clone(),
+                            None,
+                            false,
+                            cur_pn.clone(),
+                            cur_item_s.clone(),
+                            mok_s,
+                        )
+                    } else {
+                        continue;
+                    };
+                    let q = *qi.get_or_insert_with(|| {
+                        ad.quotes.push(prefix_chars(sent, 120).to_string());
+                        (ad.quotes.len() - 1) as u32
+                    });
+                    if let Some((
+                        pe,
+                        ref p_code,
+                        p_main,
+                        p_plain,
+                        ref p_pn,
+                        ref p_item,
+                        ref p_mok,
+                    )) = prev_unit
+                    {
+                        let sep = strip(&m1[pe..am0.start()]);
+                        let is_rng =
+                            matches!(sep, "부터" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-")
+                                || (sep == "에서" && strip(&m1[am0.end()..]).starts_with("까지"));
+                        if is_rng {
+                            if let (true, true, Some(pm), Some(cm)) =
+                                (p_plain, plain_art, p_main, cur_main)
+                            {
+                                if cm > pm && cm - pm <= 200 {
+                                    for n in (pm + 1)..cm {
+                                        let mid = Code::S(n * 1000);
+                                        if let Some(d) = dm {
+                                            ad.dates
+                                                .entry((
+                                                    mid.clone(),
+                                                    String::new(),
+                                                    String::new(),
+                                                    String::new(),
+                                                ))
+                                                .or_default()
+                                                .insert(d.to_string());
+                                        }
+                                        if seen_refs.insert(mid.clone()) {
+                                            ad.refs.push((mid, q));
+                                        }
+                                    }
+                                }
+                            } else if *p_code == code && p_mok.is_empty() && mok_s.is_empty() {
+                                if p_item.is_empty() && item_s.is_empty() {
+                                    if let (Ok(pp), Ok(cp)) =
+                                        (p_pn.parse::<i64>(), pn.parse::<i64>())
+                                    {
+                                        if cp > pp && cp - pp <= 200 {
+                                            if let Some(d) = dm {
+                                                for mp in (pp + 1)..cp {
+                                                    ad.dates
+                                                        .entry((
+                                                            code.clone(),
+                                                            mp.to_string(),
+                                                            String::new(),
+                                                            String::new(),
+                                                        ))
+                                                        .or_default()
+                                                        .insert(d.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if *p_pn == pn {
+                                    if let (Ok(pi), Ok(ci)) =
+                                        (p_item.parse::<i64>(), item_s.parse::<i64>())
+                                    {
+                                        if ci > pi && ci - pi <= 200 {
+                                            if let Some(d) = dm {
+                                                for mi in (pi + 1)..ci {
+                                                    ad.dates
+                                                        .entry((
+                                                            code.clone(),
+                                                            pn.clone(),
+                                                            mi.to_string(),
+                                                            String::new(),
+                                                        ))
+                                                        .or_default()
+                                                        .insert(d.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(d) = dm {
+                        ad.dates
+                            .entry((code.clone(), pn.clone(), item_s.clone(), mok_s.clone()))
+                            .or_default()
+                            .insert(d.to_string());
+                    }
+                    if seen_refs.insert(code.clone()) {
+                        ad.refs.push((code.clone(), q));
+                    }
+                    prev_unit = Some((am0.end(), code, cur_main, plain_art, pn, item_s, mok_s));
+                }
+            }
+            if let Some(&(_, last_other)) = heads.last() {
+                other_law_art = last_other;
+            }
+        }
+        Some(ad)
+    };
+    // 문언 신호는 현행 국가법령 본문에만 쓴다: 옛 판본과 보조 문서(별표·신구법·결정례 등)는
+    // 인용 판정에서 검증 불가로 돌리는 문서라 날짜·반복어·인용 순서 신호를 결함으로 내지 않는다 (#841).
+    let signal_out_of_scope = flag(&l.old_version, "old_version")?
+        || match &l.doc {
+            Value::String(d) if !d.is_empty() => {
+                d == "eflaw_history"
+                    || !matches!(
+                        klaw_xml::kdocs::category_of(d),
+                        Some(klaw_xml::kdocs::DocCategory::Statute)
+                    )
+            }
+            _ => false,
+        };
+    let signals = if context || signal_out_of_scope {
+        Vec::new()
+    } else {
+        let mut sarts = Vec::with_capacity(l.articles.len());
+        for a in &l.articles {
+            let mut paras = Vec::with_capacity(a.paras.len());
+            for p in &a.paras {
+                let mut items = Vec::with_capacity(p.items.len());
+                for it in &p.items {
+                    // 삭제된 호·목 본문은 문언 신호 대상이 아니다 (#839).
+                    if flag(&it.deleted, "호의 deleted")? {
+                        continue;
+                    }
+                    let mut t = text_of(&it.text)?.to_string();
+                    let mut first = true;
+                    for sb in &it.subs {
+                        if flag(&sb.deleted, "목의 deleted")? {
+                            continue;
+                        }
+                        if first {
+                            t.push(' ');
+                            first = false;
+                        } else {
+                            t.push(' ');
+                        }
+                        t.push_str(text_of(&sb.text)?);
+                    }
+                    items.push((Code::from_value(&it.no)?, t));
+                }
+                paras.push(signals::SPara {
+                    no: Code::from_value(&p.no)?,
+                    deleted: flag(&p.deleted, "항의 deleted")?,
+                    text: text_of(&p.text)?,
+                    items,
+                });
+            }
+            sarts.push(signals::SArt {
+                code: Code::from_value(&a.code)?,
+                deleted: flag(&a.deleted, "조의 deleted")?,
+                no_sem: flag(&a.no_sem, "조의 no_sem")?,
+                text: text_of(&a.text)?,
+                paras,
+            });
+        }
+        signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
+    };
+    let doc = match &l.doc {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        other => return Err(format!("doc 가 문자열이 아니다: {other}")),
+    };
+    let doc_date_raw = edition_text(&l.doc_date, "법령 doc_date")?;
+    let doc_date = digits_only(&doc_date_raw);
+    let reg_date = digits_only(text_of(&l.reg_date)?);
+    let effective_raw = edition_text(&l.effective, "법령 effective")?;
+    let eff_digits = digits_only(&effective_raw);
+    let kind = match &l.kind {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => return Err(format!("kind 가 문자열이 아니다: {other}")),
+    };
+    let mst = edition_text(&l.mst, "법령 mst")?;
+    let prom_date = edition_text(&l.prom_date, "법령 prom_date")?;
+    let periods = if context || l.eff_clause.is_null() {
+        vec![]
+    } else {
+        period_faults_for_law(&l.id, &l.name, &l.eff_clause, date)?
+    };
+    let expiries = if context || l.expiry.is_null() {
+        vec![]
+    } else {
+        expiry_faults_for_law(&l.id, &l.name, &l.expiry, date)?
+    };
+    Ok(Law {
+        signals,
+        periods,
+        expiries,
+        base_date: text_of(&l.base_date)?.to_string(),
+        doc,
+        doc_date,
+        reg_date,
+        old_version,
+        eff_digits,
+        kind,
+        mst,
+        effective_raw,
+        doc_date_raw,
+        prom_date,
+        id: l.id,
+        name: l.name,
+        context,
+        leff: after(&l.effective, date)?,
+        have,
+        annex_unsure,
+        annex_known,
+        arts,
+        add,
+    })
+}
+
+fn p_days_in(y: i64, m: i64) -> i64 {
+    const D: [i64; 12] = [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if m == 2 {
+        let leap = y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
+        return if leap { 29 } else { 28 };
+    }
+    if (1..=12).contains(&m) {
+        D[(m - 1) as usize]
+    } else {
+        0
+    }
+}
+
+fn p_valid((y, m, d): (i64, i64, i64)) -> bool {
+    1 <= y && (1..=12).contains(&m) && (1..=p_days_in(y, m)).contains(&d)
+}
+
+fn p_succ((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
+    if !p_valid((y, m, d)) {
+        (0, 0, 0)
+    } else if d < p_days_in(y, m) {
+        (y, m, d + 1)
+    } else if m < 12 {
+        (y, m + 1, 1)
+    } else {
+        (y + 1, 1, 1)
+    }
+}
+
+fn p_pred((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
+    if !p_valid((y, m, d)) {
+        (0, 0, 0)
+    } else if 1 < d {
+        (y, m, d - 1)
+    } else if 1 < m {
+        (y, m - 1, p_days_in(y, m - 1))
+    } else if 1 < y {
+        (y - 1, 12, 31)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+fn p_add_days(n: i64, mut x: (i64, i64, i64)) -> (i64, i64, i64) {
+    if n <= 0 {
+        return if p_valid(x) { x } else { (0, 0, 0) };
+    }
+    for _ in 0..n {
+        x = p_succ(x);
+        if x == (0, 0, 0) {
+            break;
+        }
+    }
+    x
+}
+
+fn p_month_end((y, m, d): (i64, i64, i64), k: i64) -> (i64, i64, i64) {
+    if k <= 0 || !p_valid((y, m, d)) {
+        return (0, 0, 0);
+    }
+    let t = m - 1 + k;
+    let cy = y + t.div_euclid(12);
+    let cm = t.rem_euclid(12) + 1;
+    let dm = p_days_in(cy, cm);
+    if d <= dm {
+        p_pred((cy, cm, d))
+    } else {
+        (cy, cm, dm)
+    }
+}
+
+fn p_expiry(s: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
+    if n <= 0 || !p_valid(s) {
+        return (0, 0, 0);
+    }
+    // 알 수 없는 단위를 연 단위로 접지 않는다. 호출부는 단위를 먼저 명시 오류로 거부하고,
+    // 여기서도 (0, 0, 0) 거부 표지로 돌려 오타가 12배 기간이 되지 않게 한다.
+    match unit {
+        "days" => p_add_days(n - 1, s),
+        "months" => p_month_end(s, n),
+        "years" => p_month_end(s, 12 * n),
+        _ => (0, 0, 0),
+    }
+}
+
+fn check_unit(unit: &str, what: &str) -> R<()> {
+    if matches!(unit, "days" | "months" | "years") {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} 단위를 알 수 없다: '{unit}' (days/months/years 필요)"
+        ))
+    }
+}
+
+fn p_elapsed_day(p: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
+    if n <= 0 || !p_valid(p) {
+        (0, 0, 0)
+    } else {
+        p_succ(p_expiry(p_succ(p), n, unit))
+    }
+}
+
+fn p_last_day(p: (i64, i64, i64), n: i64, unit: &str, zero_hour: bool) -> (i64, i64, i64) {
+    let start = if !p_valid(p) {
+        (0, 0, 0)
+    } else if zero_hour {
+        p
+    } else {
+        p_succ(p)
+    };
+    p_expiry(start, n, unit)
+}
+
+fn p_before(x: (i64, i64, i64), y: (i64, i64, i64)) -> bool {
+    p_valid(x) && p_valid(y) && x < y
+}
+
+fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
+    let d = digits_only(date);
+    if d.len() == 8 {
+        let y: i64 = d[0..4].parse().ok()?;
+        let m: i64 = d[4..6].parse().ok()?;
+        let day: i64 = d[6..8].parse().ok()?;
+        if p_valid((y, m, day)) {
+            return Some((y, m, day));
+        }
+    }
+    None
+}
+
+/// CLI 날짜 인자 검증 (#634, #766): 빈 문자열은 날짜 없음으로 허용하고, 값이 주어지면
+/// `YYYYMMDD` 또는 `YYYY-MM-DD` 꼴의 유효 달력 날짜만 통과시킨다.
+/// 숫자 8개만 모이면 통과하던 옛 판은 `2 0 2 6 0 1 0 2`·`2026--01--02` 까지 받았다.
+pub fn parse_date_arg(raw: &str, what: &str) -> R<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    let b = t.as_bytes();
+    let d = if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
+        t.to_string()
+    } else if b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..].iter().all(u8::is_ascii_digit)
+    {
+        format!("{}{}{}", &t[0..4], &t[5..7], &t[8..10])
+    } else {
+        return Err(format!(
+            "유효하지 않은 {what}: '{raw}' (YYYYMMDD 또는 YYYY-MM-DD 필요)"
+        ));
+    };
+    if d8_tuple(&d).is_none() {
+        return Err(format!(
+            "유효하지 않은 {what}: '{raw}' (유효한 달력 날짜가 아니다)"
+        ));
+    }
+    Ok(d)
+}
+
+/// CLI `--date` 기준일
+pub fn parse_basis_date(raw: &str) -> R<String> {
+    parse_date_arg(raw, "기준일(--date)")
+}
+
+fn ymd_from_val(v: &Value) -> R<(i64, i64, i64)> {
+    let a = v.as_array().ok_or("eff_clause date is not array")?;
+    if a.len() != 3 {
+        return Err("eff_clause date len != 3".into());
+    }
+    Ok((
+        a[0].as_i64().ok_or("y")?,
+        a[1].as_i64().ok_or("m")?,
+        a[2].as_i64().ok_or("d")?,
+    ))
+}
+
+/// 날짜 칸을 읽고 달력 유효성까지 한곳에서 검사한다. 무효 날짜를 거짓 결함으로 내거나
+/// 침묵으로 건너뛰지 않고, 어느 칸이 왜 무효인지 명시 오류로 드러낸다.
+fn ymd_valid_from_val(v: &Value, what: &str) -> R<(i64, i64, i64)> {
+    let ymd = ymd_from_val(v).map_err(|e| format!("{what}: {e}"))?;
+    if p_valid(ymd) {
+        Ok(ymd)
+    } else {
+        Err(format!(
+            "{what}가 유효한 달력 날짜가 아니다: [{}, {}, {}]",
+            ymd.0, ymd.1, ymd.2
+        ))
+    }
+}
+
+fn ymd_val((y, m, d): (i64, i64, i64)) -> Value {
+    serde_json::json!([y, m, d])
+}
+
+fn fmt_ymd((y, m, d): (i64, i64, i64)) -> String {
+    format!("{y}.{m}.{d}.")
+}
+
+fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) -> R<Vec<Obj>> {
+    let mut out = Vec::new();
+    let basis = d8_tuple(date);
+    let prom = ymd_valid_from_val(c.get("prom").ok_or("eff_clause.prom")?, "eff_clause.prom")?;
+    let eff = ymd_valid_from_val(c.get("eff").ok_or("eff_clause.eff")?, "eff_clause.eff")?;
+    let form = match c.get("form") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(other) => return Err(format!("eff_clause.form 이 문자열이 아니다: {other}")),
+    };
+    let mut computed_eff: Option<(i64, i64, i64)> = None;
+    if let Some(form) = form {
+        let (exp, how) = if form == "elapsed" {
+            let n = c.get("n").and_then(|v| v.as_i64()).ok_or("eff_clause.n")?;
+            if !(1..=100_000).contains(&n) {
+                return Err(format!("eff_clause.n 범위 밖: {n}"));
+            }
+            let unit = c
+                .get("unit")
+                .and_then(|v| v.as_str())
+                .ok_or("eff_clause.unit")?;
+            check_unit(unit, "eff_clause.unit")?;
+            (p_elapsed_day(prom, n, unit), "elapsed")
+        } else if form == "date" {
+            (
+                ymd_valid_from_val(c.get("date").ok_or("eff_clause.date")?, "eff_clause.date")?,
+                "date",
+            )
+        } else if form == "prom" {
+            (prom, "prom")
+        } else {
+            return Err(format!(
+                "eff_clause.form 을 알 수 없다: '{form}' (elapsed/date/prom 필요)"
+            ));
+        };
+        computed_eff = Some(exp);
+        let proviso = match c.get("proviso") {
+            None => false,
+            Some(v) => flag(v, "eff_clause.proviso")?,
+        };
+        // prom·eff·date·n·unit 을 위에서 모두 검증했으므로 exp 가 (0, 0, 0) 거부 표지로
+        // 접히는 경우는 없고, 불일치는 그대로 결함으로 나간다.
+        if exp != eff {
+            let txt = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut msg = format!(
+                "부칙 '{}'에 따른 시행일은 {}{}인데 법령정보 시행일자는 {}이다",
+                txt,
+                fmt_ymd(exp),
+                if how == "elapsed" {
+                    "(민법 제157조·제160조로 계산)"
+                } else {
+                    ""
+                },
+                fmt_ymd(eff)
+            );
+            let mut fields = vec![
+                ("grade", s("M")),
+                ("law", s(law_id)),
+                ("law_name", s(law_name)),
+                ("art", Value::from(0)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", s("effectiveDate")),
+                ("form", s(how)),
+                ("prom", ymd_val(prom)),
+                ("eff", ymd_val(eff)),
+                ("expect", ymd_val(exp)),
+                ("proviso", Value::from(proviso)),
+                ("quote", s(txt)),
+                ("msg", s("")),
+                ("meta_is_prom", Value::from(eff == prom)),
+            ];
+            if how == "elapsed" {
+                let n = c.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+                let unit = c.get("unit").and_then(|v| v.as_str()).unwrap_or("days");
+                let fdc = p_succ(p_expiry(prom, n, unit)) == eff;
+                if fdc {
+                    msg.push_str(". 초일을 산입해 세면 시행일자와 같다");
+                }
+                fields.push(("n", Value::from(n)));
+                fields.push(("unit", s(unit)));
+                fields.push(("first_day_counted", Value::from(fdc)));
+            }
+            for (k, v) in fields.iter_mut() {
+                if *k == "msg" {
+                    *v = s(&msg);
+                }
+            }
+            out.push(obj(fields));
+        }
+    }
+    // valid 칸이 있으면 기준일이 없어도 먼저 검증한다. 없는 칸·범위 밖 n·알 수 없는
+    // 단위/시작점을 기본값으로 접어 침묵 통과시키지 않는다.
+    let valid = match c.get("valid") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let v = v
+                .as_object()
+                .ok_or_else(|| format!("eff_clause.valid 가 객체가 아니다: {v}"))?;
+            let from = v
+                .get("from")
+                .and_then(|x| x.as_str())
+                .ok_or("eff_clause.valid.from")?;
+            if !matches!(from, "공포" | "발령" | "시행") {
+                return Err(format!(
+                    "eff_clause.valid.from 을 알 수 없다: '{from}' (공포/발령/시행 필요)"
+                ));
+            }
+            let n = v
+                .get("n")
+                .and_then(|x| x.as_i64())
+                .ok_or("eff_clause.valid.n")?;
+            if !(1..=10_000).contains(&n) {
+                return Err(format!("eff_clause.valid.n 범위 밖: {n}"));
+            }
+            let unit = v
+                .get("unit")
+                .and_then(|x| x.as_str())
+                .ok_or("eff_clause.valid.unit")?;
+            check_unit(unit, "eff_clause.valid.unit")?;
+            let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            Some((from, n, unit, txt))
+        }
+    };
+    if let (Some((from, n, unit, txt)), Some(b)) = (valid, basis) {
+        // "시행한 날부터"의 시작점은 부칙이 정한 시행일이다. 법령정보의 시행일자와 어긋나면
+        // (effectiveDate 결함이 나는 경우) 메타데이터 쪽으로 기울지 않고 부칙 계산값을 쓴다 (#843).
+        // form 이 없으면 부칙이 계산한 시행일이 없으므로 메타데이터 시행일자를 쓴다.
+        let start = if from == "시행" {
+            computed_eff.unwrap_or(eff)
+        } else {
+            prom
+        };
+        let e0 = p_last_day(start, n, unit, false);
+        let e1 = p_last_day(start, n, unit, true);
+        if p_before(e0, b) && p_before(e1, b) {
+            out.push(obj(vec![
+                ("grade", s("M")),
+                ("law", s(law_id)),
+                ("law_name", s(law_name)),
+                ("art", Value::from(0)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", s("validityExpired")),
+                ("start", ymd_val(start)),
+                ("n", Value::from(n)),
+                ("unit", s(unit)),
+                ("basis", ymd_val(b)),
+                (
+                    "ends",
+                    serde_json::json!([[e0.0, e0.1, e0.2], [e1.0, e1.1, e1.2]]),
+                ),
+                ("quote", s(txt)),
+                (
+                    "msg",
+                    s(&format!(
+                        "부칙 '{}'의 기간이 기준일 {} 전에 끝났다(초일 불산입 {}, 산입 {})",
+                        txt,
+                        fmt_ymd(b),
+                        fmt_ymd(e0),
+                        fmt_ymd(e1)
+                    )),
+                ),
+            ]));
+        }
+    }
+    Ok(out)
+}
+
+fn expiry_faults_for_law(law_id: &str, law_name: &str, exp: &Value, date: &str) -> R<Vec<Obj>> {
+    let mut out = Vec::new();
+    let eobj = exp
+        .as_object()
+        .ok_or_else(|| format!("expiry 가 객체가 아니다: {exp}"))?;
+    let targets = match eobj.get("targets") {
+        Some(Value::Array(a)) => a,
+        None => return Err("expiry.targets 가 없다".into()),
+        Some(Value::Null) => return Err("expiry.targets 가 null 이다(목록이어야 한다)".into()),
+        Some(other) => return Err(format!("expiry.targets 가 목록이 아니다: {other}")),
+    };
+    // 기준일이 없어도 대상 칸은 먼저 검증한다. 무효 expires·prom·mark 를 만료 아님/
+    // 개정 표시 없음으로 접어 침묵 통과시키지 않는다.
+    let mut checked = Vec::with_capacity(targets.len());
+    for t in targets {
+        let tobj = t
+            .as_object()
+            .ok_or_else(|| format!("expiry.targets 항목이 객체가 아니다: {t}"))?;
+        let expires = ymd_valid_from_val(
+            tobj.get("expires").ok_or("expiry.expires")?,
+            "expiry.expires",
+        )?;
+        let prom = ymd_valid_from_val(tobj.get("prom").ok_or("expiry.prom")?, "expiry.prom")?;
+        // mark 는 생산자에서 Option<[연, 월, 일]> 이다. 없음 표지(null·false·빈 목록·빈
+        // 문자열)만 개정 표시 없음으로 보고, 그 밖의 값은 유효 날짜여야 한다.
+        let mark_ok = match tobj.get("mark") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+            Some(Value::Array(a)) if a.is_empty() => true,
+            Some(Value::String(s)) if s.is_empty() => true,
+            Some(mv) => !p_before(prom, ymd_valid_from_val(mv, "expiry.mark")?),
+        };
+        checked.push((tobj, expires, prom, mark_ok));
+    }
+    let Some(basis) = d8_tuple(date) else {
+        return Ok(out);
+    };
+    for (tobj, expires, prom, mark_ok) in checked {
+        if !p_before(expires, basis) {
+            continue;
+        }
+        if !mark_ok {
+            continue;
+        }
+        let art = Code::from_value(tobj.get("art").ok_or("expiry.art")?)?;
+        let para = Code::from_value(tobj.get("para").ok_or("expiry.para")?)?;
+        let item = Code::from_value(tobj.get("item").ok_or("expiry.item")?)?;
+        let mut lab = artlabel(&art);
+        if para.nz() {
+            lab.push_str(&format!("제{}항", para));
+        }
+        if item.nz() {
+            lab.push_str(&itemlabel(&item));
+        }
+        let mut m = obj(vec![
+            ("grade", s("M")),
+            ("kind", s("provisionExpired")),
+            ("law", s(law_id)),
+            ("law_name", s(law_name)),
+        ]);
+        for (k, v) in tobj {
+            m.insert(k.clone(), v.clone());
+        }
+        m.insert("basis".into(), ymd_val(basis));
+        m.insert(
+            "msg".into(),
+            s(&format!(
+                "부칙({})이 정한 {}의 효력 기한 {}이 기준일 {} 전에 지났고, 그 조항이 본문에 있다",
+                fmt_ymd(prom),
+                lab,
+                fmt_ymd(expires),
+                fmt_ymd(basis)
+            )),
+        );
+        out.push(m);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------ 검사
+
+pub struct Checker {
+    pub laws: Vec<Law>,
+    /// `laws[i]` 별 구조·시효·메타 결정적 SHA-256 지문 (`#39`, `nb-2`: 캐시 활성 경로에서만 지연 1회 계산)
+    law_structural_shas: Vec<std::sync::OnceLock<String>>,
+    /// `byid`: 법령 ID → 위치 (같은 ID 가 둘이면 나중 것, 파이썬 dict 와 같다)
+    pub(crate) byid: HashMap<String, usize>,
+    /// `byname`·`byname_chk`: norm(이름) → 위치 (나중 것)
+    pub(crate) byname: HashMap<String, usize>,
+    /// 정리한 기준일 (YYYYMMDD 또는 "")
+    pub date: String,
+    /// 같은 ID 로 두 번 온 법령 (#766: 침묵으로 하나로 접히지 않게 알린다)
+    pub dup_ids: Vec<String>,
+}
+
+/// 인용 하나의 대상 항·호·목
+struct Want {
+    para: Code,
+    item: Code,
+    mok: Code,
+}
+
+fn art_matches(a: &Art, w: &Want) -> bool {
+    if a.deleted {
+        return false;
+    }
+    if w.mok.nz() && !w.item.nz() {
+        return false;
+    }
+    if w.para.nz() {
+        let mut any = false;
+        let mut all_del = true;
+        for p in a.paras.iter().filter(|p| p.no == w.para) {
+            any = true;
+            all_del &= p.deleted;
+        }
+        if !any || all_del {
+            return false;
+        }
+    }
+    let pool = || {
+        a.paras
+            .iter()
+            .filter(|p| !p.deleted && (!w.para.nz() || p.no == w.para))
+    };
+    if w.item.nz() && !pool().any(|p| p.items.iter().any(|i| !i.deleted && i.no == w.item)) {
+        return false;
+    }
+    if w.mok.nz()
+        && w.item.nz()
+        && !pool().any(|p| {
+            p.items
+                .iter()
+                .filter(|i| !i.deleted && i.no == w.item)
+                .any(|i| i.subs.iter().any(|s| !s.deleted && s.no == w.mok))
+        })
+    {
+        return false;
+    }
+    true
+}
+
+fn mok_char(mok: &Code) -> R<&'static str> {
+    let mv = mok.small().unwrap_or(i64::MAX);
+    let n = GANADA.len() as i64;
+    if (1..=n).contains(&mv) {
+        Ok(GANADA[(mv - 1) as usize])
+    } else if (-(n - 1)..=0).contains(&mv) {
+        Ok(GANADA[(n + mv - 1) as usize]) // 파이썬 음수 첨자
+    } else {
+        Err(format!("IndexError: GANADA[{mok} - 1]"))
+    }
+}
+
+fn get<'a>(o: &'a Obj, k: &str) -> R<&'a Value> {
+    o.get(k).ok_or_else(|| format!("KeyError: {k}"))
+}
+fn get_str<'a>(o: &'a Obj, k: &str) -> R<&'a str> {
+    get(o, k)?
+        .as_str()
+        .ok_or_else(|| format!("{k} 가 문자열이 아니다"))
+}
+fn get_code(o: &Obj, k: &str) -> R<Code> {
+    Code::from_value(get(o, k)?)
+}
+/// `f.get(k)` 를 번호로 (없거나 None 이면 None)
+fn opt_code(o: &Obj, k: &str) -> R<Option<Code>> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Code::from_value(v).map(Some),
+    }
+}
+fn opt_flag(o: &Obj, k: &str) -> R<bool> {
+    match o.get(k) {
+        None => Ok(false),
+        Some(v) => flag(v, k),
+    }
+}
+fn opt_str<'a>(o: &'a Obj, k: &str) -> R<Option<&'a str>> {
+    match o.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(format!("{k} 가 문자열이 아니다: {other}")),
+    }
+}
+
+pub(crate) fn obj(pairs: Vec<(&str, Value)>) -> Obj {
+    let mut m = Obj::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    m
+}
+pub(crate) fn s(x: &str) -> Value {
+    Value::String(x.to_string())
+}
+
+/// 준용 그래프의 꼭짓점 (법, 조, 항, 호). 법이 None 이면 None.
+/// klaw-sem 전파의 간선 노드 `(law, art, para, item)` 와 같은 단위다 (#846).
+pub type Node = (Option<String>, Code, Code, Code);
+
+/// 인용 하나를 처리한 결과
+pub struct RefOut {
+    pub fault: Option<Obj>,
+    pub ok: bool,
+    /// `(r["src"], r["dst"], r["dst_art"])` (dst 가 참일 때)
+    pub recv: Option<(String, String, Code)>,
+    /// 준용 간선 `(src, src_art, src_para) → (dst, dst_art, dst_para)` (요청했을 때만)
+    pub jun: Option<(Node, Node)>,
+}
+
+pub fn jun_nodes(r: &Obj) -> R<(Node, Node)> {
+    let law = |k: &str| -> R<Option<String>> {
+        Ok(match get(r, k)? {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            v => return Err(format!("{k} 가 문자열이 아니다: {v}")),
+        })
+    };
+    Ok((
+        (
+            law("src")?,
+            get_code(r, "src_art")?,
+            get_code(r, "src_para")?,
+            get_code(r, "src_item")?,
+        ),
+        (
+            law("dst")?,
+            get_code(r, "dst_art")?,
+            get_code(r, "dst_para")?,
+            get_code(r, "dst_item")?,
+        ),
+    ))
+}
+
+/// `deleg` 한 줄을 검사한 결과 (#846)
+pub enum DelegOutcome {
+    /// 대통령령 위임이 아닌 행(총리령·부령·조례·규칙·고시 등) — 검사하지 않는다.
+    NonDecree,
+    /// 「법령명 시행령」이 코퍼스에 없다.
+    NoChildLaw,
+    /// 「법령명 시행령」이 문맥 전용 법령으로만 있다.
+    ChildContext,
+    /// 시행령이 위임 조문을 인용한다(수신 완료).
+    Received,
+    /// 시행령이 위임 조문을 인용하지 않는다(결함 포함).
+    Unreceived(Obj),
+}
+
+impl Checker {
+    pub fn new(laws: Vec<Law>, date: String) -> Checker {
+        // 동일 ID 중복 법령을 정규화(비문맥 우선, 같은 성격이면 후행 유지)해 이중 계수와 중복 결함을 막는다 (#634).
+        let mut deduped: Vec<Law> = Vec::with_capacity(laws.len());
+        let mut byid: HashMap<String, usize> = HashMap::with_capacity(laws.len());
+        let mut dup_ids: Vec<String> = Vec::new();
+        for l in laws {
+            if let Some(&idx) = byid.get(&l.id) {
+                if !dup_ids.iter().any(|d| d == &l.id) {
+                    dup_ids.push(l.id.clone());
+                }
+                if !l.context || deduped[idx].context {
+                    deduped[idx] = l;
+                }
+            } else {
+                byid.insert(l.id.clone(), deduped.len());
+                deduped.push(l);
+            }
+        }
+        let mut byname: HashMap<String, usize> = HashMap::new();
+        for (i, l) in deduped.iter().enumerate() {
+            let k = norm(&l.name);
+            let keep_existing = byname
+                .get(&k)
+                .is_some_and(|&prev| !deduped[prev].context && l.context);
+            if !keep_existing {
+                byname.insert(k, i);
+            }
+        }
+        let law_structural_shas: Vec<std::sync::OnceLock<String>> = (0..deduped.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
+        Checker {
+            laws: deduped,
+            law_structural_shas,
+            byid,
+            byname,
+            date,
+            dup_ids,
+        }
+    }
+
+    /// 현재까지 지연 계산된 법령 구조 SHA-256 건수 (`nb-2` 비캐시 경로 0건 검증용).
+    pub fn computed_structural_sha_count(&self) -> usize {
+        self.law_structural_shas
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
+    }
+
+    /// `byid` 기준 법령 `id` 의 구조 SHA-256 지문 (`#39`, 최초 조회 시 1회 계산).
+    pub fn law_structural_sha_by_id(&self, id: &str) -> Option<&str> {
+        self.byid.get(id).map(|&i| {
+            self.law_structural_shas[i]
+                .get_or_init(|| self.laws[i].structural_sha256())
+                .as_str()
+        })
+    }
+
+    /// 정규화된 법령명(`norm_law_name`) 기준 `(대상 법령 ID, 구조 SHA-256 지문)` (`#39` `alts` 대안 해소 증인용).
+    pub fn law_by_norm_name_sha(&self, norm_name: &str) -> Option<(&str, &str)> {
+        self.byname.get(norm_name).map(|&i| {
+            (
+                self.laws[i].id.as_str(),
+                self.law_structural_shas[i]
+                    .get_or_init(|| self.laws[i].structural_sha256())
+                    .as_str(),
+            )
+        })
+    }
+
+    pub fn norm_law_name(name: &str) -> String {
+        norm(name)
+    }
+
+    /// `idx[id]` (= byid 가 가리키는 법령의 조 표)
+    pub(crate) fn idx(&self, id: &str) -> Option<&IndexMap<Code, Vec<Art>>> {
+        self.byid.get(id).map(|&i| &self.laws[i].arts)
+    }
+
+    fn ref_resolves(&self, dst: &str, w: &Want, art: &Code) -> bool {
+        self.idx(dst)
+            .and_then(|a| a.get(art))
+            .is_some_and(|arts| arts.iter().any(|a| art_matches(a, w)))
+    }
+
+    /// `_art_after(law_id, code)`
+    fn art_after(&self, law_id: &str, code: &Option<Code>) -> String {
+        match code {
+            Some(c) if c.nz() => self
+                .idx(law_id)
+                .and_then(|a| a.get(c))
+                .map(|arts| {
+                    arts.iter()
+                        .map(|a| a.aeff.clone())
+                        .max()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// 기준일 단계: A 결함의 출처·대상 판본이나 조의 시행일이 기준일보다 뒤면 M 으로 내린다 (#136).
+    /// 파이썬은 앞의 결함을 모두 모은 뒤 한 번에 돌지만, 결함마다 따로 정해지므로 만들 때 바로 적용한다.
+    fn date_adjust(&self, f: &mut Obj) -> R<()> {
+        if self.date.is_empty() || f.get("grade").and_then(|g| g.as_str()) != Some("A") {
+            return Ok(());
+        }
+        let mut why: Vec<String> = Vec::new();
+        for (side, lk, ck) in [("src", "law", "art"), ("dst", "dst", "dst_art")] {
+            let lid = match f.get(lk) {
+                Some(v) if truthy(v) => match v.as_str() {
+                    Some(s) => s.to_string(),
+                    None => continue, // 문자열이 아닌 ID 는 byid 에 없다
+                },
+                _ => continue,
+            };
+            let Some(&li) = self.byid.get(&lid) else {
+                continue;
+            };
+            let code = opt_code(f, ck)?;
+            let who = if side == "src" { "출처" } else { "대상" };
+            let eff = &self.laws[li].leff;
+            if !eff.is_empty() {
+                f.insert(format!("{side}_effective"), s(eff));
+                why.push(format!("{who} 판본 시행일 {eff}"));
+            }
+            let aeff = self.art_after(&lid, &code);
+            if !aeff.is_empty() {
+                f.insert(format!("{side}_art_effective"), s(&aeff));
+                why.push(format!(
+                    "{who} {} 시행일 {aeff}",
+                    artlabel(code.as_ref().unwrap())
+                ));
+            }
+        }
+        if !why.is_empty() {
+            f.insert("grade".into(), s("M"));
+            let msg = f
+                .get("msg")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
+            f.insert(
+                "msg".into(),
+                s(&format!(
+                    "{msg} ({}이 기준일 {}보다 뒤: 기준일에 시행 중인 문안이 스냅샷에 없다)",
+                    why.join(", "),
+                    self.date
+                )),
+            );
+        }
+        Ok(())
+    }
+
+    /// 없는 별표·별지 인용 (`annex_refs` 한 줄)
+    pub fn annex_fault(&self, x: &Obj) -> R<Option<Obj>> {
+        let to = opt_str(x, "to")?;
+        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
+        // 비문자열 `to` 는 위에서 명시 오류로 거부해 거짓 결함으로 둔갑하지 않게 한다 (#766).
+        // 건너뛰는 행은 나머지 칸을 요구하지 않는다 — 생산자가 그 칸들을 채운다는 보장이 없다 (#766 리뷰).
+        if to.is_some_and(|s| !s.is_empty()) {
+            return Ok(None);
+        }
+        let law = get_str(x, "law")?;
+        let _ = get_str(x, "law_name")?;
+        let _ = get_code(x, "art")?;
+        let _ = get_code(x, "para")?;
+        let _ = get_code(x, "item")?;
+        let kind = get_code(x, "kind")?;
+        let annex = get_code(x, "annex")?;
+        let _ = get_str(x, "quote")?;
+        let li = *self
+            .byid
+            .get(law)
+            .ok_or_else(|| format!("KeyError: {law}"))?;
+        if self.laws[li].have.contains(&(kind.clone(), annex.clone())) {
+            return Ok(None);
+        }
+        let k1 = kind == Code::S(1);
+        let (hi, lo) = annex.divmod1000();
+        let nm = format!(
+            "{}{hi}{}{}",
+            if k1 { "별표 " } else { "별지 제" },
+            if lo != 0 {
+                format!("의{lo}")
+            } else {
+                String::new()
+            },
+            if k1 { "" } else { "호서식" }
+        );
+        // 별표 목록 자체가 원문에 없으면(annex_known=false) 목록에 없다는 단정을 할 수 없다 (#935).
+        let unsure = self.laws[li].annex_unsure || !self.laws[li].annex_known;
+        let mut f = obj(vec![
+            ("grade", s(if unsure { "M" } else { "A" })),
+            ("kind", s("danglingAnnex")),
+            ("law", get(x, "law")?.clone()),
+            ("law_name", get(x, "law_name")?.clone()),
+            ("art", get(x, "art")?.clone()),
+            ("para", get(x, "para")?.clone()),
+            ("item", get(x, "item")?.clone()),
+            ("dst", get(x, "law")?.clone()),
+            ("dst_art", Value::from(0)),
+            ("annex_kind", get(x, "kind")?.clone()),
+            ("annex_code", get(x, "annex")?.clone()),
+            ("quote", get(x, "quote")?.clone()),
+            (
+                "msg",
+                s(&if unsure {
+                    format!("이 법령의 별표 목록에 없는 인용(자치법규 별표 제목에 번호 없음): {nm}")
+                } else {
+                    format!("이 법령의 별표 목록에 없는 인용: {nm}")
+                }),
+            ),
+        ]);
+        if !unsure {
+            self.date_adjust(&mut f)?;
+        }
+        Ok(Some(f))
+    }
+
+    /// 비법령 문서(`doc`)의 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
+    fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> R<Option<String>> {
+        let same_law = opt_flag(r, "same_law")?;
+        let bare = opt_flag(r, "bare")?;
+        let explicit = opt_flag(r, "explicit")?;
+        let doubt = opt_str(r, "doubt")?;
+        let Some(src_id) = r.get("src").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        let Some(&si) = self.byid.get(src_id) else {
+            return Ok(None);
+        };
+        let src = &self.laws[si];
+        let Some(k) = src.doc.as_deref() else {
+            return Ok(None);
+        };
+        let dst = &self.laws[di];
+        if klaw_xml::kdocs::is_case_kind(k) {
+            if src.old_version {
+                return Ok(Some("oldVersion".into()));
+            }
+            if same_law {
+                return Ok(Some("sameLaw".into()));
+            }
+            if src.doc_date.len() != 8 || dst.eff_digits.len() != 8 || src.doc_date < dst.eff_digits
+            {
+                return Ok(Some("versionUnknown".into()));
+            }
+        }
+        if let Some(d) = doubt {
+            if !d.is_empty() {
+                return Ok(Some(d.into()));
+            }
+        }
+        // 별표 문서의 조문 번호는 모법령 조문을 가리킨다. 자기 자신으로 해소된 인용은
+        // 별표 문서에 그 조가 없다는 뜻이 아니므로 검증 불가다 (#935).
+        if klaw_xml::kdocs::is_annex_kind(k) && (bare || dst.id == src.id) {
+            return Ok(Some("bareArticle".into()));
+        }
+        if k == "eflaw_history" && src.old_version {
+            return Ok(Some("oldVersion".into()));
+        }
+        if klaw_xml::kdocs::is_aux_kind(k) {
+            return Ok(Some("auxDoc".into()));
+        }
+        if k == "trty" {
+            if dst.id != src.id {
+                return Ok(Some("versionUnknown".into()));
+            }
+            if !explicit {
+                return Ok(Some("otherTreaty".into()));
+            }
+            let mut nums: Vec<i64> = src
+                .arts
+                .iter()
+                .filter(|(_, arr)| arr.iter().any(|a| !a.deleted))
+                .filter_map(|(c, _)| c.small().map(|v| v / 1000))
+                .filter(|&n| n > 0)
+                .collect();
+            nums.sort_unstable();
+            nums.dedup();
+            if nums.iter().enumerate().any(|(i, &n)| n != (i as i64) + 1) {
+                return Ok(Some("gappedArticles".into()));
+            }
+            if w.para.nz() || w.item.nz() || w.mok.nz() {
+                return Ok(Some("paraStyle".into()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// 중복 조문번호
+    pub fn duplicate_faults(&self) -> R<Vec<Obj>> {
+        let mut out = Vec::new();
+        for l in &self.laws {
+            if l.context
+                || l.doc.as_deref().is_some_and(|k| {
+                    klaw_xml::kdocs::is_annex_kind(k) || klaw_xml::kdocs::is_aux_kind(k)
+                })
+            {
+                continue;
+            }
+            for (code, arr) in self.idx(&l.id).unwrap() {
+                if arr.len() > 1 && code.nz() {
+                    let mut f = obj(vec![
+                        ("grade", s("A")),
+                        ("kind", s("duplicateArticle")),
+                        ("law", s(&l.id)),
+                        ("law_name", s(&l.name)),
+                        ("art", code.to_value()),
+                        (
+                            "msg",
+                            s(&format!("{}가 {}번 나온다", artlabel(code), arr.len())),
+                        ),
+                    ]);
+                    self.date_adjust(&mut f)?;
+                    out.push(f);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 인용 하나: r 을 파이썬처럼 고치고(status 등) 결함을 낸다.
+    pub fn check_ref(&self, r: &mut Obj, want_jun: bool) -> R<RefOut> {
+        let mut out = RefOut {
+            fault: None,
+            ok: false,
+            recv: None,
+            jun: None,
+        };
+        let finish = |r: &mut Obj, mut out: RefOut| -> R<RefOut> {
+            // 실재 조·항·호로 해소된 인용(`out.ok`)만 위임 이행 수신으로 인정한다 (#559).
+            if out.ok {
+                if let Some(Value::String(d)) = r.get("dst") {
+                    if !d.is_empty() {
+                        out.recv =
+                            Some((py_str(get(r, "src")?)?, d.clone(), get_code(r, "dst_art")?));
+                    }
+                }
+            }
+            if want_jun {
+                out.jun = Some(jun_nodes(r)?);
+            }
+            Ok(out)
+        };
+        // `src` 및 출처·대상 단위 칸은 `dst: null`(외부 인용)이거나 해소 성공(`ok`)일 때도 먼저 검증한다 (#766).
+        match get(r, "src")? {
+            Value::String(_) | Value::Null => {}
+            v => return Err(format!("src 가 문자열이 아니다: {v}")),
+        }
+        let _ = get_str(r, "src_name")?;
+        let _ = get_code(r, "src_art")?;
+        let _ = get_code(r, "src_para")?;
+        let _ = get_code(r, "src_item")?;
+        let w = Want {
+            para: get_code(r, "dst_para")?,
+            item: get_code(r, "dst_item")?,
+            mok: opt_code(r, "dst_mok")?.unwrap_or(Code::ZERO),
+        };
+        let dst_art = get_code(r, "dst_art")?;
+        let _ = get_str(r, "quote")?;
+        let _ = opt_flag(r, "same_law")?;
+        let _ = opt_flag(r, "bare")?;
+        let _ = opt_flag(r, "explicit")?;
+        let doubt_opt = opt_str(r, "doubt")?.map(str::to_string);
+        // 생산자가 남긴 모호 표시(#846). 값을 읽지 않으면 모호한 인용이 확실한 인용과 구분되지 않는다.
+        let amb_opt = match r.get("amb") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(x)) => Some(x.clone()),
+            Some(v) => return Err(format!("amb 가 문자열이 아니다: {v}")),
+        };
+        let alts_opt: Option<Vec<String>> = match r.get("alts") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(a)) => {
+                let mut out_alts = Vec::with_capacity(a.len());
+                for v in a {
+                    let Some(s) = v.as_str() else {
+                        return Err(format!("alts 원소가 문자열이 아니다: {v}"));
+                    };
+                    out_alts.push(s.to_string());
+                }
+                Some(out_alts)
+            }
+            Some(v) => return Err(format!("alts 가 목록이 아니다: {v}")),
+        };
+        let dst0 = match get(r, "dst")? {
+            Value::Null => {
+                r.insert("status".into(), s("external"));
+                return finish(r, out);
+            }
+            Value::String(d) => d.clone(),
+            v => return Err(format!("dst 가 문자열이 아니다: {v}")),
+        };
+        let mut dst = dst0;
+        let mut alt_switched = false;
+        if let Some(alts) = alts_opt {
+            if !alts.is_empty() && !self.ref_resolves(&dst, &w, &dst_art) {
+                for nm in &alts {
+                    if let Some(&ai) = self.byname.get(&norm(nm)) {
+                        let aid = self.laws[ai].id.clone();
+                        if self.ref_resolves(&aid, &w, &dst_art) {
+                            r.insert("dst".into(), s(&aid));
+                            r.insert("dst_name".into(), s(&self.laws[ai].name));
+                            r.insert("status_note".into(), s("ok_ambig"));
+                            dst = aid;
+                            alt_switched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let di = *self
+            .byid
+            .get(&dst)
+            .ok_or_else(|| format!("KeyError: {dst}"))?;
+        let dname = self.laws[di].name.clone();
+        let arts = self.laws[di].arts.get(&dst_art);
+        let base: Vec<(&str, Value)> = vec![
+            ("law", get(r, "src")?.clone()),
+            ("law_name", get(r, "src_name")?.clone()),
+            ("art", get(r, "src_art")?.clone()),
+            ("para", get(r, "src_para")?.clone()),
+            ("item", get(r, "src_item")?.clone()),
+            ("dst", s(&dst)),
+            ("dst_name", s(&dname)),
+            ("dst_art", get(r, "dst_art")?.clone()),
+            ("dst_para", get(r, "dst_para")?.clone()),
+            ("dst_item", get(r, "dst_item")?.clone()),
+            ("quote", get(r, "quote")?.clone()),
+        ];
+        let fault = |grade: &str, kind: &str, extra: Vec<(&str, Value)>, msg: String| -> Obj {
+            let mut v = vec![("grade", s(grade)), ("kind", s(kind))];
+            v.extend(base.iter().cloned());
+            v.extend(extra);
+            v.push(("msg", s(&msg)));
+            obj(v)
+        };
+        let al = artlabel(&dst_art);
+        let f = match arts {
+            None => Some(fault(
+                "A",
+                "danglingArticle",
+                vec![],
+                format!("「{dname}」 {al}는 없다"),
+            )),
+            Some(arts) if arts.is_empty() => Some(fault(
+                "A",
+                "danglingArticle",
+                vec![],
+                format!("「{dname}」 {al}는 없다"),
+            )),
+            Some(arts) if arts.iter().all(|a| a.deleted) => Some(fault(
+                "A",
+                "deletedArticle",
+                vec![],
+                format!("「{dname}」 {al}는 삭제되었다"),
+            )),
+            Some(arts) if arts.iter().any(|a| art_matches(a, &w)) => None,
+            Some(arts) => {
+                let (para, item, mok) = (&w.para, &w.item, &w.mok);
+                let live: Vec<&Art> = arts.iter().filter(|a| !a.deleted).collect();
+                let ps: Vec<&Para> = live
+                    .iter()
+                    .flat_map(|a| a.paras.iter())
+                    .filter(|p| !para.nz() || p.no == *para)
+                    .collect();
+                let ps_live: Vec<&Para> = ps.iter().copied().filter(|p| !p.deleted).collect();
+                let at_para = if para.nz() {
+                    format!(" 제{para}항")
+                } else {
+                    String::new()
+                };
+                if para.nz() && ps.is_empty() {
+                    let mx = arts.iter().map(|a| a.paras.len()).max().unwrap();
+                    Some(fault(
+                        "A",
+                        "danglingPara",
+                        vec![],
+                        format!("{al}에는 제{para}항이 없다 (항 {mx}개)"),
+                    ))
+                } else if para.nz() && ps.iter().all(|p| p.deleted) {
+                    Some(fault(
+                        "A",
+                        "deletedPara",
+                        vec![],
+                        format!("{al} 제{para}항은 삭제되었다"),
+                    ))
+                } else if item.nz() {
+                    let matched_items: Vec<&Item> = ps_live
+                        .iter()
+                        .flat_map(|p| p.items.iter())
+                        .filter(|i| i.no == *item)
+                        .collect();
+                    if matched_items.is_empty() {
+                        Some(fault(
+                            "A",
+                            "danglingItem",
+                            vec![],
+                            format!("{al}{at_para}에는 {}가 없다", itemlabel(item)),
+                        ))
+                    } else if matched_items.iter().all(|i| i.deleted) {
+                        Some(fault(
+                            "A",
+                            "deletedItem",
+                            vec![],
+                            format!("{al}{at_para} {}는 삭제되었다", itemlabel(item)),
+                        ))
+                    } else if mok.nz() {
+                        let matched_subs: Vec<&Sub> = matched_items
+                            .iter()
+                            .filter(|i| !i.deleted)
+                            .flat_map(|i| i.subs.iter())
+                            .filter(|s| s.no == *mok)
+                            .collect();
+                        if matched_subs.is_empty() {
+                            let g = mok_char(mok)?;
+                            Some(fault(
+                                "A",
+                                "danglingMok",
+                                vec![("dst_mok", mok.to_value())],
+                                format!("{al}{at_para} {}에는 {g}목이 없다", itemlabel(item)),
+                            ))
+                        } else if matched_subs.iter().all(|s| s.deleted) {
+                            let g = mok_char(mok)?;
+                            Some(fault(
+                                "A",
+                                "deletedMok",
+                                vec![("dst_mok", mok.to_value())],
+                                format!("{al}{at_para} {} {g}목은 삭제되었다", itemlabel(item)),
+                            ))
+                        } else {
+                            Some(fault(
+                                "M",
+                                "copySplit",
+                                vec![],
+                                format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                            ))
+                        }
+                    } else {
+                        Some(fault(
+                            "M",
+                            "copySplit",
+                            vec![],
+                            format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                        ))
+                    }
+                } else if mok.nz() {
+                    let g = mok_char(mok)?;
+                    Some(fault(
+                        "A",
+                        "danglingMok",
+                        vec![("dst_mok", mok.to_value())],
+                        format!("{al}{at_para}에는 호 없이 {g}목이 없다"),
+                    ))
+                } else {
+                    Some(fault(
+                        "M",
+                        "copySplit",
+                        vec![],
+                        format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                    ))
+                }
+            }
+        };
+        match f {
+            None => {
+                r.insert("status".into(), s("ok"));
+                // 대안 법령으로 바꾸지 않았더라도 `amb` 표시가 있으면 모호함을 드러낸다 (#846).
+                if !alt_switched
+                    && amb_opt.as_deref().is_some_and(|x| !x.is_empty())
+                    && !r.contains_key("status_note")
+                {
+                    r.insert("status_note".into(), s("ok_ambig"));
+                }
+                out.ok = true;
+            }
+            Some(mut f) => {
+                if let Some(why) = self.doc_unverifiable(r, di, &w)? {
+                    let has_doubt = doubt_opt.as_deref().is_some_and(|d| !d.is_empty());
+                    let reg_signal = (why == "versionUnknown")
+                        .then(|| {
+                            let sid = r.get("src")?.as_str()?;
+                            let &si = self.byid.get(sid)?;
+                            let src = &self.laws[si];
+                            let dst = &self.laws[di];
+                            let k = src.doc.as_deref()?;
+                            (klaw_xml::kdocs::is_case_kind(k)
+                                && !has_doubt
+                                && src.doc_date.len() != 8
+                                && src.reg_date.len() == 8
+                                && dst.eff_digits.len() == 8
+                                && src.reg_date >= dst.eff_digits)
+                                .then(|| src.reg_date.clone())
+                        })
+                        .flatten();
+                    if let Some(rd) = reg_signal {
+                        f.insert("grade".into(), s("M"));
+                        f.insert("doubt".into(), s("regDate"));
+                        let msg = f
+                            .get("msg")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        f.insert(
+                            "msg".into(),
+                            s(&format!(
+                                "{msg} (회신일 미상·등록일시 {rd} 기준 기계적 신호)"
+                            )),
+                        );
+                        r.insert("status".into(), s("fault"));
+                        r.insert("status_note".into(), s("regDate"));
+                        out.fault = Some(f);
+                    } else {
+                        r.insert("status".into(), s("unverifiable"));
+                        r.insert("status_note".into(), s(&why));
+                    }
+                } else {
+                    r.insert("status".into(), s("fault"));
+                    self.date_adjust(&mut f)?;
+                    out.fault = Some(f);
+                }
+            }
+        }
+        finish(r, out)
+    }
+
+    /// 위임 검사 결과 (#846). 시행령 부재(문맥 전용 포함)와 수신 완료를 구분한다.
+    pub fn deleg_check(
+        &self,
+        d: &Obj,
+        received: impl Fn(&str, &str, &Code) -> bool,
+    ) -> R<DelegOutcome> {
+        let to = get_str(d, "to")?;
+        // 대통령령 위임이 아닌 행은 건너뛰므로 나머지 칸을 요구하지 않는다 (#766 리뷰).
+        if to != "대통령령" {
+            return Ok(DelegOutcome::NonDecree);
+        }
+        let law = get_str(d, "law")?;
+        let law_name = get_str(d, "law_name")?;
+        let art = get_code(d, "art")?;
+        let _ = get_code(d, "para")?;
+        let _ = get_str(d, "quote")?;
+        let key = norm(law_name) + "시행령";
+        let Some(&di) = self.byname.get(&key) else {
+            return Ok(DelegOutcome::NoChildLaw);
+        };
+        let dec = &self.laws[di];
+        if dec.context {
+            return Ok(DelegOutcome::ChildContext);
+        }
+        if received(&dec.id, law, &art) {
+            return Ok(DelegOutcome::Received);
+        }
+        let al = artlabel(&art);
+        Ok(DelegOutcome::Unreceived(obj(vec![
+            ("grade", s("M")),
+            ("kind", s("delegationUnreceived")),
+            ("law", get(d, "law")?.clone()),
+            ("law_name", get(d, "law_name")?.clone()),
+            ("art", get(d, "art")?.clone()),
+            ("para", get(d, "para")?.clone()),
+            ("quote", get(d, "quote")?.clone()),
+            (
+                "msg",
+                s(&format!(
+                    "{al}의 대통령령 위임을 「{}」이 '법 {al}'로 인용하지 않는다",
+                    dec.name
+                )),
+            ),
+        ])))
+    }
+
+    /// 위임 미이행 후보 (deleg 한 줄)
+    pub fn deleg_fault(
+        &self,
+        d: &Obj,
+        received: impl Fn(&str, &str, &Code) -> bool,
+    ) -> R<Option<Obj>> {
+        match self.deleg_check(d, received)? {
+            DelegOutcome::Unreceived(f) => Ok(Some(f)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 부칙: 없는 조의 개정규정(A), 같은 조에 시행일 둘 이상(M)
+    pub fn addendum_faults(&self) -> Vec<Obj> {
+        let mut out = Vec::new();
+        for l in &self.laws {
+            let Some(ad) = &l.add else { continue };
+            let idx = self.idx(&l.id).unwrap();
+            for (code, qi) in &ad.refs {
+                if !idx.contains_key(code) {
+                    out.push(obj(vec![
+                        ("grade", s("A")),
+                        ("kind", s("addendumDangling")),
+                        ("law", s(&l.id)),
+                        ("law_name", s(&l.name)),
+                        ("art", Value::from(0)),
+                        ("dst", s(&l.id)),
+                        ("dst_art", code.to_value()),
+                        ("quote", s(&ad.quotes[*qi as usize])),
+                        (
+                            "msg",
+                            s(&format!(
+                                "최근 부칙({})이 가리키는 {}의 개정규정이 본문에 없다",
+                                ad.date_str,
+                                artlabel(code)
+                            )),
+                        ),
+                    ]));
+                }
+            }
+            for ((code, pn, itn, mkn), ds) in &ad.dates {
+                if ds.len() > 1 {
+                    let mut pl = String::new();
+                    if !pn.is_empty() {
+                        pl.push_str(&format!("제{pn}항"));
+                    }
+                    if !itn.is_empty() {
+                        pl.push_str(&format!("제{itn}호"));
+                    }
+                    if !mkn.is_empty() {
+                        pl.push_str(&format!("{mkn}목"));
+                    }
+                    out.push(obj(vec![
+                        ("grade", s("M")),
+                        ("kind", s("addendumDateClash")),
+                        ("law", s(&l.id)),
+                        ("law_name", s(&l.name)),
+                        ("art", code.to_value()),
+                        (
+                            "msg",
+                            s(&format!(
+                                "최근 부칙이 {}{pl}의 개정규정에 시행일을 둘 이상 준다: {}",
+                                artlabel(code),
+                                py_repr_list(ds.iter())
+                            )),
+                        ),
+                    ]));
+                }
+            }
+        }
+        out
+    }
+
+    fn name_or(&self, law: &Option<String>, default: &str) -> String {
+        law.as_ref()
+            .and_then(|id| self.byid.get(id))
+            .map(|&i| self.laws[i].name.clone())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// 준용 순환. 간선은 준용 목록 차례대로 준다.
+    ///
+    /// 파이썬은 간선 집합을 `set` 으로 들고 있어, 순환을 내는 차례와 순환 안의 꼭짓점 차례가
+    /// 문자열 해시(PYTHONHASHSEED)에 따라 실행마다 바뀐다. 여기서는 집합을 넣은 차례로 돈다(결정적).
+    /// 어떤 꼭짓점 모임이 순환인지는 차례와 상관없이 같다.
+    pub fn junyong_faults(&self, edges: &[(Node, Node)]) -> Vec<Obj> {
+        // klaw-sem 전파의 순환 판정과 같은 단위·같은 간선 집합을 쓴다 (#846):
+        // 꼭짓점은 (법, 조, 항, 호) 이고, 자기 자신으로 돌아오는 간선도 결함으로 남긴다.
+        let mut g: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
+        for (a, b) in edges {
+            g.entry(a.clone()).or_default().insert(b.clone());
+        }
+        let mut out = Vec::new();
+        let mut scc_list = sccs(&g);
+        scc_list.sort_by(|a, b| a.iter().min().cmp(&b.iter().min()));
+        for scc in scc_list {
+            if scc.len() > 1 || g.get(&scc[0]).is_some_and(|vs| vs.contains(&scc[0])) {
+                // 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 간선만 따라 출발점으로 돌아오는 고리를 출력한다 (#206, #912).
+                // 예전에는 DFS 방문 순서를 화살표로 이어, 사이에 간선이 없는 짝까지 경로처럼 보였다.
+                let rep = scc.iter().min().unwrap().clone();
+                let scc_set: HashSet<&Node> = scc.iter().collect();
+                let order = cycle_order(&rep, &scc_set, &g);
+                let parts: Vec<String> = order
+                    .iter()
+                    .map(|x| {
+                        let pl = artlabel(&x.1)
+                            + &(if x.2.nz() {
+                                format!("제{}항", x.2)
+                            } else {
+                                String::new()
+                            })
+                            + &(if x.3.nz() {
+                                itemlabel(&x.3)
+                            } else {
+                                String::new()
+                            });
+                        format!("{} {pl}", self.name_or(&x.0, "?"))
+                    })
+                    .collect();
+                out.push(obj(vec![
+                    ("grade", s("M")),
+                    ("kind", s("junyongCycle")),
+                    ("law", rep.0.as_ref().map_or(Value::Null, |x| s(x))),
+                    ("art", rep.1.to_value()),
+                    ("item", rep.3.to_value()),
+                    ("law_name", s(&self.name_or(&rep.0, ""))),
+                    ("msg", s(&format!("준용 순환: {}", parts.join(" → ")))),
+                ]));
+            }
+        }
+        out
+    }
+}
+
+/// SCC 안에서 `rep` 에서 출발해 실제 간선만 따라 `rep` 으로 돌아오는 결정적 고리를 돌려준다.
+/// 마지막 노드는 출발점 `rep` 의 반복이다(제 고리면 `[rep, rep]`). BFS 로 최단 고리를 찾고
+/// 인접 노드는 정렬해 순서를 고정한다 (#912).
+fn cycle_order(
+    rep: &Node,
+    scc_set: &HashSet<&Node>,
+    g: &IndexMap<Node, IndexSet<Node>>,
+) -> Vec<Node> {
+    if g.get(rep).is_some_and(|vs| vs.contains(rep)) {
+        return vec![rep.clone(), rep.clone()];
+    }
+    let sorted_in = |u: &Node| -> Vec<Node> {
+        let mut v: Vec<Node> = g
+            .get(u)
+            .map(|vs| {
+                vs.iter()
+                    .filter(|x| scc_set.contains(*x))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
+    let mut parent: HashMap<Node, Node> = HashMap::new();
+    let mut visited: HashSet<Node> = HashSet::new();
+    let mut q: std::collections::VecDeque<Node> = std::collections::VecDeque::new();
+    visited.insert(rep.clone());
+    let mut closing: Option<Node> = None;
+    for v in sorted_in(rep) {
+        if v == *rep {
+            closing = Some(rep.clone());
+            break;
+        }
+        if visited.insert(v.clone()) {
+            parent.insert(v.clone(), rep.clone());
+            q.push_back(v);
+        }
+    }
+    while closing.is_none() {
+        let Some(u) = q.pop_front() else { break };
+        for v in sorted_in(&u) {
+            if v == *rep {
+                closing = Some(u.clone());
+                break;
+            }
+            if visited.insert(v.clone()) {
+                parent.insert(v.clone(), u.clone());
+                q.push_back(v);
+            }
+        }
+    }
+    let Some(end) = closing else {
+        return vec![rep.clone()];
+    };
+    let mut chain: Vec<Node> = Vec::new();
+    let mut cur = end;
+    for _ in 0..=scc_set.len() {
+        chain.push(cur.clone());
+        if cur == *rep {
+            break;
+        }
+        match parent.get(&cur) {
+            Some(p) => cur = p.clone(),
+            None => break,
+        }
+    }
+    chain.reverse();
+    if chain.first() != Some(rep) {
+        chain.insert(0, rep.clone());
+    }
+    chain.push(rep.clone());
+    chain
+}
+
+/// `analysis.sccs(g)`: 반복형 Tarjan. 역위상 순서(싱크 쪽 먼저).
+pub fn sccs<N: Clone + Eq + std::hash::Hash>(g: &IndexMap<N, IndexSet<N>>) -> Vec<Vec<N>> {
+    let mut ids: IndexSet<N> = IndexSet::new();
+    for (k, _) in g {
+        ids.insert(k.clone());
+    }
+    for (_, vs) in g {
+        for w in vs {
+            ids.insert(w.clone());
+        }
+    }
+    let n = ids.len();
+    let adj: Vec<Vec<usize>> = (0..n)
+        .map(|i| {
+            g.get(&ids[i]).map_or(vec![], |vs| {
+                vs.iter().map(|w| ids.get_index_of(w).unwrap()).collect()
+            })
+        })
+        .collect();
+    const UNSET: usize = usize::MAX;
+    let (mut index, mut low, mut on) = (vec![UNSET; n], vec![0usize; n], vec![false; n]);
+    let (mut st, mut out, mut cnt): (Vec<usize>, Vec<Vec<N>>, usize) = (vec![], vec![], 0);
+    for root in 0..n {
+        if index[root] != UNSET {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = cnt;
+        low[root] = cnt;
+        cnt += 1;
+        st.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut pos)) = work.last_mut() {
+            let mut pushed = None;
+            while *pos < adj[v].len() {
+                let w = adj[v][*pos];
+                *pos += 1;
+                if index[w] == UNSET {
+                    index[w] = cnt;
+                    low[w] = cnt;
+                    cnt += 1;
+                    st.push(w);
+                    on[w] = true;
+                    pushed = Some(w);
+                    break;
+                }
+                if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            }
+            if let Some(w) = pushed {
+                work.push((w, 0));
+                continue;
+            }
+            work.pop();
+            if let Some(&(u, _)) = work.last() {
+                low[u] = low[u].min(low[v]);
+            }
+            if low[v] == index[v] {
+                let mut comp = vec![];
+                loop {
+                    let w = st.pop().unwrap();
+                    on[w] = false;
+                    comp.push(ids[w].clone());
+                    if w == v {
+                        break;
+                    }
+                }
+                out.push(comp);
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ 헌재결정례 대조
+
+/// `ymd(s)`: 'YYYYMMDD' 또는 'YYYY. M. D.' → 'YYYYMMDD', 아니면 ''.
+pub fn ymd(s: &str) -> String {
+    // (?<!\d)(\d{8})(?!\d): 10진 글자 연속이 정확히 8자인 첫 자리
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if is_decimal(cs[i].1) {
+            let mut j = i;
+            while j < cs.len() && is_decimal(cs[j].1) {
+                j += 1;
+            }
+            if j - i == 8 {
+                let end = if j < cs.len() { cs[j].0 } else { s.len() };
+                return s[cs[i].0..end].to_string();
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    match ymd_rx().captures(s) {
+        Some(d) => format!("{}{:02}{:02}", &d[1], small_int(&d[2]), small_int(&d[3])),
+        None => String::new(),
+    }
+}
+
+/// `sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))` — 숨은 파일·폴더(점으로 시작)는 glob 처럼 건너뛴다.
+/// `glob.glob(os.path.join(d, "**", "*.xml"), recursive=True)` 와 같은 파일 목록.
+///
+/// #766: 없는 디렉터리·읽지 못한 하위 디렉터리를 침묵으로 건너뛰지 않고 오류로 돌려준다.
+/// 심볼릭 링크 디렉터리는 따라가지 않고(순환·중복 방지), 깊이 상한을 둔다.
+/// 이름이 `.` 으로 시작하는 파일과 `.xml` 이 아닌 확장자(`.XML`)는 건너뛰되 목록으로 돌려준다.
+#[derive(Debug, Default)]
+pub struct Globbed {
+    pub files: Vec<String>,
+    /// 건너뛴 항목 (`숨김 파일`, `대문자 확장자`, `심볼릭 링크 디렉터리` 등)
+    pub skipped: Vec<String>,
+}
+
+pub fn glob_xml(d: &str) -> R<Globbed> {
+    const MAX_DEPTH: usize = 64;
+    fn walk(dir: &std::path::Path, depth: usize, out: &mut Globbed) -> R<()> {
+        if depth > MAX_DEPTH {
+            return Err(format!(
+                "detc 디렉터리가 너무 깊다(깊이 {MAX_DEPTH} 초과): {}",
+                dir.display()
+            ));
+        }
+        let rd = std::fs::read_dir(dir)
+            .map_err(|e| format!("detc 디렉터리를 읽지 못했다: {}: {e}", dir.display()))?;
+        for e in rd {
+            let e =
+                e.map_err(|e| format!("detc 디렉터리를 읽지 못했다: {}: {e}", dir.display()))?;
+            let name = e.file_name();
+            let name = name.to_string_lossy().into_owned();
+            let p = e.path();
+            let ft = e
+                .file_type()
+                .map_err(|e| format!("detc 항목을 살피지 못했다: {}: {e}", p.display()))?;
+            if ft.is_symlink() && p.is_dir() {
+                out.skipped.push(format!(
+                    "심볼릭 링크 디렉터리(따라가지 않음): {}",
+                    p.display()
+                ));
+                continue;
+            }
+            if name.starts_with('.') {
+                out.skipped.push(format!("숨김 항목: {}", p.display()));
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&p, depth + 1, out)?;
+                continue;
+            }
+            if name.ends_with(".xml") {
+                // FIFO·소켓·장치 파일을 읽으면 무기한 멈출 수 있다: 일반 파일만 읽는다
+                // (일반 파일을 가리키는 심볼릭 링크는 따라가고, 깨진 심볼릭 링크는 detc_file 이 읽지 못한 파일로 세게 넘긴다).
+                if ft.is_file() {
+                    out.files.push(p.to_string_lossy().into_owned());
+                } else if ft.is_symlink() {
+                    match std::fs::metadata(&p) {
+                        Ok(m) if m.is_file() => out.files.push(p.to_string_lossy().into_owned()),
+                        Ok(_) => out
+                            .skipped
+                            .push(format!("일반 파일이 아님: {}", p.display())),
+                        Err(_) => out.files.push(p.to_string_lossy().into_owned()),
+                    }
+                } else {
+                    out.skipped
+                        .push(format!("일반 파일이 아님: {}", p.display()));
+                }
+            } else if name.to_ascii_lowercase().ends_with(".xml") {
+                out.skipped
+                    .push(format!("대문자 확장자(.xml 이 아님): {}", p.display()));
+            }
+        }
+        Ok(())
+    }
+    let root = if d.is_empty() { "." } else { d };
+    let meta = std::fs::metadata(root).map_err(|e| format!("detc 디렉터리가 없다: {root}: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("detc 경로가 디렉터리가 아니다: {root}"));
+    }
+    let mut out = Globbed::default();
+    walk(std::path::Path::new(root), 0, &mut out)?;
+    out.files.sort();
+    out.skipped.sort();
+    Ok(out)
+}
+
+pub(crate) fn basename(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+struct DetcTarget {
+    law_idx: usize,
+    code: Code,
+    old: bool,
+    para: i64,
+    item: Code,
+    partial: bool,
+    phrases: Vec<String>,
+    unit: String,
+    deadline: String,
+    interim: &'static str,
+}
+
+pub(crate) fn char_bytes(s: &str) -> Vec<usize> {
+    let mut b: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    b.push(s.len());
+    b
+}
+
+pub(crate) fn ci_of(bmap: &[usize], byte_pos: usize) -> usize {
+    bmap.binary_search(&byte_pos).unwrap()
+}
+
+pub(crate) fn detc_mask(t: &str, tb: &[usize]) -> (String, Vec<usize>) {
+    let mut out: Vec<char> = t.chars().collect();
+    for rx in detc_mask_rxs() {
+        for m in rx.find_iter(t) {
+            let c0 = ci_of(tb, m.start());
+            let c1 = ci_of(tb, m.end());
+            for ch in &mut out[c0..c1] {
+                *ch = ' ';
+            }
+        }
+    }
+    // 괄호는 겹친 것까지 한 번에 가린다. 안쪽만 가리면
+    // `(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것)` 같은 개정연혁에서 바깥 `)` 가 남아
+    // `」` 로 끝나는 법령명을 못 찾는다 (#600). 가린 자리는 같은 수의 공백으로 바꾸므로 문자 인덱스는 그대로다.
+    let cur: String = out.iter().collect();
+    for (a, b) in balanced_paren_spans(&cur) {
+        for ch in &mut out[a..b] {
+            *ch = ' ';
+        }
+    }
+    let ms: String = out.into_iter().collect();
+    let mb = char_bytes(&ms);
+    (ms, mb)
+}
+
+/// 짝이 맞는 괄호 구간을 문자 인덱스로 돌려준다(겹친 괄호 포함).
+///
+/// 안쪽 짝도 모두 돌려주므로 바깥 괄호가 닫히지 않은 원문(`(가(나)`)에서도 안쪽 짝은 가려진다
+/// (예전 `\\([^()]*\\)` 마스킹과 같은 자리를 가리면서 겹친 괄호까지 덮는다).
+fn balanced_paren_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, c) in s.chars().enumerate() {
+        match c {
+            '(' => stack.push(i),
+            ')' => {
+                if let Some(o) = stack.pop() {
+                    spans.push((o, i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn detc_jumun_str(fields: &HashMap<&str, String>) -> String {
+    let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
+    let j = fget("주문");
+    if !strip(j).is_empty() {
+        return j.to_string();
+    }
+    if let Ok(Some(c)) = detc_jumun_rx().captures(fget("전문")) {
+        if let Some(m) = c.get(1) {
+            return strip(m.as_str()).to_string();
+        }
+    }
+    String::new()
+}
+
+fn detc_split_sents(jumun: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    let mut pos = 0usize;
+    while pos <= jumun.len() {
+        match detc_sent_rx().find_from_pos(jumun, pos) {
+            Ok(Some(m)) => {
+                out.push(&jumun[last..m.start()]);
+                last = m.end();
+                pos = if m.end() > pos {
+                    m.end()
+                } else if pos < jumun.len() {
+                    pos + jumun[pos..].chars().next().unwrap().len_utf8()
+                } else {
+                    break;
+                };
+            }
+            _ => break,
+        }
+    }
+    out.push(&jumun[last..]);
+    out
+}
+
+/// 헌재결정례(`detc_file`) 1건이 전역 `Checker` 에서 조회한 비국소 증인 (`#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetcWitness {
+    /// `norm_name -> Option<(law_id, law_name, base_date)>`
+    pub byname_probes: Vec<(String, Option<(String, String, String)>)>,
+    /// `(law_id, code, Option<Vec<Art>>)`
+    pub art_probes: Vec<(String, Code, Option<Vec<Art>>)>,
+}
+
+impl DetcWitness {
+    pub fn is_valid(&self, ck: &Checker) -> bool {
+        for (nm, exp) in &self.byname_probes {
+            let cur = ck.byname.get(nm).and_then(|&li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    return None;
+                }
+                Some((l.id.clone(), l.name.clone(), l.base_date.clone()))
+            });
+            if ck.byname.contains_key(nm) && cur.is_none() {
+                return false;
+            }
+            if &cur != exp {
+                return false;
+            }
+        }
+        for (lid, code, exp_arts) in &self.art_probes {
+            let cur_arts = ck.idx(lid).and_then(|m| m.get(code));
+            if cur_arts != exp_arts.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct DetcWitnessAcc {
+    byname_probes: BTreeMap<String, Option<(String, String, String)>>,
+    art_probes: BTreeMap<(String, Code), Option<Vec<Art>>>,
+    ambiguous_dup_id: bool,
+}
+
+impl DetcWitnessAcc {
+    fn probe_byname(&mut self, ck: &Checker, nm: &str) -> Option<usize> {
+        let res = ck.byname.get(nm).copied();
+        if !self.byname_probes.contains_key(nm) {
+            let val = res.map(|li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    self.ambiguous_dup_id = true;
+                }
+                (l.id.clone(), l.name.clone(), l.base_date.clone())
+            });
+            self.byname_probes.insert(nm.to_string(), val);
+        }
+        res
+    }
+
+    fn probe_arts<'a>(&mut self, ck: &'a Checker, lid: &str, code: &Code) -> Option<&'a Vec<Art>> {
+        let res = ck.idx(lid).and_then(|m| m.get(code));
+        let key = (lid.to_string(), code.clone());
+        self.art_probes.entry(key).or_insert_with(|| res.cloned());
+        res
+    }
+
+    fn finish(self) -> Option<DetcWitness> {
+        if self.ambiguous_dup_id {
+            return None;
+        }
+        Some(DetcWitness {
+            byname_probes: self.byname_probes.into_iter().collect(),
+            art_probes: self
+                .art_probes
+                .into_iter()
+                .map(|((lid, c), a)| (lid, c, a))
+                .collect(),
+        })
+    }
+}
+
+fn detc_law_before(
+    ck: &Checker,
+    ms: &str,
+    mb: &[usize],
+    pos_c: usize,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> (Option<usize>, bool, usize) {
+    let mut lookup = |nm: &str| -> Option<usize> {
+        match acc.as_deref_mut() {
+            Some(a) => a.probe_byname(ck, nm),
+            None => ck.byname.get(nm).copied(),
+        }
+    };
+    let base_c = pos_c.saturating_sub(90);
+    let slice = &ms[mb[base_c]..mb[pos_c]];
+    let head = slice.trim_end();
+    let head_chars = head.chars().count();
+    let name_end_c = base_c + head_chars;
+    if head.ends_with('」') {
+        if let Some(i) = head.rfind('「') {
+            let inner = &head[i + '「'.len_utf8()..head.len() - '」'.len_utf8()];
+            if let Some(li) = lookup(&norm(inner)) {
+                let gu = detc_gu_rx().is_match(&head[..i]).unwrap_or(false);
+                return (Some(li), gu, name_end_c);
+            }
+        }
+        return (None, false, pos_c);
+    }
+    let mut starts = vec![0usize];
+    let mut in_sp = false;
+    for (idx, ch) in head.char_indices() {
+        if ch.is_whitespace() {
+            in_sp = true;
+        } else if in_sp {
+            starts.push(idx);
+            in_sp = false;
+        }
+    }
+    for st in starts {
+        let nm = norm(&head[st..]);
+        if let Some(rest) = nm.strip_prefix('구') {
+            if lookup(&nm).is_none() {
+                if let Some(li) = lookup(rest) {
+                    return (Some(li), true, name_end_c);
+                }
+            }
+        }
+        if let Some(li) = lookup(&nm) {
+            let gu = detc_gu_rx().is_match(&head[..st]).unwrap_or(false);
+            return (Some(li), gu, name_end_c);
+        }
+    }
+    (None, false, pos_c)
+}
+
+pub(crate) fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize, end_c: usize) -> Vec<String> {
+    let stop_c = detc_art_rx()
+        .find(&ms[mb[start_c]..mb[end_c]])
+        .map(|m| ci_of(mb, mb[start_c] + m.start()))
+        .unwrap_or(end_c);
+    let mut out = Vec::new();
+    let seg = &sent[sb[start_c]..sb[end_c]];
+    for c in detc_phrase_rx().captures_iter(seg) {
+        let m0 = c.get(0).unwrap();
+        let mc = ci_of(sb, sb[start_c] + m0.start());
+        if mc < stop_c {
+            let p = &c[1];
+            if !p.contains('…') && !p.contains("...") {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn detc_same_law_before(s: &str) -> bool {
+    let t = s.trim_end();
+    [
+        "같은 법",
+        "같은법",
+        "같은 법률",
+        "같은법률",
+        "동법",
+        "동 법률",
+        "동법률",
+        "위 법",
+        "위법",
+        "위 법률",
+        "위법률",
+        "이 법",
+        "이법",
+        "이 법률",
+        "이법률",
+    ]
+    .iter()
+    .any(|suf| t.ends_with(suf))
+}
+
+fn is_detc_mok_after_ok(rest: &str) -> bool {
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|c| ('가'..='힣').contains(&c))
+    {
+        return true;
+    }
+    const PARTICLES: &[&str] = &[
+        "까지의",
+        "까지는",
+        "까지를",
+        "까지에",
+        "까지",
+        "에서는",
+        "에서",
+        "부터",
+        "내지",
+        "으로",
+        "이나",
+        "또는",
+        "과의",
+        "와의",
+        "및",
+        "의",
+        "에",
+        "을",
+        "를",
+        "은",
+        "는",
+        "이",
+        "가",
+        "과",
+        "와",
+        "도",
+        "만",
+        "로",
+        "중",
+    ];
+    for p in PARTICLES {
+        if let Some(after) = rest.strip_prefix(p) {
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|c| ('가'..='힣').contains(&c))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn detc_take_mok(s: &str) -> Option<usize> {
+    let trimmed = s.trim_start();
+    let ws = s.len() - trimmed.len();
+    let mut ch = trimmed.chars();
+    let first = ch.next()?;
+    let mut buf = [0u8; 4];
+    let first_s: &str = first.encode_utf8(&mut buf);
+    if !GANADA.contains(&first_s) || ch.next() != Some('목') {
+        return None;
+    }
+    let end = ws + first.len_utf8() + '목'.len_utf8();
+    if !is_detc_mok_after_ok(&s[end..]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn mid_detc_items(lo: &Code, hi: &Code) -> Vec<Code> {
+    let (Code::S(l), Code::S(h)) = (lo, hi) else {
+        return Vec::new();
+    };
+    if *l <= 0 || *h <= *l {
+        return Vec::new();
+    }
+    if l % 1000 == 0 && h % 1000 == 0 && (h - l) / 1000 <= 200 {
+        return ((l / 1000 + 1)..(h / 1000))
+            .map(|n| Code::S(n * 1000))
+            .collect();
+    }
+    if l / 1000 == h / 1000 && h - l <= 100 {
+        let start = if l % 1000 == 0 { l + 2 } else { l + 1 };
+        if start < *h {
+            return (start..*h).map(Code::S).collect();
+        }
+    }
+    Vec::new()
+}
+
+pub(crate) fn parse_detc_subunits(seg_ms: &str, init_para: i64, init_item: &Code, require_subunit: bool) -> R<Vec<(i64, Code, bool)>> {
+    let Some(sub) = detc_rel_head_rx().captures(seg_ms) else {
+        return Ok(if require_subunit {
+            vec![]
+        } else {
+            vec![(0, Code::S(0), false)]
+        });
+    };
+    let g_p = sub.get(1);
+    let g_i = sub.get(2);
+    let g_ib = sub.get(3);
+    let mut pos = sub.get(0).unwrap().end();
+    let mok_end = detc_take_mok(&seg_ms[pos..]);
+    if g_p.is_none() && g_i.is_none() && mok_end.is_none() {
+        return Ok(if require_subunit {
+            vec![]
+        } else {
+            vec![(0, Code::S(0), false)]
+        });
+    }
+    let (mut cur_para, mut cur_item) = if let Some(pm) = g_p {
+        let p = small_int(pm.as_str());
+        let it = if let Some(im) = g_i {
+            artnum(im.as_str(), g_ib.map_or("", |x| x.as_str()))?
+        } else {
+            Code::S(0)
+        };
+        (p, it)
+    } else if let Some(im) = g_i {
+        (
+            init_para,
+            artnum(im.as_str(), g_ib.map_or("", |x| x.as_str()))?,
+        )
+    } else if *init_item != Code::S(0) {
+        (init_para, init_item.clone())
+    } else {
+        return Ok(if require_subunit {
+            vec![]
+        } else {
+            vec![(0, Code::S(0), false)]
+        });
+    };
+    let mut cur_mok = false;
+    if let Some(me) = mok_end {
+        pos += me;
+        cur_mok = true;
+    }
+    let mut out = vec![(cur_para, cur_item.clone(), cur_mok)];
+    while pos < seg_ms.len() {
+        let Some(sc) = detc_rel_step_rx().captures(&seg_ms[pos..]) else {
+            break;
+        };
+        let sm0 = sc.get(0).unwrap();
+        let sep = sc.name("sep").unwrap().as_str();
+        let mut step_end = sm0.end();
+        let (next_para, next_item, next_mok) = if let Some(pm) = sc.name("p") {
+            let p = small_int(pm.as_str());
+            let it = if let Some(im) = sc.name("pi") {
+                artnum(im.as_str(), sc.name("pib").map_or("", |x| x.as_str()))?
+            } else {
+                Code::S(0)
+            };
+            let mut mk = false;
+            if let Some(me) = detc_take_mok(&seg_ms[pos + step_end..]) {
+                step_end += me;
+                mk = true;
+            }
+            (p, it, mk)
+        } else if let Some(im) = sc.name("i") {
+            let it = artnum(im.as_str(), sc.name("ib").map_or("", |x| x.as_str()))?;
+            let mut mk = false;
+            if let Some(me) = detc_take_mok(&seg_ms[pos + step_end..]) {
+                step_end += me;
+                mk = true;
+            }
+            (cur_para, it, mk)
+        } else if sc.name("monly").is_some() {
+            if cur_item == Code::S(0) || !is_detc_mok_after_ok(&seg_ms[pos + step_end..]) {
+                break;
+            }
+            (cur_para, cur_item.clone(), true)
+        } else {
+            break;
+        };
+        if sep == "에서" && !seg_ms[pos + step_end..].trim_start().starts_with("까지") {
+            break;
+        }
+        let is_rng = matches!(
+            sep,
+            "부터" | "에서" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-"
+        );
+        if is_rng && !cur_mok && !next_mok {
+            if cur_item == Code::S(0)
+                && next_item == Code::S(0)
+                && cur_para > 0
+                && next_para > cur_para
+                && next_para - cur_para <= 200
+            {
+                for mp in (cur_para + 1)..next_para {
+                    out.push((mp, Code::S(0), false));
+                }
+            } else if cur_para == next_para {
+                for mi in mid_detc_items(&cur_item, &next_item) {
+                    out.push((cur_para, mi, false));
+                }
+            }
+        }
+        let cand = (next_para, next_item.clone(), next_mok);
+        if out.last() != Some(&cand) {
+            out.push(cand);
+        }
+        cur_para = next_para;
+        cur_item = next_item;
+        cur_mok = next_mok;
+        pos += step_end;
+    }
+    Ok(out)
+}
+
+pub(crate) fn detc_elem_text(el: roxmltree::Node) -> String {
+    let mut out = String::new();
+    for n in el.descendants() {
+        if n.is_text() {
+            if let Some(t) = n.text() {
+                out.push_str(t);
+            }
+        } else if n.is_element() {
+            let tag = n.tag_name().name();
+            if matches!(tag, "br" | "BR" | "p" | "P" | "div" | "DIV" | "li" | "LI") {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn detc_targets(
+    jumun: &str,
+    ck: &Checker,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
+    let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
+    let mut last_hbh: Option<usize> = None;
+    let mut last_law: Option<(usize, bool)> = None;
+    for sent in detc_split_sents(jumun) {
+        if strip(sent).is_empty() {
+            continue;
+        }
+        let ruling = detc_rulings()
+            .iter()
+            .find(|(_, rx)| rx.is_match(sent).unwrap_or(false))
+            .map(|(k, _)| *k);
+        let dl = detc_deadline()
+            .captures(sent)
+            .map(|d| format!("{}{:02}{:02}", &d[1], small_int(&d[2]), small_int(&d[3])));
+        let interim = if detc_interim_stop().is_match(sent) {
+            "적용중지"
+        } else if detc_interim_cont().is_match(sent) {
+            "계속적용"
+        } else {
+            ""
+        };
+        let Some(ruling) = ruling else {
+            if let Some(idx_h) = last_hbh {
+                if dl.is_some() || !interim.is_empty() {
+                    for t in &mut out[idx_h].1 {
+                        if let Some(ref d) = dl {
+                            if t.deadline.is_empty() {
+                                t.deadline = d.clone();
+                            }
+                        }
+                        if t.interim.is_empty() {
+                            t.interim = interim;
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+        let mut targets = Vec::new();
+        if ruling == "위헌" || ruling == "헌법불합치" {
+            let sb = char_bytes(sent);
+            let (ms, mb) = detc_mask(sent, &sb);
+            let ms_len_c = mb.len() - 1;
+            let mut unit_bounds: Vec<(usize, usize)> = Vec::new();
+            let mut pos_b = 0usize;
+            while pos_b <= ms.len() {
+                match detc_unit_rx().find_from_pos(&ms, pos_b) {
+                    Ok(Some(m)) => {
+                        unit_bounds.push((ci_of(&mb, m.start()), ci_of(&mb, m.end())));
+                        pos_b = if m.end() > pos_b {
+                            m.end()
+                        } else if pos_b < ms.len() {
+                            pos_b + ms[pos_b..].chars().next().unwrap().len_utf8()
+                        } else {
+                            break;
+                        };
+                    }
+                    _ => break,
+                }
+            }
+            let mut cur: Option<usize> = None;
+            let mut cur_old = false;
+            let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
+            let mut pos_c = 0usize;
+            let mut open_qual = false;
+            let n_bounds = unit_bounds.len();
+            for bi in 0..=n_bounds {
+                let (end_c, next_pos_c) = if bi < n_bounds {
+                    unit_bounds[bi]
+                } else {
+                    (ms_len_c, ms_len_c)
+                };
+                let (u0, u1) = (pos_c, end_c);
+                pos_c = next_pos_c;
+                let u_ms = &ms[mb[u0]..mb[u1]];
+                if open_qual {
+                    open_qual = !u_ms.contains("부분");
+                    continue;
+                }
+                let qpos_c = match detc_qual_rx().find(u_ms) {
+                    Ok(Some(qm)) => {
+                        let qs = ci_of(&mb, mb[u0] + qm.start());
+                        let qe = ci_of(&mb, mb[u0] + qm.end());
+                        open_qual = !ms[mb[qe]..mb[u1]].contains("부분");
+                        qs
+                    }
+                    _ => {
+                        open_qual = false;
+                        u1
+                    }
+                };
+                // 한 단위 안의 모든 조(`제1조부터 제3조까지` 등)를 순회한다 (#554).
+                let mut caps: Vec<(usize, usize, Code)> = Vec::new();
+                for am in detc_art_rx().captures_iter(u_ms) {
+                    let am0 = am.get(0).unwrap();
+                    let am_s_c = ci_of(&mb, mb[u0] + am0.start());
+                    let am_e_c = ci_of(&mb, mb[u0] + am0.end());
+                    if am_s_c < qpos_c {
+                        let code = artnum(&am[1], am.get(2).map_or("", |x| x.as_str()))?;
+                        caps.push((am_s_c, am_e_c, code));
+                    }
+                }
+                if caps.is_empty() {
+                    if let Some((li, ref prev_code, prev_old, prev_para, ref prev_item)) =
+                        last_art_ctx.clone()
+                    {
+                        let u_q_ms = &ms[mb[u0]..mb[qpos_c]];
+                        let subs = parse_detc_subunits(u_q_ms, prev_para, prev_item, true)?;
+                        if !subs.is_empty() {
+                            let unit_full = strip(&sent[sb[u0]..sb[u1]]);
+                            let unit: String = unit_full.chars().take(200).collect();
+                            let deadline = if ruling == "헌법불합치" {
+                                dl.clone().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let base_partial = detc_partial_rx().is_match(&ms[mb[u0]..mb[u1]]);
+                            let phrases = detc_phrases(sent, &sb, &ms, &mb, u0, u1);
+                            for (para, item, has_mok) in subs {
+                                last_art_ctx =
+                                    Some((li, prev_code.clone(), prev_old, para, item.clone()));
+                                let partial = base_partial || has_mok;
+                                if has_mok
+                                    && targets.last().is_some_and(|t: &DetcTarget| {
+                                        t.law_idx == li
+                                            && t.code == *prev_code
+                                            && t.old == prev_old
+                                            && t.para == para
+                                            && t.item == item
+                                            && t.partial == partial
+                                            && t.phrases == phrases
+                                    })
+                                {
+                                    continue;
+                                }
+                                targets.push(DetcTarget {
+                                    law_idx: li,
+                                    code: prev_code.clone(),
+                                    old: prev_old,
+                                    para,
+                                    item,
+                                    partial,
+                                    phrases: phrases.clone(),
+                                    unit: unit.clone(),
+                                    deadline: deadline.clone(),
+                                    interim,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mut prev_cap: Option<(usize, usize, Code)> = None;
+                for ci in 0..caps.len() {
+                    let (am_s_c, am_e_c, ref code) = caps[ci];
+                    let next_s_c = if ci + 1 < caps.len() {
+                        caps[ci + 1].0
+                    } else {
+                        u1
+                    };
+                    let (li_opt, old, name_end_c) =
+                        detc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
+                    if let Some(li) = li_opt {
+                        let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                        cur = Some(li);
+                        cur_old = old || detc_old_rx().is_match(between);
+                        last_law = Some((li, cur_old));
+                    } else if let Some((lli, lold)) = last_law {
+                        let pre_lo = am_s_c.saturating_sub(24);
+                        if detc_same_law_before(&ms[mb[pre_lo]..mb[am_s_c]]) {
+                            cur = Some(lli);
+                            cur_old = lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                        }
+                    }
+                    let Some(li) = cur else {
+                        last_art_ctx = None;
+                        continue;
+                    };
+                    let add_lo = u0.max(am_s_c.saturating_sub(10));
+                    if detc_addenda_rx().is_match(&ms[mb[add_lo]..mb[am_s_c]]) {
+                        last_art_ctx = None;
+                        continue;
+                    }
+                    let unit_full = strip(&sent[sb[u0]..sb[u1]]);
+                    let unit: String = unit_full.chars().take(200).collect();
+                    let deadline = if ruling == "헌법불합치" {
+                        dl.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    // `제A조부터 제B조까지`·`제A조 내지 제B조` 범위 전개 (#554, #583)
+                    if let Some((p_li, p_e_c, ref p_code)) = prev_cap {
+                        if p_li == li {
+                            let sep = strip(&ms[mb[p_e_c]..mb[am_s_c]]);
+                            let is_rng =
+                                matches!(sep, "부터" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-")
+                                    || (sep == "에서"
+                                        && ms[mb[am_e_c]..mb[next_s_c]]
+                                            .trim_start()
+                                            .starts_with("까지"));
+                            if is_rng {
+                                if let Some(idx) = ck.idx(&ck.laws[li].id) {
+                                    let mut mids: Vec<Code> = idx
+                                        .iter()
+                                        .filter(|(c, arts)| {
+                                            *c > p_code
+                                                && *c < code
+                                                && arts.iter().any(|a| !a.deleted)
+                                        })
+                                        .map(|(c, _)| c.clone())
+                                        .collect();
+                                    mids.sort();
+                                    for mc in mids {
+                                        targets.push(DetcTarget {
+                                            law_idx: li,
+                                            code: mc,
+                                            old: cur_old,
+                                            para: 0,
+                                            item: Code::S(0),
+                                            partial: false,
+                                            phrases: vec![],
+                                            unit: unit.clone(),
+                                            deadline: deadline.clone(),
+                                            interim,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let tail_ms = &ms[mb[am_e_c]..mb[next_s_c]];
+                    let subs = parse_detc_subunits(tail_ms, 0, &Code::S(0), false)?;
+                    let base_partial = detc_partial_rx().is_match(tail_ms);
+                    let phrases = detc_phrases(sent, &sb, &ms, &mb, am_e_c, next_s_c);
+                    for (para, item, has_mok) in subs {
+                        last_art_ctx = Some((li, code.clone(), cur_old, para, item.clone()));
+                        targets.push(DetcTarget {
+                            law_idx: li,
+                            code: code.clone(),
+                            old: cur_old,
+                            para,
+                            item,
+                            partial: base_partial || has_mok,
+                            phrases: phrases.clone(),
+                            unit: unit.clone(),
+                            deadline: deadline.clone(),
+                            interim,
+                        });
+                    }
+                    prev_cap = Some((li, am_e_c, code.clone()));
+                }
+            }
+        } else {
+            // 앞선 합헌 절에 나온 법률명을 기억해 뒤이은 `같은 법 제N조는 위헌` 절에 이어 준다 (#554).
+            let sb = char_bytes(sent);
+            let (ms, mb) = detc_mask(sent, &sb);
+            for am in detc_art_rx().captures_iter(&ms) {
+                let am_s_c = ci_of(&mb, am.get(0).unwrap().start());
+                let (li_opt, old, name_end_c) =
+                    detc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
+                if let Some(li) = li_opt {
+                    let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                    last_law = Some((li, old || detc_old_rx().is_match(between)));
+                }
+            }
+        }
+        out.push((ruling, targets));
+        if ruling == "헌법불합치" {
+            last_hbh = Some(out.len() - 1);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
+    if para == 0 && *item == Code::S(0) {
+        return false;
+    }
+    let pcode = Code::S(para);
+    let mut seen = false;
+    for a in arts {
+        let mut ps: Vec<&Para> = a.paras.iter().filter(|p| p.no == pcode).collect();
+        if ps.is_empty() {
+            if para != 0 && !a.paras.is_empty() && a.paras.iter().all(|p| p.no == Code::S(0)) {
+                ps = a.paras.iter().collect();
+            } else {
+                continue;
+            }
+        }
+        seen = true;
+        for p in ps {
+            if p.deleted {
+                continue;
+            }
+            if *item == Code::S(0) {
+                return false;
+            }
+            for it in &p.items {
+                if it.no == *item && !it.deleted {
+                    return false;
+                }
+            }
+        }
+    }
+    // 항 번호 없이 호만 가리키는 주문인데 조문에 항 번호가 있어 검사할 항을 못 찾은 경우에는
+    // 대상을 지웠다고 단정하지 않는다(기존처럼 검출 쪽으로 둔다) (#600)
+    if para == 0 && !seen {
+        return false;
+    }
+    true
+}
+
+/// 헌재결정례 XML 파일 하나를 읽은 결과 (#766). 읽지 못한 파일을 침묵으로 건너뛰지 않도록
+/// `seen`(읽음)과 `skip`(건너뛴 까닭)을 구분해 돌려준다.
+pub struct DetcFileOut {
+    pub seen: bool,
+    pub skip: Option<String>,
+    pub faults: Vec<Obj>,
+}
+
+pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
+    // FIFO 등을 읽으면 무기한 멈출 수 있다: 일반 파일이 아니면 읽지 않는다.
+    match std::fs::metadata(f) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some("일반 파일이 아님".into()),
+                faults: vec![],
+            })
+        }
+        Err(e) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some(format!("읽기 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    }
+    let raw = match std::fs::read(f) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some(format!("읽기 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    };
+    detc_bytes_inner(ck, f, &raw, snapshot, None)
+}
+
+/// 결정례 바이트 + 비국소 `DetcWitness` 동시 추출 (`#388` Part 3).
+/// 읽지 못한 까닭(`DetcFileOut::skip`)은 `detc_file` 과 같은 규칙으로 돌려준다 (#766).
+pub fn detc_bytes_tracked(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+) -> R<(DetcFileOut, Option<DetcWitness>)> {
+    let acc_cell = RefCell::new(DetcWitnessAcc::default());
+    let mut acc_guard = acc_cell.borrow_mut();
+    let out = detc_bytes_inner(ck, f, raw, snapshot, Some(&mut *acc_guard))?;
+    drop(acc_guard);
+    Ok((out, acc_cell.into_inner().finish()))
+}
+
+fn detc_bytes_inner(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<DetcFileOut> {
+    const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t,
+        Err(_) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some("비UTF-8 파일".into()),
+                faults: vec![],
+            })
+        }
+    };
+    let opt = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = match roxmltree::Document::parse_with_options(text, opt) {
+        Ok(d) => d,
+        Err(e) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some(format!("XML 파싱 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    };
+    let mut fields: HashMap<&str, String> = HashMap::new();
+    for el in doc.root_element().descendants().filter(|n| n.is_element()) {
+        let tn = el.tag_name();
+        if tn.namespace().is_some() {
+            continue;
+        }
+        let Some(k) = WANT.iter().find(|w| **w == tn.name()) else {
+            continue;
+        };
+        // `<br/>` 등 자식 태그가 끼어 있어도 전체 후손 텍스트를 수집한다 (#554).
+        let raw_t = detc_elem_text(el);
+        let t = strip(&raw_t);
+        if !t.is_empty() {
+            let e = fields.entry(k).or_default();
+            e.push_str(t);
+            e.push('\n');
+        }
+    }
+    let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
+    let jumun = detc_jumun_str(&fields);
+    if jumun.is_empty() {
+        return Ok(DetcFileOut {
+            seen: true,
+            skip: None,
+            faults: vec![],
+        });
+    }
+    let case = strip(if fget("사건번호").is_empty() {
+        basename(f)
+    } else {
+        fget("사건번호")
+    })
+    .to_string();
+    let decided = ymd(if fget("종국일자").is_empty() {
+        fget("선고일자")
+    } else {
+        fget("종국일자")
+    });
+    let cases_set: HashSet<&str> = case_no_rx().find_iter(&case).map(|m| m.as_str()).collect();
+    let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
+    let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
+    let mut out = vec![];
+    for (ruling, targets) in detc_targets(&jumun, ck, acc.as_deref_mut())? {
+        for t in targets {
+            let l = &ck.laws[t.law_idx];
+            let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
+            let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
+            if done.contains(&key) || emitted.contains(&key) || emitted.contains(&whole) {
+                continue;
+            }
+            done.insert(key.clone());
+            let arts_vec = match acc.as_deref_mut() {
+                Some(a) => a.probe_arts(ck, &l.id, &t.code),
+                None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
+            };
+            let arts: Vec<&Art> = arts_vec
+                .map(|v| v.iter().filter(|a| !a.deleted).collect())
+                .unwrap_or_default();
+            if arts.is_empty() || detc_sub_gone(&arts, t.para, &t.item) {
+                continue;
+            }
+            let body: String = arts.iter().map(|a| a.body.as_str()).collect();
+            let present: Vec<String> = t
+                .phrases
+                .iter()
+                .filter(|p| {
+                    let k = phrase_key(p);
+                    !k.is_empty() && body.contains(&k)
+                })
+                .cloned()
+                .collect();
+            if t.old && present.is_empty() {
+                continue;
+            }
+            if t.partial && !t.phrases.is_empty() && present.is_empty() {
+                continue;
+            }
+            let mut amended = arts
+                .iter()
+                .map(|a| a.amend.clone())
+                .max()
+                .unwrap_or_default();
+            let base = &l.base_date;
+            if !base.is_empty()
+                && base.as_str() > amended.as_str()
+                && clen(&decided) == 8
+                && base.as_str() > decided.as_str()
+            {
+                amended = base.clone();
+            }
+            let mark = if !base.is_empty() && amended == *base {
+                "전부개정·제정"
+            } else {
+                "개정 표지"
+            };
+            let after = clen(&decided) == 8 && !amended.is_empty() && amended > decided;
+            let deadline = &t.deadline;
+            let mut lab = artlabel(&t.code);
+            if t.para != 0 {
+                lab.push_str(&format!(" 제{}항", t.para));
+            }
+            if t.item != Code::S(0) {
+                lab.push_str(&format!(" {}", itemlabel(&t.item)));
+            }
+            let extra = if t.old {
+                " (구판 대상, 주문 문구가 현행 조에 있음)"
+            } else if !present.is_empty() {
+                " (일부 대상, 주문 문구가 현행 조에 있음)"
+            } else {
+                ""
+            };
+            let msg = if ruling == "위헌" {
+                let note = if after {
+                    format!("종국 {decided} 뒤 {mark} {amended}")
+                } else if !decided.is_empty() {
+                    format!("종국 {decided} 뒤 개정 표지 없음")
+                } else {
+                    "종국일자 없음, 결정 뒤 개정 여부 모름".to_string()
+                };
+                format!("헌재 {case} 위헌결정 대상 {lab}가 현행 원문에 아직 있다 ({note}){extra}")
+            } else if !deadline.is_empty() && deadline.as_str() < snapshot {
+                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {lab}가 현행 원문에 있다{extra}");
+                if after {
+                    m += &format!(" (종국 {decided} 뒤 {mark} {amended})");
+                }
+                m
+            } else {
+                continue;
+            };
+            emitted.insert(key);
+            let annotated = arts.iter().any(|a| {
+                a.note_detc_cases
+                    .iter()
+                    .any(|c| cases_set.contains(c.as_str()))
+            });
+            let present_val = Value::Array(present.into_iter().map(Value::String).collect());
+            out.push(obj(vec![
+                ("grade", s("M")),
+                (
+                    "kind",
+                    s(if after {
+                        "unconstitutionalAmendedAfter"
+                    } else {
+                        "unconstitutionalInForce"
+                    }),
+                ),
+                ("law", s(&l.id)),
+                ("law_name", s(&l.name)),
+                ("art", t.code.to_value()),
+                ("case", s(&case)),
+                ("ruling", s(ruling)),
+                ("deadline", s(deadline)),
+                ("decided", s(&decided)),
+                ("amended", s(&amended)),
+                ("old_version", Value::Bool(t.old)),
+                ("partial", Value::Bool(t.partial)),
+                ("phrases_present", present_val),
+                ("interim", s(t.interim)),
+                ("unit", s(&t.unit)),
+                ("annotated", Value::Bool(annotated)),
+                ("msg", s(&msg)),
+            ]));
+        }
+    }
+    Ok(DetcFileOut {
+        seen: true,
+        skip: None,
+        faults: out,
+    })
+}
+
+// ------------------------------------------------------------ 대법원 판례 위임입법 무효 대조 (M2-S3, verify#4)
+
+/// 대법원 판례(`prec_file`) 1건이 전역 `Checker` 에서 조회한 비국소 증인.
+/// 하위법령 판별에 쓰이는 `(id, name, base_date, kind, doc)` 전 축과 조문 골격·범위 키를 모두 바인딩해 과소 무효화를 차단한다.
+/// `byname` 조회 결과 중 하위법령 판별·기준일에 영향을 주는 `(id, name, base_date, kind, doc)` 바인딩 튜플.
+pub type PrecBynameHit = (String, String, String, String, Option<String>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PrecWitness {
+    pub byname_probes: Vec<(String, Option<PrecBynameHit>)>,
+    pub art_probes: Vec<(String, Code, Option<Vec<Art>>)>,
+    pub range_probes: Vec<(String, Code, Code, Vec<Code>)>,
+}
+
+impl PrecWitness {
+    pub fn is_valid(&self, ck: &Checker) -> bool {
+        for (nm, exp) in &self.byname_probes {
+            let cur = ck.byname.get(nm).and_then(|&li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    return None;
+                }
+                Some((
+                    l.id.clone(),
+                    l.name.clone(),
+                    l.base_date.clone(),
+                    l.kind.clone(),
+                    l.doc.clone(),
+                ))
+            });
+            if ck.byname.contains_key(nm) && cur.is_none() {
+                return false;
+            }
+            if &cur != exp {
+                return false;
+            }
+        }
+        for (lid, code, exp_arts) in &self.art_probes {
+            let cur_arts = ck.idx(lid).and_then(|m| m.get(code));
+            if cur_arts != exp_arts.as_ref() {
+                return false;
+            }
+        }
+        for (lid, lo, hi, exp_mids) in &self.range_probes {
+            let mut cur_mids: Vec<Code> = ck
+                .idx(lid)
+                .map(|idx| {
+                    idx.iter()
+                        .filter(|(c, arts)| *c > lo && *c < hi && arts.iter().any(|a| !a.deleted))
+                        .map(|(c, _)| c.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            cur_mids.sort();
+            if &cur_mids != exp_mids {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct PrecWitnessAcc {
+    byname_probes: BTreeMap<String, Option<PrecBynameHit>>,
+    art_probes: BTreeMap<(String, Code), Option<Vec<Art>>>,
+    range_probes: BTreeMap<(String, Code, Code), Vec<Code>>,
+    ambiguous_dup_id: bool,
+}
+
+impl PrecWitnessAcc {
+    fn probe_byname(&mut self, ck: &Checker, nm: &str) -> Option<usize> {
+        let res = ck.byname.get(nm).copied();
+        if !self.byname_probes.contains_key(nm) {
+            let val = res.map(|li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    self.ambiguous_dup_id = true;
+                }
+                (
+                    l.id.clone(),
+                    l.name.clone(),
+                    l.base_date.clone(),
+                    l.kind.clone(),
+                    l.doc.clone(),
+                )
+            });
+            self.byname_probes.insert(nm.to_string(), val);
+        }
+        res
+    }
+
+    fn probe_arts<'a>(&mut self, ck: &'a Checker, lid: &str, code: &Code) -> Option<&'a Vec<Art>> {
+        let res = ck.idx(lid).and_then(|m| m.get(code));
+        let key = (lid.to_string(), code.clone());
+        self.art_probes.entry(key).or_insert_with(|| res.cloned());
+        res
+    }
+
+    fn probe_range_mids(&mut self, ck: &Checker, lid: &str, lo: &Code, hi: &Code) -> Vec<Code> {
+        let mut mids: Vec<Code> = ck
+            .idx(lid)
+            .map(|idx| {
+                idx.iter()
+                    .filter(|(c, arts)| *c > lo && *c < hi && arts.iter().any(|a| !a.deleted))
+                    .map(|(c, _)| c.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        mids.sort();
+        self.range_probes
+            .entry((lid.to_string(), lo.clone(), hi.clone()))
+            .or_insert_with(|| mids.clone());
+        mids
+    }
+
+    fn finish(self) -> Option<PrecWitness> {
+        if self.ambiguous_dup_id {
+            return None;
+        }
+        Some(PrecWitness {
+            byname_probes: self.byname_probes.into_iter().collect(),
+            art_probes: self
+                .art_probes
+                .into_iter()
+                .map(|((lid, c), a)| (lid, c, a))
+                .collect(),
+            range_probes: self
+                .range_probes
+                .into_iter()
+                .map(|((lid, lo, hi), m)| (lid, lo, hi, m))
+                .collect(),
+        })
+    }
+}
+
+/// 대법원 위임입법·명령·규칙·조례 심사 대상인 하위법령인지 판별한다 (`헌법`·`법률`·`조약` 제외).
+fn is_subordinate_law(l: &Law) -> bool {
+    if l.doc.as_deref() == Some("trty") {
+        return false;
+    }
+    let k = l.kind.trim();
+    if matches!(k, "헌법" | "법률" | "조약") {
+        return false;
+    }
+    if matches!(l.doc.as_deref(), Some("admrul" | "ordin")) {
+        return true;
+    }
+    if !k.is_empty()
+        && [
+            "대통령령",
+            "총리령",
+            "부령",
+            "조례",
+            "규칙",
+            "훈령",
+            "예규",
+            "고시",
+            "지침",
+            "공고",
+            "규정",
+            "요령",
+        ]
+        .iter()
+        .any(|w| k.contains(w))
+    {
+        return true;
+    }
+    let nm = norm(&l.name);
+    if nm.is_empty()
+        || nm == "헌법"
+        || nm.ends_with("법")
+        || nm.ends_with("법률")
+        || nm.ends_with("조약")
+        || nm.ends_with("협약")
+        || nm.ends_with("협정")
+    {
+        return false;
+    }
+    [
+        "시행령",
+        "시행규칙",
+        "규칙",
+        "조례",
+        "고시",
+        "훈령",
+        "예규",
+        "규정",
+        "지침",
+        "요령",
+        "세칙",
+        "준칙",
+        "령",
+    ]
+    .iter()
+    .any(|suf| nm.ends_with(suf))
+}
+
+re_static!(prec_html_br_rx, r"(?i)<\s*/?\s*(?:br|p|div|li)\s*/?\s*>");
+re_static!(
+    prec_item_split_rx,
+    r"(?m)(?:^|\n)\s*(\[\d+\]|\[[가-하]\]|\[[^\]]{0,80}(?:다수|반대|별개|소수|보충)\s*의견[^\]]*\]|【[^】]{0,80}(?:다수|반대|별개|소수|보충)\s*의견[^】]*】|\d+\.\s|[가-하]\.\s)|\.\s+(\d+\.\s|\[[가-하]\]\s*|[가-하]\.\s)"
+);
+re_static!(prec_minority_rx, r"(?:반대|별개|소수|보충)\s*의견");
+re_static!(
+    prec_minority_block_rx,
+    r"(?:^\s*(?:\[[^\]]{0,80}(?:반대|별개|소수|보충)\s*의견[^\]]*\]|【[^】]{0,80}(?:반대|별개|소수|보충)\s*의견[^】]*】)|(?:반대|별개|소수|보충)\s*의견(?:의\s*요지)?(?:는|은)\s*다음과\s*같)"
+);
+re_static!(
+    prec_majority_reset_rx,
+    r"^\s*(?:\[\d+\]|\d+\.|\[[가-하]\]|[가-하]\.|\[\s*다수\s*의견[^\]]*\]|【\s*다수\s*의견[^】]*】|(?:그러나\s*|다만\s*|한편\s*)?다수\s*의견(?:은|이))"
+);
+re_static!(prec_date_dot_before_rx, r"(?:\d{4}|\d{4}\.\s*\d{1,2})\z");
+re_static!(prec_date_lead_rx, r"^(?:\d{4}|\d{1,2})\.\s*\d{1,2}\.");
+
+/// 항목 머리표 복귀인지 본다 (#98 validNB-1): '1. 29.'·'1999. 1.'처럼
+/// 날짜로 시작하는 문장은 항목 머리표가 아니다.
+fn prec_is_majority_reset(sent: &str) -> bool {
+    if prec_date_lead_rx().is_match(sent.trim_start()) {
+        return false;
+    }
+    prec_majority_reset_rx().is_match(sent)
+}
+re_static!(
+    prec_neg_void_rx,
+    r#"\([^()\n]{0,20}소극[^()\n]{0,20}\)|(?:무효|효력이\s*없)[^.?!;\n]{0,36}?(?:(?:\s|[,)'\"」』])|라고|라|로|다고|다)(?:볼|할|보기는?|단정할|인정할|판단할)\s*수(?:는|도)?\s*없|(?:무효|효력이\s*없)[^.?!;\n]{0,16}?보기(?:는|도)?\s*어렵|무효(?:가|는|라고는?|라는\s*것은|인\s*것은)\s*아니|(?:무효|효력이\s*없)(?:이다|다|라|라고|로|다고)?\s*할\s*것(?:은|이|도)\s*아니|효력이\s*없는\s*것(?:은|이|도)\s*아니|(?:무효|효력이\s*없)[^.?!;\n]{0,45}?(?:본|판단한|단정한|인정한|설시한|해석한|전제한)\s*(?:원심|제1심)|원심(?:은|이)[^.?!;\n]{0,80}?(?:무효|효력이\s*없)[^.?!;\n]{0,50}?(?:판단하|보았|단정하|인정하)(?:였으나|였고|였는바)|(?:무효|효력이\s*없)[^.?!;\n]{0,30}?설시한\s*것은\s*(?:부적절|잘못)|(?:무효|효력이\s*없)(?:이다|다|라고|라|로|하다고)?\s*주장(?:하나|하지만|은\s*이유\s*없|을\s*배척)|(?:처분|교부청구|압류|해고|파면|면직|징계)(?:은|는|이|가)\s*(?:모두\s*|각\s*)?무효임을\s*확인한다|(?:소를|청구를|청구는)\s*(?:모두\s*|각\s*)?(?:각하|기각)"#
+);
+re_static!(
+    prec_basis_cue_rx,
+    r"위임(?:입법)?|모법|상위법(?:령)?|법률유보|조세법률주의|죄형법정주의|(?:법률|법령)의?\s*근거|(?:법률|법령)에\s*(?:위반|위배|저촉)"
+);
+re_static!(
+    prec_basis_violation_rx,
+    r"일탈|벗어나|위반|위배|저촉|초과|반하|어긋나|위임(?:이|도)?\s*없|근거(?:가|도)?\s*없"
+);
+re_static!(prec_deleg_cue_rx, r"위임|일탈|벗어나");
+re_static!(
+    prec_headnote_pos_rx,
+    r"(?:무효|효력이\s*없)[^()\n]{0,35}여부\s*\(\s*(?:일부\s*|한정\s*)?적극\s*\)"
+);
+re_static!(
+    prec_basis_before_rx,
+    r"(?:모법인|모법으로서|상위법령인|상위법인|상위규범인|근거법령인|근거규정인|위임근거인|수권법률인)\s*\z"
+);
+macro_rules! prec_adv_opt {
+    () => {
+        r"(?:(?:따로이|별도로|따로|별도)\s+)?"
+    };
+}
+macro_rules! prec_go_myeo_conn_inner {
+    () => { r"하고서는|하고서도|하고서|하고는|하고도|하고|하면서는|하면서도|하면서|하며" };
+}
+macro_rules! prec_go_myeo_conn {
+    () => {
+        concat!(r"(?:", prec_go_myeo_conn_inner!(), r")")
+    };
+}
+macro_rules! prec_ha_conn {
+    () => {
+        concat!(r"(?:하여서|하여|해|", prec_go_myeo_conn_inner!(), r")")
+    };
+}
+macro_rules! prec_deleg_conn {
+    () => {
+        concat!(
+            r"(?:위임|수권|부여)(?:받아서|받아|받으면서는|받으면서도|받으면서|받으며|받고서는|받고서도|받고서|받고는|받고도|받고|",
+            prec_ha_conn!(),
+            r")"
+        )
+    };
+}
+macro_rules! prec_deleg_adnom {
+    () => {
+        r"(?:위임|수권|부여)(?:받은|된|한)"
+    };
+}
+macro_rules! prec_adnom_head {
+    () => {
+        concat!(
+            prec_adv_opt!(),
+            r"(?:정한|정해진|정해놓은|규정한|규정된|예정한|허용한|마련한|마련된|설정한|설정된|본|둔|놓은|(?:정하여서|규정하여서|마련하여서|설정하여서|정하여|규정하여|마련하여|설정하여|정해|규정해|마련해|설정해)\s*",
+            prec_adv_opt!(),
+            r"(?:놓은|둔))"
+        )
+    };
+}
+macro_rules! prec_adnom_tail {
+    () => {
+        concat!(r"\s+(?:[^,.;() ]+\s+){0,6}?", prec_adnom_head!())
+    };
+}
+
+re_static!(
+    prec_basis_after_rx,
+    concat!(
+        r"^\s*(?:의\s*(?:위임|취지|규정|목적|한계|범위|정신)",
+        r"|에\s*(?:위반|위배|저촉|반하|어긋나|따른|의한|비추어|비춰|따라|의하여|의해서|의해|",
+        prec_deleg_conn!(),
+        r"|",
+        prec_deleg_adnom!(),
+        r"|(?:근거|기초|입각|준거|의거|기반|바탕|토대|준)(?:한|",
+        prec_ha_conn!(),
+        r")|근거",
+        r"|",
+        prec_adnom_head!(),
+        r"|(?:정|규정|마련|설정)",
+        prec_go_myeo_conn!(),
+        r"|(?:기초|바탕|근거|토대|기반|준거|의거)(?:을|를)\s*(?:두고서는|두고서도|두고서|두고는|두고도|두면서는|두면서도|두면서|두며|두고|두어|둔))",
+        r"|(?:을|를)\s*(?:(?:(?:근거|기초|토대|준거|의거|전제)로|(?:기반|바탕|기준)으로)\s*(?:(?:한|삼은)(?:\s|$)|(?:(?:하여서|하여|해|하며|하면서는|하면서도|하면서|하고서는|하고서도|하고서|하고는|하고도|하고|삼아)\s+)?(?:[^,.;() ]+\s+){0,6}?",
+        prec_adnom_head!(),
+        r")|전제(?:한|",
+        prec_ha_conn!(),
+        r")|(?:근거|기초|토대|준거|기반|바탕|의거|기준|전제)삼은(?:\s|$)|(?:근거|기초|토대|준거|기반|바탕|의거|기준|전제)삼아\s*(?:한(?:\s|$)|(?:[^,.;() ]+\s+){0,6}?",
+        prec_adnom_head!(),
+        r"))",
+        r"|(?:에서|이|가)\s*(?:",
+        prec_adnom_head!(),
+        r"|",
+        prec_adv_opt!(),
+        r"(?:",
+        prec_deleg_conn!(),
+        r"|",
+        prec_deleg_adnom!(),
+        r"|(?:정|규정|마련|설정)",
+        prec_go_myeo_conn!(),
+        r"))",
+        r"|(?:으로|로)부터\s*(?:",
+        prec_deleg_conn!(),
+        r"|",
+        prec_deleg_adnom!(),
+        r"|위임|수권|부여))"
+    )
+);
+
+re_static!(
+    prec_target_subject_verb_rx,
+    concat!(
+        r"^\s*(?:(?:으로|로)부터\s*(?:(?:",
+        prec_deleg_conn!(),
+        r"|위임|수권|부여)(?:",
+        prec_adnom_tail!(),
+        r")?|",
+        prec_deleg_adnom!(),
+        r")",
+        r"|(?:에서|이|가)\s*(?:",
+        prec_adnom_head!(),
+        r"|",
+        prec_adv_opt!(),
+        prec_deleg_adnom!(),
+        r"|",
+        prec_adv_opt!(),
+        r"(?:",
+        prec_deleg_conn!(),
+        r"|(?:정|규정|마련|설정)",
+        prec_go_myeo_conn!(),
+        r")(?:",
+        prec_adnom_tail!(),
+        r")?)",
+        r"|에\s*(?:(?:따른|의한|(?:근거|의거|기초|준거|기반|바탕|토대|입각|준)한|",
+        prec_adv_opt!(),
+        prec_deleg_adnom!(),
+        r"|",
+        prec_adnom_head!(),
+        r")",
+        r"|(?:의하여|의해서|의해|따라|비추어|비춰|",
+        prec_deleg_conn!(),
+        r"|(?:근거|의거|기초|준거|기반|바탕|토대|입각|준)",
+        prec_ha_conn!(),
+        r"|(?:정|규정|마련|설정)",
+        prec_go_myeo_conn!(),
+        r"|근거)",
+        prec_adnom_tail!(),
+        r"|(?:기초|바탕|근거|토대|기반|준거|의거)(?:을|를)\s*(?:(?:두고서는|두고서도|두고서|두고는|두고도|두면서는|두면서도|두면서|두며|두고|두어)",
+        prec_adnom_tail!(),
+        r"|둔))",
+        r"|(?:을|를)\s*(?:(?:(?:근거|기초|토대|준거|의거|전제)로|(?:기반|바탕|기준)으로)\s*(?:한|삼은|(?:(?:하여서|하여|해|하며|하면서는|하면서도|하면서|하고서는|하고서도|하고서|하고는|하고도|하고|삼아)\s+)?(?:[^,.;() ]+\s+){0,6}?",
+        prec_adnom_head!(),
+        r")|(?:전제",
+        prec_ha_conn!(),
+        prec_adnom_tail!(),
+        r")|전제한|(?:근거|기초|토대|준거|기반|바탕|의거|기준|전제)삼은|(?:근거|기초|토대|준거|기반|바탕|의거|기준|전제)삼아\s*(?:한|(?:[^,.;() ]+\s+){0,6}?",
+        prec_adnom_head!(),
+        r")))(?:\s+있는)?\s+"
+    )
+);
+
+/// 대상 조문이 주어인 관형절인지 본다 (#98 validNB-1).
+/// '제5조가 정한 한도는', '제5조가 정한 사항 중 제1항은',
+/// '제5조가 정한 사항 중 한도에 관한 부분은', '제5조가 정한 신청인의 과세표준 산정에 관한 부분은'은
+/// 관형절 머리 명사구가 주제·주격 조사(은/는/이/가)로 끝나 대상 주어이고,
+/// 근거 조문('제3조가 위임한 범위를 벗어나', '제3조가 정한 한계를 일탈하여')은
+/// 목적격(을/를) 뒤 서술어로 이어져 주제·주격 조사를 받지 않는다.
+fn prec_is_target_subject_rel(tail: &str) -> bool {
+    let Some(m) = prec_target_subject_verb_rx().find(tail) else {
+        return false;
+    };
+    for tok in tail[m.end()..].split_whitespace().take(10) {
+        if tok
+            .chars()
+            .any(|c| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | ':' | '\n'))
+        {
+            return false;
+        }
+        let t = tok.trim_end_matches(['.', '·']);
+        let is_verb_form = t.ends_with("하는") || t.ends_with("되는");
+        if !is_verb_form {
+            if let Some(stem) = t.strip_suffix('은').or_else(|| t.strip_suffix('는')) {
+                if !["이", "그", "저", "위"].contains(&stem) {
+                    return true;
+                }
+            }
+            if let Some(stem) = t.strip_suffix('이').or_else(|| t.strip_suffix('가')) {
+                if stem.chars().count() >= 2 && !["없", "같", "달", "아니"].contains(&stem) {
+                    return true;
+                }
+            }
+        }
+        if t.chars().count() > 1
+            && ["나", "고", "며", "여", "면", "서", "어", "아", "다"]
+                .iter()
+                .any(|e| t.ends_with(e))
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn prec_is_basis_after(tail: &str) -> bool {
+    // #98 validNB-1: 대상 조문이 주어인 관형절('제5조가 정한 한도는 … 무효')은
+    // 근거 조문('제3조가 위임한 범위를 벗어나')과 달리 배제하지 않는다.
+    prec_basis_after_rx().is_match(tail) && !prec_is_target_subject_rel(tail)
+}
+
+fn prec_affirm_void_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r"(?:무효(?:이다|다|라고\s*본다|라고\s*판단한다|라고\s*할\s*것이다|라\s*할\s*것이다|로\s*보아야\s*한다|라고\s*보아야\s*한다|(?:임을|를|라는\s*점을|라는\s*것을)\s*면할\s*수(?:는|도)?\s*없다|(?:임을|를|라고|라|라는\s*점을|라는\s*것을)\s*(?:부인|부정)할\s*수(?:는|도)?\s*없다|가\s*아니라고\s*(?:할|볼|보기|단정할|인정할|판단할)\s*수(?:는|도)?\s*없다|(?:라고|라|로|인\s*것으로)?\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|임을\s*확인한다|로\s*된다|가\s*된다|이고|이며|이면서|이어서|이므로|여서|라\s*할\s*것이므로|라고\s*할\s*것이므로|라\s*할\s*것이어서|인\s*(?:규정|조항)(?:이다|이므로|이어서|이라\s*할\s*것))|(?:그\s*|법규명령으로서의\s*|대외적\s*구속력\s*있는\s*)?효력이\s*없(?:다|다고\s*본다|다고\s*판단한다|다고\s*할\s*것이다|다고\s*보아야\s*한다|음을\s*면할\s*수(?:는|도)?\s*없다|(?:음을|다고)\s*(?:부인|부정)할\s*수(?:는|도)?\s*없다|다고\s*(?:하지|보지|인정하지|판단하지)\s*(?:아니할|않을)\s*수(?:는|도)?\s*없다|고|으며|이면서|이어서|으므로|어서))(?!\s*(?:고|라고|며|면서|는\s*(?:취지|주장|원심|전제)))")
+    })
+}
+
+fn prec_double_neg_affirm_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r"무효가\s*아니라고\s*(?:할|볼|보기|단정할|인정할|판단할)\s*수(?:는|도)?\s*없다(?!\s*(?:고|라고|며|면서|는\s*(?:취지|주장|원심|전제)))")
+    })
+}
+
+fn prec_is_neg_void(sent: &str) -> bool {
+    // #98 blk-2: 이중부정 긍정 판시가 한 문장에 두 절 이상 나올 수 있으므로
+    // 첫 span만 보지 않고 전 span을 모아, 어느 부정 표지든 이중부정 span
+    // 밖에 있으면 소극 판시로 본다 (INV-05 문맥 가림 방지).
+    let dn_spans: Vec<(usize, usize)> = prec_double_neg_affirm_rx()
+        .find_iter(sent)
+        .filter_map(Result::ok)
+        .map(|d| (d.start(), d.end()))
+        .collect();
+    prec_neg_void_rx()
+        .find_iter(sent)
+        .any(|m| !dn_spans.iter().any(|&(s, e)| m.start() >= s && m.end() <= e))
+}
+
+fn prec_jumun_void_rx() -> &'static fancy_regex::Regex {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        frx(r"(?:무효임을\s*확인한다|무효이다|(?:재의결은\s*)?효력이\s*없다)(?!\s*(?:고|라고|며|면서))")
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrecSec {
+    Jumun,
+    Yoji,
+    Pansi,
+}
+
+fn prec_clean_text(s: &str) -> String {
+    prec_html_br_rx().replace_all(s, "\n").into_owned()
+}
+
+fn prec_split_sents(text: &str) -> Vec<String> {
+    let cleaned = prec_clean_text(text);
+    let mut blocks = Vec::new();
+    let mut last = 0usize;
+    for cap in prec_item_split_rx().captures_iter(&cleaned) {
+        let m0 = cap.get(0).unwrap().start();
+        let mk = cap.get(1).or_else(|| cap.get(2)).unwrap();
+        let m1 = mk.start();
+        // #98 validNB-1: 날짜('1999. 1. 29.')의 '1. '·'29. '을 항목 머리표로 오인해
+        // 블록을 자르면 반대의견 블록 상태가 풀려 다수의견으로 뒤바뀐다.
+        if mk
+            .as_str()
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+            && prec_date_dot_before_rx().is_match(&cleaned[..m0])
+        {
+            continue;
+        }
+        if m0 > last {
+            blocks.push(&cleaned[last..m0]);
+        }
+        last = m1;
+    }
+    blocks.push(&cleaned[last..]);
+    let mut out = Vec::new();
+    for blk in blocks {
+        for s in detc_split_sents(blk) {
+            let st = strip(s);
+            if !st.is_empty() {
+                out.push(st.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 다수의견 주어 표지('다수의견은/이', '다수 의견은/이').
+const PREC_MAJORITY_SUBJECTS: [&str; 4] =
+    ["다수의견은", "다수의견이", "다수 의견은", "다수 의견이"];
+
+/// 소수의견 언급보다 앞선 절(문장 첫머리 또는 구두점 뒤)이 다수의견 주어로 시작하는지 본다.
+/// '다수의견은 반대의견의 주장과 달리 …'는 다수의견 판시이고,
+/// '다수의견과 달리 반대의견은 …'는 소수의견 판시다.
+/// (#98 validNB-1)
+fn prec_majority_subject_before(before: &str) -> bool {
+    let mut heads = vec![before.trim_start()];
+    for (i, c) in before.char_indices() {
+        if matches!(c, ',' | ';' | '.') {
+            heads.push(before[i + c.len_utf8()..].trim_start());
+        }
+    }
+    heads.into_iter().any(|h| {
+        let h = ["그러나 ", "다만 ", "한편 ", "그런데 ", "반면 "]
+            .iter()
+            .find_map(|p| h.strip_prefix(p))
+            .unwrap_or(h);
+        PREC_MAJORITY_SUBJECTS.iter().any(|p| h.starts_with(p))
+    })
+}
+
+/// 소수의견 언급 뒤에 나온 다수의견 주어가 별도 절의 주어인지 본다.
+/// '반대의견은 있지만 다수의견은 …', '… 보는 반면, 다수의견은 …'처럼
+/// 절 경계(구두점·양보/전환 표지) 뒤에 다수의견 주어가 오면 다수의견 판시로 보고,
+/// '반대의견은 다수의견이 …본 것과 달리 …'처럼 소수의견절 안에 인용된 언급은 아니다.
+/// (#98 validNB-1)
+fn prec_majority_subject_after_break(rest: &str) -> bool {
+    let Some(pos) = PREC_MAJORITY_SUBJECTS
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    else {
+        return false;
+    };
+    let head = &rest[..pos];
+    [
+        ",",
+        ";",
+        "지만",
+        "으나",
+        "하나",
+        "어도",
+        "반면",
+        "한편",
+        "그러나",
+        "다만",
+    ]
+    .iter()
+    .any(|b| head.contains(b))
+}
+
+/// 한 문장 안에 소수의견 언급과 다수의견 주어가 함께 있는 혼재 문장에서
+/// 다수의견에 귀속되는 절만 꺼낸다 (#98 validNB-1 1문장 단위 귀속).
+/// 반대절 무효 + 다수절 무효 문장에서 반대절 대상이 누수되는 것과
+/// 다수절 유효 + 반대절 무효 문장에서 반대절 대상이 오탐되는 것을 막는다.
+/// 소수·다수 표지가 한쪽에만 있으면 None.
+fn prec_majority_clause(sent: &str) -> Option<String> {
+    let m0 = prec_minority_rx().find(sent)?.start();
+    let maj = PREC_MAJORITY_SUBJECTS
+        .iter()
+        .filter_map(|p| sent.find(p))
+        .min()?;
+    let (second, minority_first) = if m0 < maj { (maj, true) } else { (m0, false) };
+    let before = &sent[..second];
+    let mut boundary: Option<usize> = None;
+    for (i, c) in before.char_indices() {
+        if matches!(c, ',' | ';' | ':') {
+            boundary = Some(i + c.len_utf8());
+        }
+    }
+    for conn in [
+        "하지만",
+        "지만",
+        "으나",
+        "하나",
+        "어도",
+        "면서",
+        "므로",
+        "는데",
+        "반면",
+        "한편",
+        "그러나",
+        "다만",
+        "하며",
+        "며",
+        "고",
+    ] {
+        if let Some(i) = before.rfind(conn) {
+            let end = i + conn.len();
+            if boundary.is_none_or(|b| end > b) {
+                boundary = Some(end);
+            }
+        }
+    }
+    let span = if minority_first {
+        let start = boundary.unwrap_or(maj);
+        sent[start..].trim_start()
+    } else {
+        let end = boundary.unwrap_or_else(|| before.rfind(char::is_whitespace).unwrap_or(0));
+        sent[..end].trim_end()
+    };
+    // '다수의견은 반대의견의 주장과 달리 …'처럼 다수의견 주어만 떼어낸 빈 조각은
+    // 혼재 문장이 아니다 — 문장 전체를 기존 규칙대로 처리한다.
+    if span.is_empty() || PREC_MAJORITY_SUBJECTS.iter().any(|p| span.trim() == *p) {
+        None
+    } else {
+        Some(span.to_string())
+    }
+}
+
+fn prec_is_minority_sent(sent: &str) -> bool {
+    prec_minority_rx().find_iter(sent).any(|m| {
+        let rest = sent[m.end()..].trim_start();
+        // #98 validNB-1: 반대의견 언급이 다수의견 판시의 대조·부기·양보로 쓰인
+        // 문장은 소수의견 문장으로 버리지 않는다 (INV-05 역방향 가림 방지).
+        let contrast_or_appendix = [
+            "있음",
+            "이 있음",
+            "있으나",
+            "이 있으나",
+            "있지만",
+            "이 있지만",
+            "은 있지만",
+            "는 있지만",
+            "은 있으나",
+            "는 있으나",
+            "은 있기는 하나",
+            "는 있기는 하나",
+            "은 있기는하나",
+            "는 있기는하나",
+            "은 있더라도",
+            "는 있더라도",
+            "은 있어도",
+            "는 있어도",
+            "과 달리",
+            "와 달리",
+            "과 다르게",
+            "와 다르게",
+        ]
+        .iter()
+        .any(|p| rest.starts_with(p));
+        if contrast_or_appendix {
+            return false;
+        }
+        // #98 validNB-1: 소수의견이 주어여도 다수의견 주어가 앞선 절이나 별도 절에
+        // 놓이면 다수의견 판시로 본다 ('다수의견은 반대의견의 주장과 달리 …',
+        // '반대의견은 있지만 다수의견은 …', '반대의견은 … 보는 반면, 다수의견은 …').
+        // 소수의견절 안에 인용된 '다수의견이 …본 것과 달리 …'는 격리 유지.
+        if prec_majority_subject_before(&sent[..m.start()]) {
+            return false;
+        }
+        let minority_subject = [
+            "은",
+            "는",
+            "에 따르면",
+            "에 의하면",
+            "의 요지",
+            "의 주장",
+            "에서는",
+            "에서",
+        ]
+        .iter()
+        .any(|p| rest.starts_with(p));
+        if !minority_subject {
+            let after = &sent[m.end()..];
+            if PREC_MAJORITY_SUBJECTS.iter().any(|p| after.contains(p)) {
+                return false;
+            }
+        }
+        if minority_subject && prec_majority_subject_after_break(rest) {
+            return false;
+        }
+        true
+    })
+}
+
+fn prec_ruling_of(sent: &str, sec: PrecSec) -> Option<&'static str> {
+    if prec_is_neg_void(sent) || prec_is_minority_sent(sent) {
+        return None;
+    }
+    let has_basis = prec_basis_cue_rx().is_match(sent);
+    let classify = || {
+        if prec_deleg_cue_rx().is_match(sent) {
+            "위임일탈무효"
+        } else {
+            "상위법위반무효"
+        }
+    };
+    if has_basis && prec_headnote_pos_rx().is_match(sent) {
+        return Some(classify());
+    }
+    match sec {
+        PrecSec::Pansi => None,
+        PrecSec::Yoji => {
+            if has_basis
+                && prec_basis_violation_rx().is_match(sent)
+                && prec_affirm_void_rx().is_match(sent).unwrap_or(false)
+            {
+                Some(classify())
+            } else {
+                None
+            }
+        }
+        PrecSec::Jumun => {
+            if has_basis
+                && prec_basis_violation_rx().is_match(sent)
+                && prec_affirm_void_rx().is_match(sent).unwrap_or(false)
+            {
+                Some(classify())
+            } else if prec_jumun_void_rx().is_match(sent).unwrap_or(false) {
+                if prec_deleg_cue_rx().is_match(sent) {
+                    Some("위임일탈무효")
+                } else if prec_basis_violation_rx().is_match(sent) {
+                    Some("상위법위반무효")
+                } else {
+                    Some("조례·규칙무효")
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn prec_same_sub_law_before(s: &str) -> bool {
+    let t = s.trim_end();
+    [
+        "같은 영",
+        "같은영",
+        "같은 시행령",
+        "같은시행령",
+        "같은 규칙",
+        "같은규칙",
+        "같은 시행규칙",
+        "같은시행규칙",
+        "같은 조례",
+        "같은조례",
+        "같은 고시",
+        "같은고시",
+        "같은 훈령",
+        "같은 예규",
+        "같은 규정",
+        "같은 지침",
+        "동 시행령",
+        "동시행령",
+        "동 규칙",
+        "동규칙",
+        "동 시행규칙",
+        "동 조례",
+        "동조례",
+        "동 고시",
+        "동 규정",
+        "위 시행령",
+        "위 규칙",
+        "위 시행규칙",
+        "위 조례",
+        "위 고시",
+        "위 규정",
+        "이 사건 시행령",
+        "이 사건 규칙",
+        "이 사건 시행규칙",
+        "이 사건 조례",
+        "이 사건 고시",
+    ]
+    .iter()
+    .any(|suf| t.ends_with(suf))
+}
+
+/// '같은법시행령'·'같은 법 시행규칙'처럼 모법은 같고 하위법령 종류만 다른 지시어인지 본다
+/// (#98 validNB-2, 92누12988). 직전 하위법령에 그대로 붙이는 carryover를 막고,
+/// 모법 어간에 종류를 바꿔 붙여 풀거나 풀지 못하면 버린다.
+fn prec_same_parent_sub_suffix(s: &str) -> Option<&'static str> {
+    let t = s.trim_end();
+    const RULE: &[&str] = &[
+        "같은법시행규칙",
+        "같은 법 시행규칙",
+        "같은법 시행규칙",
+        "같은 법률 시행규칙",
+        "동법시행규칙",
+        "동 법 시행규칙",
+        "위 법 시행규칙",
+        "이 법 시행규칙",
+    ];
+    const DECREE: &[&str] = &[
+        "같은법시행령",
+        "같은 법 시행령",
+        "같은법 시행령",
+        "같은 법률 시행령",
+        "동법시행령",
+        "동 법 시행령",
+        "위 법 시행령",
+        "이 법 시행령",
+    ];
+    if RULE.iter().any(|suf| t.ends_with(suf)) {
+        return Some("시행규칙");
+    }
+    if DECREE.iter().any(|suf| t.ends_with(suf)) {
+        return Some("시행령");
+    }
+    None
+}
+
+fn prec_resolve_same_parent(
+    ck: &Checker,
+    acc: Option<&mut PrecWitnessAcc>,
+    last_li: usize,
+    suffix: &str,
+) -> Option<usize> {
+    let nm = norm(&ck.laws[last_li].name);
+    let stem = [
+        "시행규칙",
+        "시행령",
+        "규칙",
+        "조례",
+        "고시",
+        "훈령",
+        "예규",
+        "규정",
+        "지침",
+        "령",
+    ]
+    .iter()
+    .find_map(|suf| nm.strip_suffix(suf))?;
+    if stem.is_empty() {
+        return None;
+    }
+    let cand = norm(&format!("{stem}{suffix}"));
+    match acc {
+        Some(a) => a.probe_byname(ck, &cand),
+        None => ck.byname.get(&cand).copied(),
+    }
+}
+
+fn prec_law_before(
+    ck: &Checker,
+    ms: &str,
+    mb: &[usize],
+    pos_c: usize,
+    mut acc: Option<&mut PrecWitnessAcc>,
+) -> (Option<usize>, bool, usize, usize) {
+    let mut lookup = |nm: &str| -> Option<usize> {
+        match acc.as_deref_mut() {
+            Some(a) => a.probe_byname(ck, nm),
+            None => ck.byname.get(nm).copied(),
+        }
+    };
+    let base_c = pos_c.saturating_sub(90);
+    let slice = &ms[mb[base_c]..mb[pos_c]];
+    let head = slice.trim_end();
+    let head_chars = head.chars().count();
+    let name_end_c = base_c + head_chars;
+    if head.ends_with('」') {
+        if let Some(i) = head.rfind('「') {
+            let inner = &head[i + '「'.len_utf8()..head.len() - '」'.len_utf8()];
+            if let Some(li) = lookup(&norm(inner)) {
+                let gu = detc_gu_rx().is_match(&head[..i]).unwrap_or(false);
+                let start_c = base_c + head[..i].chars().count();
+                return (Some(li), gu, start_c, name_end_c);
+            }
+        }
+        return (None, false, pos_c, pos_c);
+    }
+    let mut starts = vec![0usize];
+    let mut in_sp = false;
+    for (idx, ch) in head.char_indices() {
+        if ch.is_whitespace() {
+            in_sp = true;
+        } else if in_sp {
+            starts.push(idx);
+            in_sp = false;
+        }
+    }
+    for st in starts {
+        let nm = norm(&head[st..]);
+        if let Some(rest) = nm.strip_prefix('구') {
+            if lookup(&nm).is_none() {
+                if let Some(li) = lookup(rest) {
+                    let start_c = base_c + head[..st].chars().count();
+                    return (Some(li), true, start_c, name_end_c);
+                }
+            }
+        }
+        if let Some(li) = lookup(&nm) {
+            let gu = detc_gu_rx().is_match(&head[..st]).unwrap_or(false);
+            let start_c = base_c + head[..st].chars().count();
+            return (Some(li), gu, start_c, name_end_c);
+        }
+    }
+    (None, false, pos_c, pos_c)
+}
+
+struct PrecTarget {
+    law_idx: usize,
+    code: Code,
+    old: bool,
+    para: i64,
+    item: Code,
+    partial: bool,
+    phrases: Vec<String>,
+    unit: String,
+}
+
+fn prec_targets_in_section(
+    text: &str,
+    sec: PrecSec,
+    ck: &Checker,
+    mut acc: Option<&mut PrecWitnessAcc>,
+) -> R<Vec<(&'static str, Vec<PrecTarget>)>> {
+    let mut out = Vec::new();
+    let mut last_sub_law: Option<(usize, bool)> = None;
+    let mut in_minority = false;
+    for mut sent in prec_split_sents(text) {
+        if prec_is_majority_reset(&sent) && !prec_is_minority_sent(&sent) {
+            in_minority = false;
+            last_sub_law = None;
+        }
+        if prec_minority_block_rx().is_match(&sent) {
+            in_minority = true;
+            last_sub_law = None;
+            continue;
+        }
+        if in_minority || prec_is_minority_sent(&sent) {
+            continue;
+        }
+        // #98 validNB-1: 한 문장에 반대절과 다수절이 섞여 있으면 다수절만 처리한다.
+        if let Some(maj) = prec_majority_clause(&sent) {
+            sent = maj;
+        }
+        let Some(ruling) = prec_ruling_of(&sent, sec) else {
+            let sb = char_bytes(&sent);
+            let (ms, mb) = detc_mask(&sent, &sb);
+            for am in detc_art_rx().captures_iter(&ms) {
+                let am_s_c = ci_of(&mb, am.get(0).unwrap().start());
+                let (li_opt, old, name_start_c, name_end_c) =
+                    prec_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
+                if let Some(li) = li_opt {
+                    let pre_lo = name_start_c.saturating_sub(16);
+                    if is_subordinate_law(&ck.laws[li])
+                        && !prec_basis_before_rx().is_match(&ms[mb[pre_lo]..mb[name_start_c]])
+                    {
+                        let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                        last_sub_law = Some((li, old || detc_old_rx().is_match(between)));
+                    }
+                }
+            }
+            continue;
+        };
+
+        let sb = char_bytes(&sent);
+        let (ms, mb) = detc_mask(&sent, &sb);
+        let ms_len_c = mb.len() - 1;
+        let mut unit_bounds: Vec<(usize, usize)> = Vec::new();
+        let mut pos_b = 0usize;
+        while pos_b <= ms.len() {
+            match detc_unit_rx().find_from_pos(&ms, pos_b) {
+                Ok(Some(m)) => {
+                    unit_bounds.push((ci_of(&mb, m.start()), ci_of(&mb, m.end())));
+                    pos_b = if m.end() > pos_b {
+                        m.end()
+                    } else if pos_b < ms.len() {
+                        pos_b + ms[pos_b..].chars().next().unwrap().len_utf8()
+                    } else {
+                        break;
+                    };
+                }
+                _ => break,
+            }
+        }
+
+        let mut targets = Vec::new();
+        let mut cur: Option<usize> = None;
+        let mut cur_old = false;
+        let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
+        let mut pos_c = 0usize;
+        let mut open_qual = false;
+        for (end_c, next_pos_c) in unit_bounds
+            .iter()
+            .copied()
+            .chain(std::iter::once((ms_len_c, ms_len_c)))
+        {
+            let (u0, u1) = (pos_c, end_c);
+            pos_c = next_pos_c;
+            let u_ms = &ms[mb[u0]..mb[u1]];
+            if open_qual {
+                open_qual = !u_ms.contains("부분");
+                continue;
+            }
+            let qpos_c = match detc_qual_rx().find(u_ms) {
+                Ok(Some(qm)) => {
+                    let qs = ci_of(&mb, mb[u0] + qm.start());
+                    let qe = ci_of(&mb, mb[u0] + qm.end());
+                    open_qual = !ms[mb[qe]..mb[u1]].contains("부분");
+                    qs
+                }
+                _ => {
+                    open_qual = false;
+                    u1
+                }
+            };
+            let mut caps: Vec<(usize, usize, Code)> = Vec::new();
+            for am in detc_art_rx().captures_iter(u_ms) {
+                let am0 = am.get(0).unwrap();
+                let am_s_c = ci_of(&mb, mb[u0] + am0.start());
+                let am_e_c = ci_of(&mb, mb[u0] + am0.end());
+                if am_s_c < qpos_c {
+                    let code = artnum(&am[1], am.get(2).map_or("", |x| x.as_str()))?;
+                    caps.push((am_s_c, am_e_c, code));
+                }
+            }
+            if caps.is_empty() {
+                if let Some((li, ref prev_code, prev_old, prev_para, ref prev_item)) =
+                    last_art_ctx.clone()
+                {
+                    let u_q_ms = &ms[mb[u0]..mb[qpos_c]];
+                    if prec_is_basis_after(u_q_ms) {
+                        last_art_ctx = None;
+                        continue;
+                    }
+                    let subs = parse_detc_subunits(u_q_ms, prev_para, prev_item, true)?;
+                    if !subs.is_empty() {
+                        if let Some(sub_m) = detc_rel_head_rx().find(u_q_ms) {
+                            if prec_is_basis_after(&u_q_ms[sub_m.end()..]) {
+                                last_art_ctx = None;
+                                continue;
+                            }
+                        }
+                        let unit_full = strip(&sent[sb[u0]..sb[u1]]);
+                        let unit: String = unit_full.chars().take(200).collect();
+                        let base_partial = detc_partial_rx().is_match(&ms[mb[u0]..mb[u1]]);
+                        let phrases = detc_phrases(&sent, &sb, &ms, &mb, u0, u1);
+                        for (para, item, has_mok) in subs {
+                            last_art_ctx =
+                                Some((li, prev_code.clone(), prev_old, para, item.clone()));
+                            let partial = base_partial || has_mok;
+                            targets.push(PrecTarget {
+                                law_idx: li,
+                                code: prev_code.clone(),
+                                old: prev_old,
+                                para,
+                                item,
+                                partial,
+                                phrases: phrases.clone(),
+                                unit: unit.clone(),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut prev_cap: Option<(usize, usize, Code)> = None;
+            for ci in 0..caps.len() {
+                let (am_s_c, am_e_c, ref code) = caps[ci];
+                let next_s_c = if ci + 1 < caps.len() {
+                    caps[ci + 1].0
+                } else {
+                    u1
+                };
+                let (li_opt, old, name_start_c, name_end_c) =
+                    prec_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
+                if let Some(li) = li_opt {
+                    let pre_lo = name_start_c.saturating_sub(16);
+                    let basis_prefix =
+                        prec_basis_before_rx().is_match(&ms[mb[pre_lo]..mb[name_start_c]]);
+                    if !is_subordinate_law(&ck.laws[li]) || basis_prefix {
+                        cur = None;
+                        last_art_ctx = None;
+                        prev_cap = None;
+                        continue;
+                    }
+                    let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                    cur = Some(li);
+                    cur_old = old || detc_old_rx().is_match(between);
+                    last_sub_law = Some((li, cur_old));
+                } else {
+                    let pre_lo = am_s_c.saturating_sub(24);
+                    let pre_seg = &ms[mb[pre_lo]..mb[am_s_c]];
+                    if let Some(suffix) = prec_same_parent_sub_suffix(pre_seg) {
+                        // #98 validNB-2 (92누12988): '같은법시행령'은 직전 시행규칙에
+                        // 붙이지 않는다. 모법 어간으로 풀어 찾고, 못 풀면 버린다.
+                        let resolved = last_sub_law.and_then(|(lli, lold)| {
+                            prec_resolve_same_parent(ck, acc.as_deref_mut(), lli, suffix)
+                                .map(|li| (li, lold))
+                        });
+                        match resolved {
+                            Some((li, lold)) if is_subordinate_law(&ck.laws[li]) => {
+                                cur = Some(li);
+                                cur_old =
+                                    lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                                last_sub_law = Some((li, cur_old));
+                            }
+                            _ => {
+                                cur = None;
+                                last_art_ctx = None;
+                                prev_cap = None;
+                                continue;
+                            }
+                        }
+                    } else if let Some((lli, lold)) = last_sub_law {
+                        if prec_same_sub_law_before(pre_seg) {
+                            cur = Some(lli);
+                            cur_old = lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                        } else if detc_same_law_before(pre_seg) {
+                            cur = None;
+                            last_art_ctx = None;
+                            prev_cap = None;
+                            continue;
+                        }
+                    }
+                }
+                let Some(li) = cur else {
+                    last_art_ctx = None;
+                    prev_cap = None;
+                    continue;
+                };
+                let add_lo = u0.max(am_s_c.saturating_sub(10));
+                if detc_addenda_rx().is_match(&ms[mb[add_lo]..mb[am_s_c]]) {
+                    last_art_ctx = None;
+                    prev_cap = None;
+                    continue;
+                }
+                let tail_ms = &ms[mb[am_e_c]..mb[next_s_c]];
+                let after_sub_start = detc_rel_head_rx()
+                    .find(tail_ms)
+                    .map(|m| {
+                        let mut p = m.end();
+                        if let Some(me) = detc_take_mok(&tail_ms[p..]) {
+                            p += me;
+                        }
+                        p
+                    })
+                    .unwrap_or(0);
+                if prec_is_basis_after(&tail_ms[after_sub_start..]) {
+                    last_art_ctx = None;
+                    prev_cap = None;
+                    continue;
+                }
+
+                let unit_full = strip(&sent[sb[u0]..sb[u1]]);
+                let unit: String = unit_full.chars().take(200).collect();
+                if let Some((p_li, p_e_c, ref p_code)) = prev_cap {
+                    if p_li == li {
+                        let sep = strip(&ms[mb[p_e_c]..mb[am_s_c]]);
+                        let is_rng =
+                            matches!(sep, "부터" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-")
+                                || (sep == "에서"
+                                    && ms[mb[am_e_c]..mb[next_s_c]]
+                                        .trim_start()
+                                        .starts_with("까지"));
+                        if is_rng {
+                            let lid = ck.laws[li].id.clone();
+                            let mids = match acc.as_deref_mut() {
+                                Some(a) => a.probe_range_mids(ck, &lid, p_code, code),
+                                None => {
+                                    let mut m: Vec<Code> = ck
+                                        .idx(&lid)
+                                        .map(|idx| {
+                                            idx.iter()
+                                                .filter(|(c, arts)| {
+                                                    *c > p_code
+                                                        && *c < code
+                                                        && arts.iter().any(|a| !a.deleted)
+                                                })
+                                                .map(|(c, _)| c.clone())
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    m.sort();
+                                    m
+                                }
+                            };
+                            for mc in mids {
+                                targets.push(PrecTarget {
+                                    law_idx: li,
+                                    code: mc,
+                                    old: cur_old,
+                                    para: 0,
+                                    item: Code::S(0),
+                                    partial: false,
+                                    phrases: vec![],
+                                    unit: unit.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let subs = parse_detc_subunits(tail_ms, 0, &Code::S(0), false)?;
+                let base_partial = detc_partial_rx().is_match(tail_ms);
+                let phrases = detc_phrases(&sent, &sb, &ms, &mb, am_e_c, next_s_c);
+                for (para, item, has_mok) in subs {
+                    last_art_ctx = Some((li, code.clone(), cur_old, para, item.clone()));
+                    targets.push(PrecTarget {
+                        law_idx: li,
+                        code: code.clone(),
+                        old: cur_old,
+                        para,
+                        item,
+                        partial: base_partial || has_mok,
+                        phrases: phrases.clone(),
+                        unit: unit.clone(),
+                    });
+                }
+                prev_cap = Some((li, am_e_c, code.clone()));
+            }
+        }
+        if !targets.is_empty() {
+            out.push((ruling, targets));
+        }
+    }
+    Ok(out)
+}
+
+/// 대법원 판례 XML 파일 하나를 읽은 결과 (M2-S3, verify#4).
+pub struct PrecFileOut {
+    pub seen: bool,
+    pub skip: Option<String>,
+    pub faults: Vec<Obj>,
+}
+
+pub fn prec_file(ck: &Checker, f: &str) -> R<PrecFileOut> {
+    match std::fs::metadata(f) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Ok(PrecFileOut {
+                seen: false,
+                skip: Some("일반 파일이 아님".into()),
+                faults: vec![],
+            })
+        }
+        Err(e) => {
+            return Ok(PrecFileOut {
+                seen: false,
+                skip: Some(format!("읽기 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    }
+    let raw = match std::fs::read(f) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(PrecFileOut {
+                seen: false,
+                skip: Some(format!("읽기 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    };
+    prec_bytes_inner(ck, f, &raw, None)
+}
+
+pub fn prec_bytes_tracked(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+) -> R<(PrecFileOut, Option<PrecWitness>)> {
+    let acc_cell = RefCell::new(PrecWitnessAcc::default());
+    let mut acc_guard = acc_cell.borrow_mut();
+    let out = prec_bytes_inner(ck, f, raw, Some(&mut *acc_guard))?;
+    drop(acc_guard);
+    Ok((out, acc_cell.into_inner().finish()))
+}
+
+fn prec_bytes_inner(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    mut acc: Option<&mut PrecWitnessAcc>,
+) -> R<PrecFileOut> {
+    const WANT: &[&str] = &[
+        "주문",
+        "판결요지",
+        "판시사항",
+        "판례내용",
+        "전문",
+        "사건번호",
+        "선고일자",
+        "종국일자",
+        "법원명",
+    ];
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t,
+        Err(_) => {
+            return Ok(PrecFileOut {
+                seen: false,
+                skip: Some("비UTF-8 파일".into()),
+                faults: vec![],
+            })
+        }
+    };
+    let opt = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let doc = match roxmltree::Document::parse_with_options(text, opt) {
+        Ok(d) => d,
+        Err(e) => {
+            return Ok(PrecFileOut {
+                seen: false,
+                skip: Some(format!("XML 파싱 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    };
+    let mut fields: HashMap<&str, String> = HashMap::new();
+    for el in doc.root_element().descendants().filter(|n| n.is_element()) {
+        let tn = el.tag_name();
+        if tn.namespace().is_some() {
+            continue;
+        }
+        let Some(k) = WANT.iter().find(|w| **w == tn.name()) else {
+            continue;
+        };
+        let raw_t = detc_elem_text(el);
+        let t = strip(&raw_t);
+        if !t.is_empty() {
+            let e = fields.entry(k).or_default();
+            e.push_str(t);
+            e.push('\n');
+        }
+    }
+    let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
+    let court = strip(fget("법원명"));
+    if !court.is_empty() && !court.contains("대법원") {
+        return Ok(PrecFileOut {
+            seen: true,
+            skip: None,
+            faults: vec![],
+        });
+    }
+
+    let jumun = if !strip(fget("주문")).is_empty() {
+        fget("주문").to_string()
+    } else {
+        let full = if !strip(fget("전문")).is_empty() {
+            fget("전문")
+        } else {
+            fget("판례내용")
+        };
+        detc_jumun_rx()
+            .captures(full)
+            .ok()
+            .flatten()
+            .and_then(|c| c.get(1))
+            .map(|m| strip(m.as_str()).to_string())
+            .unwrap_or_default()
+    };
+    let yoji = fget("판결요지");
+    let pansi = fget("판시사항");
+    if jumun.is_empty() && strip(yoji).is_empty() && strip(pansi).is_empty() {
+        return Ok(PrecFileOut {
+            seen: true,
+            skip: None,
+            faults: vec![],
+        });
+    }
+
+    let case = strip(if fget("사건번호").is_empty() {
+        basename(f)
+    } else {
+        fget("사건번호")
+    })
+    .to_string();
+    let decided = ymd(if !fget("선고일자").is_empty() {
+        fget("선고일자")
+    } else {
+        fget("종국일자")
+    });
+
+    let mut all_groups = Vec::new();
+    if !jumun.is_empty() {
+        all_groups.extend(prec_targets_in_section(
+            &jumun,
+            PrecSec::Jumun,
+            ck,
+            acc.as_deref_mut(),
+        )?);
+    }
+    if !strip(yoji).is_empty() {
+        all_groups.extend(prec_targets_in_section(
+            yoji,
+            PrecSec::Yoji,
+            ck,
+            acc.as_deref_mut(),
+        )?);
+    }
+    if !strip(pansi).is_empty() {
+        all_groups.extend(prec_targets_in_section(
+            pansi,
+            PrecSec::Pansi,
+            ck,
+            acc.as_deref_mut(),
+        )?);
+    }
+
+    let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
+    let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
+    let mut out = Vec::new();
+    for (ruling, targets) in all_groups {
+        for t in targets {
+            let l = &ck.laws[t.law_idx];
+            let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
+            let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
+            if done.contains(&key) || emitted.contains(&key) || emitted.contains(&whole) {
+                continue;
+            }
+            done.insert(key.clone());
+            let arts_vec = match acc.as_deref_mut() {
+                Some(a) => a.probe_arts(ck, &l.id, &t.code),
+                None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
+            };
+            let arts: Vec<&Art> = arts_vec
+                .map(|v| v.iter().filter(|a| !a.deleted).collect())
+                .unwrap_or_default();
+            if arts.is_empty() || detc_sub_gone(&arts, t.para, &t.item) {
+                continue;
+            }
+            let body: String = arts.iter().map(|a| a.body.as_str()).collect();
+            let present: Vec<String> = t
+                .phrases
+                .iter()
+                .filter(|p| {
+                    let k = phrase_key(p);
+                    !k.is_empty() && body.contains(&k)
+                })
+                .cloned()
+                .collect();
+            if t.old && present.is_empty() {
+                continue;
+            }
+            if t.partial && !t.phrases.is_empty() && present.is_empty() {
+                continue;
+            }
+            let mut amended = arts
+                .iter()
+                .map(|a| a.amend.clone())
+                .max()
+                .unwrap_or_default();
+            let base = &l.base_date;
+            if !base.is_empty()
+                && base.as_str() > amended.as_str()
+                && clen(&decided) == 8
+                && base.as_str() > decided.as_str()
+            {
+                amended = base.clone();
+            }
+            // #98 validNB-2 (막는 문제 ③): 선고 뒤 전부개정(base_date > 선고일)된
+            // 법령의 같은 번호 조문은 판시 대상과 다른 내용일 수 있어 내지 않는다.
+            // 선고 뒤 개정 표지가 있거나 선고일을 모르면, 판시 문구가 현행 조문에
+            // 있거나 조문 제목이 판시 단위에 나올 때만 "아직 있다"고 낸다.
+            let decided8 = clen(&decided) == 8;
+            if decided8 && !base.is_empty() && base.as_str() > decided.as_str() {
+                continue;
+            }
+            let amended_after =
+                decided8 && !amended.is_empty() && amended.as_str() > decided.as_str();
+            if (amended_after || !decided8) && present.is_empty() {
+                let unit_key = phrase_key(&t.unit);
+                let title_match = body
+                    .split('(')
+                    .nth(1)
+                    .and_then(|rest| rest.split(')').next())
+                    .map(|title| phrase_key(title))
+                    .is_some_and(|title| title.chars().count() >= 2 && unit_key.contains(&title));
+                if !title_match {
+                    continue;
+                }
+            }
+            let mark = if !base.is_empty() && amended == *base {
+                "전부개정·제정"
+            } else {
+                "개정 표지"
+            };
+            let after = clen(&decided) == 8 && !amended.is_empty() && amended > decided;
+            let mut lab = artlabel(&t.code);
+            if t.para != 0 {
+                lab.push_str(&format!(" 제{}항", t.para));
+            }
+            if t.item != Code::S(0) {
+                lab.push_str(&format!(" {}", itemlabel(&t.item)));
+            }
+            let extra = if t.old {
+                " (구판 대상, 판시 문구가 현행 조에 있음)"
+            } else if !present.is_empty() {
+                " (일부 대상, 판시 문구가 현행 조에 있음)"
+            } else {
+                ""
+            };
+            let note = if after {
+                format!("선고 {decided} 뒤 {mark} {amended}")
+            } else if !decided.is_empty() {
+                format!("선고 {decided} 뒤 개정 표지 없음")
+            } else {
+                "선고일자 없음, 선고 뒤 개정 여부 모름".to_string()
+            };
+            let msg = format!(
+                "대법원 {case} {ruling} 판시 대상 {lab}가 현행 하위법령 원문에 아직 있다 ({note}){extra}"
+            );
+            emitted.insert(key);
+            let present_val = Value::Array(present.into_iter().map(Value::String).collect());
+            out.push(obj(vec![
+                ("grade", s("M")),
+                (
+                    "kind",
+                    s(if after {
+                        "ultraViresAmendedAfter"
+                    } else {
+                        "ultraViresInForce"
+                    }),
+                ),
+                ("law", s(&l.id)),
+                ("law_name", s(&l.name)),
+                ("art", t.code.to_value()),
+                ("para", Value::Number(t.para.into())),
+                ("item", t.item.to_value()),
+                ("case", s(&case)),
+                ("ruling", s(ruling)),
+                ("decided", s(&decided)),
+                ("amended", s(&amended)),
+                ("old_version", Value::Bool(t.old)),
+                ("partial", Value::Bool(t.partial)),
+                ("phrases_present", present_val),
+                ("unit", s(&t.unit)),
+                ("msg", s(&msg)),
+            ]));
+        }
+    }
+    Ok(PrecFileOut {
+        seen: true,
+        skip: None,
+        faults: out,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn split_sent() {
+        assert_eq!(
+            add_sent_split("가다. 나다.시행하고,라"),
+            vec!["가다", "나다", "", "라"]
+        );
+        assert_eq!(add_sent_split("a.b"), vec!["a.b"]);
+    }
+    #[test]
+    fn ymd_cases() {
+        assert_eq!(ymd("20050331\n"), "20050331");
+        assert_eq!(ymd("2005. 3. 31."), "20050331");
+        assert_eq!(ymd("120050331"), "");
+    }
+    #[test]
+    fn d8_tuple_and_digits_only_handle_unicode_decimals() {
+        assert_eq!(digits_only("２０２６-０１-０５"), "20260105");
+        assert_eq!(d8_tuple("２０２６０１０５"), Some((2026, 1, 5)));
+        assert_eq!(d8_tuple("２０26"), None);
+        // last_amend_date 연도 캡처도 ASCII 4자리로 정규화되어 전각 2010년이 2024년보다 크게 오비교되지 않아야 함
+        let art: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 ２０１０. 1. 5., 2024. 1. 1.>"
+        }))
+        .unwrap();
+        assert_eq!(last_amend_date(&art).unwrap(), "20240101");
+    }
+    #[test]
+    fn detc_patterns_compile() {
+        let m = detc_art_rx().captures("민법 제3조의2제1항").unwrap();
+        assert_eq!(&m[1], "3");
+        assert_eq!(m.get(2).unwrap().as_str(), "2");
+        assert!(detc_rulings()
+            .iter()
+            .any(|(k, r)| *k == "위헌" && r.is_match("헌법에 위반된다.").unwrap()));
+    }
+
+    #[test]
+    fn junyong_cycle_message_follows_real_edges_912() {
+        // A -> B, A -> C, B -> A, C -> B (SCC {A,B,C}). 예전 DFS 순서는 A -> B -> C 처럼
+        // B -> C 간선이 없는 짝을 보여 줄 수 있었다.
+        let n = |l: &str, a: i64| (Some(l.to_string()), Code::S(a), Code::ZERO, Code::ZERO);
+        let (a, b, c) = (n("L", 1), n("L", 2), n("L", 3));
+        let mut g: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
+        g.entry(a.clone()).or_default().insert(b.clone());
+        g.entry(a.clone()).or_default().insert(c.clone());
+        g.entry(b.clone()).or_default().insert(a.clone());
+        g.entry(c.clone()).or_default().insert(b.clone());
+        let scc = vec![a.clone(), b.clone(), c.clone()];
+        let scc_set: HashSet<&Node> = scc.iter().collect();
+        let order = cycle_order(&a, &scc_set, &g);
+        assert!(order.len() >= 3, "고리가 너무 짧다: {order:?}");
+        assert_eq!(order.first(), Some(&a));
+        assert_eq!(order.last(), Some(&a));
+        for pair in order.windows(2) {
+            assert!(
+                g.get(&pair[0]).is_some_and(|vs| vs.contains(&pair[1])),
+                "실제 간선이 없는 짝: {pair:?} (전체 {order:?})"
+            );
+        }
+        // 제 고리 노드는 [rep, rep] 로 닫는다.
+        let mut g2: IndexMap<Node, IndexSet<Node>> = IndexMap::new();
+        g2.entry(a.clone()).or_default().insert(a.clone());
+        let one = vec![a.clone()];
+        let one_set: HashSet<&Node> = one.iter().collect();
+        assert_eq!(cycle_order(&a, &one_set, &g2), vec![a.clone(), a.clone()]);
+    }
+
+    #[test]
+    fn doc_unverifiable_covers_expanded_kdocs_categories() {
+        let mk_law =
+            |id: &str, doc: Option<&str>, doc_date: &str, old_version: bool, eff: &str| Law {
+                id: id.into(),
+                name: id.into(),
+                context: false,
+                leff: String::new(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts: IndexMap::new(),
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: doc.map(str::to_string),
+                doc_date: doc_date.into(),
+                reg_date: String::new(),
+                old_version,
+                eff_digits: eff.into(),
+                kind: String::new(),
+                mst: String::new(),
+                effective_raw: String::new(),
+                doc_date_raw: String::new(),
+                prom_date: String::new(),
+            };
+        let ck = Checker::new(
+            vec![
+                mk_law("DST", None, "", false, "20260101"),
+                mk_law("CGM1", Some("mojCgmExpc"), "20200101", false, ""),
+                mk_law("ACR1", Some("acr"), "20250101", true, ""),
+                mk_law("HIST1", Some("eflaw_history"), "20100101", true, ""),
+                mk_law("ELAW1", Some("elaw"), "", false, ""),
+                mk_law("DEL1", Some("delHst"), "", false, ""),
+                mk_law("BYL1", Some("admbyl"), "", false, ""),
+            ],
+            String::new(),
+        );
+        let mut r = Obj::new();
+        let w = Want {
+            para: Code::S(0),
+            item: Code::S(0),
+            mok: Code::S(0),
+        };
+        r.insert("src".into(), Value::String("CGM1".into()));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("versionUnknown")
+        );
+
+        r.insert("src".into(), Value::String("ACR1".into()));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("oldVersion")
+        );
+
+        r.insert("src".into(), Value::String("HIST1".into()));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("oldVersion")
+        );
+
+        r.insert("src".into(), Value::String("ELAW1".into()));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("auxDoc")
+        );
+
+        r.insert("src".into(), Value::String("DEL1".into()));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("auxDoc")
+        );
+
+        r.insert("src".into(), Value::String("BYL1".into()));
+        // #935: 별표 문서 자기 대상 인용은 bare 표시가 없어도 검증 불가다.
+        r.insert("bare".into(), Value::Bool(false));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 6, &w).unwrap().as_deref(),
+            Some("bareArticle")
+        );
+        r.insert("bare".into(), Value::Bool(true));
+        assert_eq!(
+            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            Some("bareArticle")
+        );
+        r.insert("bare".into(), Value::String("false".into()));
+        assert!(ck.doc_unverifiable(&r, 0, &w).is_err());
+    }
+
+    #[test]
+    fn annex_fault_downgrades_to_m_when_annex_unsure() {
+        let mk_law = |id: &str, unsure: bool| Law {
+            id: id.into(),
+            name: id.into(),
+            context: false,
+            leff: String::new(),
+            have: HashSet::new(),
+            annex_unsure: unsure,
+            annex_known: true,
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: String::new(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let mut unknown = mk_law("ORD_UNKNOWN", false);
+        unknown.annex_known = false;
+        let ck = Checker::new(
+            vec![
+                mk_law("ORD_SURE", false),
+                mk_law("ORD_UNSURE", true),
+                unknown,
+            ],
+            String::new(),
+        );
+        let mk_ref = |lid: &str| {
+            obj(vec![
+                ("law", s(lid)),
+                ("law_name", s(lid)),
+                ("art", Value::from(1000)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", Value::from(1)),
+                ("annex", Value::from(2000)),
+                ("quote", s("별표 2")),
+            ])
+        };
+        let f_sure = ck.annex_fault(&mk_ref("ORD_SURE")).unwrap().unwrap();
+        assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
+        let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
+        assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
+        // #935: 별표 목록 자체가 없으면(annex_known=false) 등급 A로 단정하지 않는다.
+        let f_unknown = ck.annex_fault(&mk_ref("ORD_UNKNOWN")).unwrap().unwrap();
+        assert_eq!(f_unknown.get("grade").and_then(|v| v.as_str()), Some("M"));
+
+        // #579: 하위법령 별표 위임(to: "대통령령")은 자기 법령의 별표 누락 결함이 아니다.
+        let mut sub_ref = mk_ref("ORD_SURE");
+        sub_ref.insert("to".into(), s("대통령령"));
+        assert!(ck.annex_fault(&sub_ref).unwrap().is_none());
+        // 건너뛰는 행은 나머지 칸이 없어도 오류가 아니다 (#766 리뷰).
+        let bare_sub = obj(vec![("to", s("대통령령"))]);
+        assert!(ck.annex_fault(&bare_sub).unwrap().is_none());
+        // 건너뛰지 않는 행은 칸 누락이 여전히 명시 오류다.
+        let bare = obj(vec![("to", s(""))]);
+        assert!(ck.annex_fault(&bare).is_err());
+    }
+
+    #[test]
+    fn trty_gapped_articles_and_case_reg_date_m_grade_signal() {
+        let mk_art = |deleted: bool| Art {
+            deleted,
+            aeff: String::new(),
+            paras: vec![],
+            amend: String::new(),
+            body: String::new(),
+            note_detc_cases: vec![],
+        };
+        let mut dst_arts = IndexMap::new();
+        dst_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        let mut trty_gap_arts = IndexMap::new();
+        trty_gap_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        trty_gap_arts.insert(Code::S(3000), vec![mk_art(false)]);
+        let mut trty_ok_arts = IndexMap::new();
+        trty_ok_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        trty_ok_arts.insert(Code::S(2000), vec![mk_art(false)]);
+
+        let mk_law = |id: &str,
+                      doc: Option<&str>,
+                      doc_date: &str,
+                      reg_date: &str,
+                      eff: &str,
+                      arts: IndexMap<Code, Vec<Art>>| Law {
+            id: id.into(),
+            name: id.into(),
+            context: false,
+            leff: String::new(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: doc.map(str::to_string),
+            doc_date: doc_date.into(),
+            reg_date: reg_date.into(),
+            old_version: false,
+            eff_digits: eff.into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law("DST", None, "", "", "20260101", dst_arts),
+                mk_law(
+                    "TRTY_GAP",
+                    Some("trty"),
+                    "20200101",
+                    "",
+                    "20200101",
+                    trty_gap_arts,
+                ),
+                mk_law(
+                    "TRTY_OK",
+                    Some("trty"),
+                    "20200101",
+                    "",
+                    "20200101",
+                    trty_ok_arts,
+                ),
+                mk_law(
+                    "CGM_AFTER",
+                    Some("mojCgmExpc"),
+                    "",
+                    "20260301",
+                    "",
+                    IndexMap::new(),
+                ),
+                mk_law(
+                    "CGM_BEFORE",
+                    Some("mojCgmExpc"),
+                    "",
+                    "20250101",
+                    "",
+                    IndexMap::new(),
+                ),
+            ],
+            String::new(),
+        );
+
+        let w = Want {
+            para: Code::S(0),
+            item: Code::S(0),
+            mok: Code::S(0),
+        };
+        let mut r_trty = obj(vec![
+            ("src", s("TRTY_GAP")),
+            ("explicit", Value::Bool(true)),
+        ]);
+        assert_eq!(
+            ck.doc_unverifiable(&r_trty, 1, &w).unwrap().as_deref(),
+            Some("gappedArticles")
+        );
+        r_trty.insert("src".into(), s("TRTY_OK"));
+        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w).unwrap(), None);
+
+        let mk_case_ref = |src: &str| {
+            obj(vec![
+                ("src", s(src)),
+                ("src_name", s(src)),
+                ("src_art", Value::from(500_000_000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("DST")),
+                ("dst_name", s("DST")),
+                ("dst_art", Value::from(9000)),
+                ("dst_para", Value::from(0)),
+                ("dst_item", Value::from(0)),
+                ("quote", s("「DST」 제9조")),
+            ])
+        };
+        let mut r_after = mk_case_ref("CGM_AFTER");
+        let out_after = ck.check_ref(&mut r_after, false).unwrap();
+        assert_eq!(
+            r_after.get("status").and_then(|v| v.as_str()),
+            Some("fault")
+        );
+        assert_eq!(
+            r_after.get("status_note").and_then(|v| v.as_str()),
+            Some("regDate")
+        );
+        let f = out_after.fault.expect("expected M-grade regDate fault");
+        assert_eq!(f.get("grade").and_then(|v| v.as_str()), Some("M"));
+        assert_eq!(f.get("doubt").and_then(|v| v.as_str()), Some("regDate"));
+
+        let mut r_before = mk_case_ref("CGM_BEFORE");
+        let out_before = ck.check_ref(&mut r_before, false).unwrap();
+        assert_eq!(
+            r_before.get("status").and_then(|v| v.as_str()),
+            Some("unverifiable")
+        );
+        assert_eq!(
+            r_before.get("status_note").and_then(|v| v.as_str()),
+            Some("versionUnknown")
+        );
+        assert!(out_before.fault.is_none());
+    }
+
+    #[test]
+    fn non_context_decree_not_shadowed_by_later_context_in_byname() {
+        let mk_law = |id: &str, name: &str, context: bool| Law {
+            id: id.into(),
+            name: name.into(),
+            context,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law("DEC_RAW", "위임시험법 시행령", false),
+                mk_law("DEC_CTX", "위임시험법 시행령", true),
+            ],
+            String::new(),
+        );
+        let d = obj(vec![
+            ("to", s("대통령령")),
+            ("law", s("ACT_RAW")),
+            ("law_name", s("위임시험법")),
+            ("art", Value::from(1000)),
+            ("para", Value::from(0)),
+            ("quote", s("대통령령으로 정한다")),
+        ]);
+        let fault = ck.deleg_fault(&d, |_, _, _| false).unwrap();
+        assert!(
+            fault.is_some(),
+            "trailing context shadow must not suppress delegationUnreceived"
+        );
+        assert_eq!(
+            fault.unwrap().get("kind").and_then(|v| v.as_str()),
+            Some("delegationUnreceived")
+        );
+        // 대통령령 위임이 아닌 행은 나머지 칸이 없어도 건너뛴다 (#766 리뷰).
+        let skipped = obj(vec![("to", s("부령"))]);
+        assert!(ck.deleg_fault(&skipped, |_, _, _| false).unwrap().is_none());
+        // 대통령령 위임 행은 칸 누락이 여전히 명시 오류다.
+        let bare = obj(vec![("to", s("대통령령"))]);
+        assert!(ck.deleg_fault(&bare, |_, _, _| false).is_err());
+    }
+
+    #[test]
+    fn check_ref_does_not_record_recv_when_target_missing_and_addendum_item_range() {
+        // #559: 인용 불량(ok=false)일 때 deleg 수신 등록(recv)이 되지 않아야 함
+        let mk_art = |body: &str| Art {
+            deleted: false,
+            aeff: String::new(),
+            paras: vec![],
+            amend: String::new(),
+            body: body.into(),
+            note_detc_cases: vec![],
+        };
+        let mut parent_arts = IndexMap::new();
+        parent_arts.insert(Code::S(1000), vec![mk_art("대통령령이 정한다.")]);
+        let mut dec_arts = IndexMap::new();
+        dec_arts.insert(Code::S(1000), vec![mk_art("법 제99조에 따라 정한다.")]);
+        let parent = Law {
+            id: "P1".into(),
+            name: "모법".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts: parent_arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let dec = Law {
+            id: "D1".into(),
+            name: "모법 시행령".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts: dec_arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![parent, dec], "20260101".into());
+        let mut r = obj(vec![
+            ("src", s("D1")),
+            ("src_name", s("모법 시행령")),
+            ("src_art", Value::from(1000)),
+            ("src_para", Value::from(0)),
+            ("src_item", Value::from(0)),
+            ("dst", s("P1")),
+            ("dst_name", s("모법")),
+            ("dst_art", Value::from(99000)),
+            ("dst_para", Value::from(0)),
+            ("dst_item", Value::from(0)),
+            ("quote", s("법 제99조")),
+        ]);
+        let res = ck.check_ref(&mut r, true).unwrap();
+        assert!(!res.ok);
+        assert!(
+            res.recv.is_none(),
+            "대상 조문이 없는 불량 인용은 deleg 수신(recv)으로 등록되면 안 됨 (#559)"
+        );
+
+        // #559: 부칙 절별 시행일 매칭 + 호·목 키 보존 + 범위 전개 + 타법 개정 배제
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADD1",
+            "name": "부칙시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": concat!(
+                "제1조(시행일) 이 법은 2026년 1월 1일부터 시행한다. 다만, 제2조제1항제3호의 개정규정은 2026년 7월 1일부터 시행하고, 제4조부터 제6조까지의 개정규정은 2027년 1월 1일부터 시행한다.\n",
+                "제2조(다른 법률의 개정) 「타법」 제10조의 개정규정은 2028년 1월 1일부터 시행한다."
+            ),
+            "articles": []
+        })).unwrap();
+        let law_add = compact_law(law_in, "20260101", false).unwrap();
+        let add = law_add.add.expect("addendum parsed");
+        assert!(
+            add.dates
+                .get(&(Code::S(2000), "1".into(), "3".into(), String::new()))
+                .is_some_and(|s| s.contains("2026년 7월 1일")),
+            "제2조제1항제3호 시행일(2026년 7월 1일)이 호 키로 보존되어야 함: {:?}",
+            add.dates
+        );
+        assert!(
+            add.dates
+                .get(&(Code::S(5000), String::new(), String::new(), String::new()))
+                .is_some_and(|s| s.contains("2027년 1월 1일")),
+            "제4조~제6조 범위 중간 조문 제5조 시행일(2027년 1월 1일)이 전개되어야 함: {:?}",
+            add.dates
+        );
+        assert!(
+            !add.dates.keys().any(|(c, _, _, _)| *c == Code::S(10000)),
+            "다른 법률의 개정(「타법」 제10조)은 자법 부칙 시행일 표에 혼입되면 안 됨: {:?}",
+            add.dates
+        );
+    }
+
+    #[test]
+    fn detc_parses_nested_xml_multi_arts_same_law_and_para_dedup() {
+        let dir = std::env::temp_dir().join(format!("klaw_detc_554_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2025헌바1</사건번호>
+  <종국일자>20250601</종국일자>
+  <주문><p>1. 시험법 제2조제1항 및 제2조제2항은 헌법에 위반된다.</p><p>2. 같은 법 제4조부터 제6조까지는 헌법에 위반되지 아니하고, 같은 법 제7조는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mk_art = |para_cnt: i64| Art {
+            deleted: false,
+            aeff: "20200101".into(),
+            paras: (1..=para_cnt)
+                .map(|p| Para {
+                    no: Code::S(p),
+                    deleted: false,
+                    items: vec![],
+                })
+                .collect(),
+            amend: String::new(),
+            body: String::new(),
+            note_detc_cases: vec![],
+        };
+        let mut arts = IndexMap::new();
+        arts.insert(Code::S(2000), vec![mk_art(2)]);
+        arts.insert(Code::S(4000), vec![mk_art(1)]);
+        arts.insert(Code::S(5000), vec![mk_art(1)]);
+        arts.insert(Code::S(6000), vec![mk_art(1)]);
+        arts.insert(Code::S(7000), vec![mk_art(1)]);
+        let law = Law {
+            id: "L1".into(),
+            name: "시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101")
+            .unwrap()
+            .faults;
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs
+            .iter()
+            .filter_map(|f| f.get("msg").and_then(|v| v.as_str()))
+            .collect();
+        // 제2조 제1항, 제2조 제2항(같은 조 다른 항 모두 보존), 같은 법 제7조(합헌 뒤 위헌 절에서 같은 법 해소) = 3건
+        assert_eq!(fs.len(), 3, "expected 3 detc faults, got: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제2조 제1항")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
+    }
+
+    #[test]
+    fn check_ref_supports_geo_through_heo_mok_without_index_error() {
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![Art {
+                deleted: false,
+                aeff: "20260101".into(),
+                paras: vec![Para {
+                    no: Code::S(1),
+                    deleted: false,
+                    items: vec![Item {
+                        no: Code::S(1000),
+                        subs: vec![
+                            Sub {
+                                no: Code::S(1),
+                                deleted: false,
+                            },
+                            Sub {
+                                no: Code::S(15),
+                                deleted: false,
+                            },
+                        ], // 가, 거
+                        deleted: false,
+                    }],
+                }],
+                amend: String::new(),
+                body: String::new(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let law = Law {
+            id: "L621".into(),
+            name: "목시험법".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |mok: i64, q: &str| {
+            obj(vec![
+                ("src", s("L621")),
+                ("src_name", s("목시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L621")),
+                ("dst_name", s("목시험법")),
+                ("dst_art", Value::from(1000)),
+                ("dst_para", Value::from(1)),
+                ("dst_item", Value::from(1000)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s(q)),
+            ])
+        };
+        let mut r_ok = mk_ref(15, "제1조제1항제1호거목");
+        let out_ok = ck.check_ref(&mut r_ok, false).unwrap();
+        assert!(out_ok.ok);
+        assert!(out_ok.fault.is_none());
+
+        let mut r_miss = mk_ref(28, "제1조제1항제1호허목");
+        let out_miss = ck.check_ref(&mut r_miss, false).unwrap();
+        assert!(!out_miss.ok);
+        let f = out_miss.fault.expect("expected danglingMok for 허목");
+        assert_eq!(f.get("kind").and_then(|v| v.as_str()), Some("danglingMok"));
+        assert!(f
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("허목"));
+    }
+
+    #[test]
+    fn check_ref_reports_deleted_item_and_deleted_mok_633() {
+        // #633: 삭제된 호·목 인용은 ok로 통과하지 않고 deletedItem / deletedMok 결함으로 보고되어야 한다
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L633",
+            "name": "삭제호목시험법",
+            "effective": "20260101",
+            "articles": [{
+                "code": 1000,
+                "deleted": false,
+                "paras": [{
+                    "no": 1,
+                    "deleted": false,
+                    "items": [
+                        {
+                            "no": 1000,
+                            "text": "1. 삭제 <2025. 1. 1.>",
+                            "subs": []
+                        },
+                        {
+                            "no": 2000,
+                            "text": "2. 살아있는 호",
+                            "subs": [
+                                {"no": 1, "text": "가. 삭제 <2025. 1. 1.>"},
+                                {"no": 2, "text": "나. 살아있는 목"}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |item: i64, mok: i64, q: &str| {
+            obj(vec![
+                ("src", s("L633")),
+                ("src_name", s("삭제호목시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L633")),
+                ("dst_name", s("삭제호목시험법")),
+                ("dst_art", Value::from(1000)),
+                ("dst_para", Value::from(1)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s(q)),
+            ])
+        };
+
+        let mut r_del_item = mk_ref(1000, 0, "제1조제1항제1호");
+        let o1 = ck.check_ref(&mut r_del_item, false).unwrap();
+        assert!(!o1.ok);
+        assert_eq!(
+            o1.fault
+                .as_ref()
+                .and_then(|f| f.get("kind"))
+                .and_then(|v| v.as_str()),
+            Some("deletedItem")
+        );
+
+        let mut r_del_mok = mk_ref(2000, 1, "제1조제1항제2호가목");
+        let o2 = ck.check_ref(&mut r_del_mok, false).unwrap();
+        assert!(!o2.ok);
+        assert_eq!(
+            o2.fault
+                .as_ref()
+                .and_then(|f| f.get("kind"))
+                .and_then(|v| v.as_str()),
+            Some("deletedMok")
+        );
+
+        let mut r_live_mok = mk_ref(2000, 2, "제1조제1항제2호나목");
+        let o3 = ck.check_ref(&mut r_live_mok, false).unwrap();
+        assert!(o3.ok && o3.fault.is_none());
+    }
+
+    #[test]
+    fn check_basis_date_wrapped_err_and_duplicate_law_dedup() {
+        // 1) 기준일 유효 달력 검증
+        assert_eq!(parse_basis_date("").unwrap(), "");
+        assert_eq!(parse_basis_date("20260228").unwrap(), "20260228");
+        assert_eq!(parse_basis_date("2024-02-29").unwrap(), "20240229");
+        assert!(parse_basis_date("20260230").is_err());
+        assert!(parse_basis_date("20261301").is_err());
+        assert!(parse_basis_date("2026").is_err());
+        assert!(parse_basis_date("not-a-date").is_err());
+        assert!(d8_tuple("20260230").is_none());
+        assert!(d8_tuple("20260228").is_some());
+
+        // 2) wrapped err 무시 금지
+        let w_ok: Wrapped = serde_json::from_str(r#"{"law":null,"err":null}"#).unwrap();
+        assert!(w_ok.err_message().is_none());
+        let w_err: Wrapped =
+            serde_json::from_str(r#"{"law":null,"err":"XML parse error"}"#).unwrap();
+        assert_eq!(w_err.err_message().as_deref(), Some("XML parse error"));
+
+        // 3) 동일 ID 중복 법령 이중 계수·중복 결함 방지(비문맥 우선)
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![
+                Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                },
+                Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                },
+            ],
+        );
+        let mk = |ctx: bool, a: IndexMap<Code, Vec<Art>>| Law {
+            id: "DUP1".into(),
+            name: "중복시험법".into(),
+            context: ctx,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts: a,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(
+            vec![
+                mk(true, IndexMap::new()),
+                mk(false, arts),
+                mk(true, IndexMap::new()),
+            ],
+            "20260101".into(),
+        );
+        assert_eq!(ck.laws.len(), 1);
+        assert!(!ck.laws[0].context);
+        assert_eq!(ck.duplicate_faults().unwrap().len(), 1);
+    }
+
+    // 부칙 한 벌을 검사해 (종류:조) 목록으로 돌려준다 (#600)
+    fn addendum_fault_keys(name: &str, addendum: &str) -> Vec<String> {
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADD600",
+            "name": name,
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": addendum,
+            "articles": [{ "code": 1000, "text": "제1조(목적) 이 법은 시험을 목적으로 한다." }],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        ck.addendum_faults()
+            .iter()
+            .map(|f| {
+                let kind = f.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let art = f
+                    .get("dst_art")
+                    .or_else(|| f.get("art"))
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                format!("{kind}:{art}")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn addendum_other_law_flag_resets_at_untitled_article_and_addendum_head() {
+        // #600: 제1조(다른 법률의 개정) 뒤에 오는 제목 없는 조문(제2조 이 법은 ...)이
+        // 타법개정 조문 상태를 끝내지 못하면 뒤따르는 `제99조의 개정규정` 이 침묵한다.
+        let untitled = concat!(
+            "제1조(다른 법률의 개정) 「타법」 일부를 다음과 같이 개정한다.\n",
+            "제2조 이 법은 공포한 날부터 시행한다. 다만, 제99조의 개정규정은 2026년 7월 1일부터 시행하고, ",
+            "제1조의 개정규정은 2026년 3월 1일부터 시행하며, 제1조의 개정규정은 2026년 9월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", untitled);
+        assert!(
+            keys.iter().any(|k| k == "addendumDangling:99000"),
+            "타법개정 조문 뒤 무제목 조문은 타법개정 상태를 끝내야 함: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "addendumDateClash:1000"),
+            "제1조의 개정규정에 시행일이 둘 이상이면 충돌로 남아야 함: {keys:?}"
+        );
+
+        // 병합된 부칙 문자열에서 새 `부칙 <법률 ...>` 머리 뒤의 제목 없는 조문도 같은 경계다.
+        let merged = concat!(
+            "제1조(다른 법률의 개정) 「타법」 일부를 다음과 같이 개정한다.\n",
+            "부칙 <법률 제20000호, 2026. 1. 1.>\n",
+            "제1조 이 법은 공포한 날부터 시행한다. 다만, 제99조의 개정규정은 2026년 7월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", merged);
+        assert!(
+            keys.iter().any(|k| k == "addendumDangling:99000"),
+            "새 부칙 머리 뒤의 제목 없는 조문도 타법개정 상태를 끝내야 함: {keys:?}"
+        );
+
+        // 대조군: 타법개정 조문 안의 개정규정은 여전히 자법 부칙 대상이 아니다.
+        let inside_other = concat!(
+            "제1조(다른 법률의 개정) ① 「타법」 일부를 다음과 같이 개정한다.\n",
+            "제5조 중 \"가\"를 \"나\"로 한다.\n",
+            "제7조의 개정규정은 2026년 7월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("부칙누수시험법", inside_other);
+        assert!(
+            !keys.iter().any(|k| k == "addendumDangling:7000"),
+            "타법개정 조문 안의 개정규정을 자법 것으로 오인하면 안 됨: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn detc_nested_amend_history_paren_keeps_law_name() {
+        // #600: 개정연혁 괄호 안에 다시 괄호가 있으면(`(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것)`)
+        // 안쪽만 가려져 바깥 `)` 가 남고, 법령명(`」`)을 못 찾아 대상이 0건이 된다.
+        let dir = std::env::temp_dir().join(format!("klaw_detc_600_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「위헌시험법」(2020. 1. 1. 법률 제17000호(특별개정법)로 개정된 것) 제5조는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(5000),
+            vec![Art {
+                deleted: false,
+                aeff: "20200101".into(),
+                paras: vec![],
+                amend: String::new(),
+                body: "제5조(시험) 시험은 다음과 같다.".into(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let law = Law {
+            id: "UNS1".into(),
+            name: "위헌시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101")
+            .unwrap()
+            .faults;
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs
+            .iter()
+            .filter_map(|f| f.get("msg").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(
+            fs.len(),
+            1,
+            "겹친 괄호 개정연혁 뒤에서도 대상 조문을 찾아야 함: {msgs:?}"
+        );
+        assert!(msgs[0].contains("제5조"), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_single_paragraph_item_target_detects_deleted_item() {
+        // #600: 항 번호 없는 조문의 `제2조 제1호` 위헌 주문이 호 삭제를 보지 못하고 M 을 방출한다.
+        let dir = std::env::temp_dir().join(format!("klaw_detc_600i_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「단일항시험법」 제2조 제1호는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mk_art = |items: Vec<Item>| Art {
+            deleted: false,
+            aeff: "20200101".into(),
+            paras: vec![Para {
+                no: Code::S(0),
+                deleted: false,
+                items,
+            }],
+            amend: String::new(),
+            body: "제2조(기준) 1. 삭제 2. 미성년자".into(),
+            note_detc_cases: vec![],
+        };
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(2000),
+            vec![mk_art(vec![
+                Item {
+                    no: Code::S(1000),
+                    subs: vec![],
+                    deleted: true,
+                },
+                Item {
+                    no: Code::S(2000),
+                    subs: vec![],
+                    deleted: false,
+                },
+            ])],
+        );
+        let law = Law {
+            id: "SP1".into(),
+            name: "단일항시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101")
+            .unwrap()
+            .faults;
+        let msgs: Vec<&str> = fs
+            .iter()
+            .filter_map(|f| f.get("msg").and_then(|v| v.as_str()))
+            .collect();
+        assert!(
+            fs.is_empty(),
+            "이미 삭제된 제1호를 현행 원문에 있다고 하면 안 됨: {msgs:?}"
+        );
+
+        // 대조군: 남아 있는 제2호는 그대로 검출되어야 한다.
+        let xml_keep = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2023헌마9</사건번호>
+  <종국일자>20240115</종국일자>
+  <주문><p>「단일항시험법」 제2조 제2호는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml_keep).unwrap();
+        let fs = detc_file(&ck, xml_path.to_str().unwrap(), "20260101")
+            .unwrap()
+            .faults;
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs
+            .iter()
+            .filter_map(|f| f.get("msg").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(fs.len(), 1, "남아 있는 제2호는 검출되어야 함: {msgs:?}");
+        assert!(msgs[0].contains("제2조 제2호"), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_mask_masks_nested_paren_spans_without_shifting_indexes() {
+        // 겹친 개정연혁 괄호는 바깥 구간까지 한 번에 가린다 (#600).
+        let s = "「시험법」(2020. 1. 1. 법률 제1호(별표)로 개정된 것) 제5조는 헌법에 위반된다.";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert_eq!(
+            ms.chars().count(),
+            s.chars().count(),
+            "마스킹은 문자 수를 바꾸지 않는다"
+        );
+        assert!(
+            !ms.contains("법률 제1호"),
+            "겹친 괄호 안쪽까지 가려야 함: {ms}"
+        );
+        assert!(ms.contains("「시험법」"), "{ms}");
+        assert!(ms.contains("제5조는"), "{ms}");
+
+        // 바깥 괄호가 닫히지 않은 원문에서도 안쪽 짝은 가린다(예전 정규식 마스킹과 같은 자리).
+        let s = "「시험법」 제5조 (미닫힘(안쪽) 끝";
+        let tb = char_bytes(s);
+        let (ms, _mb) = detc_mask(s, &tb);
+        assert!(ms.contains("(미닫힘"), "짝이 없는 바깥 괄호는 남는다: {ms}");
+        assert!(!ms.contains("(안쪽)"), "안쪽 짝은 가려야 함: {ms}");
+    }
+
+    #[test]
+    fn addendum_parallel_applicability_and_detc_relative_mok_same_law_583() {
+        // 1) 부칙 개정규정 병렬·범위·상대 하위 단위·적용일 (#583)
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADD583",
+            "name": "부칙병렬시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": concat!(
+                "제1조(시행일) 제5조와 제6조의 개정규정은 2026년 5월 1일부터 시행한다.\n",
+                "제2조(시행일 특례) 제7조 내지 제9조의 개정규정은 2026년 6월 1일부터 시행하고, 제10조 또는 제11조의 개정규정은 2026년 7월 1일부터 시행한다.\n",
+                "제3조(하위 단위 시행일) 제2조제1항 및 제2항의 개정규정은 2026년 8월 1일부터 시행하고, 제3조제1항제1호 및 제2호의 개정규정은 2026년 9월 1일부터 시행한다.\n",
+                "제4조(적용례) 제12조의 개정규정은 2027년 1월 1일부터 적용한다."
+            ),
+            "articles": [{"code": 2000, "text": "제2조"}, {"code": 3000, "text": "제3조"}]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let add = law.add.as_ref().expect("addendum parsed");
+        for (art, pn, itn, expected_date) in [
+            (5000, "", "", "2026년 5월 1일"),
+            (6000, "", "", "2026년 5월 1일"),
+            (7000, "", "", "2026년 6월 1일"),
+            (8000, "", "", "2026년 6월 1일"),
+            (9000, "", "", "2026년 6월 1일"),
+            (10000, "", "", "2026년 7월 1일"),
+            (11000, "", "", "2026년 7월 1일"),
+            (2000, "1", "", "2026년 8월 1일"),
+            (2000, "2", "", "2026년 8월 1일"),
+            (3000, "1", "1", "2026년 9월 1일"),
+            (3000, "1", "2", "2026년 9월 1일"),
+            (12000, "", "", "2027년 1월 1일"),
+        ] {
+            let key = (Code::S(art), pn.to_string(), itn.to_string(), String::new());
+            assert!(
+                add.dates
+                    .get(&key)
+                    .is_some_and(|ds| ds.contains(expected_date)),
+                "부칙 표 누락 {key:?} -> {expected_date}: {:?}",
+                add.dates
+            );
+        }
+        let ref_codes: HashSet<Code> = add.refs.iter().map(|(c, _)| c.clone()).collect();
+        for c in [
+            2000, 3000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000,
+        ] {
+            assert!(
+                ref_codes.contains(&Code::S(c)),
+                "부칙 ref 누락 {c}: {ref_codes:?}"
+            );
+        }
+
+        // 2) 헌재결정 상대 항·호 병렬/범위, 목 한정 partial=true, `같은 법률` 승계 (#583)
+        let mk_art_full = || Art {
+            deleted: false,
+            aeff: "20200101".into(),
+            paras: (1..=3)
+                .map(|p| Para {
+                    no: Code::S(p),
+                    deleted: false,
+                    items: (1..=3)
+                        .map(|i| Item {
+                            no: Code::S(i * 1000),
+                            subs: vec![Sub {
+                                no: Code::S(1),
+                                deleted: false,
+                            }],
+                            deleted: false,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            amend: String::new(),
+            body: "제2조 본문".into(),
+            note_detc_cases: vec![],
+        };
+        let mut arts = IndexMap::new();
+        for c in [2000, 3000, 4000, 5000, 6000] {
+            arts.insert(Code::S(c), vec![mk_art_full()]);
+        }
+        let dlaw = Law {
+            id: "DL583".into(),
+            name: "시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        let ck = Checker::new(vec![dlaw], "20260101".into());
+        let jumun = concat!(
+            "1. 시험법 제2조제1항 및 제2항은 헌법에 위반된다.\n",
+            "2. 같은 법률 제3조는 헌법에 위반된다.\n",
+            "3. 시험법 제4조제1항제1호 및 제2호는 헌법에 위반된다.\n",
+            "4. 시험법 제5조제1항부터 제3항까지는 헌법에 위반된다.\n",
+            "5. 시험법 제6조제1항제1호가목은 헌법에 위반된다.\n",
+            "6. 시험법 제6조제1항제2호가목 및 나목은 헌법에 위반된다."
+        );
+        let parsed = detc_targets(jumun, &ck, None).unwrap();
+        let flat: Vec<(Code, i64, Code, bool)> = parsed
+            .into_iter()
+            .flat_map(|(_, ts)| ts.into_iter().map(|t| (t.code, t.para, t.item, t.partial)))
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                (Code::S(2000), 1, Code::S(0), false),
+                (Code::S(2000), 2, Code::S(0), false),
+                (Code::S(3000), 0, Code::S(0), false),
+                (Code::S(4000), 1, Code::S(1000), false),
+                (Code::S(4000), 1, Code::S(2000), false),
+                (Code::S(5000), 1, Code::S(0), false),
+                (Code::S(5000), 2, Code::S(0), false),
+                (Code::S(5000), 3, Code::S(0), false),
+                (Code::S(6000), 1, Code::S(1000), true),
+                (Code::S(6000), 1, Code::S(2000), true),
+            ],
+            "헌재결정 대상 집합 불일치 (#583): {flat:?}"
+        );
+    }
+
+    // ------------------------------------------------------------ #766 경계 시험
+
+    #[test]
+    fn parse_date_arg_rejects_stray_separators() {
+        assert_eq!(parse_date_arg("20260102", "--date").unwrap(), "20260102");
+        assert_eq!(parse_date_arg("2026-01-02", "--date").unwrap(), "20260102");
+        assert_eq!(
+            parse_date_arg(" 2026-01-02 ", "--date").unwrap(),
+            "20260102"
+        );
+        assert_eq!(parse_date_arg("", "--date").unwrap(), "");
+        for bad in [
+            "2 0 2 6 0 1 0 2",
+            "2026--01--02",
+            "2026.01.02",
+            "2026/01/02",
+            "2026-1-2",
+            "20261301",
+            "20260132",
+        ] {
+            assert!(
+                parse_date_arg(bad, "--date").is_err(),
+                "{bad} 를 받아들였다"
+            );
+        }
+    }
+
+    #[test]
+    fn flag_accepts_only_booleans() {
+        assert!(!flag(&Value::Null, "context").unwrap());
+        assert!(flag(&Value::Bool(true), "context").unwrap());
+        assert!(!flag(&Value::Bool(false), "context").unwrap());
+        for bad in [
+            Value::String("false".into()),
+            Value::from(0),
+            Value::from(1),
+            serde_json::json!([]),
+        ] {
+            assert!(flag(&bad, "context").is_err(), "{bad} 를 참거짓으로 읽었다");
+        }
+    }
+
+    #[test]
+    fn dup_key_finds_repeats_at_any_level() {
+        assert_eq!(dup_key(r#"{"a":1,"b":2}"#).unwrap(), None);
+        assert_eq!(
+            dup_key(r#"{"dst":"x","dst":"y"}"#).unwrap().as_deref(),
+            Some("dst")
+        );
+        assert_eq!(
+            dup_key(r#"{"a":{"k":1,"k":2}}"#).unwrap().as_deref(),
+            Some("k")
+        );
+        assert_eq!(dup_key(r#"[{"a":1},{"b":2}]"#).unwrap(), None);
+        assert_eq!(dup_key(r#"{"a":"\"q\"","b":"x"}"#).unwrap(), None);
+        assert!(dup_key("{oops").is_err());
+        // 서로게이트 쌍 이스케이프와 실제 문자는 같은 키다.
+        assert_eq!(
+            dup_key("{\"\\ud83d\\ude00\":1,\"😀\":2}")
+                .unwrap()
+                .as_deref(),
+            Some("😀")
+        );
+        // 깊이 64를 넘어도 검사를 포기하지 않는다.
+        let deep = format!(
+            "{}{{\"k\":1,\"k\":2}}{}",
+            "{\"a\":".repeat(100),
+            "}".repeat(100)
+        );
+        assert_eq!(dup_key(&deep).unwrap().as_deref(), Some("k"));
+        let deep_ok = format!("{}1{}", "{\"a\":".repeat(100), "}".repeat(100));
+        assert_eq!(dup_key(&deep_ok).unwrap(), None);
+    }
+
+    #[test]
+    fn code_rejects_bool_and_negative_numbers() {
+        assert!(Code::from_value(&Value::Bool(true)).is_err());
+        assert!(Code::from_value(&Value::from(-1)).is_err());
+        assert!(Code::from_value(&serde_json::json!(-1000)).is_err());
+        assert!(Code::from_value(&Value::from(1.5)).is_err());
+        assert_eq!(Code::from_value(&Value::from(1000)).unwrap(), Code::S(1000));
+        assert_eq!(Code::from_value(&Value::from(0)).unwrap(), Code::ZERO);
+    }
+
+    #[test]
+    fn py_str_returns_error_instead_of_panicking() {
+        assert_eq!(py_str(&Value::from("x")).unwrap(), "x");
+        assert_eq!(py_str(&Value::Null).unwrap(), "None");
+        assert_eq!(py_str(&Value::Bool(true)).unwrap(), "True");
+        assert!(py_str(&serde_json::json!([2026, 1, 1])).is_err());
+        assert!(py_str(&serde_json::json!({"a": 1})).is_err());
+    }
+
+    #[test]
+    fn wrapped_err_message_ignores_falsy_nonstrings() {
+        for falsy in [
+            r#"{"err": false, "law": null}"#,
+            r#"{"err": 0, "law": null}"#,
+            r#"{"err": [], "law": null}"#,
+            r#"{"err": "   ", "law": null}"#,
+        ] {
+            let w: Wrapped = serde_json::from_str(falsy).unwrap();
+            assert!(w.err_message().is_none(), "{falsy}");
+        }
+        let w: Wrapped = serde_json::from_str(r#"{"err": {"a": 1}, "law": null}"#).unwrap();
+        assert!(w.err_message().is_some());
+        let w: Wrapped = serde_json::from_str(r#"{"err": "boom", "law": null}"#).unwrap();
+        assert_eq!(w.err_message().as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn glob_xml_reports_missing_directory_and_skipped_entries() {
+        assert!(glob_xml("/nonexistent/detc-766").is_err());
+        let base = std::env::temp_dir().join(format!("klaw-check-glob-766-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("sub/b.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("UP.XML"), "<r/>").unwrap();
+        std::fs::write(base.join(".hidden.xml"), "<r/>").unwrap();
+        std::fs::write(base.join("note.txt"), "x").unwrap();
+        let g = glob_xml(base.to_str().unwrap()).unwrap();
+        assert_eq!(g.files.len(), 2, "{:?}", g.files);
+        assert_eq!(g.skipped.len(), 2, "{:?}", g.skipped);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn period_helpers_and_faults_reject_year_zero_and_invalid_dates_771() {
+        // 연도 0 및 달력 밖 날짜는 기준일과 기간 계산 모두에서 거부된다 (#771, Lean KLawC.Core.Period 정합)
+        assert!(d8_tuple("00000229").is_none());
+        assert!(d8_tuple("00000101").is_none());
+        assert!(parse_basis_date("0000-02-29").is_err());
+        assert!(parse_date_arg("00000101", "--date").is_err());
+
+        assert_eq!(p_succ((2024, 13, 40)), (0, 0, 0));
+        assert_eq!(p_succ((2023, 2, 30)), (0, 0, 0));
+        assert_eq!(p_pred((0, 1, 1)), (0, 0, 0));
+        assert_eq!(p_pred((1, 1, 1)), (0, 0, 0));
+        assert_eq!(p_month_end((2024, 5, 10), 0), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2023, 2, 30), 1, "months"), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2024, 1, 1), 0, "days"), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 2, 31), 1, "months", false), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 2, 31), 1, "months", true), (0, 0, 0));
+        assert!(!p_before((0, 0, 0), (2026, 12, 18)));
+        assert!(!p_before((0, 2, 29), (2026, 12, 18)));
+
+        // 무효한 공포일·시행일·만료일은 거짓 결함으로도, 침묵 통과로도 나가지 않고 명시 오류다
+        let bad_eff = serde_json::json!({
+            "prom": [0, 0, 0],
+            "eff": [0, 0, 0],
+            "form": "elapsed",
+            "n": 6,
+            "unit": "months",
+            "text": "공포 후 6개월이 경과한 날부터 시행한다",
+            "valid": {"from": "시행", "n": 2, "unit": "years", "text": "시행일부터 2년간 효력을 가진다"}
+        });
+        assert!(period_faults_for_law("000001", "시험법", &bad_eff, "20261218").is_err());
+
+        let bad_prom = serde_json::json!({
+            "prom": [2023, 2, 30],
+            "eff": [2023, 3, 31],
+            "form": "elapsed",
+            "n": 1,
+            "unit": "months",
+            "text": "공포 후 1개월이 경과한 날부터 시행한다"
+        });
+        assert!(period_faults_for_law("000002", "시험법", &bad_prom, "20261218").is_err());
+
+        let bad_exp = serde_json::json!({
+            "targets": [{
+                "art": 1000,
+                "para": 0,
+                "item": 0,
+                "expires": [0, 2, 29],
+                "prom": [2020, 1, 1],
+                "mark": null,
+                "quote": "0000년 2월 29일까지 효력을 가진다."
+            }]
+        });
+        assert!(expiry_faults_for_law("000003", "시험법", &bad_exp, "20261218").is_err());
+    }
+
+    #[test]
+    fn period_and_expiry_faults_reject_invalid_inputs_explicitly_862() {
+        // 알 수 없는 단위는 연 단위로 접히지 않는다
+        assert_eq!(p_expiry((2024, 1, 1), 1, "month"), (0, 0, 0));
+        assert_eq!(p_elapsed_day((2024, 1, 1), 1, "month"), (0, 0, 0));
+        assert_eq!(p_last_day((2024, 1, 1), 1, "year", false), (0, 0, 0));
+
+        let base = serde_json::json!({
+            "prom": [2024, 1, 1], "eff": [2024, 2, 1],
+            "form": "elapsed", "n": 1, "unit": "months", "text": "공포 후 1개월이 경과한 날부터 시행한다"
+        });
+        // 정상 입력의 불일치는 그대로 결함 1건이다
+        assert_eq!(
+            period_faults_for_law("000001", "시험법", &base, "20261218")
+                .unwrap()
+                .len(),
+            1
+        );
+        for (what, mut c) in [
+            (
+                "date 무효",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "date", "date": [0,2,29]}),
+            ),
+            (
+                "eff 무효",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,30], "form": "date", "date": [2024,2,1]}),
+            ),
+            (
+                "n 0",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elapsed", "n": 0, "unit": "months"}),
+            ),
+            (
+                "unit 오타",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elapsed", "n": 1, "unit": "month"}),
+            ),
+            (
+                "form 오타",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,2,1], "form": "elasped", "n": 1, "unit": "months"}),
+            ),
+            (
+                "valid unit 오타",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시행", "n": 1, "unit": "year", "text": "1년간 효력을 가진다"}}),
+            ),
+            (
+                "valid n 0",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시행", "n": 0, "unit": "years", "text": "0년간 효력을 가진다"}}),
+            ),
+            (
+                "valid from 오타",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom",
+                "valid": {"from": "시헹", "n": 1, "unit": "years", "text": "1년간 효력을 가진다"}}),
+            ),
+            (
+                "valid 비객체",
+                serde_json::json!({"prom": [2024,1,1], "eff": [2024,1,1], "form": "prom", "valid": "1년"}),
+            ),
+        ] {
+            let _ = &mut c;
+            assert!(
+                period_faults_for_law("000001", "시험법", &c, "20261218").is_err(),
+                "{what}"
+            );
+            // 기준일이 없어도 검증은 건너뛰지 않는다
+            assert!(
+                period_faults_for_law("000001", "시험법", &c, "").is_err(),
+                "{what} (기준일 없음)"
+            );
+        }
+
+        let target = |mark: Value| {
+            serde_json::json!({"targets": [{
+                "art": 1000, "para": 0, "item": 0,
+                "expires": [2020, 12, 31], "prom": [2020, 1, 1], "mark": mark,
+                "quote": "2020년 12월 31일까지 효력을 가진다."
+            }]})
+        };
+        // mark 없음·공포일 이전 표시는 만료 결함, 공포일 뒤 표시는 개정으로 보고 억제한다
+        assert_eq!(
+            expiry_faults_for_law("000003", "시험법", &target(Value::Null), "20261218")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            expiry_faults_for_law(
+                "000003",
+                "시험법",
+                &target(serde_json::json!([2019, 1, 1])),
+                "20261218"
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(expiry_faults_for_law(
+            "000003",
+            "시험법",
+            &target(serde_json::json!([2021, 1, 1])),
+            "20261218"
+        )
+        .unwrap()
+        .is_empty());
+        for (what, mark) in [
+            ("mark 무효 날짜", serde_json::json!([0, 2, 29])),
+            ("mark true", Value::Bool(true)),
+            ("mark 문자열", Value::String("개정".into())),
+        ] {
+            assert!(
+                expiry_faults_for_law("000003", "시험법", &target(mark.clone()), "20261218")
+                    .is_err(),
+                "{what}"
+            );
+            assert!(
+                expiry_faults_for_law("000003", "시험법", &target(mark), "").is_err(),
+                "{what} (기준일 없음)"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------ #846 계약 시험
+
+    fn issue846_law(v: serde_json::Value) -> Law {
+        let li: LawIn = serde_json::from_value(v).unwrap();
+        compact_law(li, "20260101", false).unwrap()
+    }
+
+    fn issue846_ref(dst: &str, dst_art: i64, extra: Vec<(&str, Value)>) -> Obj {
+        let mut r = obj(vec![
+            ("src", s("SELF")),
+            ("src_name", s("시험법")),
+            ("src_art", Value::from(1000)),
+            ("src_para", Value::from(0)),
+            ("src_item", Value::from(0)),
+            ("dst", s(dst)),
+            ("dst_name", s(dst)),
+            ("dst_art", Value::from(dst_art)),
+            ("dst_para", Value::from(0)),
+            ("dst_item", Value::from(0)),
+            ("dst_mok", Value::from(0)),
+            ("quote", s("제9조")),
+        ]);
+        for (k, v) in extra {
+            r.insert(k.into(), v);
+        }
+        r
+    }
+
+    #[test]
+    fn issue846_amb_paren_list_marks_status_note_even_when_primary_resolves() {
+        let laws = vec![
+            issue846_law(
+                serde_json::json!({"id":"G","name":"갑법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(적용) 목적이다."}]}),
+            ),
+            issue846_law(
+                serde_json::json!({"id":"SELF","name":"시험법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]}),
+            ),
+        ];
+        let ck = Checker::new(laws, String::new());
+        // 괄호 안 사슬 인용: 기본 대상(갑법 제2조)이 해소되고 alts=[자기 법령] 도 함께 남은 경우.
+        let mut r = issue846_ref(
+            "G",
+            2000,
+            vec![
+                ("alts", serde_json::json!(["시험법"])),
+                ("amb", Value::String("paren_list".into())),
+            ],
+        );
+        let out = ck.check_ref(&mut r, false).unwrap();
+        assert!(out.ok);
+        assert_eq!(r.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(
+            r.get("status_note").and_then(Value::as_str),
+            Some("ok_ambig"),
+            "모호 표시가 있는 인용은 status_note 로 드러나야 한다: {r:?}"
+        );
+
+        // amb 가 문자열이 아니면 침묵 통과하지 않는다.
+        let mut bad = issue846_ref("G", 2000, vec![("amb", Value::from(1))]);
+        assert!(ck.check_ref(&mut bad, false).is_err());
+    }
+
+    #[test]
+    fn issue846_alts_tries_past_fifth_candidate() {
+        let mut laws = vec![issue846_law(
+            serde_json::json!({"id":"SELF","name":"시험법","effective":"20260101",
+            "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]}),
+        )];
+        let names = ["일법", "이법", "삼법", "사법", "오법"];
+        for (i, nm) in names.iter().enumerate() {
+            let arts = if i == 4 {
+                serde_json::json!([{"code":9000,"text":"제9조(적용) 목적이다."}])
+            } else {
+                serde_json::json!([{"code":1000,"text":"제1조(목적) 목적이다."}])
+            };
+            laws.push(issue846_law(serde_json::json!({
+                "id": format!("L{i}"), "name": nm, "effective": "20260101", "articles": arts
+            })));
+        }
+        let ck = Checker::new(laws, String::new());
+        // 다섯 후보를 모두 준다: 앞 넷은 대상 조가 없고 다섯째(오법)에만 제9조가 있다.
+        let mut r = issue846_ref(
+            "SELF",
+            9000,
+            vec![(
+                "alts",
+                serde_json::json!(["일법", "이법", "삼법", "사법", "오법"]),
+            )],
+        );
+        let out = ck.check_ref(&mut r, false).unwrap();
+        assert!(out.ok, "다섯 번째 후보가 시도되어야 한다: {r:?}");
+        assert_eq!(r.get("dst").and_then(Value::as_str), Some("L4"));
+        assert_eq!(r.get("dst_name").and_then(Value::as_str), Some("오법"));
+        assert_eq!(
+            r.get("status_note").and_then(Value::as_str),
+            Some("ok_ambig")
+        );
+    }
+
+    #[test]
+    fn issue846_deleg_check_distinguishes_missing_child_and_received() {
+        let laws = vec![
+            issue846_law(
+                serde_json::json!({"id":"A","name":"위임시험법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}),
+            ),
+            issue846_law(
+                serde_json::json!({"id":"D","name":"위임시험법 시행령","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]}),
+            ),
+            issue846_law(
+                serde_json::json!({"id":"A2","name":"문맥시험법","effective":"20260101",
+                "articles":[{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}),
+            ),
+            issue846_law(
+                serde_json::json!({"id":"D2","name":"문맥시험법 시행령","effective":"20260101",
+                "context": true, "articles":[]}),
+            ),
+        ];
+        let ck = Checker::new(laws, String::new());
+        let row = |law_name: &str| {
+            obj(vec![
+                ("to", s("대통령령")),
+                ("law", s("A")),
+                ("law_name", s(law_name)),
+                ("art", Value::from(2000)),
+                ("para", Value::from(0)),
+                ("quote", s("대통령령으로 정한다")),
+            ])
+        };
+        let d = row("위임시험법");
+        assert!(matches!(
+            ck.deleg_check(&d, |_, _, _| true).unwrap(),
+            DelegOutcome::Received
+        ));
+        match ck.deleg_check(&d, |_, _, _| false).unwrap() {
+            DelegOutcome::Unreceived(f) => assert_eq!(
+                f.get("kind").and_then(Value::as_str),
+                Some("delegationUnreceived")
+            ),
+            _ => panic!("미수신이어야 함"),
+        }
+        assert!(matches!(
+            ck.deleg_check(&row("없는법"), |_, _, _| false).unwrap(),
+            DelegOutcome::NoChildLaw
+        ));
+        assert!(matches!(
+            ck.deleg_check(&row("문맥시험법"), |_, _, _| false).unwrap(),
+            DelegOutcome::ChildContext
+        ));
+        let other = obj(vec![("to", s("고시"))]);
+        assert!(matches!(
+            ck.deleg_check(&other, |_, _, _| false).unwrap(),
+            DelegOutcome::NonDecree
+        ));
+        // deleg_fault 호환: 대통령령 아닌 행은 나머지 칸이 없어도 건너뛴다.
+        assert!(ck.deleg_fault(&other, |_, _, _| false).unwrap().is_none());
+    }
+
+    #[test]
+    fn issue846_junyong_cycle_uses_item_node_and_keeps_self_edge() {
+        let laws = vec![
+            issue846_law(
+                serde_json::json!({"id":"A","name":"가법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(적용) 목적이다.","paras":[
+                    {"no":1,"text":"① 목적이다.","items":[
+                        {"no":1000,"text":"1. 목적이다."},{"no":2000,"text":"2. 목적이다."}]}]}]}),
+            ),
+            issue846_law(
+                serde_json::json!({"id":"B","name":"나법","effective":"20260101",
+                "articles":[{"code":1000,"text":"제1조(목적) 목적이다."}]}),
+            ),
+        ];
+        let ck = Checker::new(laws, String::new());
+        let n = |l: &str, a: i64, p: i64, i: i64| {
+            (Some(l.to_string()), Code::S(a), Code::S(p), Code::S(i))
+        };
+        // 호 단위로는 순환이 아닌 간선 쌍: A 제1조제1항제1호 -> B, B -> A 제1조제1항제2호
+        let edges = vec![
+            (n("A", 1000, 1, 1000), n("B", 1000, 0, 0)),
+            (n("B", 1000, 0, 0), n("A", 1000, 1, 2000)),
+        ];
+        assert!(
+            ck.junyong_faults(&edges).is_empty(),
+            "호 단위로는 순환이 아니다"
+        );
+
+        // 같은 호로 돌아오는 자기 간선은 결함으로 남는다.
+        let self_edge = vec![(n("A", 1000, 1, 1000), n("A", 1000, 1, 1000))];
+        let fs = ck.junyong_faults(&self_edge);
+        assert_eq!(fs.len(), 1, "{fs:?}");
+        assert_eq!(
+            fs[0].get("kind").and_then(Value::as_str),
+            Some("junyongCycle")
+        );
+        assert_eq!(fs[0].get("item").and_then(Value::as_i64), Some(1000));
+        let msg = fs[0].get("msg").and_then(Value::as_str).unwrap();
+        assert!(
+            msg.contains("제1항제1호"),
+            "호 표시가 메시지에 있어야 함: {msg}"
+        );
+
+        // jun_nodes 가 src_item·dst_item 을 노드에 싣는다.
+        let r = issue846_ref(
+            "B",
+            1000,
+            vec![
+                ("src_item", Value::from(1000)),
+                ("dst_item", Value::from(2000)),
+            ],
+        );
+        let (s_node, d_node) = jun_nodes(&r).unwrap();
+        assert_eq!(s_node.3, Code::S(1000));
+        assert_eq!(d_node.3, Code::S(2000));
+    }
+
+    #[test]
+    fn valid_period_from_effective_day_uses_computed_effective_date_843() {
+        // 부칙 시행일(공포 후 1개월이 경과한 날 = 2024-02-02)이 메타데이터 시행일자(2025-01-01)와
+        // 다르다. "시행한 날부터 1년간 효력을 가진다"의 종료는 부칙 시행일에서 계산해야 한다.
+        let c = serde_json::json!({
+            "prom": [2024, 1, 1],
+            "eff": [2025, 1, 1],
+            "form": "elapsed",
+            "n": 1,
+            "unit": "months",
+            "text": "공포 후 1개월이 경과한 날부터 시행한다",
+            "valid": {"from": "시행", "n": 1, "unit": "years", "text": "시행한 날부터 1년간 효력을 가진다"}
+        });
+        let out = period_faults_for_law("000001", "시험법", &c, "20250601").unwrap();
+        let kinds: Vec<&str> = out.iter().map(|f| f["kind"].as_str().unwrap()).collect();
+        assert!(kinds.contains(&"effectiveDate"), "{out:?}");
+        let v = out
+            .iter()
+            .find(|f| f["kind"] == "validityExpired")
+            .expect("validityExpired");
+        assert_eq!(v["start"], serde_json::json!([2024, 2, 2]), "{v:?}");
+        // 두 읽기 모두 기준일 전에 끝나야 만료다
+        assert_eq!(
+            v["ends"],
+            serde_json::json!([[2025, 2, 2], [2025, 2, 1]]),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn expiry_shape_is_strict_in_check_843() {
+        // targets 가 없거나 null 이거나 배열이 아니면 조용히 빈 결과가 아니라 명시 오류다.
+        let d = "20261218";
+        assert!(expiry_faults_for_law("1", "시험법", &serde_json::json!({}), d).is_err());
+        assert!(
+            expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": null}), d).is_err()
+        );
+        assert!(
+            expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": {}}), d).is_err()
+        );
+        assert!(expiry_faults_for_law(
+            "1",
+            "시험법",
+            &serde_json::json!({"targets": [{"art": 1}]}),
+            d
+        )
+        .is_err());
+        assert!(
+            expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": [1]}), d).is_err()
+        );
+        assert_eq!(
+            expiry_faults_for_law("1", "시험법", &serde_json::json!({"targets": []}), d)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn issue_16_alts_normalizes_law_name_and_rejects_non_string_elements() {
+        let mk_law_art = |id: &str, name: &str, code: i64| {
+            let mut arts = IndexMap::new();
+            arts.insert(
+                Code::S(code),
+                vec![Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                }],
+            );
+            Law {
+                id: id.into(),
+                name: name.into(),
+                context: false,
+                leff: "20250101".into(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts,
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: None,
+                doc_date: String::new(),
+                reg_date: String::new(),
+                old_version: false,
+                eff_digits: "20250101".into(),
+                kind: String::new(),
+                mst: String::new(),
+                effective_raw: String::new(),
+                doc_date_raw: String::new(),
+                prom_date: String::new(),
+            }
+        };
+        let checker = Checker::new(
+            vec![
+                mk_law_art("L1", "기본시험법", 1000),
+                mk_law_art("L2", "대안시험법", 5000),
+            ],
+            "20260101".into(),
+        );
+
+        // 양성 대조: 공백(전각 공백 포함) 차이가 있는 대안 법령명("대안  시험\u{3000}법")도 norm 정규화 키로 byname 에서 해소된다.
+        let mut r_ok = serde_json::json!({
+            "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+            "dst": "L1", "dst_art": 5000, "dst_para": 0, "dst_item": 0,
+            "quote": "제5조", "alts": ["대안  시험\u{3000}법"]
+        });
+        let res = checker
+            .check_ref(r_ok.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert!(res.ok && res.fault.is_none());
+        assert_eq!(r_ok["dst"], "L2");
+        assert_eq!(r_ok["dst_name"], "대안시험법");
+        assert_eq!(r_ok["status_note"], "ok_ambig");
+
+        // 음성 대조: 비문자열 원소(정수·객체)나 비배열 alts 는 해소 성공 경로에서도 침묵 무시되지 않고 명시 오류를 낸다.
+        for bad_alts in [
+            serde_json::json!([123]),
+            serde_json::json!(["대안 시험법", 123]),
+            serde_json::json!(false),
+        ] {
+            let mut r_bad = serde_json::json!({
+                "src": "L1", "src_name": "기본시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+                "dst": "L1", "dst_art": 1000, "dst_para": 0, "dst_item": 0,
+                "quote": "제1조", "alts": bad_alts
+            });
+            assert!(checker
+                .check_ref(r_bad.as_object_mut().unwrap(), false)
+                .is_err());
+        }
+    }
+
+    /// #839·#841: 문언 신호는 삭제된 호·목과 no_sem 조, 옛 판본·보조 문서를 세지 않는다.
+    #[test]
+    fn issue_839_841_signal_skips_deleted_nosem_old_aux() {
+        let mk = |extra: &str, article_extra: &str, para_items: &str| {
+            let j = format!(
+                r#"{{"id":"L20","name":"시험법"{extra},"articles":[{{"code":1000{article_extra},"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{{"no":1,"text":"① 시험은 2023년 2월 29일 또는 또는 한다.","items":[{para_items}]}}]}}]}}"#,
+            );
+            serde_json::from_str::<LawIn>(&j).unwrap()
+        };
+        // 양성: 현행 법령의 살아 있는 문장은 날짜·반복어 신호를 낸다
+        let base = compact_law(mk("", "", ""), "20260101", false).unwrap();
+        let kinds = |l: &Law| -> Vec<String> {
+            l.signals
+                .iter()
+                .filter_map(|s| s.get("kind").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        };
+        let ks = kinds(&base);
+        assert!(ks.iter().any(|k| k == "invalidDate"), "{ks:?}");
+        assert!(ks.iter().any(|k| k == "repeatedWord"), "{ks:?}");
+
+        // 음성: 옛 판본(old_version)·보조 문서(doc=oldAndNew)는 신호를 내지 않는다
+        let old = compact_law(mk(r#","old_version":true"#, "", ""), "20260101", false).unwrap();
+        assert!(old.signals.is_empty(), "{:?}", old.signals);
+        let aux = compact_law(mk(r#","doc":"oldAndNew""#, "", ""), "20260101", false).unwrap();
+        assert!(aux.signals.is_empty(), "{:?}", aux.signals);
+        // 양성 대조: 현행 국가법령 doc 은 신호를 낸다
+        let cur = compact_law(mk(r#","doc":"eflaw_current""#, "", ""), "20260101", false).unwrap();
+        assert!(!cur.signals.is_empty());
+
+        // 음성: no_sem 조(별표 제목 자리)는 신호를 내지 않는다
+        let ns = compact_law(mk("", r#","no_sem":true"#, ""), "20260101", false).unwrap();
+        assert!(ns.signals.is_empty(), "{:?}", ns.signals);
+        // 양성 대조: no_sem 이 아니면 신호를 낸다
+        let live = compact_law(mk("", r#","no_sem":false"#, ""), "20260101", false).unwrap();
+        assert!(!live.signals.is_empty());
+
+        // 음성: 삭제된 호·목의 잘못된 날짜·반복어는 신호에서 빠진다
+        let del_para = r#"{"no":1,"text":"① 시험은 2024년 2월 29일 시행한다.","items":[{"no":1000,"text":"1. 2023년 2월 29일 또는 또는","deleted":true,"subs":[{"no":1,"text":"가. 2023년 2월 29일 및 및","deleted":true}]}]}"#;
+        let j = format!(
+            r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{del_para}]}}]}}"#
+        );
+        let dl = compact_law(
+            serde_json::from_str::<LawIn>(&j).unwrap(),
+            "20260101",
+            false,
+        )
+        .unwrap();
+        assert!(
+            dl.signals.is_empty(),
+            "삭제된 호·목 본문의 신호가 남았다: {:?}",
+            dl.signals
+        );
+        // 양성 대조: 같은 호·목이 살아 있으면 신호를 낸다
+        let j2 = j.replace(r#""deleted":true"#, r#""deleted":false"#);
+        let lv = compact_law(
+            serde_json::from_str::<LawIn>(&j2).unwrap(),
+            "20260101",
+            false,
+        )
+        .unwrap();
+        assert!(!lv.signals.is_empty());
+    }
+
+    /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.
+    #[test]
+    fn issue_839_amend_date_and_body_key_skip_deleted() {
+        let art: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 2020.1.1.>",
+            "paras": [
+                {"no": 1, "text": "현행 <개정 2021.1.1.>", "items": [
+                    {"no": 1000, "text": "가 <개정 2025.5.5.>", "deleted": true, "subs": []},
+                    {"no": 2000, "text": "나", "deleted": false, "subs": [
+                        {"no": 1, "text": "세목 <개정 2026.6.6.>", "deleted": true}
+                    ]}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            last_amend_date(&art).unwrap(),
+            "20210101",
+            "삭제된 호·목의 개정일이 섞이면 안 된다"
+        );
+        let key = art_body_key(&art).unwrap();
+        assert!(!key.contains("가"), "{key}");
+        assert!(!key.contains("세목"), "{key}");
+        assert!(key.contains("현행"), "{key}");
+        // 양성 대조: 삭제 표지를 끄면 개정일과 본문 키에 들어온다
+        let art2: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 2020.1.1.>",
+            "paras": [
+                {"no": 1, "text": "현행 <개정 2021.1.1.>", "items": [
+                    {"no": 1000, "text": "가 <개정 2025.5.5.>", "deleted": false, "subs": []}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(last_amend_date(&art2).unwrap(), "20250505");
+        assert!(art_body_key(&art2).unwrap().contains("가"));
+    }
+
+    /// #2: record_id KAT(klaw-num #83과 동일 해시)와 INV-10 양성·음성 대조.
+    #[test]
+    fn record_id_matches_num_kat_and_edition_rules() {
+        let mk = |v: serde_json::Value| {
+            let l: LawIn = serde_json::from_value(v).expect("law in");
+            compact_law(l, "20260101", false).expect("compact")
+        };
+        let base =
+            serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "articles": []});
+        let a = mk(base.clone());
+        assert_eq!(
+            a.record_id().0,
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            "klaw-num KAT와 같은 정체성 해시여야 한다"
+        );
+        for (key, val) in [
+            ("effective", serde_json::json!("20260101")),
+            ("doc_date", serde_json::json!("20251225")),
+            ("mst", serde_json::json!("123456")),
+            ("prom_date", serde_json::json!("20250101")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+            ("doc", serde_json::json!("thdCmp_cite")),
+        ] {
+            let mut v = base.clone();
+            v[key] = val;
+            assert_ne!(
+                mk(v).record_id(),
+                a.record_id(),
+                "{key} 변경은 정체성을 가른다"
+            );
+        }
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
+            for val in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut v = base.clone();
+                v[key] = val;
+                assert_eq!(
+                    mk(v).record_id(),
+                    a.record_id(),
+                    "{key} null/빈값은 누락과 같다"
+                );
+            }
+        }
+        let mut eff_int = base.clone();
+        eff_int["effective"] = serde_json::json!(20260101);
+        let mut eff_str = base.clone();
+        eff_str["effective"] = serde_json::json!("20260101");
+        assert_eq!(
+            mk(eff_int).record_id(),
+            mk(eff_str).record_id(),
+            "effective 정수=십진 문자열"
+        );
+        let mut nfd = base.clone();
+        nfd["name"] =
+            serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(
+            mk(nfd).record_id(),
+            a.record_id(),
+            "NFD 이름·종류는 NFC 원본과 같다"
+        );
+        let round = Law::from_cached(a.to_cached());
+        assert_eq!(
+            round.record_id(),
+            a.record_id(),
+            "캐시 왕복은 정체성을 바꾸지 않는다"
+        );
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // effective/doc_date 교환 뮤턴트는 빈 칸 기준 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        full["prom_date"] = serde_json::json!("20250101");
+        let f = mk(full);
+        assert_eq!(
+            f.record_id().0,
+            "9c9f241284168d2e345e83f71cc07c94b223b1a0fdd18fc4d41a2de5486e8f3c",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 비어 있지 않은 정체성 칸의 캐시 왕복 (#85 validNB2): to_cached가
+        // mst/effective_raw/doc_date_raw/prom_date를 떨어뜨리면 해시가 갈린다.
+        let cached = f.to_cached();
+        assert_eq!(cached.kind, "법률");
+        assert_eq!(cached.mst, "123456");
+        assert_eq!(cached.effective_raw, "20260101");
+        assert_eq!(cached.doc_date_raw, "20251225");
+        assert_eq!(cached.prom_date, "20250101");
+        let f_round = Law::from_cached(cached);
+        assert_eq!(
+            f_round.record_id(),
+            f.record_id(),
+            "판본 만재 캐시 왕복은 정체성을 바꾸지 않는다"
+        );
+        // 정체성 칸 null 접기 (#85 validNB1): kind/doc null = "", old_version/context null = false = 누락.
+        let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
+            "old_version": false, "context": false, "articles": []});
+        let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(
+            mk(empty.clone()).record_id(),
+            mk(missing).record_id(),
+            "빈값·거짓은 누락과 같다"
+        );
+        for key in ["kind", "doc", "old_version", "context"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(
+                mk(v).record_id(),
+                mk(empty.clone()).record_id(),
+                "{key} null은 빈값·거짓과 같다"
+            );
+        }
+        // 음성 대조: null 접기가 비문자열·비참거짓·실수 판본 형을 삼키면 안 된다 (#90 validNB-2).
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("doc", serde_json::json!(3)),
+            ("old_version", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+            ("effective", serde_json::json!(1.5)),
+            ("doc_date", serde_json::json!(true)),
+            ("mst", serde_json::json!([1])),
+            ("prom_date", serde_json::json!(1.5)),
+        ] {
+            let mut bad = empty.clone();
+            bad[key] = val;
+            let l: LawIn = serde_json::from_value(bad).expect("law in");
+            assert!(
+                compact_law(l, "20260101", false).is_err(),
+                "{key} 손상 형은 compact_law가 오류로 거부해야 한다"
+            );
+        }
+    }
+
+    /// #2 BLK-1: `klaw-xml` 실제 출력 모양 그대로인 행정규칙 두 판본의 충돌 방지(INV-10 양성/음성 대조).
+    /// 공포일자(`prom_date`)만 다른 두 판본이 다른 `record_id` 를 받고, 같은 판본은 파일 이름·
+    /// 조문 본문에 흔들리지 않는다. 4크레이트 정렬을 위해 해시를 `klaw-num` 과 같이 고정한다.
+    #[test]
+    fn record_id_admrul_prom_date_separates_editions_from_xml_shape() {
+        let xml = |prom: &str, body: &str| {
+            format!(
+                r#"<AdmRulService>
+            <행정규칙기본정보>
+                <행정규칙ID>2100000200001</행정규칙ID>
+                <행정규칙명>시험 행정규칙</행정규칙명>
+                <행정규칙종류>훈령</행정규칙종류>
+                <공포일자>{prom}</공포일자>
+            </행정규칙기본정보>
+            <조문내용>{body}</조문내용>
+        </AdmRulService>"#
+            )
+        };
+        let out = |file: &str, prom: &str, body: &str| {
+            let law =
+                klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                    .expect("klaw-xml parse");
+            serde_json::to_value(&law).expect("klaw-xml json")
+        };
+        let mk = |v: serde_json::Value| {
+            let l: LawIn = serde_json::from_value(v).expect("law in");
+            compact_law(l, "20260101", false).expect("compact")
+        };
+        let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
+        let a = out("2100000276532.xml", "20260326", body);
+        let b = out("2100000289876.xml", "20261217", body);
+        for j in [&a, &b] {
+            assert_eq!(
+                j["effective"], "",
+                "klaw-xml 행정규칙은 effective 가 빈다: {j}"
+            );
+            assert!(
+                j.get("mst").is_none(),
+                "klaw-xml 출력에는 mst 키가 없다: {j}"
+            );
+            assert!(
+                j.get("doc_date").is_none(),
+                "klaw-xml 출력에는 doc_date 키가 없다: {j}"
+            );
+        }
+        assert_eq!(a["id"], b["id"], "두 입력은 같은 행정규칙ID 다");
+        assert_ne!(a["prom_date"], b["prom_date"], "두 판본은 공포일만 다르다");
+        let ra = mk(a.clone()).record_id();
+        let rb = mk(b.clone()).record_id();
+        assert_ne!(
+            ra, rb,
+            "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다"
+        );
+        let a2 = out(
+            "renamed.xml",
+            "20260326",
+            "제1조(목적) 이 훈령은 다른 조문이다.",
+        );
+        assert_eq!(
+            mk(a2).record_id(),
+            ra,
+            "같은 판본은 파일 이름·본문에 결합하지 않는다"
+        );
+        assert_eq!(
+            ra.0, "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
+        );
+    }
+
+    #[test]
+    fn m2s3_prec_ultra_vires_positive_negative_and_witness_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let parent_act = mk_law(serde_json::json!({
+            "id": "001000",
+            "name": "가시험법",
+            "kind": "법률",
+            "effective": "20240101",
+            "base_date": "20240101",
+            "articles": [
+                {"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}
+            ]
+        }));
+        let decree = mk_law(serde_json::json!({
+            "id": "002000",
+            "name": "가시험법 시행령",
+            "kind": "대통령령",
+            "effective": "20240101",
+            "base_date": "20240101",
+            "articles": [
+                {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                {"code": 5000, "text": "제5조(한도)", "paras": [
+                    {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                    {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
+                ]},
+                {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2026. 1. 10.>", "paras": []}
+            ]
+        }));
+        let rule = mk_law(serde_json::json!({
+            "id": "003000",
+            "name": "가시험법 시행규칙",
+            "kind": "부령",
+            "effective": "20240101",
+            "base_date": "20240101",
+            "articles": [
+                {"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}
+            ]
+        }));
+        let ordin = mk_law(serde_json::json!({
+            "id": "004000",
+            "name": "서울특별시 시험조례",
+            "kind": "조례",
+            "doc": "ordin",
+            "effective": "20240101",
+            "base_date": "20240101",
+            "articles": [
+                {"code": 7000, "text": "제7조(제한)", "paras": [
+                    {"no": 2, "text": "② 법령의 위임 없이 영업시간을 제한한다.", "items": []}
+                ]}
+            ]
+        }));
+        let ck = Checker::new(
+            vec![parent_act, decree, rule, ordin],
+            "20261225".to_string(),
+        );
+
+        // 양성 1: 판결요지 위임일탈 무효 + 같은 영 지시어 + 개정 전(InForce) / 개정 후(AmendedAfter) 분기 + 모법 제10조 배제
+        let xml_pos1 = r#"<PrecService>
+            <사건번호>2024두10001</사건번호>
+            <선고일자>2025. 5. 20.</선고일자>
+            <법원명>대법원</법원명>
+            <판시사항><![CDATA[<br/>[1] 가시험법 시행령 제5조 제1항 및 같은 영 제6조가 모법인 가시험법 제10조의 위임범위를 벗어나 무효인지 여부(적극)<br/>[2] 가시험법 시행령 제3조가 위임범위를 벗어나 무효인지 여부(소극)]]></판시사항>
+            <판결요지><![CDATA[가시험법 시행령 제5조 제1항 및 같은 영 제6조의 절차 규정은 모법인 가시험법 제10조의 위임범위를 일탈하여 무효이다. 반면 가시험법 시행령 제3조가 모법의 위임범위를 벗어나 무효라고 할 수 없다.]]></판결요지>
+        </PrecService>"#;
+        let (o1, w1) = prec_bytes_tracked(&ck, "pos1.xml", xml_pos1.as_bytes()).unwrap();
+        assert!(o1.seen && o1.skip.is_none());
+        assert_eq!(
+            o1.faults.len(),
+            2,
+            "제5조 제1항·제6조만 검출되어야 함: {:?}",
+            o1.faults
+        );
+        assert_eq!(o1.faults[0]["grade"], "M");
+        assert_eq!(o1.faults[0]["law"], "002000");
+        assert_eq!(o1.faults[0]["art"], 5000);
+        assert_eq!(o1.faults[0]["para"], 1);
+        assert_eq!(o1.faults[0]["kind"], "ultraViresInForce");
+        assert_eq!(o1.faults[0]["ruling"], "위임일탈무효");
+        assert_eq!(o1.faults[1]["grade"], "M");
+        assert_eq!(o1.faults[1]["art"], 6000);
+        assert_eq!(o1.faults[1]["kind"], "ultraViresAmendedAfter");
+        assert!(w1.as_ref().unwrap().is_valid(&ck));
+
+        // 양성 2: 하위법령(시행규칙) ↔ 상위 하위법령(시행령) 대조 시 접두('상위법령인') 없이도 후행 조사('제3조의 위임범위' / '제3조에 위반')만으로 상위 근거 시행령 제3조를 배제하고 시행규칙 제4조만 검출
+        let xml_pos2 = r#"<PrecService>
+            <사건번호>2025두20002</사건번호>
+            <선고일자>20250601</선고일자>
+            <판결요지>「가시험법 시행규칙」 제4조는 「가시험법 시행령」 제3조의 위임범위를 벗어나 무효라고 할 것이다.</판결요지>
+        </PrecService>"#;
+        let (o2, _) = prec_bytes_tracked(&ck, "pos2.xml", xml_pos2.as_bytes()).unwrap();
+        assert_eq!(o2.faults.len(), 1, "{:?}", o2.faults);
+        assert_eq!(o2.faults[0]["law"], "003000");
+        assert_eq!(o2.faults[0]["art"], 4000);
+
+        // 양성 2b: 후행 조사가 근거 표지('와 달리')가 아니더라도 접두('상위법령인')만으로 상위 근거 시행령 제3조 배제 (prec_basis_before_rx 단독 격리)
+        let xml_pos2b = r#"<PrecService>
+            <사건번호>2025두20003</사건번호>
+            <선고일자>20250602</선고일자>
+            <판결요지>상위법령인 「가시험법 시행령」 제3조와 달리 「가시험법 시행규칙」 제4조는 모법의 위임 없이 추가 서류를 요구하여 무효이다.</판결요지>
+        </PrecService>"#;
+        let (o2b, _) = prec_bytes_tracked(&ck, "pos2b.xml", xml_pos2b.as_bytes()).unwrap();
+        assert_eq!(o2b.faults.len(), 1, "{:?}", o2b.faults);
+        assert_eq!(o2b.faults[0]["law"], "003000");
+        assert_eq!(o2b.faults[0]["art"], 4000);
+
+        // 양성 2c (#98 validNB-2): 접두('상위법령인') 없이 주격 조사 변형('제3조가 위임한' / '제3조가 정한' / '제3조 제1항이 위임한')만으로도 상위 근거 시행령 제3조를 배제하고 시행규칙 제4조만 검출
+        for (tag_2c, yoji_2c) in [
+            (
+                "pos2c_ga_wiimhan",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임한 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos2c_ga_jeonghan",
+                "가시험법 시행규칙 제4조는 모법의 위임범위 내에서 가시험법 시행령 제3조가 정한 한계를 일탈하여 무효이다.",
+            ),
+            (
+                "pos2c_para_i_wiimhan",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조 제1항이 위임한 범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let xml_2c = format!(
+                "<PrecService><사건번호>2025두20004</사건번호><선고일자>20250603</선고일자><판결요지>{yoji_2c}</판결요지></PrecService>"
+            );
+            let (o2c, _) = prec_bytes_tracked(&ck, tag_2c, xml_2c.as_bytes()).unwrap();
+            assert_eq!(o2c.faults.len(), 1, "{tag_2c}: {:?}", o2c.faults);
+            assert_eq!(o2c.faults[0]["law"], "003000", "{tag_2c}");
+            assert_eq!(o2c.faults[0]["art"], 4000, "{tag_2c}");
+        }
+
+        // 양성 2d (과소검출 방지 대조): 대상 하위법령 주어 뒤에 '가/이 위임범위를'·'가 위임 없이'가 올 때는 근거 조문으로 오인해 누락하면 안 됨
+        let xml_pos2d = r#"<PrecService>
+            <사건번호>2025두20005</사건번호>
+            <선고일자>20250604</선고일자>
+            <판시사항>가시험법 시행령 제5조 제1항이 위임범위를 벗어나 무효인지 여부(적극)</판시사항>
+            <판결요지>가시험법 시행령 제5조 제1항이 위임 없이 납세의무를 확장하여 무효이다(대법관 김모의 반대의견 있음).</판결요지>
+        </PrecService>"#;
+        let (o2d, _) = prec_bytes_tracked(&ck, "pos2d.xml", xml_pos2d.as_bytes()).unwrap();
+        assert_eq!(o2d.faults.len(), 1, "{:?}", o2d.faults);
+        assert_eq!(o2d.faults[0]["law"], "002000");
+        assert_eq!(o2d.faults[0]["art"], 5000);
+        assert_eq!(o2d.faults[0]["para"], 1);
+
+        // 양성 2e (#98 validNB-1 다수·반대 혼재 대조): 다수의견(제5조 제1항 무효)만 검출하고 뒤따르는 반대의견 블록(제6조·같은 영 제3조 무효 주장)은 격리
+        let xml_pos2e = r#"<PrecService>
+            <사건번호>2025두20006</사건번호>
+            <선고일자>20250605</선고일자>
+            <판결요지><![CDATA[[1] [다수의견] 가시험법 시행령 제5조 제1항은 모법인 가시험법 제10조의 위임범위를 벗어나 무효이다.
+[대법관 김모의 반대의견] 가시험법 시행령 제6조도 모법의 위임범위를 벗어나 무효이다. 나아가 같은 영 제3조도 위임이 없어 효력이 없다.]]></판결요지>
+        </PrecService>"#;
+        let (o2e, _) = prec_bytes_tracked(&ck, "pos2e.xml", xml_pos2e.as_bytes()).unwrap();
+        assert_eq!(o2e.faults.len(), 1, "{:?}", o2e.faults);
+        assert_eq!(o2e.faults[0]["law"], "002000");
+        assert_eq!(o2e.faults[0]["art"], 5000);
+        assert_eq!(o2e.faults[0]["para"], 1);
+
+        // 양성 2f (#98 validNB-1): 소수의견 가드가 다수의견 판시를 가리면 안 됨 —
+        // 대조('반대의견과 달리 다수의견은')·부기('반대의견이 있으나')·항목 머리표
+        // 복귀('2.' / '[나]')·다수의견 명시 복귀('그러나 다수의견은') 4유형 모두
+        // 다수의견 제5조 제1항 1건만 검출하고 소수의견 제6조는 격리 (INV-05/INV-10)
+        for (tag_2f, yoji_2f) in [
+            (
+                "pos2f_contrast_majority",
+                "반대의견과 달리 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos2f_dissent_but_majority",
+                "대법관 김모의 반대의견이 있으나 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos2f_dissent_i_issingineun_hana_majority",
+                "대법관 김모의 반대의견이 있기는 하나 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos2f_item_number_reset",
+                "[대법관 김모의 반대의견] 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다. 2. 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos2f_item_bracket_reset",
+                "[대법관 김모의 반대의견] 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다. [나] 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos2f_majority_return",
+                "반대의견의 요지는 다음과 같다. 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다. 그러나 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+        ] {
+            let xml_2f = format!(
+                "<PrecService><사건번호>2025두20007</사건번호><선고일자>20250606</선고일자><판결요지>{yoji_2f}</판결요지></PrecService>"
+            );
+            let (o2f, _) = prec_bytes_tracked(&ck, tag_2f, xml_2f.as_bytes()).unwrap();
+            assert_eq!(o2f.faults.len(), 1, "{tag_2f}: {:?}", o2f.faults);
+            assert_eq!(o2f.faults[0]["law"], "002000", "{tag_2f}");
+            assert_eq!(o2f.faults[0]["art"], 5000, "{tag_2f}");
+            assert_eq!(o2f.faults[0]["para"], 1, "{tag_2f}");
+        }
+        // 음성 2f 대조: 소수의견이 주어인 대조 문장은 여전히 격리 (다수의견 언급만으로 풀지 않음)
+        for (tag_2fn, yoji_2fn) in [
+            (
+                "neg2f_majority_contrast_dissent_subject",
+                "다수의견과 달리 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg2f_dissent_subject_majority_is_mention",
+                "반대의견은 다수의견이 가시험법 시행령 제5조를 유효하다고 본 것과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg2f_dissent_subject_majority_mention",
+                "반대의견은 다수의견과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+        ] {
+            let xml_2fn = format!(
+                "<PrecService><사건번호>2025두20008</사건번호><선고일자>20250606</선고일자><판결요지>{yoji_2fn}</판결요지></PrecService>"
+            );
+            let (o2fn, _) = prec_bytes_tracked(&ck, tag_2fn, xml_2fn.as_bytes()).unwrap();
+            assert!(o2fn.faults.is_empty(), "{tag_2fn}: {:?}", o2fn.faults);
+        }
+
+        // 양성 2g (#98 validNB-2 과소): 대상 조문이 주어인 관계절
+        // ('제5조가 정한 한도는' / '제5조 제1항이 정한 한도는' / '제5조가 위임한 사항은')은
+        // 근거 조문으로 오인해 누락하면 안 됨 (INV-10)
+        for (tag_2g, yoji_2g, para_2g) in [
+            (
+                "pos2g_target_ga_jeonghan",
+                "가시험법 시행령 제5조가 정한 한도는 모법의 위임범위를 벗어나 무효이다.",
+                0,
+            ),
+            (
+                "pos2g_target_para_i_jeonghan",
+                "가시험법 시행령 제5조 제1항이 정한 한도는 모법의 위임범위를 벗어나 무효이다.",
+                1,
+            ),
+            (
+                "pos2g_target_ga_wiimhan",
+                "가시험법 시행령 제5조가 위임한 사항은 모법의 위임범위를 벗어나 무효이다.",
+                0,
+            ),
+        ] {
+            let xml_2g = format!(
+                "<PrecService><사건번호>2025두20009</사건번호><선고일자>20250607</선고일자><판결요지>{yoji_2g}</판결요지></PrecService>"
+            );
+            let (o2g, _) = prec_bytes_tracked(&ck, tag_2g, xml_2g.as_bytes()).unwrap();
+            assert_eq!(o2g.faults.len(), 1, "{tag_2g}: {:?}", o2g.faults);
+            assert_eq!(o2g.faults[0]["law"], "002000", "{tag_2g}");
+            assert_eq!(o2g.faults[0]["art"], 5000, "{tag_2g}");
+            assert_eq!(o2g.faults[0]["para"], para_2g, "{tag_2g}");
+        }
+
+        // 양성 2h (#98 validNB-2 과잉): '에 의하여/의해 위임된' 근거 조문은
+        // 오탐하지 않고 시행규칙 제4조 1건만 검출 (INV-10 음성 대조)
+        for (tag_2h, yoji_2h) in [
+            (
+                "pos2h_basis_uihayeo",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의하여 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos2h_basis_uihae",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의해 위임된 범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let xml_2h = format!(
+                "<PrecService><사건번호>2025두20010</사건번호><선고일자>20250608</선고일자><판결요지>{yoji_2h}</판결요지></PrecService>"
+            );
+            let (o2h, _) = prec_bytes_tracked(&ck, tag_2h, xml_2h.as_bytes()).unwrap();
+            assert_eq!(o2h.faults.len(), 1, "{tag_2h}: {:?}", o2h.faults);
+            assert_eq!(o2h.faults[0]["law"], "003000", "{tag_2h}");
+            assert_eq!(o2h.faults[0]["art"], 4000, "{tag_2h}");
+        }
+
+        // 양성 3: 조례안무효확인 주문 직접 무효 선언 + 구판 인용 문구 현행 존치 검출
+        let xml_pos3 = r#"<PrecService>
+            <사건번호>2025추5001</사건번호>
+            <선고일자>20250701</선고일자>
+            <주문>「서울특별시 시험조례」 제7조 제2항은 무효임을 확인한다.</주문>
+            <판결요지>구 「가시험법 시행령」 제5조 제1항 중 ‘과세표준 외 가산금’ 부분은 법률의 위임 없이 납세의무를 확장한 것으로서 효력이 없다.</판결요지>
+        </PrecService>"#;
+        let (o3, _) = prec_bytes_tracked(&ck, "pos3.xml", xml_pos3.as_bytes()).unwrap();
+        assert_eq!(o3.faults.len(), 2, "{:?}", o3.faults);
+        assert_eq!(o3.faults[0]["law"], "004000");
+        assert_eq!(o3.faults[0]["ruling"], "조례·규칙무효");
+        assert_eq!(o3.faults[1]["law"], "002000");
+        assert_eq!(o3.faults[1]["old_version"], true);
+
+        // 양성 4: 실제 대법원 조세·행정 판결요지 어미('무효인 규정이므로 ... 이 사건 처분은 위법하다') 검출
+        let xml_pos4 = r#"<PrecService>
+            <사건번호>2025두30003</사건번호>
+            <선고일자>20250715</선고일자>
+            <판결요지>가시험법 시행령 제5조 제1항은 모법인 가시험법 제10조의 위임범위를 벗어나 조세법률주의에 위배되어 무효인 규정이므로, 위 규정에 따라 한 이 사건 처분은 위법하다.</판결요지>
+        </PrecService>"#;
+        let (o4, _) = prec_bytes_tracked(&ck, "pos4.xml", xml_pos4.as_bytes()).unwrap();
+        assert_eq!(o4.faults.len(), 1, "{:?}", o4.faults);
+        assert_eq!(o4.faults[0]["law"], "002000");
+        assert_eq!(o4.faults[0]["art"], 5000);
+        assert_eq!(o4.faults[0]["para"], 1);
+
+        // 음성 대조 (INV-05 / INV-10):
+        // (a) 소극·무효 부정('보기는 어렵다' / '효력이 없다 할 것은 아니다'), (b) 원심 파기, (c) 【이유】 내 당사자 주장,
+        // (d) 법률(모법) 무효 주장 및 삭제된 항, (e) 구판 문구 현행 부재, (f) 하급심 법원명,
+        // (g) 주문 내 무효확인 청구 기각 및 개별 행정처분 무효확인(조례·법규 자체 무효 아님)
+        for (tag, xml_neg) in [
+            (
+                "neg_sogeuk_and_not_void",
+                r#"<PrecService><사건번호>2024두9001</사건번호><선고일자>20250501</선고일자>
+                <판시사항>[1] 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효인지 여부(소극)</판시사항>
+                <판결요지>가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 보기는 어렵다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_not_void_hal_geot_ani",
+                r#"<PrecService><사건번호>2024두9011</사건번호><선고일자>20250501</선고일자>
+                <판결요지>가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 효력이 없다 할 것은 아니다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_lower_court_reversed",
+                r#"<PrecService><사건번호>2024두9002</사건번호><선고일자>20250501</선고일자>
+                <판결요지>가시험법 시행령 제5조 제1항이 위임범위를 일탈하여 무효라고 본 원심판결에는 위임입법의 한계에 관한 법리를 오해한 위법이 있다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_reason_party_claim_inv05",
+                r#"<PrecService><사건번호>2024두9003</사건번호><선고일자>20250501</선고일자>
+                <판례내용>【주문】상고를 기각한다.【이유】원고는 가시험법 시행령 제5조 제1항이 모법의 위임 없이 규정되어 무효이다. 또한 같은 영 제3조도 위임범위를 벗어나 무효라고 주장한다.</판례내용></PrecService>"#,
+            ),
+            (
+                "neg_primary_statute_and_deleted_sub",
+                r#"<PrecService><사건번호>2024두9004</사건번호><선고일자>20250501</선고일자>
+                <판결요지>가시험법 제10조는 위임입법 한계를 벗어나 무효이다. 가시험법 시행령 제5조 제2항은 모법의 위임이 없어 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_old_phrase_absent",
+                r#"<PrecService><사건번호>2024두9005</사건번호><선고일자>20250501</선고일자>
+                <판결요지>구 가시험법 시행령 제5조 제1항 중 ‘이미 삭제된 옛 문구’ 부분은 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_old_unquoted_whole_provision",
+                r#"<PrecService><사건번호>2024두9015</사건번호><선고일자>20250501</선고일자>
+                <판결요지>구 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_current_partial_phrase_absent",
+                r#"<PrecService><사건번호>2024두9016</사건번호><선고일자>20250501</선고일자>
+                <판결요지>가시험법 시행령 제5조 제1항 중 ‘현행 조문에 없는 문구’ 부분은 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_dissent_inline_inv05",
+                r#"<PrecService><사건번호>2024두9017</사건번호><선고일자>20250501</선고일자>
+                <판결요지>대법관 김모의 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_concurring_inline_inv05",
+                r#"<PrecService><사건번호>2024두9018</사건번호><선고일자>20250501</선고일자>
+                <판결요지>별개의견에 따르면 가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_dissent_multiline_block_inv05",
+                r#"<PrecService><사건번호>2024두9019</사건번호><선고일자>20250501</선고일자>
+                <판결요지>[대법관 김모, 이모의 반대의견] 이 사건에서 가시험법 시행령 제5조 제1항은 법률유보원칙에 위배되어 무효이다. 나아가 같은 영 제6조도 위임범위를 일탈하여 효력이 없다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_lower_court_name",
+                r#"<PrecService><사건번호>2024누9006</사건번호><선고일자>20250501</선고일자><법원명>서울고등법원</법원명>
+                <판결요지>가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>"#,
+            ),
+            (
+                "neg_jumun_claim_dismissed",
+                r#"<PrecService><사건번호>2025추9007</사건번호><선고일자>20250501</선고일자>
+                <주문>원고의 서울특별시 시험조례 제7조 제2항이 무효임을 확인한다는 청구를 기각한다.</주문></PrecService>"#,
+            ),
+            (
+                "neg_jumun_disposition_void",
+                r#"<PrecService><사건번호>2025두9008</사건번호><선고일자>20250501</선고일자>
+                <주문>피고가 가시험법 시행령 제5조 제1항에 기하여 원고에게 한 부과처분은 무효임을 확인한다.</주문></PrecService>"#,
+            ),
+        ] {
+            let (oneg, _) = prec_bytes_tracked(&ck, tag, xml_neg.as_bytes()).unwrap();
+            assert!(
+                oneg.faults.is_empty(),
+                "음성 대조 {tag} 에서 거짓 양성 발생: {:?}",
+                oneg.faults
+            );
+        }
+
+        // #98 validNB-4 (1): 이름 접미사가 '…시행령'/'…규칙'/'…고시'이더라도 kind 가 법률·헌법·조약이거나 doc 이 trty 이면 반드시 제외되어야 함 (이름 폴백 우회 방지)
+        let primary_with_sub_suffix_ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "005001",
+                    "name": "특례가시험시행령",
+                    "kind": "법률",
+                    "effective": "20240101",
+                    "base_date": "20240101",
+                    "articles": [{"code": 2000, "text": "제2조(특례) 특례를 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005002",
+                    "name": "헌법가시험규정",
+                    "kind": "헌법",
+                    "effective": "20240101",
+                    "base_date": "20240101",
+                    "articles": [{"code": 2000, "text": "제2조(헌법규정) 규정을 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005003",
+                    "name": "통상가시험규칙",
+                    "kind": "조약",
+                    "effective": "20240101",
+                    "base_date": "20240101",
+                    "articles": [{"code": 2000, "text": "제2조(조약규칙) 규칙을 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005004",
+                    "name": "해운가시험고시",
+                    "kind": "고시",
+                    "doc": "trty",
+                    "effective": "20240101",
+                    "base_date": "20240101",
+                    "articles": [{"code": 2000, "text": "제2조(조약고시) 고시를 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005005",
+                    "name": "부령가시험규칙",
+                    "kind": "부령",
+                    "effective": "20240101",
+                    "base_date": "20240101",
+                    "articles": [{"code": 2000, "text": "제2조(부령규칙) 규칙을 정한다.", "paras": []}]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let xml_kind_isolation = r#"<PrecService>
+            <사건번호>2025두9500</사건번호>
+            <선고일자>20250610</선고일자>
+            <판결요지>특례가시험시행령 제2조, 헌법가시험규정 제2조, 통상가시험규칙 제2조, 해운가시험고시 제2조 및 부령가시험규칙 제2조는 모법의 위임범위를 벗어나 무효이다.</판결요지>
+        </PrecService>"#;
+        let (okind, _) = prec_bytes_tracked(
+            &primary_with_sub_suffix_ck,
+            "kind_iso.xml",
+            xml_kind_isolation.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            okind.faults.len(),
+            1,
+            "법률·헌법·조약·trty는 이름이 하위법령 접미사여도 제외되고 부령 1건만 남아야 함: {:?}",
+            okind.faults
+        );
+        assert_eq!(okind.faults[0]["law"], "005005");
+
+        // #98 validNB-4 (3) 증인 과소무효화 격리 대조: 동일한 4개 법령 집합을 유지한 채 대상 하위법령의 단일 축(kind / base_date / doc)만 바꿨을 때 각각 PrecWitness 가 즉시 무효화되어야 함
+        let mk_full_set = |decree_kind: &str,
+                           decree_base: &str,
+                           decree_doc: Option<&str>|
+         -> Checker {
+            let mut dec_json = serde_json::json!({
+                "id": "002000",
+                "name": "가시험법 시행령",
+                "kind": decree_kind,
+                "effective": "20240101",
+                "base_date": decree_base,
+                "articles": [
+                    {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                    {"code": 5000, "text": "제5조(한도)", "paras": [
+                        {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                        {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
+                    ]},
+                    {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2026. 1. 10.>", "paras": []}
+                ]
+            });
+            if let Some(d) = decree_doc {
+                dec_json["doc"] = serde_json::json!(d);
+            }
+            Checker::new(
+                vec![
+                    mk_law(serde_json::json!({
+                        "id": "001000",
+                        "name": "가시험법",
+                        "kind": "법률",
+                        "effective": "20240101",
+                        "base_date": "20240101",
+                        "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                    })),
+                    mk_law(dec_json),
+                    mk_law(serde_json::json!({
+                        "id": "003000",
+                        "name": "가시험법 시행규칙",
+                        "kind": "부령",
+                        "effective": "20240101",
+                        "base_date": "20240101",
+                        "articles": [{"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}]
+                    })),
+                    mk_law(serde_json::json!({
+                        "id": "004000",
+                        "name": "서울특별시 시험조례",
+                        "kind": "조례",
+                        "doc": "ordin",
+                        "effective": "20240101",
+                        "base_date": "20240101",
+                        "articles": [{"code": 7000, "text": "제7조(제한)", "paras": [{"no": 2, "text": "② 법령의 위임 없이 영업시간을 제한한다.", "items": []}]}]
+                    })),
+                ],
+                "20261225".to_string(),
+            )
+        };
+        let w1 = w1.unwrap();
+        assert!(
+            w1.is_valid(&mk_full_set("대통령령", "20240101", None)),
+            "동일 4개 법령 집합에서는 PrecWitness 가 유효해야 함"
+        );
+        assert!(
+            !w1.is_valid(&mk_full_set("법률", "20240101", None)),
+            "동일 법령 집합에서 kind 만 변경 시 PrecWitness 가 반드시 무효화되어야 함"
+        );
+        assert!(
+            !w1.is_valid(&mk_full_set("대통령령", "20250901", None)),
+            "동일 법령 집합에서 base_date 만 변경 시 PrecWitness 가 반드시 무효화되어야 함"
+        );
+        assert!(
+            !w1.is_valid(&mk_full_set("대통령령", "20240101", Some("trty"))),
+            "동일 법령 집합에서 doc 만 변경 시 PrecWitness 가 반드시 무효화되어야 함"
+        );
+    }
+
+    #[test]
+    fn m2s3_prec_ultra_vires_dissent_majority_and_basis_bounds_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                        {"code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                            {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
+                        ]},
+                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2024. 1. 10.>", "paras": []}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "004000", "name": "서울특별시 시험조례", "kind": "조례", "doc": "ordin",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 7000, "text": "제7조(제한)", "paras": [
+                        {"no": 2, "text": "② 법령의 위임 없이 영업시간을 제한한다.", "items": []}
+                    ]}]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20020</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+
+        // 양성 (#98 validNB-1): 소수의견이 주어여도 다수의견 주어가 앞선 절이나 별도 절에
+        // 있으면 다수의견 판시로 검출 (INV-05/INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_dissent_eun_but_majority",
+                "대법관 김모의 반대의견은 있지만 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_eun_unna_majority",
+                "대법관 김모의 반대의견은 있으나 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_birok_dissent_eun_but_majority",
+                "비록 반대의견은 있지만 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_majority_before_dissent",
+                "다수의견은 반대의견의 주장과 달리 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_banmyeon_majority",
+                "반대의견은 이 사건 조항이 무효라고 보는 반면, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_dissent_eun_but_no_majority_word",
+                "대법관 김모의 반대의견은 있지만 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            // 양성 (#98 validNB-3): 목적격+관형절 뒤 주제 명사도 대상 주어로 인식 (INV-10)
+            (
+                "pos_target_obj_chogwa_part",
+                "가시험법 시행령 제5조가 정한 한도를 초과한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_target_obj_neomeoseon_part",
+                "가시험법 시행령 제5조 제1항이 정한 기준을 넘어선 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_target_jung_je2ho",
+                "가시험법 시행령 제5조가 정한 사항 중 제2호는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+        }
+
+        // 음성 대조 (#98 validNB-1): 소수의견이 주어인 문장과 소수의견절 안의 다수의견 언급은
+        // 계속 격리 (INV-05/INV-10)
+        for (tag, yoji) in [
+            (
+                "neg_dissent_subject_alone",
+                "대법관 김모의 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_concurring",
+                "별개의견에 따르면 가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_majority_contrast_dissent_subj",
+                "다수의견과 달리 반대의견은 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_is_mention",
+                "반대의견은 다수의견이 가시험법 시행령 제5조를 유효하다고 본 것과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_mention",
+                "반대의견은 다수의견과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_subj_majority_mention_short",
+                "반대의견은 다수의견이 유효하다고 본 것과 달리 가시험법 시행령 제5조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_yoji_block",
+                "반대의견의 요지는 다음과 같다. 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_dissent_block",
+                "[대법관 김모의 반대의견] 가시험법 시행령 제6조는 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert!(faults.is_empty(), "{tag}: {faults:?}");
+        }
+
+        // 양성 · 음성 대조 (#98 validNB-3·4): 목적격+관형절 확장과 '에서 위임된'·'에 의한 위임'·
+        // '에 의해서 위임된' 변형 배제 후에도 근거 조문(시행령 제3조)은 계속 배제되고
+        // 시행규칙 제4조 1건만 검출 (INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_basis_ga_wiimhan_chogwa",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임한 범위를 초과하여 무효이다.",
+            ),
+            (
+                "pos_basis_ga_jeonghan_beomwi",
+                "가시험법 시행규칙 제4조는 모법의 위임범위 내에서 가시험법 시행령 제3조가 정한 한계를 일탈하여 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_wiimdoen_sahang",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임된 사항을 정하면서 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_wiimdoen_beomwi",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_uihan_wiimbeomwi",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의한 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_uihaeseo_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의해서 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_ttara_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 위임된 범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "003000", "{tag}");
+            assert_eq!(faults[0]["art"], 4000, "{tag}");
+        }
+    }
+
+    #[test]
+    fn m2s3_prec_ultra_vires_clause_attribution_relative_basis_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                        {"code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                            {"no": 2, "text": "② 삭제 <2024. 6. 1.>", "deleted": true, "items": []}
+                        ]},
+                        {"code": 6000, "text": "제6조(절차) 추가 의무를 부과한다. <개정 2024. 1. 10.>", "paras": []}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "004000", "name": "서울특별시 시험조례", "kind": "조례", "doc": "ordin",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 7000, "text": "제7조(제한)", "paras": [
+                        {"no": 2, "text": "② 법령의 위임 없이 영업시간을 제한한다.", "items": []}
+                    ]}]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20020</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+
+        // (1-a) 1문장 단위 소수/다수 귀속 (#98 validNB-1): 반대절 무효 + 다수절 무효가 한 문장에
+        // 함께 있어도 반대절 대상은 누수하지 않고 다수절 대상 1건만 검출한다 (INV-05/INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_mixed_dissent_but_majority",
+                "대법관 김모의 반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효라고 보나, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_mixed_dissent_banmyeon_majority",
+                "반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효라고 보는 반면, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_mixed_dissent_hamyeono_majority",
+                "반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효라고 하므로, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_mixed_dissent_hamyeonseodo_majority",
+                "대법관 김모의 반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효라고 하면서도, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_mixed_dissent_two_articles_majority",
+                "대법관 김모의 반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효이고 가시험법 시행령 제3조도 무효라고 보나, 다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+            assert_eq!(faults[0]["para"], 1, "{tag}");
+        }
+
+        // (1-b) 1문장 단위 소수/다수 귀속: 다수절 유효 + 반대절 무효인 한 문장은 오탐하지 않는다
+        for (tag, yoji) in [
+            (
+                "neg_mixed_majority_valid_dissent_void",
+                "다수의견은 가시험법 시행령 제5조 제1항이 유효하다고 보나, 반대의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_mixed_majority_valid_dissent_void_banmyeon",
+                "다수의견은 가시험법 시행령 제5조 제1항은 적법하다고 보는 반면, 대법관 김모의 반대의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "neg_mixed_majority_valid_other_dissent_void",
+                "다수의견은 가시험법 시행령 제5조 제1항은 유효하다고 보나, 반대의견은 가시험법 시행령 제6조가 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert!(faults.is_empty(), "{tag}: {faults:?}");
+        }
+
+        // (1-c) 1문장 단위 소수/다수 귀속: 두 조문이 모두 무효인 한 문장(연결 어미로 끊긴 절)에서
+        // 두 건 모두 검출한다 (INV-03/INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_two_voids_majority_neungo",
+                "다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효이고, 가시험법 시행령 제6조도 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "pos_two_voids_majority_neungeumyeo",
+                "다수의견은 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효이며, 가시험법 시행령 제6조도 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_two_voids_both_articles_neungo",
+                "가시험법 시행령 제5조 제1항 및 제6조는 모두 모법의 위임범위를 벗어나 무효이고, 이 사건 처분은 위법하다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 2, "{tag}: {faults:?}");
+            let mut arts: Vec<i64> = faults.iter().map(|f| f["art"].as_i64().unwrap()).collect();
+            arts.sort();
+            assert_eq!(arts, vec![5000, 6000], "{tag}");
+        }
+
+        // (2) 대상 주어 관계절 FN (#98 validNB-1): 중 제1항은/중 한도에 관한 부분은/긴 관계절도
+        // 근거 조문으로 오인해 누락하지 않고 대상 조문으로 검출한다 (INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_rel_jung_je1hang",
+                "가시험법 시행령 제5조가 정한 사항 중 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_jung_hanjon_gwanhan_bubun",
+                "가시험법 시행령 제5조가 정한 사항 중 한도에 관한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_long_sincheongin_gwasepyojun",
+                "가시험법 시행령 제5조가 정한 신청인의 과세표준 산정에 관한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_long_hanjom_sanjeong",
+                "가시험법 시행령 제5조가 정한 한도의 산정기준에 관한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_long_sincheong_hanjom",
+                "가시험법 시행령 제5조가 정한 신청 한도에 관한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_jung_hanjom_jung_je1hang",
+                "가시험법 시행령 제5조가 정한 한도 중 제1항은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_rel_long_poam_gasan_gum",
+                "가시험법 시행령 제5조가 정한 과세표준 외 가산금을 포함하도록 한 부분은 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+        }
+        // 제5조 제1항이 바로 붙는 형태: 항까지 추출
+        let faults_para = prec(
+            "pos_rel_long_para_sincheong_hanjom",
+            "가시험법 시행령 제5조 제1항이 정한 신청 한도 산정에 관한 사항은 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert_eq!(faults_para.len(), 1, "{faults_para:?}");
+        assert_eq!(faults_para[0]["law"], "002000");
+        assert_eq!(faults_para[0]["art"], 5000);
+        assert_eq!(faults_para[0]["para"], 1);
+
+        // (2) 대상 주어 관계절: '중 제2호에 관한 부분은' — 항·호가 있는 조문에서 호 대상을 검출
+        let ck_items = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 다음 각 호와 같다.", "items": [
+                                {"no": 1, "text": "1. 과세표준"},
+                                {"no": 2, "text": "2. 가산금"}
+                            ]}
+                        ]}
+                    ]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let xml_ho = "<PrecService><사건번호>2025두20021</사건번호><선고일자>20250620</선고일자><판결요지>가시험법 시행령 제5조가 정한 사항 중 제2호에 관한 부분은 모법의 위임범위를 벗어나 무효이다.</판결요지></PrecService>";
+        let (oho, _) = prec_bytes_tracked(&ck_items, "rel_jung_je2ho", xml_ho.as_bytes()).unwrap();
+        assert_eq!(oho.faults.len(), 1, "{:?}", oho.faults);
+        assert_eq!(oho.faults[0]["law"], "002000");
+        assert_eq!(oho.faults[0]["art"], 5000);
+
+        // (3) 근거표지 수동형 FP (#98 validNB-1): 에서 수권된/위임받은/정해진/규정된,
+        // 에 따라·의하여 정해진 한계 등 수동형 근거 표지는 근거 조문을 오탐하지 않고
+        // 대상 시행규칙 제4조 1건만 검출한다 (INV-10)
+        for (tag, yoji) in [
+            (
+                "pos_basis_eseo_sukwondoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 수권된 범위를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_wiimbateun",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임받은 범위를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_jeonghaejin",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 정해진 한계를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_jeonghaejin",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 정해진 한계를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_e_gyujeongdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 규정된 범위를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_eseo_gyujeongdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 규정된 한계를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_ttara_jeonghaejin_hanjom",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 정해진 한계를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_uihayeo_jeonghaejin_hanjom",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의하여 정해진 한계를 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+            (
+                "pos_basis_uihayeo_seungin_jeonghan",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의하여 환경부장관의 승인을 얻어 정한 사항을 넘어 모법의 위임범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "003000", "{tag}");
+            assert_eq!(faults[0]["art"], 4000, "{tag}");
+        }
+
+        // (3) 회귀 대조: 기존 근거 표지(에서 위임된/가 위임한/가 정한/에 따라 위임된)의 근거 배제 유지
+        for (tag, yoji) in [
+            (
+                "reg_basis_eseo_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임된 범위를 벗어나 무효이다.",
+            ),
+            (
+                "reg_basis_ga_wiimhan",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임한 범위를 벗어나 무효이다.",
+            ),
+            (
+                "reg_basis_ga_jeonghan_hanjom",
+                "가시험법 시행규칙 제4조는 모법의 위임범위 내에서 가시험법 시행령 제3조가 정한 한계를 일탈하여 무효이다.",
+            ),
+            (
+                "reg_basis_ttara_wiimdoen",
+                "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 위임된 범위를 벗어나 무효이다.",
+            ),
+        ] {
+            let faults = prec(tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "003000", "{tag}");
+            assert_eq!(faults[0]["art"], 4000, "{tag}");
+        }
+
+        // (4) 반대의견 속 날짜를 항목 머리표로 오인하지 않는다 (한빈 리뷰 막는 문제 ①):
+        // '1999. 1. 29.'의 '1. '이 항목 머리표로 잘려 in_minority가 풀리면 반대의견이
+        // 다수의견으로 바뀌어 소극 판시 판례가 오탐된다 (INV-05/INV-10)
+        for (tag, pansi, yoji) in [
+            (
+                "neg_dissent_date_in_paren",
+                "가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어난 것인지 여부(소극)",
+                "[반대의견] 구 가시험법(1999. 1. 29. 법률 제5703호로 개정되기 전의 것) 제10조의 취지에 비추어 볼 때, 가시험법 시행령 제5조 제1항은 모법에 저촉되고 위임의 한계를 벗어난 규정으로 무효라고 할 것이다.",
+            ),
+            (
+                "neg_dissent_date_inline",
+                "",
+                "대법관 김모의 반대의견은 1999. 1. 29. 선고된 판례에 따라 가시험법 시행령 제5조 제1항이 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+            (
+                "neg_dissent_date_sentence_start",
+                "",
+                "대법관 김모의 반대의견은 다음과 같다. 1999. 1. 29. 법률 제5703호로 개정되기 전의 가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효라고 본다.",
+            ),
+        ] {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20022</사건번호><선고일자>20250620</선고일자><판시사항>{pansi}</판시사항><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            let (od, _) = prec_bytes_tracked(&ck, tag, xml.as_bytes()).unwrap();
+            assert!(od.faults.is_empty(), "{tag}: {:?}", od.faults);
+        }
+    }
+
+    #[test]
+    fn m2s3_prec_basis_variants_same_parent_and_reenacted_inv10() {
+        // #98 validNB-2: 근거표지 변형 FP, 실사례 리뷰 막는 문제 ②(근거 조문 지목)·
+        // ③(선고 뒤 전부개정·내용 불일치 조문의 "아직 있다" 오표기) 회귀 고정 (INV-10)
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let decree = |base: &str, art5_amend: &str| {
+            mk_law(serde_json::json!({
+                "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                "effective": "20240101", "base_date": base,
+                "articles": [
+                    {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": [
+                        {"no": 1, "text": "① 기준은 다음과 같다.", "items": [
+                            {"no": 2, "text": "2. 세부 기준", "subs": []}
+                        ]}
+                    ]},
+                    {"code": 5000, "text": format!("제5조(한도) {art5_amend}"), "paras": [
+                        {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []}
+                    ]},
+                    {"code": 9000, "text": "제9조(통보)", "paras": [
+                        {"no": 1, "text": "① 통보하여야 한다.", "items": []},
+                        {"no": 2, "text": "② 통보의 효력은 다음과 같다.", "items": []}
+                    ]}
+                ]
+            }))
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                decree("20240101", ""),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(세부기준) 기준을 정한다.", "paras": []},
+                        {"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": [
+                            {"no": 2, "text": "② 단서 규정은 다음과 같다.", "items": []}
+                        ]}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "005000", "name": "나시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 9000, "text": "제9조(효력)", "paras": [
+                        {"no": 1, "text": "① 효력은 다음과 같다.", "items": []},
+                        {"no": 2, "text": "② 효력이 없는 경우는 다음과 같다.", "items": []}
+                    ]}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "006000", "name": "다시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(세부기준) 기준을 정한다.", "paras": []},
+                        {"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}
+                    ]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |ck: &Checker, tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!(
+                "<PrecService><사건번호>2025두20023</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>"
+            );
+            prec_bytes_tracked(ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+
+        // (1) 근거표지 변형 FP: 부여된/부여받은, 를 근거로 정한/한, 에 의하여 … 승인을 얻어 정한
+        // (2004두14090 문형)은 근거 시행령 제3조를 지목하지 않고 시행규칙 제4조 1건만 낸다
+        for (tag, yoji) in [
+            ("basis_buyodoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여된 범위를 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_buyobadeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여받은 범위를 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_han", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeohan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_maryeonhan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 마련한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_maryeondoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 마련된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_hayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_hayeo_maryeonhan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 하여 마련한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeohae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeohae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichohayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichohae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichohan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoro_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기초로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoro_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기초로 삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoro_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기초로 삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoreul_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초를 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_giban_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기반으로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 토대로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕을 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_seoljeongdoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 설정된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_bare_geungeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeohae_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거해 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichohae_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초해 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoreul_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거를 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_giban_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기반으로 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoreul_dugo_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초를 두고 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_bare_geungeo_seoljeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거 설정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_2004du14090", "가시험법 시행령 제3조에 의하여 관계 장관의 승인을 얻어 정한 가시험법 시행규칙 제4조 제2항 단서는 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_tongbo_2016du32992", "가시험법 시행령 제9조 제1항에 따른 통보와 관련하여 나시험법 시행령 제9조 제2항은 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_tongbo_euihan", "가시험법 시행령 제9조 제1항에 의한 통보와 관련하여 나시험법 시행령 제9조 제2항은 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todaereul_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대를 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gibaneul_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반을 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jun_georo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 준거로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_seoljeonghae_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정해 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_maryeonhae_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련해 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gicho_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기초삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_maryeonhae_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 마련해 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichoreul_dugo_seoljeongdoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초를 두고 설정된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoreul_dugo_maryeondoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거를 두고 마련된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 바탕삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batangeuro_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 바탕으로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 바탕삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_dueo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕을 두어 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jungeo_dugo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거를 두고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jungeohayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jungeohae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todae_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 토대삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_giban_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기반삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gicho_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기초삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeo_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeo_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 의거삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_seoljeonghae_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정해 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_maryeonhae_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련해 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonghae_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정해 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gyujeonghae_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정해 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeohayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeohayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gichohayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeo_dueo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거를 두어 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_dugoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕을 두고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jungeo_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 준거삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_uigeo_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 의거삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jungeohan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gibanhan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거를 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gibanhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batanghayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batanghae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batanghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batanghayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todaehayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todaehae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todaehan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_todaehayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gibanhayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijuneuro_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준으로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijunsama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijunsameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijuneuro_sama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준으로 삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijuneuro_sameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준으로 삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_bichueo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 비추어 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_bichwo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 비춰 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjero_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제로 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjehan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjehayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjehae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ipgakhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ipgakhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ipgakhan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ipgakhayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_maryeonhayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gyujeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_seoljeonghayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정하여 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_maryeonhayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonghayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gyujeonghayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하여 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_seoljeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_maryeonhayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 마련하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_jeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 정하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_gyujeonghayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 규정하여 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ttara_seoljeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 따라 설정하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_maryeonhayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 마련하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_batang_dugo_maryeonhayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕을 두고 마련하여 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_eseo_wiimbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_wiimhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_wiimhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_wiimhayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_eseo_sugwonbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 수권받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_sugwonhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 수권하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_eseo_buyeobada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_buyeohayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 부여하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_wiimbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 위임받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_wiimbadeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 위임받은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_sugwonbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 수권받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_buyeobada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 부여받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimbadeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임받은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwonbada_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권받아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwondoen", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijuneuro_han", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준으로 한 상한을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjero_han", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제로 한 상한을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 1: '받아서' 패러다임 — basis 쪽은 접두 매칭으로 이미
+            // 제외되지만 target 관형절 인식과의 대칭을 고정한다 (INV-10)
+            ("basis_eseo_wiimbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 위임받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_wiimbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 위임받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_eseo_sugwonbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 수권받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_sugwonbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 수권받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwonbadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_eseo_buyeobadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에서 부여받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_buyeobadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 부여받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_buyeobadaseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여받아서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 2: 전제삼아/전제삼은/전제하고(서) basis 오탐 해소
+            ("basis_jeonjesama_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제삼아 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjesameun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제삼은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjehago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_jeonjehagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 3: 정하여서/마련하여서/규정하여서/설정하여서 둔/놓은 basis 오탐 해소
+            ("basis_jeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여서 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_maryeonhayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여서 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gyujeonghayeo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하여서 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_seoljeonghayeo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정하여서 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 4: 에+위임/수권/부여 패러다임 누락 basis 오탐 해소
+            ("basis_e_buyeobadeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여받은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_buyeodoin", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여된 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwonhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_buyeohayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimhayeoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임하여서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwonhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_buyeohae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 5: 준하여/준해/준한 basis 오탐 해소
+            ("basis_e_junhayeo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준하여 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_junhae_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준해 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_junhan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 6: 종결 동사 '본' 비대칭 — 전제로 본/기준으로 본 basis 오탐 해소
+            ("basis_jeonjero_bon", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제로 본 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_gijuneuro_bon", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 기준으로 본 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(c5ea7a5d) 2: 에+기초/입각/준거/의거/기반/바탕/토대/준+하고(서) basis 오탐 해소
+            ("basis_e_gichohago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichohagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_ipgakhago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_ipgakhagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_jungeohago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_jungeohagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_uigeohago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_uigeohagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gibanhago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gibanhagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_batanghago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_batanghagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_todaehago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_todaehagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_junhago_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준하고 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_junhagoseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준하고서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(c5ea7a5d) 3: 정하여(서)/정해/마련하여 + 따로/별도로 + 둔/놓은 basis 오탐 해소
+            ("basis_ga_jeonghayeo_ttaro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여서 따로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeongha_ttaro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여 따로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghae_ttaro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정해 따로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_maryeonhayeo_byeoldoro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여 별도로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghayeo_byeoldoro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여서 별도로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_gyujeonghayeo_ttaro_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하여서 따로 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_seoljeonghayeo_byeoldoro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정하여서 별도로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_maryeonha_ttaro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여 따로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghae_byeoldoro_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정해 별도로 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 1: 에+하면서 basis 오탐 해소 (대상 보존 대조는 아래 target)
+            ("basis_e_gichohamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_ipgakhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 입각하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_jungeohamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준거하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_uigeohamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 의거하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gibanhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기반하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_batanghamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 바탕하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_todaehamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 토대하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_junhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 준하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_sugwonhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 수권하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_buyeohamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 부여하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_geungeohamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghamyeonseo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하면서 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_gyujeonghamyeonseo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하면서 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_wiimhamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 위임하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_reul_jeonjehamyeonseo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제하면서 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 2: 정하여/마련하여 + 따로이/별도 + 둔/놓은 basis 오탐 해소
+            ("basis_ga_jeongha_ttaroi_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여 따로이 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeongha_byeoldo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여 별도 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghayeoseo_ttaroi_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하여서 따로이 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_maryeonha_byeoldo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여 별도 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghae_ttaroi_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정해 따로이 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_gyujeongha_byeoldo_noeun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 규정하여 별도 놓은 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_seoljeonghayeoseo_ttaroi_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 설정하여서 따로이 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_maryeonhayeoseo_byeoldo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 마련하여서 별도 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_jeongha_ttaroi_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 정하여 따로이 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_geungeoro_jeongha_byeoldo_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 근거로 정하여 별도 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 3: 하고는 basis 배제 유지 대조 (target 미탐 해소와 쌍)
+            ("basis_e_gichohagoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_geungeohagoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 근거하고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_wiimhagoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 위임하고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_reul_jeonjehagoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조를 전제하고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_ga_jeonghagoneun_dun", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조가 정하고는 둔 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichoreul_dugoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초를 두고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_robuteo_wiimhagoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조로부터 위임하고는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichohagodo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하고도 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichohamyeonseodo_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하면서도 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichohamyeonseoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하면서는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+            ("basis_e_gichohagoseoneun_jeonghan", "가시험법 시행규칙 제4조는 가시험법 시행령 제3조에 기초하고서는 정한 기준을 넘어 모법의 위임범위를 벗어나 무효이다."),
+        ] {
+            let faults = prec(&ck, tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_ne!(faults[0]["law"], "002000", "{tag}: 근거 시행령 지목 금지");
+        }
+
+        // (2) 대상 주어 관형절 보존: 부여된/에 따른 뒤 머리 명사구가 주제 조사로 끝나면 대상이다
+        for (tag, yoji) in [
+            ("target_buyodoen", "가시험법 시행령 제5조에서 부여된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttareun", "가시험법 시행령 제5조에 따른 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohan", "가시험법 시행령 제5조에 의거한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_maryeonhan", "가시험법 시행령 제5조를 근거로 마련한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_maryeondoen", "가시험법 시행령 제5조를 근거로 마련된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohayeo_jeonghan", "가시험법 시행령 제5조에 의거하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_hayeo_jeonghan", "가시험법 시행령 제5조를 근거로 하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohae_jeonghan", "가시험법 시행령 제5조에 의거해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeohae_jeonghan", "가시험법 시행령 제5조에 근거해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_sama_jeonghan", "가시험법 시행령 제5조를 근거로 삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_sameun", "가시험법 시행령 제5조를 근거로 삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichohayeo_jeonghan", "가시험법 시행령 제5조에 기초하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichohae_jeonghan", "가시험법 시행령 제5조에 기초해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichohan", "가시험법 시행령 제5조에 기초한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoro_jeonghan", "가시험법 시행령 제5조를 기초로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoro_sama_jeonghan", "가시험법 시행령 제5조를 기초로 삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoro_sameun", "가시험법 시행령 제5조를 기초로 삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoreul_dugo_jeonghan", "가시험법 시행령 제5조에 기초를 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_giban_jeonghan", "가시험법 시행령 제5조를 기반으로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todae_jeonghan", "가시험법 시행령 제5조를 토대로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_dugo_jeonghan", "가시험법 시행령 제5조에 바탕을 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_seoljeonghan", "가시험법 시행령 제5조를 근거로 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_seoljeongdoen", "가시험법 시행령 제5조를 근거로 설정된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_bare_geungeo_jeonghan", "가시험법 시행령 제5조에 근거 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohae_seoljeonghan", "가시험법 시행령 제5조에 의거해 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichohae_seoljeonghan", "가시험법 시행령 제5조에 기초해 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_seoljeonghan", "가시험법 시행령 제5조에 따라 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoreul_dugo_jeonghan", "가시험법 시행령 제5조에 근거를 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_giban_seoljeonghan", "가시험법 시행령 제5조를 기반으로 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoreul_dugo_seoljeonghan", "가시험법 시행령 제5조에 기초를 두고 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_bare_geungeo_seoljeonghan", "가시험법 시행령 제5조에 근거 설정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todaereul_dugo_jeonghan", "가시험법 시행령 제5조에 토대를 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gibaneul_dugo_jeonghan", "가시험법 시행령 제5조에 기반을 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jun_georo_jeonghan", "가시험법 시행령 제5조를 준거로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_seoljeonghae_noeun", "가시험법 시행령 제5조가 설정해 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_maryeonhae_noeun", "가시험법 시행령 제5조가 마련해 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gicho_sama_jeonghan", "가시험법 시행령 제5조를 기초삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_maryeonhae_noeun", "가시험법 시행령 제5조에 따라 마련해 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichoreul_dugo_seoljeongdoen", "가시험법 시행령 제5조에 기초를 두고 설정된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoreul_dugo_maryeondoen", "가시험법 시행령 제5조에 근거를 두고 마련된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_sama_jeonghan", "가시험법 시행령 제5조를 바탕삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batangeuro_jeonghan", "가시험법 시행령 제5조를 바탕으로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_sameun", "가시험법 시행령 제5조를 바탕삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_dueo_jeonghan", "가시험법 시행령 제5조에 바탕을 두어 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jungeo_dugo_jeonghan", "가시험법 시행령 제5조에 준거를 두고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jungeohayeo_jeonghan", "가시험법 시행령 제5조에 준거하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jungeohae_jeonghan", "가시험법 시행령 제5조에 준거해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todae_sameun", "가시험법 시행령 제5조를 토대삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_giban_sameun", "가시험법 시행령 제5조를 기반삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gicho_sameun", "가시험법 시행령 제5조를 기초삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeo_sameun", "가시험법 시행령 제5조를 근거삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeo_sama_jeonghan", "가시험법 시행령 제5조를 의거삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_seoljeonghae_dun", "가시험법 시행령 제5조가 설정해 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_maryeonhae_dun", "가시험법 시행령 제5조가 마련해 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonghae_dun", "가시험법 시행령 제5조가 정해 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gyujeonghae_dun", "가시험법 시행령 제5조가 규정해 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohayeoseo_jeonghan", "가시험법 시행령 제5조에 의거하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeohayeoseo_jeonghan", "가시험법 시행령 제5조에 근거하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gichohayeoseo_jeonghan", "가시험법 시행령 제5조에 기초하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeo_dueo_jeonghan", "가시험법 시행령 제5조에 근거를 두어 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_dugoseo_jeonghan", "가시험법 시행령 제5조에 바탕을 두고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jungeo_sameun", "가시험법 시행령 제5조를 준거삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeo_sameun", "가시험법 시행령 제5조를 의거삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jungeohan", "가시험법 시행령 제5조에 준거한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gibanhan", "가시험법 시행령 제5조에 기반한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeo_dun", "가시험법 시행령 제5조에 근거를 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gibanhae_jeonghan", "가시험법 시행령 제5조에 기반해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batanghayeo_jeonghan", "가시험법 시행령 제5조에 바탕하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batanghae_jeonghan", "가시험법 시행령 제5조에 바탕해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batanghan", "가시험법 시행령 제5조에 바탕한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batanghayeoseo_jeonghan", "가시험법 시행령 제5조에 바탕하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todaehayeo_jeonghan", "가시험법 시행령 제5조에 토대하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todaehae_jeonghan", "가시험법 시행령 제5조에 토대해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todaehan", "가시험법 시행령 제5조에 토대한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_todaehayeoseo_jeonghan", "가시험법 시행령 제5조에 토대하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gibanhayeoseo_jeonghan", "가시험법 시행령 제5조에 기반하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijuneuro_jeonghan", "가시험법 시행령 제5조를 기준으로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijunsama_jeonghan", "가시험법 시행령 제5조를 기준삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijunsameun", "가시험법 시행령 제5조를 기준삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijuneuro_sama_jeonghan", "가시험법 시행령 제5조를 기준으로 삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijuneuro_sameun", "가시험법 시행령 제5조를 기준으로 삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_bichueo_jeonghan", "가시험법 시행령 제5조에 비추어 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_bichwo_jeonghan", "가시험법 시행령 제5조에 비춰 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjero_jeonghan", "가시험법 시행령 제5조를 전제로 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjehan", "가시험법 시행령 제5조를 전제한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjehayeo_jeonghan", "가시험법 시행령 제5조를 전제하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjehae_jeonghan", "가시험법 시행령 제5조를 전제해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ipgakhayeo_jeonghan", "가시험법 시행령 제5조에 입각하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ipgakhae_jeonghan", "가시험법 시행령 제5조에 입각해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ipgakhan", "가시험법 시행령 제5조에 입각한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ipgakhayeoseo_jeonghan", "가시험법 시행령 제5조에 입각하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_maryeonhayeo_dun", "가시험법 시행령 제5조가 마련하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonghayeo_dun", "가시험법 시행령 제5조가 정하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gyujeonghayeo_dun", "가시험법 시행령 제5조가 규정하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_seoljeonghayeo_noeun", "가시험법 시행령 제5조가 설정하여 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_maryeonhayeo_noeun", "가시험법 시행령 제5조가 마련하여 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonghayeo_noeun", "가시험법 시행령 제5조가 정하여 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gyujeonghayeo_noeun", "가시험법 시행령 제5조가 규정하여 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_seoljeonghayeo_dun", "가시험법 시행령 제5조가 설정하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_maryeonhayeo_dun", "가시험법 시행령 제5조에 따라 마련하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_jeonghayeo_dun", "가시험법 시행령 제5조에 따라 정하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_gyujeonghayeo_noeun", "가시험법 시행령 제5조에 따라 규정하여 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_seoljeonghayeo_dun", "가시험법 시행령 제5조에 따라 설정하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_maryeonhayeo_dun", "가시험법 시행령 제5조를 근거로 마련하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_batang_dugo_maryeonhayeo_dun", "가시험법 시행령 제5조에 바탕을 두고 마련하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_eseo_wiimbada_jeonghan", "가시험법 시행령 제5조에서 위임받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_wiimhayeo_jeonghan", "가시험법 시행령 제5조가 위임하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_wiimhae_jeonghan", "가시험법 시행령 제5조가 위임해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_wiimhayeoseo_jeonghan", "가시험법 시행령 제5조가 위임하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_eseo_sugwonbada_jeonghan", "가시험법 시행령 제5조에서 수권받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_sugwonhayeo_jeonghan", "가시험법 시행령 제5조가 수권하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_eseo_buyeobada_jeonghan", "가시험법 시행령 제5조에서 부여받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_buyeohayeo_jeonghan", "가시험법 시행령 제5조가 부여하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_wiimbada_jeonghan", "가시험법 시행령 제5조로부터 위임받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_wiimbadeun", "가시험법 시행령 제5조로부터 위임받은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_sugwonbada_jeonghan", "가시험법 시행령 제5조로부터 수권받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_buyeobada_jeonghan", "가시험법 시행령 제5조로부터 부여받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimbada_jeonghan", "가시험법 시행령 제5조에 위임받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimbadeun", "가시험법 시행령 제5조에 위임받은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonbada_jeonghan", "가시험법 시행령 제5조에 수권받아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwondoen", "가시험법 시행령 제5조에 수권된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijuneuro_han", "가시험법 시행령 제5조를 기준으로 한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjero_han", "가시험법 시행령 제5조를 전제로 한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 1: 받아서 target 관형절 미탐 해소 (제5조에서/로부터/에 위임·수권·부여받아서 정한 한도)
+            ("target_eseo_wiimbadaseo_jeonghan", "가시험법 시행령 제5조에서 위임받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_wiimbadaseo_jeonghan", "가시험법 시행령 제5조로부터 위임받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimbadaseo_jeonghan", "가시험법 시행령 제5조에 위임받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_eseo_sugwonbadaseo_jeonghan", "가시험법 시행령 제5조에서 수권받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_sugwonbadaseo_jeonghan", "가시험법 시행령 제5조로부터 수권받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonbadaseo_jeonghan", "가시험법 시행령 제5조에 수권받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_eseo_buyeobadaseo_jeonghan", "가시험법 시행령 제5조에서 부여받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_buyeobadaseo_jeonghan", "가시험법 시행령 제5조로부터 부여받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeobadaseo_jeonghan", "가시험법 시행령 제5조에 부여받아서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 2: 전제삼아/전제삼은/전제하고(서) target 보존 대조
+            ("target_jeonjesama_jeonghan", "가시험법 시행령 제5조를 전제삼아 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjesameun", "가시험법 시행령 제5조를 전제삼은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjehago_jeonghan", "가시험법 시행령 제5조를 전제하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjehagoseo_jeonghan", "가시험법 시행령 제5조를 전제하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 3: 따라 정하여서 둔 등 target 미탐 해소 + '가' 주어 대조
+            ("target_ttara_jeonghayeo_dun", "가시험법 시행령 제5조에 따라 정하여서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_maryeonhayeo_dun", "가시험법 시행령 제5조에 따라 마련하여서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_gyujeonghayeo_noeun", "가시험법 시행령 제5조에 따라 규정하여서 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ttara_seoljeonghayeo_dun", "가시험법 시행령 제5조에 따라 설정하여서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghayeo_dun", "가시험법 시행령 제5조가 정하여서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_maryeonhayeo_dun", "가시험법 시행령 제5조가 마련하여서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 4: 에+위임/수권/부여 패러다임 target 보존 대조
+            ("target_e_buyeobadeun", "가시험법 시행령 제5조에 부여받은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeodoin", "가시험법 시행령 제5조에 부여된 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhayeo_jeonghan", "가시험법 시행령 제5조에 위임하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhayeo_jeonghan", "가시험법 시행령 제5조에 수권하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohayeo_jeonghan", "가시험법 시행령 제5조에 부여하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhayeoseo_jeonghan", "가시험법 시행령 제5조에 위임하여서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhae_jeonghan", "가시험법 시행령 제5조에 위임해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhae_jeonghan", "가시험법 시행령 제5조에 수권해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohae_jeonghan", "가시험법 시행령 제5조에 부여해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 5: 준하여/준해/준한 target 보존 대조
+            ("target_e_junhayeo_jeonghan", "가시험법 시행령 제5조에 준하여 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhae_jeonghan", "가시험법 시행령 제5조에 준해 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhan", "가시험법 시행령 제5조에 준한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(8a377d12) 6: 종결 동사 본/둔 target 미탐 해소 + 전제로 본/기준으로 본 대조
+            ("target_bichueo_bon", "가시험법 시행령 제5조에 비추어 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_bichwo_bon", "가시험법 시행령 제5조에 비춰 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeohae_bon", "가시험법 시행령 제5조에 근거해 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ipgakhayeo_bon", "가시험법 시행령 제5조에 입각하여 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeohayeo_dun", "가시험법 시행령 제5조에 근거하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_uigeohayeo_dun", "가시험법 시행령 제5조에 의거하여 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_jeonjero_bon", "가시험법 시행령 제5조를 전제로 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_gijuneuro_bon", "가시험법 시행령 제5조를 기준으로 본 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(c5ea7a5d) 1: 에+위임/수권/부여/근거+하고(서) target 관형절 미탐 해소
+            ("target_e_wiimhago_jeonghan", "가시험법 시행령 제5조에 위임하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhagoseo_jeonghan", "가시험법 시행령 제5조에 위임하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhago_jeonghan", "가시험법 시행령 제5조에 수권하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhagoseo_jeonghan", "가시험법 시행령 제5조에 수권하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohago_jeonghan", "가시험법 시행령 제5조에 부여하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohagoseo_jeonghan", "가시험법 시행령 제5조에 부여하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_geungeohago_jeonghan", "가시험법 시행령 제5조에 근거하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_geungeohagoseo_jeonghan", "가시험법 시행령 제5조에 근거하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(c5ea7a5d) 2: 에+기초/입각/준거/의거/기반/바탕/토대/준+하고(서) target 보존 대조
+            ("target_e_gichohago_jeonghan", "가시험법 시행령 제5조에 기초하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichohagoseo_jeonghan", "가시험법 시행령 제5조에 기초하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_ipgakhago_jeonghan", "가시험법 시행령 제5조에 입각하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_ipgakhagoseo_jeonghan", "가시험법 시행령 제5조에 입각하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_jungeohago_jeonghan", "가시험법 시행령 제5조에 준거하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_jungeohagoseo_jeonghan", "가시험법 시행령 제5조에 준거하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_uigeohago_jeonghan", "가시험법 시행령 제5조에 의거하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_uigeohagoseo_jeonghan", "가시험법 시행령 제5조에 의거하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gibanhago_jeonghan", "가시험법 시행령 제5조에 기반하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gibanhagoseo_jeonghan", "가시험법 시행령 제5조에 기반하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_batanghago_jeonghan", "가시험법 시행령 제5조에 바탕하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_batanghagoseo_jeonghan", "가시험법 시행령 제5조에 바탕하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_todaehago_jeonghan", "가시험법 시행령 제5조에 토대하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_todaehagoseo_jeonghan", "가시험법 시행령 제5조에 토대하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhago_jeonghan", "가시험법 시행령 제5조에 준하고 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhagoseo_jeonghan", "가시험법 시행령 제5조에 준하고서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(c5ea7a5d) 3: 정하여(서)/정해/마련하여 + 따로/별도로 + 둔/놓은 target 보존 대조
+            ("target_ga_jeonghayeo_ttaro_dun", "가시험법 시행령 제5조가 정하여서 따로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeongha_ttaro_dun", "가시험법 시행령 제5조가 정하여 따로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghae_ttaro_dun", "가시험법 시행령 제5조가 정해 따로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_maryeonhayeo_byeoldoro_dun", "가시험법 시행령 제5조가 마련하여 별도로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghayeo_byeoldoro_dun", "가시험법 시행령 제5조가 정하여서 별도로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_gyujeonghayeo_ttaro_noeun", "가시험법 시행령 제5조가 규정하여서 따로 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_seoljeonghayeo_byeoldoro_dun", "가시험법 시행령 제5조가 설정하여서 별도로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_maryeonha_ttaro_dun", "가시험법 시행령 제5조가 마련하여 따로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghae_byeoldoro_dun", "가시험법 시행령 제5조가 정해 별도로 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 1: 에+하면서 target 보존 대조
+            ("target_e_gichohamyeonseo_jeonghan", "가시험법 시행령 제5조에 기초하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_ipgakhamyeonseo_jeonghan", "가시험법 시행령 제5조에 입각하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_jungeohamyeonseo_jeonghan", "가시험법 시행령 제5조에 준거하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_uigeohamyeonseo_jeonghan", "가시험법 시행령 제5조에 의거하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gibanhamyeonseo_jeonghan", "가시험법 시행령 제5조에 기반하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_batanghamyeonseo_jeonghan", "가시험법 시행령 제5조에 바탕하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_todaehamyeonseo_jeonghan", "가시험법 시행령 제5조에 토대하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhamyeonseo_jeonghan", "가시험법 시행령 제5조에 준하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhamyeonseo_jeonghan", "가시험법 시행령 제5조에 위임하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhamyeonseo_jeonghan", "가시험법 시행령 제5조에 수권하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohamyeonseo_jeonghan", "가시험법 시행령 제5조에 부여하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_geungeohamyeonseo_jeonghan", "가시험법 시행령 제5조에 근거하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghamyeonseo_dun", "가시험법 시행령 제5조가 정하면서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_gyujeonghamyeonseo_dun", "가시험법 시행령 제5조가 규정하면서 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_wiimhamyeonseo_jeonghan", "가시험법 시행령 제5조가 위임하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_reul_jeonjehamyeonseo_jeonghan", "가시험법 시행령 제5조를 전제하면서 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 2: 정하여/마련하여 + 따로이/별도 + 둔/놓은 target 보존 대조
+            ("target_ga_jeongha_ttaroi_dun", "가시험법 시행령 제5조가 정하여 따로이 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeongha_byeoldo_dun", "가시험법 시행령 제5조가 정하여 별도 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghayeoseo_ttaroi_dun", "가시험법 시행령 제5조가 정하여서 따로이 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_maryeonha_byeoldo_dun", "가시험법 시행령 제5조가 마련하여 별도 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghae_ttaroi_noeun", "가시험법 시행령 제5조가 정해 따로이 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_gyujeongha_byeoldo_noeun", "가시험법 시행령 제5조가 규정하여 별도 놓은 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_seoljeonghayeoseo_ttaroi_dun", "가시험법 시행령 제5조가 설정하여서 따로이 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_maryeonhayeoseo_byeoldo_dun", "가시험법 시행령 제5조가 마련하여서 별도 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_jeongha_ttaroi_dun", "가시험법 시행령 제5조에 정하여 따로이 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_geungeoro_jeongha_byeoldo_dun", "가시험법 시행령 제5조를 근거로 정하여 별도 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            // #98 validNB(5884b6cf) 3: 에+하고는 target 관형절 미탐 해소
+            ("target_e_gichohagoneun_jeonghan", "가시험법 시행령 제5조에 기초하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_ipgakhagoneun_jeonghan", "가시험법 시행령 제5조에 입각하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_jungeohagoneun_jeonghan", "가시험법 시행령 제5조에 준거하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_uigeohagoneun_jeonghan", "가시험법 시행령 제5조에 의거하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gibanhagoneun_jeonghan", "가시험법 시행령 제5조에 기반하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_batanghagoneun_jeonghan", "가시험법 시행령 제5조에 바탕하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_todaehagoneun_jeonghan", "가시험법 시행령 제5조에 토대하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_junhagoneun_jeonghan", "가시험법 시행령 제5조에 준하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_wiimhagoneun_jeonghan", "가시험법 시행령 제5조에 위임하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_sugwonhagoneun_jeonghan", "가시험법 시행령 제5조에 수권하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_buyeohagoneun_jeonghan", "가시험법 시행령 제5조에 부여하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_geungeohagoneun_jeonghan", "가시험법 시행령 제5조에 근거하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_jeonghagoneun_dun", "가시험법 시행령 제5조가 정하고는 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_gyujeonghagoneun_dun", "가시험법 시행령 제5조가 규정하고는 둔 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_ga_wiimhagoneun_jeonghan", "가시험법 시행령 제5조가 위임하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_reul_jeonjehagoneun_jeonghan", "가시험법 시행령 제5조를 전제하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_robuteo_wiimhagoneun_jeonghan", "가시험법 시행령 제5조로부터 위임하고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichoreul_dugoneun_jeonghan", "가시험법 시행령 제5조에 기초를 두고는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichohagodo_jeonghan", "가시험법 시행령 제5조에 기초하고도 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichohamyeonseodo_jeonghan", "가시험법 시행령 제5조에 기초하면서도 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichohamyeonseoneun_jeonghan", "가시험법 시행령 제5조에 기초하면서는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+            ("target_e_gichohagoseoneun_jeonghan", "가시험법 시행령 제5조에 기초하고서는 정한 한도는 모법의 위임범위를 벗어나 무효이다."),
+        ] {
+            let faults = prec(&ck, tag, yoji);
+            assert_eq!(faults.len(), 1, "{tag}: {faults:?}");
+            assert_eq!(faults[0]["law"], "002000", "{tag}");
+            assert_eq!(faults[0]["art"], 5000, "{tag}");
+        }
+
+        // (2b) 음성 대조 (#98 validNB 8a377d12): 새 표지가 들어간 문장이라도
+        // 무효 판시가 아니면(단순 서술) fault를 내지 않는다 (INV-10)
+        for (tag, yoji) in [
+            (
+                "neg_v1_marker_no_void",
+                "가시험법 시행령 제5조에서 위임받아서 정한 한도는 검토 대상이다.",
+            ),
+            (
+                "neg_v2_marker_no_void",
+                "가시험법 시행령 제3조를 전제하고 정한 기준을 검토하였다.",
+            ),
+            (
+                "neg_v3_marker_no_void",
+                "가시험법 시행령 제3조가 정하여서 둔 기준은 참고 자료이다.",
+            ),
+            (
+                "neg_v4_marker_no_void",
+                "가시험법 시행령 제3조에 부여받은 기준을 검토 대상으로 삼았다.",
+            ),
+            (
+                "neg_v5_marker_no_void",
+                "가시험법 시행령 제3조에 준하여 정한 기준을 검토하였다.",
+            ),
+            (
+                "neg_v6_marker_no_void",
+                "가시험법 시행령 제5조에 비추어 본 한도는 타당하다.",
+            ),
+            // #98 validNB(c5ea7a5d): 새 표지(하고/따로·별도로 둔)도 무효 판시가 아니면 fault 없음
+            (
+                "neg_v7_wiimhago_no_void",
+                "가시험법 시행령 제5조에 위임하고 정한 한도는 검토 대상이다.",
+            ),
+            (
+                "neg_v8_gichohago_no_void",
+                "가시험법 시행령 제3조에 기초하고 정한 기준을 검토하였다.",
+            ),
+            (
+                "neg_v9_ttaro_dun_no_void",
+                "가시험법 시행령 제3조가 정하여서 따로 둔 기준은 참고 자료이다.",
+            ),
+            (
+                "neg_v10_geungeohago_no_void",
+                "가시험법 시행령 제3조에 근거하고 정한 기준을 검토하였다.",
+            ),
+            // #98 validNB(5884b6cf): 새 표지(하면서/따로이·별도 둔/하고는)도 무효 판시가 아니면 fault 없음
+            (
+                "neg_v11_gichohamyeonseo_no_void",
+                "가시험법 시행령 제3조에 기초하면서 정한 기준을 검토하였다.",
+            ),
+            (
+                "neg_v12_ttaroi_dun_no_void",
+                "가시험법 시행령 제3조가 정하여 따로이 둔 기준은 참고 자료이다.",
+            ),
+            (
+                "neg_v13_gichohagoneun_no_void",
+                "가시험법 시행령 제5조에 기초하고는 정한 한도는 검토 대상이다.",
+            ),
+            (
+                "neg_v14_byeoldo_dun_no_void",
+                "가시험법 시행령 제3조가 정하여 별도 둔 기준은 참고 자료이다.",
+            ),
+        ] {
+            let faults = prec(&ck, tag, yoji);
+            assert!(faults.is_empty(), "{tag}: {faults:?}");
+        }
+
+        // (3) 같은법시행령 (92누12988): 직전 시행규칙에 붙이지 않고 모법 어간으로 풀며,
+        // 풀지 못하면 버린다. 어느 경우든 시행규칙 제3조를 지목하지 않는다
+        let faults = prec(&ck, "same_parent_resolved",
+            "가시험법 시행규칙 제4조는 같은법시행령 제3조 제1항 제2호의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "003000");
+        assert_eq!(faults[0]["art"], 4000);
+        let faults = prec(
+            &ck,
+            "same_parent_unresolved",
+            "다시험법 시행규칙 제4조는 같은법시행령 제3조의 위임범위를 벗어나 무효이다.",
+        );
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "006000");
+        assert_eq!(faults[0]["art"], 4000);
+        // 나열형: 같은법시행령 조문이 대상 절에 직접 나열되면 시행령으로 풀어 지목하고,
+        // 풀지 못하면 시행규칙 조문으로 붙이지 않고 버린다 (carryover 격리)
+        let faults = prec(
+            &ck,
+            "same_parent_enumerated",
+            "가시험법 시행규칙 제4조 및 같은법시행령 제3조는 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        assert!(
+            faults
+                .iter()
+                .any(|f| f["law"] == "003000" && f["art"] == 4000),
+            "{faults:?}"
+        );
+        assert!(
+            faults
+                .iter()
+                .any(|f| f["law"] == "002000" && f["art"] == 3000),
+            "{faults:?}"
+        );
+        let faults = prec(
+            &ck,
+            "same_parent_enumerated_unresolved",
+            "다시험법 시행규칙 제4조 및 같은법시행령 제3조는 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["law"], "006000");
+        assert_eq!(faults[0]["art"], 4000);
+
+        // (4) 선고 뒤 전부개정(base_date > 선고일)은 내지 않는다 (막는 문제 ③)
+        let ck_reenacted = Checker::new(vec![decree("20260101", "")], "20261225".to_string());
+        let faults = prec(
+            &ck_reenacted,
+            "reenacted_after",
+            "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert!(
+            faults.is_empty(),
+            "전부개정 뒤 같은 번호 조문은 내지 않음: {faults:?}"
+        );
+        let faults = prec(
+            &ck_reenacted,
+            "reenacted_title_match_still_suppressed",
+            "가시험법 시행령 제5조 제1항의 한도 규정은 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert!(
+            faults.is_empty(),
+            "전부개정 뒤에는 제목이 맞아도 내지 않음: {faults:?}"
+        );
+
+        // (5) 선고 뒤 개정 표지가 있으면 제목·판시 문구 일치가 확인될 때만 낸다
+        let ck_amended = Checker::new(
+            vec![decree("20240101", "<개정 2026. 1. 10.>")],
+            "20261225".to_string(),
+        );
+        let faults = prec(
+            &ck_amended,
+            "amended_no_match",
+            "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert!(
+            faults.is_empty(),
+            "개정 뒤 내용 불일치·미확인 조문은 내지 않음: {faults:?}"
+        );
+        let faults = prec(
+            &ck_amended,
+            "amended_title_match",
+            "가시험법 시행령 제5조 제1항의 한도 규정은 모법의 위임범위를 벗어나 무효이다.",
+        );
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["kind"], "ultraViresAmendedAfter");
+        let faults = prec(&ck_amended, "amended_phrase_match",
+            "가시험법 시행령 제5조 제1항 ‘신청 한도는 과세표준 외 가산금까지 포함한다’는 모법의 위임범위를 벗어나 무효이다.");
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0]["kind"], "ultraViresAmendedAfter");
+    }
+
+    #[test]
+    fn m2s3_prec_validnb5_double_neg_and_basis_target_symmetry_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [
+                        {"code": 3000, "text": "제3조(상위기준) 기준을 정한다.", "paras": []},
+                        {"code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []}
+                        ]}
+                    ]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "003000", "name": "가시험법 시행규칙", "kind": "부령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 4000, "text": "제4조(세부제한) 추가 서류를 요구한다.", "paras": []}]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!("<PrecService><사건번호>2025두20098</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>");
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+        for (tag, yoji) in [
+            ("vnb1_pos_myeonhal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 면할 수 없다."),
+            ("vnb1_pos_reul_myeonhal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효를 면할 수 없다."),
+            ("vnb1_pos_haji_anihal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 하지 아니할 수 없다."),
+            ("vnb1_pos_haji_aneul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라 하지 않을 수 없다."),
+            ("vnb1_pos_boji_anihal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 보지 아니할 수 없다."),
+            ("vnb1_pos_boji_aneul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 보지 않을 수 없다."),
+            ("vnb1_pos_hyoryeok_anihal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없다고 하지 아니할 수 없다."),
+            ("vnb1_pos_hyoryeok_myeonhal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없음을 면할 수 없다."),
+        ] {
+            let f = prec(tag, yoji);
+            assert_eq!(f.len(), 1, "{tag}: {f:?}");
+            assert_eq!((f[0]["law"].as_str(), f[0]["art"].as_i64()), (Some("002000"), Some(5000)), "{tag}");
+        }
+        for (tag, yoji) in [
+            ("vnb1_neg_bol", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 볼 수 없다."),
+            ("vnb1_neg_hal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라 할 수 없다."),
+            ("vnb1_neg_fused", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고할 수 없다."),
+            ("vnb1_neg_hyo_hal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없다고 할 수 없다."),
+            ("vnb1_neg_triple", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 면할 수 없다고 볼 수 없다."),
+            ("vnb1_neg_claim", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 면할 수 없다고 주장하나 받아들이지 아니한다."),
+        ] {
+            assert!(prec(tag, yoji).is_empty(), "{tag}");
+        }
+        // #98 validNB(7fe7da77) 1·2: 부인/부정·아니라고 이중부정 양성/음성 대조 (INV-10)
+        for (tag, yoji) in [
+            ("vnb6_pos_buin_im", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다."),
+            ("vnb6_pos_buin_rago", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라고 부인할 수 없다."),
+            ("vnb6_pos_bujeong_im", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부정할 수 없다."),
+            ("vnb6_pos_buin_reul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효를 부인할 수 없다."),
+            ("vnb6_pos_bujeong_ra", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효라 부정할 수 없다."),
+            ("vnb6_pos_hyo_buin", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없음을 부인할 수 없다."),
+            ("vnb6_pos_hyo_dago_bujeong", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 효력이 없다고 부정할 수 없다."),
+            ("vnb6_pos_anirago_hal", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다."),
+            ("vnb6_pos_anirago_bol", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다."),
+        ] {
+            let f = prec(tag, yoji);
+            assert_eq!(f.len(), 1, "{tag}: {f:?}");
+            assert_eq!((f[0]["law"].as_str(), f[0]["art"].as_i64()), (Some("002000"), Some(5000)), "{tag}");
+        }
+        for (tag, yoji) in [
+            ("vnb6_neg_buin_hal_su_itda", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 있다."),
+            ("vnb6_neg_anirago_hal_su_itda", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 있다."),
+            ("vnb6_neg_anirago_buin", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 부인할 수 없다."),
+            ("vnb6_neg_anirago_haji_aneul", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 하지 않을 수 없다."),
+            ("vnb6_neg_anirago_triple", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다고 볼 수 없다."),
+            ("vnb6_neg_anirago_claim", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다고 주장하나 받아들이지 아니한다."),
+            ("vnb6_neg_buin_triple", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다고 볼 수 없다."),
+            ("vnb6_neg_buin_claim", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효임을 부인할 수 없다고 주장하나 받아들이지 아니한다."),
+            ("vnb6_neg_anida", "가시험법 시행령 제5조는 모법의 위임범위를 벗어나 무효가 아니다."),
+        ] {
+            assert!(prec(tag, yoji).is_empty(), "{tag}");
+        }
+        for (tag, frag) in [
+            ("vnb2_ga_jeonghagoseo_dun", "가 정하고서 둔"),
+            ("vnb2_eseo_gyujeonghagoseo_dun", "에서 규정하고서 둔"),
+            ("vnb2_ga_wiimhagoseo_jeonghan", "가 위임하고서 정한"),
+            ("vnb2_ga_sugwonhagoseoneun_jeonghan", "가 수권하고서는 정한"),
+            ("vnb2_eseo_buyeohagoseodo_dun", "에서 부여하고서도 둔"),
+            ("vnb2_robuteo_wiimdoen", "로부터 위임된"),
+            ("vnb2_robuteo_wiimhago_jeonghan", "로부터 위임하고 정한"),
+            (
+                "vnb2_robuteo_wiimhagoseo_jeonghan",
+                "로부터 위임하고서 정한",
+            ),
+            (
+                "vnb2_robuteo_wiimhamyeonseodo_jeonghan",
+                "로부터 위임하면서도 정한",
+            ),
+            (
+                "vnb2_robuteo_wiimbadeumyeonseo_jeonghan",
+                "로부터 위임받으면서 정한",
+            ),
+            ("vnb2_robuteo_wiimbatgo_jeonghan", "로부터 위임받고 정한"),
+            ("vnb2_robuteo_wiimhayeo_jeonghan", "로부터 위임하여 정한"),
+            ("vnb2_robuteo_sugwonhago_jeonghan", "로부터 수권하고 정한"),
+            ("vnb2_robuteo_buyeohago_jeonghan", "로부터 부여하고 정한"),
+            (
+                "vnb3_robuteo_wiimbada_jeonghayeo_dun",
+                "로부터 위임받아 정하여 둔",
+            ),
+            (
+                "vnb3_eseo_wiimbada_jeonghayeo_dun",
+                "에서 위임받아 정하여 둔",
+            ),
+            (
+                "vnb3_ga_wiimhayeo_maryeonhayeo_dun",
+                "가 위임하여 마련하여 둔",
+            ),
+            (
+                "vnb3_ga_wiimbada_seoljeonghayeo_noeun",
+                "가 위임받아 설정하여 놓은",
+            ),
+            (
+                "vnb4_e_gichoreul_dumyeonseo_jeonghan",
+                "에 기초를 두면서 정한",
+            ),
+            (
+                "vnb4_e_batangeul_dumyeonseodo_jeonghan",
+                "에 바탕을 두면서도 정한",
+            ),
+            ("vnb4_e_geungeoreul_dumyeo_jeonghan", "에 근거를 두며 정한"),
+            ("vnb4_e_geungeohamyeo_jeonghan", "에 근거하며 정한"),
+            ("vnb4_e_gichohamyeo_jeonghan", "에 기초하며 정한"),
+            ("vnb4_ga_jeonghamyeo_dun", "가 정하며 둔"),
+            ("vnb4_reul_jeonjehamyeo_jeonghan", "를 전제하며 정한"),
+            ("vnb4_robuteo_wiimhamyeo_jeonghan", "로부터 위임하며 정한"),
+            ("vnb5_ga_ttaro_jeonghan", "가 따로 정한"),
+            ("vnb5_eseo_byeoldoro_gyujeonghan", "에서 별도로 규정한"),
+            ("vnb5_ga_ttaroi_dun", "가 따로이 둔"),
+            ("vnb5_eseo_byeoldo_maryeonhan", "에서 별도 마련한"),
+            ("vnb6_eseo_gyujeonghamyeonseo_ttaroi_noeun", "에서 규정하면서 따로이 놓은"),
+            ("vnb6_ga_jeonghamyeonseo_ttaroi_noeun", "가 정하면서 따로이 놓은"),
+            ("vnb6_eseo_maryeonhamyeonseo_ttaroi_noeun", "에서 마련하면서 따로이 놓은"),
+            ("vnb6_eseo_gyujeonghamyeo_ttaroi_noeun", "에서 규정하며 따로이 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_ttaro_noeun", "에서 규정하면서 따로 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_byeoldoro_noeun", "에서 규정하면서 별도로 놓은"),
+            ("vnb6_eseo_seoljeonghamyeonseo_ttaroi_noeun", "에서 설정하면서 따로이 놓은"),
+            ("vnb6_ga_gyujeonghamyeo_byeoldo_noeun", "가 규정하며 별도 놓은"),
+            ("vnb6_eseo_gyujeonghamyeonseo_noeun", "에서 규정하면서 놓은"),
+            ("vnb6_ga_noeun", "가 놓은"),
+            ("vnb6_eseo_ttaroi_noeun", "에서 따로이 놓은"),
+        ] {
+            let b_yoji = format!("가시험법 시행규칙 제4조는 가시험법 시행령 제3조{frag} 기준을 넘어 모법의 위임범위를 벗어나 무효이다.");
+            let bf = prec(&format!("basis_{tag}"), &b_yoji);
+            assert_eq!(bf.len(), 1, "basis_{tag}: {bf:?}");
+            assert_eq!(
+                (bf[0]["law"].as_str(), bf[0]["art"].as_i64()),
+                (Some("003000"), Some(4000)),
+                "basis_{tag}"
+            );
+            let t_yoji =
+                format!("가시험법 시행령 제5조{frag} 한도는 모법의 위임범위를 벗어나 무효이다.");
+            let tf = prec(&format!("target_{tag}"), &t_yoji);
+            assert_eq!(tf.len(), 1, "target_{tag}: {tf:?}");
+            assert_eq!(
+                (tf[0]["law"].as_str(), tf[0]["art"].as_i64()),
+                (Some("002000"), Some(5000)),
+                "target_{tag}"
+            );
+            let n_yoji = format!("가시험법 시행령 제5조{frag} 한도는 검토 대상이다.");
+            assert!(
+                prec(&format!("novoid_{tag}"), &n_yoji).is_empty(),
+                "novoid_{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn m2s3_prec_two_clause_double_neg_affirm_inv05_inv10() {
+        let mk_law = |v: serde_json::Value| -> Law {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20261225", true).unwrap()
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law(serde_json::json!({
+                    "id": "001000", "name": "가시험법", "kind": "법률",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+                })),
+                mk_law(serde_json::json!({
+                    "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+                    "effective": "20240101", "base_date": "20240101",
+                    "articles": [{
+                        "code": 5000, "text": "제5조(한도)", "paras": [
+                            {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []},
+                            {"no": 2, "text": "② 추가 한도는 감면 대상을 제외한다.", "items": []}
+                        ]
+                    }]
+                })),
+            ],
+            "20261225".to_string(),
+        );
+        let prec = |tag: &str, yoji: &str| -> Vec<Obj> {
+            let xml = format!("<PrecService><사건번호>2025두20099</사건번호><선고일자>20250620</선고일자><판결요지>{yoji}</판결요지></PrecService>");
+            prec_bytes_tracked(&ck, tag, xml.as_bytes())
+                .unwrap()
+                .0
+                .faults
+        };
+        // 양성 대조 (#98 blk-2): 한 문장에 이중부정 긍정 판시가 두 절로 있는
+        // 복합문장은 두 번째 절의 '무효가 아니' 때문에 문장 전체가 억제되면 안 된다.
+        for (tag, yoji) in [
+            (
+                "two_clause_pos_hal_bol",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다 할 것인바, 가시험법 시행령 제5조 제2항 또한 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다.",
+            ),
+            (
+                "two_clause_pos_bol_hal",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다 할 것인바, 가시험법 시행령 제5조 제2항 또한 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다.",
+            ),
+        ] {
+            let f = prec(tag, yoji);
+            let paras: Vec<i64> = f
+                .iter()
+                .filter(|x| x["law"] == "002000" && x["art"] == 5000)
+                .map(|x| x["para"].as_i64().unwrap_or(-1))
+                .collect();
+            assert!(
+                paras.contains(&1) && paras.contains(&2),
+                "{tag}: 두 절 모두 무효 지목돼야 한다: {f:?}"
+            );
+            assert!(
+                f.iter()
+                    .all(|x| x["kind"] == "ultraViresInForce" && x["ruling"] == "위임일탈무효"),
+                "{tag}: {f:?}"
+            );
+        }
+        // 음성 대조 (INV-10): 두 번째 절이 진짜 소극 판시('무효라고 볼 수 없다')이면
+        // 첫 절 이중부정에도 불구하고 문장 전체가 소극 판시로 억제돼야 한다.
+        for (tag, yoji) in [
+            (
+                "two_clause_neg_second_passive",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 할 수 없다 할 것인바, 가시험법 시행령 제5조 제2항은 모법의 위임범위를 벗어나 무효라고 볼 수 없다.",
+            ),
+            (
+                "two_clause_neg_second_negative",
+                "가시험법 시행령 제5조 제1항은 모법의 위임범위를 벗어나 무효가 아니라고 볼 수 없다 할 것인바, 가시험법 시행령 제5조 제2항은 모법의 위임범위를 벗어나 무효가 아니다.",
+            ),
+        ] {
+            assert!(
+                prec(tag, yoji).is_empty(),
+                "{tag}: 소극 절이 섞인 문장은 억제돼야 한다"
+            );
+        }
+    }
+}

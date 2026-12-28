@@ -1,0 +1,30 @@
+[package]
+name = "klaw-num"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "수치·과태료 추출 (ksem/karith.py, ksem/kfine.py, ksem/kcap.py 포팅)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_num"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-num"
+path = "src/main.rs"
+
+[dependencies]
+fancy-regex.workspace = true
+klaw-spec.workspace = true
+klaw-xml.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true

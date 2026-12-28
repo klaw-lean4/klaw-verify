@@ -1,0 +1,1493 @@
+//! 워크스페이스 공용 경량 Rust 토큰 스트림 정규화 SHA-256 해시 생성기 (`build.rs` 공유 모듈, `#38`).
+//!
+//! ## 과소 무효화 금지 원칙 (`INV-03`, `INV-05`, `INV-06`)
+//! - **낡은 캐시 재사용 절대 금지**: 소스·매니페스트·툴체인·잠금 파일 중 어느 하나라도 누락되거나 읽기에 실패하면 빈 문자열 폴백 없이 즉시 패닉해 빌드를 중단한다 (`INV-03`).
+//! - **의심 시 영향 범위 한정 과잉 무효화**:
+//!   - Rust 토큰화 또는 `#[cfg(test)]` 필터가 비표준 구문을 안전하게 해석할 수 없으면 파일 전체 원문(`RAW\0<src>`)을 해시에 반영해 거짓 적중(과소 무효화)을 원천 차단한다.
+//!   - `#[cfg(test)]`·`#[cfg(all(..., test, ...))]`·`#[cfg_attr(test, ...)]` 만 제거/치환하며, `#[cfg(any(test, ...))]`·`#[cfg(not(test))]` 처럼 프로덕션 빌드에 포함될 가능성이 조금이라도 있는 조건부 코드는 보수적으로 유지한다.
+//!   - TOML(`Cargo.toml`) 정규화는 따옴표(`"..."`, `'...'`, `"""..."""`, `'''...'''`) 내부 공백·개행·`#` 문자를 무손실 보존하고 문자열 바깥의 `#` 주석(인라인 포함)·`CRLF -> LF`·빈 줄·줄 앞뒤 공백만 제거한다.
+//!   - 워크스페이스 `Cargo.lock` 은 대상 크레이트(`Cargo.lock#<pkg>`)의 전이적 의존 클로저만 추출해 해시하되, 잠금 파일에서 대상 패키지를 찾지 못하면 잠금 파일 전체 정규화 텍스트로 폴백해 과소 무효화를 차단한다.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 표준 크레이트(`crates/<pkg>/`)가 해시에 반드시 포함해야 하는 공통 빌드 메타 파일 목록 (`#38` Round 2 B-NB1).
+/// - 크레이트 `Cargo.toml`, 워크스페이스 루트 `Cargo.toml`, `rust-toolchain.toml`,
+///   `crates/buildsig.rs`, 크레이트 `build.rs`, 그리고 크레이트별 전이 의존 클로저 가상 스펙 `../../Cargo.lock#<pkg>`.
+#[allow(dead_code)]
+pub fn push_common_crate_build_meta(rels: &mut Vec<String>, crate_pkg: &str) {
+    rels.push("Cargo.toml".to_string());
+    rels.push("../../Cargo.toml".to_string());
+    rels.push("../../rust-toolchain.toml".to_string());
+    rels.push("../buildsig.rs".to_string());
+    rels.push("build.rs".to_string());
+    rels.push(format!("../../Cargo.lock#{crate_pkg}"));
+}
+
+#[allow(dead_code)]
+pub fn hash_str(s: &str, prefix: &str) -> String {
+    let mut hasher = Sha256State::new();
+    hasher.update(b"klaw-buildsig-str-sha256-v3\0");
+    update_len_prefixed(&mut hasher, prefix.as_bytes());
+    update_len_prefixed(&mut hasher, s.as_bytes());
+    let hex = hasher.finalize_hex();
+    format!("{prefix}_{}", &hex[..32])
+}
+
+#[allow(dead_code)]
+pub fn hash_files(base: &Path, files: &[&str], prefix: &str) -> String {
+    if files.is_empty() {
+        panic!(
+            "buildsig: empty file list for prefix {prefix} under {}",
+            base.display()
+        );
+    }
+    let mut hasher = Sha256State::new();
+    hasher.update(b"klaw-buildsig-files-sha256-v3\0");
+    update_len_prefixed(&mut hasher, prefix.as_bytes());
+    for spec in files {
+        let (rel_file, lock_pkg) = match spec.split_once('#') {
+            Some((f, pkg)) if f.ends_with("Cargo.lock") && !pkg.is_empty() => (f, Some(pkg)),
+            _ => (*spec, None),
+        };
+        let p = base.join(rel_file);
+        // 파일 존재 여부와 무관하게 항상 rerun 트리거를 먼저 등록해 누락·생성 모두 재실행을 보장한다.
+        println!("cargo:rerun-if-changed={}", p.display());
+        let src = fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("buildsig: failed to read {}: {e}", p.display()));
+        let rel_file_norm = rel_posix(Path::new(rel_file));
+        let (key_norm, norm) = if let Some(pkg) = lock_pkg {
+            (
+                format!("{rel_file_norm}#{pkg}"),
+                extract_crate_lock_closure(&src, pkg),
+            )
+        } else if rel_file_norm.ends_with(".toml") || rel_file_norm.ends_with(".lock") {
+            (rel_file_norm, strip_toml_comments(&src))
+        } else {
+            (rel_file_norm, normalize_rust_tokens(&src))
+        };
+        update_len_prefixed(&mut hasher, key_norm.as_bytes());
+        hasher.update(&[0u8]);
+        update_len_prefixed(&mut hasher, norm.as_bytes());
+        hasher.update(&[0xffu8]);
+    }
+    let hex = hasher.finalize_hex();
+    format!("{prefix}_{}", &hex[..32])
+}
+
+fn update_len_prefixed(hasher: &mut Sha256State, data: &[u8]) {
+    hasher.update(&(data.len() as u64).to_le_bytes());
+    hasher.update(data);
+}
+
+#[allow(dead_code)]
+pub fn collect_rs_rel(base: &Path, dir_rel: &str, exclude_rels: &[&str]) -> Vec<String> {
+    let root_dir = base.join(dir_rel);
+    println!("cargo:rerun-if-changed={}", root_dir.display());
+    let mut paths = Vec::new();
+    collect_rs_files(&root_dir, &mut paths);
+    let mut rels: Vec<String> = paths
+        .into_iter()
+        .map(|p| {
+            let rel = p.strip_prefix(base).unwrap_or_else(|e| {
+                panic!(
+                    "buildsig: {} is not under {}: {e}",
+                    p.display(),
+                    base.display()
+                )
+            });
+            rel_posix(rel)
+        })
+        .filter(|rel| !exclude_rels.contains(&rel.as_str()))
+        .collect();
+    rels.sort();
+    rels.dedup();
+    if rels.is_empty() {
+        panic!(
+            "buildsig: no Rust source files found under {}",
+            root_dir.display()
+        );
+    }
+    rels
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let rd = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("buildsig: failed to read directory {}: {e}", dir.display()));
+    for ent in rd {
+        let ent = ent.unwrap_or_else(|e| {
+            panic!("buildsig: directory entry error in {}: {e}", dir.display())
+        });
+        let p = ent.path();
+        if p.is_dir() {
+            println!("cargo:rerun-if-changed={}", p.display());
+            collect_rs_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn strip_rust_for_hash(src: &str) -> String {
+    normalize_rust_tokens(src)
+}
+
+fn rel_posix(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// `Cargo.lock` 에서 `root_pkg` 의 전이적 의존 클로저(`name\tversion\tsource\tchecksum\tdeps`)만 결정적으로 추출한다.
+/// - 무관한 형제 크레이트(예: `klaw-gpu`, `klaw-impact`) 전용 의존 변경에는 해시가 흔들리지 않고,
+///   `root_pkg` 가 직·간접으로 링크하는 로컬/외부 의존성 변경에는 즉시 회전한다.
+/// - 만약 `Cargo.lock` 에서 `root_pkg` 엔트리를 찾지 못하면 과소 무효화 방지를 위해
+///   `strip_toml_comments(lock_src)` 전체로 안전 폴백한다 (`INV-03`).
+#[allow(dead_code)]
+pub fn extract_crate_lock_closure(lock_src: &str, root_pkg: &str) -> String {
+    #[derive(Default)]
+    struct LockPkg {
+        name: String,
+        version: String,
+        source: String,
+        checksum: String,
+        deps: Vec<String>,
+    }
+
+    let cleaned = strip_toml_comments(lock_src);
+    let mut pkgs: Vec<LockPkg> = Vec::new();
+    let mut cur: Option<LockPkg> = None;
+    let mut in_deps = false;
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if let Some(p) = cur.take() {
+                if !p.name.is_empty() {
+                    pkgs.push(p);
+                }
+            }
+            cur = Some(LockPkg::default());
+            in_deps = false;
+            continue;
+        }
+        let Some(p) = cur.as_mut() else {
+            continue;
+        };
+        if in_deps {
+            if line.starts_with(']') {
+                in_deps = false;
+                continue;
+            }
+            for item in line.split(',') {
+                if let Some(s) = item
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|x| x.strip_suffix('"'))
+                {
+                    let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
+                    if !dep_name.is_empty() {
+                        p.deps.push(dep_name);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(v) = extract_toml_str_kv(line, "name") {
+            p.name = v.to_string();
+        } else if let Some(v) = extract_toml_str_kv(line, "version") {
+            p.version = v.to_string();
+        } else if let Some(v) = extract_toml_str_kv(line, "source") {
+            p.source = v.to_string();
+        } else if let Some(v) = extract_toml_str_kv(line, "checksum") {
+            p.checksum = v.to_string();
+        } else if let Some(rest) = strip_toml_key_eq(line, "dependencies") {
+            if let Some(after_open) = rest.strip_prefix('[') {
+                if let Some(inner) = after_open.strip_suffix(']') {
+                    for item in inner.split(',') {
+                        if let Some(s) = item
+                            .trim()
+                            .strip_prefix('"')
+                            .and_then(|x| x.strip_suffix('"'))
+                        {
+                            let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
+                            if !dep_name.is_empty() {
+                                p.deps.push(dep_name);
+                            }
+                        }
+                    }
+                } else {
+                    for item in after_open.split(',') {
+                        if let Some(s) = item
+                            .trim()
+                            .strip_prefix('"')
+                            .and_then(|x| x.strip_suffix('"'))
+                        {
+                            let dep_name = s.split_whitespace().next().unwrap_or(s).to_string();
+                            if !dep_name.is_empty() {
+                                p.deps.push(dep_name);
+                            }
+                        }
+                    }
+                    in_deps = true;
+                }
+            }
+        }
+    }
+    if let Some(p) = cur.take() {
+        if !p.name.is_empty() {
+            pkgs.push(p);
+        }
+    }
+
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, p) in pkgs.iter().enumerate() {
+        by_name.entry(p.name.clone()).or_default().push(idx);
+    }
+    if !by_name.contains_key(root_pkg) {
+        return format!("FALLBACK_FULL_LOCK\n{cleaned}");
+    }
+
+    let mut visited_names: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited_names.insert(root_pkg.to_string());
+    queue.push_back(root_pkg.to_string());
+    while let Some(nm) = queue.pop_front() {
+        if let Some(indices) = by_name.get(&nm) {
+            for &idx in indices {
+                for dep in &pkgs[idx].deps {
+                    if visited_names.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rows: Vec<String> = Vec::new();
+    for nm in visited_names {
+        if let Some(indices) = by_name.get(&nm) {
+            for &idx in indices {
+                let p = &pkgs[idx];
+                let mut sorted_deps = p.deps.clone();
+                sorted_deps.sort();
+                sorted_deps.dedup();
+                rows.push(format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    p.name,
+                    p.version,
+                    p.source,
+                    p.checksum,
+                    sorted_deps.join(",")
+                ));
+            }
+        }
+    }
+    rows.sort();
+    rows.join("\n")
+}
+
+fn strip_toml_key_eq<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    Some(rest)
+}
+
+fn extract_toml_str_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = strip_toml_key_eq(line, key)?;
+    rest.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// TOML/`Cargo.lock` 주석·공백 정규화기 (`#38` Round 2 A-NB1, B-NB2).
+/// - 단일·다중 줄 문자열(`"..."`, `'...'`, `"""..."""`, `'''...'''`) 내부 공백·개행·`#` 문자는 무손실 보존해
+///   다중 줄 문자열 선두 공백 차이(`"""\n  hello\n"""` vs `"""\nhello\n"""`) 충돌을 방지한다 (`INV-06`).
+/// - 문자열 바깥의 `#` 주석(전체 줄 및 인라인 주석)·`CRLF -> LF`·빈 줄을 제거하고,
+///   구분자(`=`, `,`, `[`, `]`, `{`, `}`) 주변의 비의미 공백을 정규화한다.
+/// - 닫히지 않은 문자열 등 비정상 TOML 은 `RAW\0<norm_lf>` 로 안전 폴백한다.
+#[allow(dead_code)]
+pub fn strip_toml_comments(src: &str) -> String {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let norm_lf = src.replace("\r\n", "\n");
+    let bytes = norm_lf.as_bytes();
+    let mut cleaned = String::with_capacity(norm_lf.len());
+    let mut i = 0usize;
+    let mut line_buf = String::new();
+    let mut in_multiline = false;
+
+    let flush_line = |line: &mut String, out: &mut String, keep_raw_ws: bool| {
+        if keep_raw_ws {
+            out.push_str(line);
+            out.push('\n');
+        } else {
+            let norm_line = collapse_toml_unquoted_ws(line);
+            if !norm_line.is_empty() {
+                out.push_str(&norm_line);
+                out.push('\n');
+            }
+        }
+        line.clear();
+    };
+
+    while i < bytes.len() {
+        // """ ... """ 다중 줄 기본 문자열
+        if bytes[i..].starts_with(b"\"\"\"") {
+            line_buf.push_str("\"\"\"");
+            i += 3;
+            in_multiline = true;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                    if i < bytes.len() {
+                        let next_ch = norm_lf[i..].chars().next().unwrap();
+                        if next_ch == '\n' {
+                            flush_line(&mut line_buf, &mut cleaned, true);
+                        } else {
+                            line_buf.push(next_ch);
+                        }
+                        i += next_ch.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    while i + 3 < bytes.len() && bytes[i + 3] == b'"' {
+                        line_buf.push('"');
+                        i += 1;
+                    }
+                    line_buf.push_str("\"\"\"");
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    flush_line(&mut line_buf, &mut cleaned, true);
+                    i += 1;
+                } else {
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return format!("RAW\0{norm_lf}");
+            }
+            continue;
+        }
+
+        // ''' ... ''' 다중 줄 리터럴 문자열
+        if bytes[i..].starts_with(b"'''") {
+            line_buf.push_str("'''");
+            i += 3;
+            in_multiline = true;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"'''") {
+                    while i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+                        line_buf.push('\'');
+                        i += 1;
+                    }
+                    line_buf.push_str("'''");
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    flush_line(&mut line_buf, &mut cleaned, true);
+                    i += 1;
+                } else {
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return format!("RAW\0{norm_lf}");
+            }
+            continue;
+        }
+
+        // "..." 단일 줄 기본 문자열
+        if bytes[i] == b'"' {
+            line_buf.push('"');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    line_buf.push('\\');
+                    i += 1;
+                    if i >= bytes.len() {
+                        return format!("RAW\0{norm_lf}");
+                    }
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                } else if bytes[i] == b'"' {
+                    line_buf.push('"');
+                    i += 1;
+                    closed = true;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    return format!("RAW\0{norm_lf}");
+                } else {
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return format!("RAW\0{norm_lf}");
+            }
+            continue;
+        }
+
+        // '...' 단일 줄 리터럴 문자열
+        if bytes[i] == b'\'' {
+            line_buf.push('\'');
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    line_buf.push('\'');
+                    i += 1;
+                    closed = true;
+                    break;
+                } else if bytes[i] == b'\n' {
+                    return format!("RAW\0{norm_lf}");
+                } else {
+                    let ch = norm_lf[i..].chars().next().unwrap();
+                    line_buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return format!("RAW\0{norm_lf}");
+            }
+            continue;
+        }
+
+        // 문자열 바깥 주석 (전체 줄 및 인라인 `#`)
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'\n' {
+            flush_line(&mut line_buf, &mut cleaned, in_multiline);
+            in_multiline = false;
+            i += 1;
+            continue;
+        }
+
+        let ch = norm_lf[i..].chars().next().unwrap();
+        line_buf.push(ch);
+        i += ch.len_utf8();
+    }
+    if !line_buf.is_empty() {
+        flush_line(&mut line_buf, &mut cleaned, in_multiline);
+    }
+    cleaned
+}
+
+fn collapse_toml_unquoted_ws(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    let mut prev_ws = false;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\"\"\"") {
+            out.push_str(&trimmed[i..]);
+            break;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            out.push_str(&trimmed[i..]);
+            break;
+        }
+        if bytes[i] == b'"' {
+            prev_ws = false;
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = trimmed[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let esc = trimmed[i..].chars().next().unwrap();
+                    out.push(esc);
+                    i += esc.len_utf8();
+                } else if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            prev_ws = false;
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = trimmed[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch.is_whitespace() {
+            prev_ws = true;
+        } else {
+            if prev_ws
+                && !out.ends_with(['=', '[', ']', '{', '}', ','])
+                && !matches!(ch, '=' | '[' | ']' | '{' | '}' | ',')
+            {
+                out.push(' ');
+            }
+            prev_ws = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tok<'a> {
+    Ident(&'a str),
+    Punct(&'a str),
+    Literal(&'a str),
+}
+
+impl<'a> Tok<'a> {
+    fn as_str(self) -> &'a str {
+        match self {
+            Tok::Ident(s) | Tok::Punct(s) | Tok::Literal(s) => s,
+        }
+    }
+}
+
+/// 주석·비의미 공백·`#[cfg(test)]`/`#[cfg(all(test, ...))]`/`#[cfg_attr(test, ...)]` 를 토큰 단위로 제거하고,
+/// 토큰 경계를 단일 공백으로 분리해 직렬화한다. 토큰화 불가 시 원문 바이트(`RAW\0<src>`)로 안전 폴백한다.
+///
+/// *참고 (`INV-06`)*: 중첩 제네릭 닫힘 `Vec<Vec<u8>>` 대 `Vec<Vec<u8> >` 는 Rust 렉서 규칙과 동일하게
+/// 각각 `>>` 단일 연산자 토큰과 `>` `>` 두 토큰으로 구분 직렬화된다(과잉 무효화 방향만 발생, `rustfmt` 정준형은 `>>`).
+#[allow(dead_code)]
+pub fn normalize_rust_tokens(src: &str) -> String {
+    let Ok(tokens) = lex_rust_tokens(src) else {
+        return format!("RAW\0{src}");
+    };
+    let Ok(filtered) = filter_cfg_test_tokens(&tokens) else {
+        return format!("RAW\0{src}");
+    };
+    let mut out = String::with_capacity(src.len());
+    for (idx, tok) in filtered.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok.as_str());
+    }
+    out
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn prev_is_ident_byte(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let b = bytes[i - 1];
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+fn lex_rust_tokens(src: &str) -> Result<Vec<Tok<'_>>, ()> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // 줄 주석 //
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 중첩 블록 주석 /* ... */
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1i32;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return Err(());
+            }
+            continue;
+        }
+
+        // 원시 문자열: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if !prev_is_ident_byte(bytes, i) {
+            if let Some(end) = match_raw_string(bytes, i)? {
+                out.push(Tok::Literal(&src[i..end]));
+                i = end;
+                continue;
+            }
+        }
+
+        // 바이트 문자 리터럴: b'...'
+        if !prev_is_ident_byte(bytes, i)
+            && bytes[i] == b'b'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+        {
+            let end = match_char_literal(bytes, i + 1).ok_or(())?;
+            out.push(Tok::Literal(&src[i..end]));
+            i = end;
+            continue;
+        }
+
+        // 일반 문자열 / 바이트 문자열 / C 문자열: "...", b"...", c"..."
+        if bytes[i] == b'"'
+            || (!prev_is_ident_byte(bytes, i)
+                && (bytes[i] == b'b' || bytes[i] == b'c')
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'"')
+        {
+            let start = i;
+            if bytes[i] != b'"' {
+                i += 1;
+            }
+            i += 1; // 여는 "
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Err(());
+                    }
+                    let ch = src[i..].chars().next().ok_or(())?;
+                    i += ch.len_utf8();
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let ch = src[i..].chars().next().ok_or(())?;
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(());
+            }
+            out.push(Tok::Literal(&src[start..i]));
+            continue;
+        }
+
+        // 문자 리터럴 vs 라이프타임 ('a, 'static, '_)
+        if bytes[i] == b'\'' {
+            if let Some(end) = match_char_literal(bytes, i) {
+                out.push(Tok::Literal(&src[i..end]));
+                i = end;
+                continue;
+            }
+            if let Some(ch) = src[i + 1..].chars().next() {
+                if ch.is_alphabetic() || ch == '_' {
+                    let mut j = i + 1 + ch.len_utf8();
+                    while j < bytes.len() {
+                        let c = src[j..].chars().next().unwrap();
+                        if is_ident_char(c) {
+                            j += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(Tok::Literal(&src[i..j]));
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(Tok::Punct("'"));
+            i += 1;
+            continue;
+        }
+
+        let ch = src[i..].chars().next().ok_or(())?;
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if is_ident_char(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c = src[i..].chars().next().unwrap();
+                if is_ident_char(c) {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(Tok::Ident(&src[start..i]));
+            continue;
+        }
+
+        // 다중 문자 Rust 연산자 (최장 일치)
+        let rem = &src[i..];
+        let multi = [
+            "<<=", ">>=", "..=", "...", "&&", "||", "<<", ">>", "<=", ">=", "==", "!=", "->", "=>",
+            "::", "..", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+        ];
+        let mut matched_op = None;
+        for op in multi {
+            if rem.starts_with(op) {
+                matched_op = Some(op);
+                break;
+            }
+        }
+        if let Some(op) = matched_op {
+            out.push(Tok::Punct(op));
+            i += op.len();
+        } else {
+            let len = ch.len_utf8();
+            out.push(Tok::Punct(&src[i..i + len]));
+            i += len;
+        }
+    }
+    Ok(out)
+}
+
+fn match_raw_string(bytes: &[u8], i: usize) -> Result<Option<usize>, ()> {
+    let mut j = i;
+    if bytes[j] == b'b' || bytes[j] == b'c' {
+        j += 1;
+        if j >= bytes.len() {
+            return Ok(None);
+        }
+    }
+    if bytes[j] != b'r' {
+        return Ok(None);
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= bytes.len() || bytes[j] != b'"' {
+        return Ok(None);
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut ok = true;
+            for k in 0..hashes {
+                if j + 1 + k >= bytes.len() || bytes[j + 1 + k] != b'#' {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(Some(j + 1 + hashes));
+            }
+        }
+        j += 1;
+    }
+    Err(())
+}
+
+fn match_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 2 >= bytes.len() {
+        return None;
+    }
+    if bytes[i + 1] == b'\\' {
+        let mut j = i + 2;
+        while j < bytes.len() && j <= i + 16 {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else {
+        let s = std::str::from_utf8(&bytes[i + 1..]).ok()?;
+        let ch = s.chars().next()?;
+        if ch == '\'' || ch == '\n' || ch == '\r' {
+            return None;
+        }
+        let after = i + 1 + ch.len_utf8();
+        if after < bytes.len() && bytes[after] == b'\'' {
+            Some(after + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn filter_cfg_test_tokens<'a>(tokens: &[Tok<'a>]) -> Result<Vec<Tok<'a>>, ()> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // `#![cfg_attr(test, ...)]` 크레이트 내부 test 전용 속성은 속성 자체만 제거한다.
+        if let Some(inner_end) = match_inner_attr(tokens, i)? {
+            let inner = &tokens[i + 3..inner_end - 1];
+            if is_test_only_cfg_attr(inner) {
+                i = inner_end;
+                continue;
+            }
+            out.extend_from_slice(&tokens[i..inner_end]);
+            i = inner_end;
+            continue;
+        }
+        // 연속된 외부 속성 묶음(`#[derive(...)] #[cfg(test)] ...`) 전체를 한 단위로 검사한다.
+        if let Some(first_end) = match_outer_attr(tokens, i)? {
+            let mut attrs = vec![(i, first_end)];
+            let mut j = first_end;
+            while let Some(next_end) = match_outer_attr(tokens, j)? {
+                attrs.push((j, next_end));
+                j = next_end;
+            }
+            let any_test_cfg = attrs
+                .iter()
+                .any(|&(s, e)| is_test_only_cfg(&tokens[s + 2..e - 1]));
+            if any_test_cfg {
+                let in_generic_params = attr_inside_generic_params(tokens, i);
+                i = skip_annotated_item(tokens, j, in_generic_params)?;
+                continue;
+            }
+            for &(s, e) in &attrs {
+                let inner = &tokens[s + 2..e - 1];
+                if !is_test_only_cfg_attr(inner) {
+                    out.extend_from_slice(&tokens[s..e]);
+                }
+            }
+            i = j;
+            continue;
+        }
+        out.push(tokens[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// `#![ ... ]` 크레이트/모듈 내부 속성의 끝 인덱스를 반환한다.
+fn match_inner_attr(tokens: &[Tok<'_>], i: usize) -> Result<Option<usize>, ()> {
+    if i + 3 >= tokens.len() {
+        return Ok(None);
+    }
+    if tokens[i] != Tok::Punct("#")
+        || tokens[i + 1] != Tok::Punct("!")
+        || tokens[i + 2] != Tok::Punct("[")
+    {
+        return Ok(None);
+    }
+    let mut depth = 0i32;
+    let mut j = i + 2;
+    while j < tokens.len() {
+        match tokens[j] {
+            Tok::Punct("[") => depth += 1,
+            Tok::Punct("]") => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some(j + 1));
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Err(())
+}
+
+/// `#[ ... ]` 외부 속성(단 `#![ ... ]` 크레이트 내부 속성은 제외)의 끝 인덱스를 반환한다.
+fn match_outer_attr(tokens: &[Tok<'_>], i: usize) -> Result<Option<usize>, ()> {
+    if i + 2 >= tokens.len() {
+        return Ok(None);
+    }
+    if tokens[i] != Tok::Punct("#") || tokens[i + 1] != Tok::Punct("[") {
+        return Ok(None);
+    }
+    let mut depth = 0i32;
+    let mut j = i + 1;
+    while j < tokens.len() {
+        match tokens[j] {
+            Tok::Punct("[") => depth += 1,
+            Tok::Punct("]") => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(Some(j + 1));
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Err(())
+}
+
+fn is_test_only_pred(pred: &[Tok<'_>]) -> bool {
+    if pred == [Tok::Ident("test")] {
+        return true;
+    }
+    if pred.len() >= 4
+        && pred[0] == Tok::Ident("all")
+        && pred[1] == Tok::Punct("(")
+        && pred[pred.len() - 1] == Tok::Punct(")")
+    {
+        let all_inner = &pred[2..pred.len() - 1];
+        let mut depth = 0i32;
+        for slice in all_inner.split(|t| match t {
+            Tok::Punct("(") => {
+                depth += 1;
+                false
+            }
+            Tok::Punct(")") => {
+                depth -= 1;
+                false
+            }
+            Tok::Punct(",") if depth == 0 => true,
+            _ => false,
+        }) {
+            if is_test_only_pred(slice) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `cfg(test)` 또는 `cfg(all(..., test, ...))` 처럼 비-test 빌드에서 항상 비활성인 조건만 참을 반환한다.
+fn is_test_only_cfg(inner: &[Tok<'_>]) -> bool {
+    if inner.len() < 4
+        || inner[0] != Tok::Ident("cfg")
+        || inner[1] != Tok::Punct("(")
+        || inner[inner.len() - 1] != Tok::Punct(")")
+    {
+        return false;
+    }
+    is_test_only_pred(&inner[2..inner.len() - 1])
+}
+
+/// `cfg_attr(test, ...)` 또는 `cfg_attr(all(..., test, ...), ...)` 처럼 비-test 빌드에서
+/// 속성 자체가 완전히 사라지는 조건부 속성만 참을 반환한다 (`#38` Round 2 A-NB2).
+fn is_test_only_cfg_attr(inner: &[Tok<'_>]) -> bool {
+    if inner.len() < 6
+        || inner[0] != Tok::Ident("cfg_attr")
+        || inner[1] != Tok::Punct("(")
+        || inner[inner.len() - 1] != Tok::Punct(")")
+    {
+        return false;
+    }
+    let args = &inner[2..inner.len() - 1];
+    let mut depth = 0i32;
+    for (idx, tok) in args.iter().enumerate() {
+        match tok {
+            Tok::Punct("(" | "[" | "{") => depth += 1,
+            Tok::Punct(")" | "]" | "}") => depth -= 1,
+            Tok::Punct(",") if depth == 0 => {
+                return is_test_only_pred(&args[..idx]);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_top_item_keyword(tok: Tok<'_>) -> bool {
+    matches!(
+        tok,
+        Tok::Ident("fn")
+            | Tok::Ident("mod")
+            | Tok::Ident("struct")
+            | Tok::Ident("enum")
+            | Tok::Ident("union")
+            | Tok::Ident("trait")
+            | Tok::Ident("impl")
+            | Tok::Ident("type")
+            | Tok::Ident("const")
+            | Tok::Ident("static")
+            | Tok::Ident("use")
+            | Tok::Ident("extern")
+            | Tok::Ident("macro_rules")
+    )
+}
+
+/// `#[cfg(test)]` 속성 묶음이 제네릭 매개변수 목록(`<...>`) 안에 붙어 있는지 판정한다.
+///
+/// 예: `struct S<#[cfg(test)] T>`, `fn f<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>()`.
+/// 속성 위치에서 뒤로 훑어 같은 중첩 수준의 짝 없는 `<` 를 만나면 참이다. 이미 닫힌 제네릭
+/// 인수(예: 앞 경계의 `Into<Vec<u8>>`)는 역방향 깊이로 건너뛰고, 중첩 0에서 여는 `(`·`[`·`{`
+/// 또는 `;` 를 만나면 속성이 제네릭 목록 밖(함수 매개변수·구조체 필드·블록문 등)이므로 거짓이다.
+fn attr_inside_generic_params(tokens: &[Tok<'_>], attr_start: usize) -> bool {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut closed_angle = 0i32;
+    let mut k = attr_start;
+    while k > 0 {
+        k -= 1;
+        match tokens[k] {
+            Tok::Punct(")") => paren += 1,
+            Tok::Punct("]") => bracket += 1,
+            Tok::Punct("}") => brace += 1,
+            Tok::Punct("(") => {
+                if paren > 0 {
+                    paren -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct("[") => {
+                if bracket > 0 {
+                    bracket -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct("{") => {
+                if brace > 0 {
+                    brace -= 1;
+                } else {
+                    return false;
+                }
+            }
+            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 => closed_angle += 1,
+            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 => closed_angle += 2,
+            Tok::Punct("<") if paren == 0 && bracket == 0 && brace == 0 => {
+                if closed_angle > 0 {
+                    closed_angle -= 1;
+                } else {
+                    return true;
+                }
+            }
+            Tok::Punct("<<") if paren == 0 && bracket == 0 && brace == 0 => {
+                if closed_angle >= 2 {
+                    closed_angle -= 2;
+                } else {
+                    return true;
+                }
+            }
+            Tok::Punct(";") if paren == 0 && bracket == 0 && brace == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn skip_annotated_item(
+    tokens: &[Tok<'_>],
+    start: usize,
+    in_generic_params: bool,
+) -> Result<usize, ()> {
+    let mut j = start;
+    // 가시성 수식어 `pub` 또는 `pub(...)` 건너뛰기
+    if j < tokens.len() && tokens[j] == Tok::Ident("pub") {
+        j += 1;
+        if j < tokens.len() && tokens[j] == Tok::Punct("(") {
+            let mut d = 0i32;
+            while j < tokens.len() {
+                match tokens[j] {
+                    Tok::Punct("(") => d += 1,
+                    Tok::Punct(")") => {
+                        d -= 1;
+                        if d == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+    }
+    // 함수/아이템 수식어 건너뛰기 (`default`, `async`, `unsafe`, `extern "..."`)
+    while j < tokens.len() {
+        match tokens[j] {
+            Tok::Ident("default") | Tok::Ident("async") => j += 1,
+            Tok::Ident("unsafe") => j += 1,
+            Tok::Ident("extern") => {
+                if matches!(tokens.get(j + 1), Some(Tok::Ident("crate"))) {
+                    break;
+                }
+                j += 1;
+                if j < tokens.len() && matches!(tokens[j], Tok::Literal(_)) {
+                    j += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if j >= tokens.len() {
+        return Err(());
+    }
+
+    let is_const_block =
+        tokens[j] == Tok::Ident("const") && tokens.get(j + 1) == Some(&Tok::Punct("{"));
+    // 제네릭 매개변수 목록 안에서는 `const N: usize` 조차 항목 키워드가 아니라 테스트 전용 매개변수다.
+    let is_item_kw = !in_generic_params && is_top_item_keyword(tokens[j]) && !is_const_block;
+
+    // `let` 구문과 `const` 상수 선언(`const fn`/`const { ... }` 제외) 등은 반드시 최상위 `;` 에서 끝난다.
+    let must_end_with_semi = !in_generic_params
+        && match tokens[j] {
+            Tok::Ident("use") | Tok::Ident("type") | Tok::Ident("static") | Tok::Ident("let") => {
+                true
+            }
+            Tok::Ident("extern") if tokens.get(j + 1) == Some(&Tok::Ident("crate")) => true,
+            Tok::Ident("const") => {
+                let next = tokens.get(j + 1).copied();
+                !matches!(
+                    next,
+                    Some(Tok::Ident("fn"))
+                        | Some(Tok::Ident("unsafe"))
+                        | Some(Tok::Ident("async"))
+                        | Some(Tok::Ident("extern"))
+                        | Some(Tok::Punct("{"))
+                )
+            }
+            _ => false,
+        };
+    let is_macro_rules = tokens[j] == Tok::Ident("macro_rules");
+
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut angle = 0i32;
+    let is_type_alias = tokens[j] == Tok::Ident("type");
+    let mut in_expr = false;
+    let mut k = j;
+    while k < tokens.len() {
+        match tokens[k] {
+            Tok::Punct("(") => paren += 1,
+            Tok::Punct(")") => {
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && angle == 0
+                    && !must_end_with_semi
+                    && !is_item_kw
+                {
+                    // 후행 쉼표 없이 닫는 소괄호 직전에 끝나는 함수 매개변수·튜플 필드:
+                    // 바깥 `)` 는 소비하지 않고 반환한다.
+                    return Ok(k);
+                }
+                paren -= 1;
+                if paren < 0 {
+                    return Err(());
+                }
+            }
+            Tok::Punct("[") => bracket += 1,
+            Tok::Punct("]") => {
+                if bracket == 0
+                    && paren == 0
+                    && brace == 0
+                    && angle == 0
+                    && !must_end_with_semi
+                    && !is_item_kw
+                {
+                    return Ok(k);
+                }
+                bracket -= 1;
+                if bracket < 0 {
+                    return Err(());
+                }
+            }
+            Tok::Punct("{") => {
+                brace += 1;
+            }
+            Tok::Punct("}") => {
+                if brace == 0
+                    && paren == 0
+                    && bracket == 0
+                    && angle == 0
+                    && !must_end_with_semi
+                    && !is_item_kw
+                {
+                    // 후행 쉼표 없이 닫는 중괄호 직전에 끝나는 구조체 필드·열거형 변형·매치 암:
+                    // 바깥 컨테이너의 `}` 는 소비하지 않고 반환한다.
+                    return Ok(k);
+                }
+                brace -= 1;
+                if brace < 0 {
+                    return Err(());
+                }
+                if !must_end_with_semi && brace == 0 && paren == 0 && bracket == 0 && angle == 0 {
+                    if is_macro_rules && tokens.get(k + 1) == Some(&Tok::Punct(";")) {
+                        return Ok(k + 2);
+                    }
+                    if !is_item_kw {
+                        if matches!(
+                            tokens.get(k + 1),
+                            Some(
+                                Tok::Ident("else" | "as")
+                                    | Tok::Punct(
+                                        "."
+                                            | "?"
+                                            | "=>"
+                                            | "+"
+                                            | "/"
+                                            | "%"
+                                            | "^"
+                                            | "=="
+                                            | "!="
+                                            | "<="
+                                            | ">="
+                                            | ">"
+                                            | ">>"
+                                            | "+="
+                                            | "-="
+                                            | "*="
+                                            | "/="
+                                            | "%="
+                                            | "&="
+                                            | "|="
+                                            | "^="
+                                            | "<<="
+                                            | ">>="
+                                    )
+                            )
+                        ) {
+                            in_expr = true;
+                            k += 1;
+                            continue;
+                        }
+                        if tokens.get(k + 1) == Some(&Tok::Punct(",")) {
+                            return Ok(k + 2);
+                        }
+                    }
+                    return Ok(k + 1);
+                }
+            }
+            Tok::Ident("if" | "while" | "match" | "loop" | "return" | "break")
+                if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
+                in_expr = true;
+            }
+            Tok::Punct("=>") if paren == 0 && bracket == 0 && brace == 0 => {
+                angle = 0;
+                in_expr = true;
+            }
+            Tok::Punct("=")
+                if !is_type_alias
+                    && !in_generic_params
+                    && paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && angle == 0 =>
+            {
+                in_expr = true;
+            }
+            Tok::Punct("<")
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && (!in_expr
+                        || angle > 0
+                        || (k > j && tokens.get(k - 1) == Some(&Tok::Punct("::")))) =>
+            {
+                angle += 1;
+            }
+            Tok::Punct("<<")
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && (!in_expr
+                        || angle > 0
+                        || (k > j && tokens.get(k - 1) == Some(&Tok::Punct("::")))) =>
+            {
+                angle += 2;
+            }
+            Tok::Punct(">") if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle > 0 {
+                    angle -= 1;
+                } else if in_generic_params {
+                    // 제네릭 매개변수 목록을 닫는 짝 없는 `>`: 테스트 전용 매개변수는 여기서 끝나고
+                    // 뒤따르는 프로덕션 본문(`{ ... }` 등)은 소비하지 않고 반환한다.
+                    return Ok(k + 1);
+                }
+            }
+            Tok::Punct(">>") if paren == 0 && bracket == 0 && brace == 0 => {
+                if angle >= 2 {
+                    angle -= 2;
+                } else if in_generic_params {
+                    // `T = Vec<u8>>` 처럼 내부 제네릭 인수와 매개변수 목록의 `>` 가 한 `>>` 토큰으로
+                    // 뭉친 경우: 두 닫힘을 모두 넘겨 매개변수 목록 끝으로 반환한다.
+                    return Ok(k + 1);
+                } else {
+                    angle = (angle - 2).max(0);
+                }
+            }
+            Tok::Punct(",")
+                if !is_item_kw && paren == 0 && bracket == 0 && brace == 0 && angle == 0 =>
+            {
+                return Ok(k + 1);
+            }
+            Tok::Punct(";") if paren == 0 && bracket == 0 && brace == 0 => {
+                return Ok(k + 1);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Err(())
+}
+
+/// 외부 의존성 없는 표준 FIPS 180-4 SHA-256 구현 (`build.rs` 전용).
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256State {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (dst, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for (&wi, &ki) in w.iter().zip(Self::K.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for word in self.h {
+            for byte in word.to_be_bytes() {
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+}

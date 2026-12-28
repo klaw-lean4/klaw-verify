@@ -1,0 +1,23 @@
+[package]
+name = "klaw-impact"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "M4 반사실적 개정안 패치 적용 및 인용단절·위임고아 영향도 검증기"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_impact"
+path = "src/lib.rs"
+
+[dependencies]
+klaw-spec.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+klaw-xml.workspace = true

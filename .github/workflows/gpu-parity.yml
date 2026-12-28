@@ -1,0 +1,43 @@
+name: GPU Parity
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/klaw-gpu/**"]
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "gpu-parity-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  gpu-parity:
+    runs-on: [self-hosted, klaw-gpu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require NVIDIA / Vulkan GPU (no vacuous pass)
+        run: |
+          set -euo pipefail
+          if ! command -v nvidia-smi >/dev/null 2>&1; then
+            echo "ERROR: nvidia-smi not found on [self-hosted, klaw-gpu] runner (no vacuous pass, #955)" >&2
+            exit 1
+          fi
+          nvidia-smi -L
+          if command -v vulkaninfo >/dev/null 2>&1; then
+            vulkaninfo --summary | head -n 40
+          fi
+      - name: Run klaw-gpu parity tests
+        env:
+          # Force the wgpu/Vulkan backend and assert it actually initialized:
+          # without these, an adapter-init failure would let the parity tests
+          # pass vacuously on the CPU fallback (SKIPPED) despite nvidia-smi.
+          KLAW_GPU_BACKEND: wgpu
+          KLAW_ASSERT_BACKEND: wgpu
+        run: cargo test --locked -p klaw-gpu -- --nocapture

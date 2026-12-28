@@ -1,0 +1,28 @@
+[package]
+name = "klaw-gpu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley kernels with canonical SPPF DAG reconstruction and CPU fallback (#456)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-gpu"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck.workspace = true
+ksem-earley.workspace = true
+ksem-front.workspace = true
+libloading.workspace = true
+pollster.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+wgpu.workspace = true

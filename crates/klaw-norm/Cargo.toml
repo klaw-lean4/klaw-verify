@@ -1,0 +1,32 @@
+[package]
+name = "klaw-norm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "규범 IR 샤드 검사 (ksem/ksemcheck.py run_checks·group_conflicts 포팅)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_norm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-norm"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+klaw-rec.workspace = true

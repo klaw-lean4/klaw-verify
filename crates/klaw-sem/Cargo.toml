@@ -1,0 +1,30 @@
+[package]
+name = "klaw-sem"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "문장층 단계의 이음(ksemcheck.py sem_law·_worker 캐시·run_sem 합계·coverage·delegation_chains·propagate_junyong, klawc.py penalty_targets 포팅)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_sem"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-sem"
+path = "src/main.rs"
+
+[dependencies]
+indexmap.workspace = true
+klaw-knp.workspace = true
+klaw-rec.workspace = true
+klaw-xml.workspace = true
+ksem-front.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

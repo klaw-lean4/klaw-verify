@@ -1,0 +1,33 @@
+[package]
+name = "klaw-rec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "문장층 IR → 검사 레코드와 통계 (ksem/ksemcheck.py law_records·_stats·run_sem.absorb 포팅)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_rec"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-rec"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick.workspace = true
+fancy-regex.workspace = true
+indexmap.workspace = true
+klaw-knp.workspace = true
+klaw-xml.workspace = true
+md-5.workspace = true
+num-bigint.workspace = true
+num-integer.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zstd.workspace = true

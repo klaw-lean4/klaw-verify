@@ -1,0 +1,28 @@
+[package]
+name = "klaw-resolve"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "인용 링커 (ksem/klawc.py resolve·annex_refs 포팅)"
+license = "Apache-2.0"
+publish = false
+autobins = false
+
+[lib]
+name = "klaw_resolve"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-resolve"
+path = "src/main.rs"
+
+[dependencies]
+klaw-spec.workspace = true
+klaw-xml.workspace = true
+libc.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
