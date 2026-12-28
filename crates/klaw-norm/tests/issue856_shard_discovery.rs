@@ -95,6 +95,8 @@ fn nonregular_shard_names_are_rejected_not_double_counted_or_dropped() {
         "norm-.jsonl",
         "norm-03.JSONL",
         ".norm-00.jsonl",
+        "..norm-00.jsonl",
+        "...qty-00.jsonl",
         "NORM-00.jsonl",
         "qty-custom.jsonl",
     ] {
@@ -165,15 +167,87 @@ fn manifest_mismatch_missing_extra_and_truncated_shards_fail() {
     let _ = fs::remove_dir_all(&root);
 
     // 절단·교체: 이름 집합은 같지만 내용이 매니페스트 해시와 다르다.
+    // 디스크 내용은 그 자체로 유효한 0행 샤드이고 매니페스트만 1행을 주장하므로,
+    // 해시·행수·크기 대조를 끄면(뮤턴트 M4) 레코드 파서 오류 없이 통과해 버린다.
+    // 실패 사유가 매니페스트 불일치 진단인지까지 단언해 그 뮤턴트를 죽인다.
     let root = tmpdir("manifest_truncated");
     let shards = root.join("shards");
     fs::create_dir_all(&shards).unwrap();
-    fs::write(shards.join("norm-00.jsonl"), "{}\n").unwrap();
-    write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    write_manifest(&shards, &[("norm-00.jsonl", b"{\"x\":1}\n")]);
     let r = run(&shards, &root.join("out"));
     assert!(
         !r.status.success(),
         "매니페스트 해시와 다른 샤드 내용이 통과했다"
     );
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("샤드 내용이 매니페스트와 어긋난다"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_and_shard_symlinks_fail_closed() {
+    use std::os::unix::fs::symlink;
+    // 끊어진 _manifest.jsonl 심볼릭 링크: stat의 NotFound로 "매니페스트 없음"이
+    // 되어 침묵 통과하면 안 된다 (INV-03/05).
+    let root = tmpdir("manifest_dangling_link");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    symlink("missing-target", shards.join("_manifest.jsonl")).unwrap();
+    let r = run(&shards, &root.join("out"));
+    assert!(!r.status.success(), "끊어진 매니페스트 링크가 통과했다");
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("매니페스트가 일반 파일이 아니다"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // 외부의 유효한 매니페스트를 가리키는 링크도 생산자 계약(일반 파일) 밖이다.
+    let root = tmpdir("manifest_external_link");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    let external = root.join("external_manifest.jsonl");
+    write_manifest(&root, &[("norm-00.jsonl", b"")]);
+    fs::rename(root.join("_manifest.jsonl"), &external).unwrap();
+    symlink(&external, shards.join("_manifest.jsonl")).unwrap();
+    let r = run(&shards, &root.join("out"));
+    assert!(!r.status.success(), "링크 매니페스트가 통과했다");
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("매니페스트가 일반 파일이 아니다"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // 정규 이름 샤드 자체가 심볼릭 링크여도 따라가지 않고 거부한다.
+    let root = tmpdir("shard_link");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    let external = root.join("external_shard.jsonl");
+    fs::write(&external, "").unwrap();
+    symlink(&external, shards.join("norm-00.jsonl")).unwrap();
+    let r = run(&shards, &root.join("out"));
+    assert!(!r.status.success(), "링크 샤드가 통과했다");
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("샤드가 일반 파일이 아니다"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // 양성 대조: 일반 파일 샤드+매니페스트는 통과한다.
+    let root = tmpdir("manifest_regular");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+    let r = run(&shards, &root.join("out"));
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let _ = fs::remove_dir_all(&root);
 }

@@ -508,6 +508,35 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// INV-10 음성 대조: 비정규 jsonl 이름은 매니페스트에 실어 정당화하지 않는다.
+    /// `!regular` 검사를 끄면(뮤턴트 M5) 이 시험이 실패해야 한다.
+    #[test]
+    fn shards_manifest_rejects_nonregular_jsonl_names() {
+        for bad in [
+            "norm-backup.jsonl",
+            "norm-1.jsonl",
+            "norm-64.jsonl",
+            ".norm-00.jsonl",
+            "..norm-00.jsonl",
+            "NORM-00.JSONL",
+            "keep.jsonl",
+        ] {
+            let d = tmp_dir("nonregular");
+            fs::write(d.join("norm-00.jsonl"), "{\"a\":1}\n").unwrap();
+            fs::write(d.join(bad), "{\"a\":1}\n").unwrap();
+            let err = build_shards_manifest_from_dir(&d)
+                .expect_err(&format!("{bad} 가 매니페스트에 실렸다"));
+            assert!(err.contains("비정규 샤드"), "{bad}: {err}");
+            let _ = fs::remove_dir_all(&d);
+        }
+        // 양성 대조: 정규 이름만 있으면 매니페스트를 만든다.
+        let d = tmp_dir("regular_only");
+        fs::write(d.join("norm-00.jsonl"), "{\"a\":1}\n").unwrap();
+        let (_, entries) = build_shards_manifest_from_dir(&d).unwrap();
+        assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn stage0_repro_manifest_rejects_empty_duplicate_and_zero_byte_sem() {
         let d = tmp_dir("stage0_manifest");

@@ -941,10 +941,13 @@ fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
         let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        // 숨김 샤드(.norm-00.jsonl, ..norm-00.jsonl)도 소비자가 거부하는 잔류물이라
+        // 선행 점을 모두 떼고 판정한다. 무관한 *.jsonl(keep.jsonl)은 건드리지 않는다.
+        let base = name.trim_start_matches('.');
         let is_shard = ["norm-", "qty-", "def-", "dl-"]
             .iter()
-            .any(|pre| name.starts_with(pre))
-            && name.ends_with(".jsonl");
+            .any(|pre| base.starts_with(pre))
+            && base.ends_with(".jsonl");
         if is_shard {
             let p = e.path();
             std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;

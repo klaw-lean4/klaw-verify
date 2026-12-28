@@ -50,7 +50,8 @@ fn is_regular_shard_name(name: &str, prefix: &str) -> bool {
 /// 샤드로 보이는 이름인지 본다. 숨김 이름·대문자 접두사/확장자도 샤드 시도로 보고 침묵 제외하지 않는다.
 fn looks_like_shard_name(name: &str, prefix: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let base = lower.strip_prefix('.').unwrap_or(&lower);
+    // 선행 점이 몇 개든 숨김 샤드 시도로 본다 (..norm-00.jsonl 침묵 제외 금지).
+    let base = lower.trim_start_matches('.');
     base.starts_with(&format!("{prefix}-")) && base.ends_with(".jsonl")
 }
 
@@ -70,7 +71,10 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
                 .iter()
                 .map(|b| b.to_ascii_lowercase())
                 .collect();
-            let base: &[u8] = bytes.strip_prefix(b".").unwrap_or(&bytes);
+            let mut base: &[u8] = &bytes;
+            while let Some(rest) = base.strip_prefix(b".") {
+                base = rest;
+            }
             if base.starts_with(format!("{prefix}-").as_bytes()) && base.ends_with(b".jsonl") {
                 panic!("샤드 파일 이름이 UTF-8 이 아니다: {}", e.path().display());
             }
@@ -85,9 +89,11 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
                 e.path().display()
             );
         }
-        let md =
-            fs::metadata(e.path()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
-        if !md.is_file() {
+        // symlink_metadata(lstat)로 본다. fs::metadata(stat)는 심볼릭 링크를 따라가
+        // 생산자가 거부하는 링크 샤드를 정당화하고, 끊어진 링크는 NotFound로 가린다 (INV-05).
+        let md = fs::symlink_metadata(e.path())
+            .unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+        if !md.file_type().is_file() {
             panic!("샤드가 일반 파일이 아니다: {}", e.path().display());
         }
         v.push(e.path());
@@ -102,12 +108,16 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
 /// 종류가 통째로 빠지거나 파일이 추가·절단·교체된 입력은 여기서 오류로 드러난다.
 fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
     let manifest = dir.join("_manifest.jsonl");
-    let md = match fs::metadata(&manifest) {
+    // symlink_metadata(lstat)로 본다. fs::metadata(stat)는 끊어진 심볼릭 링크에서
+    // NotFound를 돌려줘 매니페스트가 없는 것으로 침묵 통과시키고(INV-03/05),
+    // 외부 파일을 가리키는 링크 매니페스트도 정당화한다. lstat의 NotFound만이
+    // 디렉터리 항목 자체의 부재를 뜻한다.
+    let md = match fs::symlink_metadata(&manifest) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
         Err(e) => panic!("{}: {e}", manifest.display()),
     };
-    if !md.is_file() {
+    if !md.file_type().is_file() {
         panic!("샤드 매니페스트가 일반 파일이 아니다: {}", manifest.display());
     }
     let text = fs::read_to_string(&manifest)
@@ -951,6 +961,19 @@ pub fn run_checks_dir(
             }
             input_snap.push(snap_from_md(t, p.clone(), &md));
             tasks.push((t, p));
+        }
+    }
+    // 잠금 대기 중 입력 디렉터리가 바뀌었을 수 있다. 사전 검사는 출력 디렉터리를
+    // 만들지 않고 거부하기 위한 것이고, 실제 작업 목록은 잠금 뒤에 다시 매니페스트와
+    // 대조해 확정한다. 사전 검사 뒤 교체·추가·절단된 샤드가 침묵 통과하지 않는다.
+    {
+        let discovered: Vec<PathBuf> = tasks.iter().map(|(_, p)| p.clone()).collect();
+        let has_manifest = validate_shard_manifest(sd, &discovered);
+        if discovered.is_empty() && !has_manifest {
+            panic!(
+                "샤드가 하나도 없고 생산자 매니페스트(_manifest.jsonl)도 없다 — 빈 디렉터리를 0건 성공으로 처리하지 않는다: {}",
+                sd.display()
+            );
         }
     }
     if tasks.is_empty() {
