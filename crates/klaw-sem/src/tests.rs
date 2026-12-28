@@ -981,3 +981,16 @@ fn batches_by_bytes_keeps_every_item_within_both_limits() {
     // 개수 상한 1 은 예전 `--window 1` 처럼 하나씩 처리한다.
     assert_eq!(batches_by_bytes(&sizes, 1, usize::MAX, |&b| b).len(), sizes.len());
 }
+
+/// #19 잔여: `context: "false"` 가 truthy 로 읽혀 일반 법령이 문맥 법령으로 접혔다.
+#[test]
+fn issue_19_context_false_spellings_are_not_context() {
+    for v in ["false", "False", " false ", "0", "no"] {
+        assert!(!is_ctx(&json!({"context": v})), "context={v:?} 는 문맥이 아니어야 함");
+    }
+    // 양성 대조
+    assert!(is_ctx(&json!({"context": true})));
+    assert!(is_ctx(&json!({"context": "true"})));
+    assert!(!is_ctx(&json!({})));
+    assert!(!is_ctx(&json!({"context": false})));
+}

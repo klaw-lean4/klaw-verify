@@ -2,7 +2,7 @@
 
 use crate::pyjson::{self, Style};
 use klaw_rec::rec::KnpTable;
-use klaw_rec::util::{truthy, R};
+use klaw_rec::util::R;
 use ksem_front::V;
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
@@ -284,7 +284,7 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
     let Some(at) = art.get("text").and_then(|v| v.as_str()) else {
         return true;
     };
-    if !truthy(art.get("no_sem")) {
+    if !flag_on(art.get("no_sem")) {
         if unit_may_be_affected_by_delta(at, filter) {
             return true;
         }
@@ -2066,7 +2066,7 @@ pub fn sem_article_with_ctx(
     let zero = Value::from(0);
     let a = key(art, "code")?;
     let at = text_of(art)?;
-    if !truthy(art.get("no_sem")) {
+    if !flag_on(art.get("no_sem")) {
         let ct = ksem_front::clean(at, true);
         if !ct.is_empty() {
             let rows = analyze_text_cached_with_ctx(&ct, ctx)?;
@@ -2144,13 +2144,11 @@ pub fn sem_article_with_ctx(
     Ok(out)
 }
 
-/// 표지 칸(`deleted`·`future`·`expired` 등)의 참 판정. 생산자는 불리언이나 날짜 배열을 쓰므로
-/// `"false"` 문자열이 참으로 읽히면 삭제·만료가 뒤집힌다 (#760 리뷰).
+/// 표지 칸(`deleted`·`future`·`expired`·`no_sem` 등)의 참 판정.
+/// 기준은 `klaw_rec::util::flag_on` 하나로 통일한다 (#760, #19): 거짓 표기
+/// 문자열(`"False"`·`" false "`·`"0"`·`"no"` 등)을 참으로 읽으면 삭제·만료가 뒤집힌다.
 pub fn flag_on(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::String(s)) => !s.is_empty() && s != "false",
-        other => truthy(other),
-    }
+    klaw_rec::util::flag_on(v)
 }
 
 /// 항(paras)까지 의미 분석에서 제외하는 조인가 (#103, INV-05).
@@ -2164,7 +2162,7 @@ pub fn art_no_sem_paras(art: &Value) -> bool {
     match art.get("no_sem_paras") {
         Some(v) => flag_on(Some(v)),
         None => {
-            truthy(art.get("no_sem"))
+            flag_on(art.get("no_sem"))
                 && art
                     .get("code")
                     .and_then(|c| c.as_i64())
@@ -5031,6 +5029,38 @@ mod tests {
             "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨"
         );
         assert!(!volatile(&law));
+    }
+
+    /// #19 잔여: 거짓 표기 변이(`False`·`FALSE`·` false`·`0`·`no`)가 참으로 읽혀
+    /// 삭제·만료가 뒤집히고, `no_sem: "false"` 가 truthy 로 읽혀 조문이 빠졌다.
+    #[test]
+    fn issue_19_false_spelling_flags_are_not_true() {
+        for v in [
+            "false", "False", "FALSE", " false ", "0", "0.0", "no", "No", "off", "",
+        ] {
+            assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
+        }
+        // 양성 대조: 참 표기·날짜 문자열·날짜 배열은 그대로 참이다.
+        for v in ["true", "True", "1", "yes", "2020-01-01"] {
+            assert!(flag_on(Some(&json!(v))), "flag_on({v:?}) 는 참이어야 함");
+        }
+        assert!(flag_on(Some(&json!([2020, 1, 1]))));
+        assert!(!flag_on(Some(&json!(false))));
+        assert!(!flag_on(None));
+        // no_sem 거짓 표기 조문은 분석에서 빠지지 않고, 참 표기는 빠진다.
+        let mk = |no_sem: Value| {
+            json!({
+                "id": "F19", "sha256": "x",
+                "articles": [{"code": 1000, "deleted": "False", "future": " no ",
+                    "no_sem": no_sem,
+                    "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []}]
+            })
+        };
+        let rows = sem_law(&mk(json!("false"))).expect("sem_law no_sem=false");
+        assert!(!rows.is_empty(), "`no_sem: \"false\"` 조문이 분석에서 빠지면 안 됨");
+        assert!(!volatile(&mk(json!("false"))));
+        let rows = sem_law(&mk(json!("true"))).expect("sem_law no_sem=true");
+        assert!(rows.is_empty(), "`no_sem: \"true\"` 조문은 분석에서 빠져야 함");
     }
 
     #[test]

@@ -68,11 +68,32 @@ pub fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// 표지 칸(`deleted`·`future`·`expired` 등)의 참 판정. klaw-sem `flag_on` 과 같은 기준을 쓴다:
-/// 생산자는 불리언이나 날짜 배열을 쓰므로 `"false"` 문자열을 참으로 읽으면 만료·삭제가 뒤집힌다 (#760).
+/// 표지 칸(`deleted`·`future`·`expired`·`no_sem`·`context` 등)의 참 판정.
+/// 생산자는 불리언이나 날짜 배열을 쓰므로 거짓 표기 문자열을 참으로 읽으면
+/// 삭제·만료가 뒤집힌다 (#760, #19). 공백·대소문자 변이와 `no`·`off`·수치 0
+/// 문자열까지 거짓으로 본다. 그 외 비어 있지 않은 문자열(참 표기·날짜 문자열 등)은
+/// 기존대로 참이다.
 pub fn flag_on(v: Option<&Value>) -> bool {
     match v {
-        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return false;
+            }
+            if t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("null")
+                || t.eq_ignore_ascii_case("none")
+            {
+                return false;
+            }
+            // "0"·"0.0" 같은 수치 0 문자열은 거짓, "1" 등은 참.
+            if let Ok(n) = t.parse::<f64>() {
+                return n != 0.0;
+            }
+            true
+        }
         other => truthy(other),
     }
 }

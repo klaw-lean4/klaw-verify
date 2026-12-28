@@ -331,7 +331,7 @@ fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &m
         if sem::flag_on(art.get("deleted")) || sem::art_future(art) {
             continue;
         }
-        if !klaw_rec::util::truthy(art.get("no_sem")) {
+        if !sem::flag_on(art.get("no_sem")) {
             if let Some(at) = art.get("text").and_then(|v| v.as_str()) {
                 let ct = ksem_front::clean(at, true);
                 if !ct.is_empty() {
@@ -512,7 +512,7 @@ fn for_each_law_gpu_batch<T: Send>(
 }
 
 fn is_ctx(l: &Value) -> bool {
-    klaw_rec::util::truthy(l.get("context"))
+    sem::flag_on(l.get("context"))
 }
 
 fn brief(l: &Value) -> LawBrief {
