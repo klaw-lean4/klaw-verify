@@ -2283,6 +2283,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut skip_samples: Vec<String> = Vec::new();
     let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
     for d in &detc_dirs {
+        let (seen0, unreadable0, skipped0) = (seen, unreadable, skipped);
         let ds = d
             .to_str()
             .ok_or_else(|| format!("--detc 경로가 UTF-8 이 아니다: {}", d.display()))?;
@@ -2383,19 +2384,19 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 }
             }
         }
-    }
-    // --detc 를 명시했는데 읽은 결정례가 0건이면 헌재 대조가 수행되지 않은 채
-    // 성공으로 끝난다. 빈 디렉터리·.xml 아닌 파일만·전건 읽기 실패를 모두
-    // 명시 오류로 멈춘다(INV-03, #24). 일부만 못 읽은 경우는 아래 경고로 남긴다.
-    if !detc_dirs.is_empty() && seen == 0 {
-        return Err(format!(
-            "--detc: 읽은 헌재결정례가 0건이다(읽지 못함 {unreadable}건, 건너뜀 {skipped}건) — 대조할 결정례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
-            detc_dirs
-                .iter()
-                .map(|d| d.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        // --detc 를 명시했는데 이 디렉터리에서 읽은 결정례가 0건이면 헌재 대조가
+        // 수행되지 않은 채 성공으로 끝난다. 빈 디렉터리·.xml 아닌 파일만·전건
+        // 읽기 실패를 모두 명시 오류로 멈추고, 서로소 디렉터리를 함께 줘도 다른
+        // 디렉터리의 seen 합산에 가려지지 않게 디렉터리별로 본다(INV-03, #24).
+        // 일부만 못 읽은 경우는 아래 경고로 남긴다.
+        if seen == seen0 {
+            return Err(format!(
+                "--detc: 읽은 헌재결정례가 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 결정례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
+                unreadable - unreadable0,
+                skipped - skipped0,
+                d.display()
+            ));
+        }
     }
     if unreadable > 0 || skipped > 0 {
         eprintln!(
@@ -4869,6 +4870,22 @@ mod tests {
         run_check(&a).unwrap();
         let stats = fs::read_to_string(d.join("stats.json")).unwrap();
         assert!(stats.contains("\"detc_seen\": 1"), "{stats}");
+
+        // 음성 6: 서로소 디렉터리 2개 중 하나만 비어도 다른 쪽 seen 합산에
+        // 가려지지 않고 오류다.
+        let detc_ok2 = root.join("detc_ok2");
+        fs::create_dir_all(&detc_ok2).unwrap();
+        fs::write(
+            detc_ok2.join("d1.xml"),
+            "<결정례><사건번호>2024헌가2</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>",
+        )
+        .unwrap();
+        let detc_empty2 = root.join("detc_empty2");
+        fs::create_dir_all(&detc_empty2).unwrap();
+        let (d, a) = mk("multi_detc_second_empty", vec![detc_ok2, detc_empty2]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
 
         let _ = fs::remove_dir_all(&root);
     }
