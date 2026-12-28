@@ -459,3 +459,57 @@ fn canon_keeps_noun_final_syllable_but_strips_endings() {
     assert_eq!(cond_atom("법인인 경우"), ("법인".to_string(), false));
     assert_eq!(cond_atom("공개한 경우").0, "공개");
 }
+
+#[test]
+fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
+    let mk = |arts: Value| {
+        json!({"id": "REG22", "name": "시험보수규정", "kind": "대통령령", "org": "",
+               "articles": arts})
+    };
+    let art = |code: i64, text: &str| {
+        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    };
+    // 양성: 법령 전체 약칭이 하나면 그 모법이 법령군이다.
+    let one = mk(json!([
+        art(1000, "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
+        art(2000, "법 제5조에 따라 수당을 지급한다.")
+    ]));
+    assert_eq!(law_ctx(&one, None, None).unwrap().fam, "국가공무원법");
+    // 음성: 조 한정 약칭이 먼저 나와도 법령 전체 모법으로 확정하지 않는다.
+    // 뒤 조의 법령 전체 약칭이 모법이다 (첫 적중 고정 방지).
+    let scoped_first = mk(json!([
+        art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+        art(2000, "「지방공무원법」(이하 이 조에서 \"법\"이라 한다) 제5조를 준용한다."),
+        art(3000, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다.")
+    ]));
+    assert_eq!(law_ctx(&scoped_first, None, None).unwrap().fam, "국가공무원법");
+    // 양성: 제1조 법령 전체 약칭은 뒤 조의 다른 법 약칭보다 우선한다.
+    let early = mk(json!([
+        art(1000, "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
+        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+    ]));
+    assert_eq!(law_ctx(&early, None, None).unwrap().fam, "국가공무원법");
+    // 음성: 제1·2조 정의 없이 서로 다른 법이 둘 다 법령 전체 약칭 \"법\"이면
+    // 첫 적중으로 확정하지 않고 자기 이름으로 격리한다.
+    let ambig = mk(json!([
+        art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+        art(3000, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."),
+        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+    ]));
+    assert_eq!(law_ctx(&ambig, None, None).unwrap().fam, "시험보수규정");
+    // 음성: 제1조 유일 인용이 목적 인용뿐이면 모법으로 확정하지 않는다.
+    let purpose = mk(json!([
+        art(1000, "이 영은 「국가공무원법」의 목적을 달성하기 위하여 필요한 사항을 규정함을 목적으로 한다.")
+    ]));
+    assert_eq!(law_ctx(&purpose, None, None).unwrap().fam, "시험보수규정");
+    // 양성: 제1조 위임 인용은 목적 문장 안에 있어도 모법이다.
+    let deleg = mk(json!([
+        art(1000, "이 영은 「국가공무원법」에서 위임된 사항과 그 시행에 필요한 사항을 규정함을 목적으로 한다.")
+    ]));
+    assert_eq!(law_ctx(&deleg, None, None).unwrap().fam, "국가공무원법");
+    // 양성: 목적 인용과 위임 인용이 함께 있으면 위임 쪽이 모법이다.
+    let both = mk(json!([
+        art(1000, "이 영은 「지방공무원법」의 목적을 달성하고 「국가공무원법」에서 위임된 사항을 규정함을 목적으로 한다.")
+    ]));
+    assert_eq!(law_ctx(&both, None, None).unwrap().fam, "국가공무원법");
+}
