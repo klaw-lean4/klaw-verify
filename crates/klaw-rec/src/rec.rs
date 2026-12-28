@@ -459,11 +459,47 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     static LAW_ALIAS_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
     let qrx = LAW_QUOTE_RX.get_or_init(|| fancy_regex::Regex::new(r"「([^」]{1,80})」").unwrap());
     let arx = LAW_ALIAS_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*[\(（]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*(?:[\(（][^)）]*[)）]\s*|[\[［][^\]］]*[\]］]\s*)*[\(\[（［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
     });
     // 약칭 후보는 첫 적중으로 확정하지 않는다 (#22): 조·항·호 한정 약칭은
     // 법령 전체 모법 선언이 아니고, 서로 다른 법의 법령 전체 약칭이 여럿이면
     // 제1·2조 정의만 우선하며 그 밖에는 모호로 격리한다.
+    // 닫는 낫표 직후 연속된 균형 괄호/대괄호 블록을 모두 건너뛴다.
+    // `(법률 제1000호)(이하 "법"이라 한다)의 목적…`처럼 블록이 겹쳐도,
+    // `(이하 "법"이라 한다.)`처럼 닫는 괄호 앞에 마침표·부연 절이 있어도
+    // 블록 뒤 꼬리로 목적 인용을 판정한다. 미닫힘 블록은 건너뛰지 않는다.
+    fn skip_bracket_blocks(after: &str) -> (Vec<&str>, &str) {
+        let mut blocks = Vec::new();
+        let mut rest = after;
+        loop {
+            let trimmed = rest.trim_start();
+            if !trimmed.starts_with(['(', '（', '[', '［']) {
+                return (blocks, trimmed);
+            }
+            let mut depth = 0i32;
+            let mut end = None;
+            for (i, ch) in trimmed.char_indices() {
+                match ch {
+                    '(' | '（' | '[' | '［' => depth += 1,
+                    ')' | '）' | ']' | '］' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(i + ch.len_utf8());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match end {
+                Some(e) => {
+                    blocks.push(&trimmed[..e]);
+                    rest = &trimmed[e..];
+                }
+                None => return (blocks, trimmed),
+            }
+        }
+    }
     let mut alias_fams: Vec<String> = Vec::new();
     let mut early_alias_fams: Vec<String> = Vec::new();
     let mut cands: Vec<String> = Vec::new();
@@ -492,13 +528,33 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 .filter(|ch| !ch.is_whitespace())
                 .take(10)
                 .collect();
+            // 단일 음절 접두(`부`·`과`·`위`)는 `목적부동산`·`목적과제`·
+            // `목적위반` 같은 복합명사까지 목적 인용으로 오판하므로
+            // 어절 단위 접두만 인정한다.
             let after_mokjeok = tail.strip_prefix("의목적");
             let mokjeok = match after_mokjeok {
-                Some(t) => t.is_empty() || t.starts_with(['을', '에', '달', '부', '과', '위']),
-                None => tail.starts_with("목적을달성") || tail.starts_with("목적달성") || tail.starts_with("목적에부합"),
+                Some(t) => {
+                    t.is_empty()
+                        || t.starts_with(['을', '에'])
+                        || ["달성", "부합", "과취지", "및취지", "구현", "실현"]
+                            .iter()
+                            .any(|p| t.starts_with(p))
+                }
+                None => {
+                    tail.starts_with("목적을달성")
+                        || tail.starts_with("목적달성")
+                        || tail.starts_with("목적에부합")
+                        || tail.starts_with("목적및취지")
+                        || tail.starts_with("목적구현")
+                        || tail.starts_with("목적실현")
+                }
             };
             let chwiji = match tail.strip_prefix("의취지") {
-                Some(t) => t.is_empty() || t.starts_with(['에', '를', '와', '부']),
+                Some(t) => {
+                    t.is_empty()
+                        || t.starts_with(['에', '를', '와'])
+                        || ["부합", "및목적", "과목적"].iter().any(|p| t.starts_with(p))
+                }
                 None => false,
             };
             mokjeok || chwiji
@@ -508,9 +564,19 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             if matches!(c.get(2).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
                 continue;
             }
-            // 제1조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
-            if code == 1000 && purpose_tail(&body[c.get(0).unwrap().end()..]) {
-                continue;
+            // 제1·2조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
+            // 약칭 정규식 매칭 끝(`한다|함`)이 아니라 닫는 낫표 뒤 연속
+            // 괄호 블록을 모두 건너뛴 꼬리로 판정한다. 제3조 이후 운용
+            // 조항의 약칭 선언은 목적 구절이 붙어도 법령 전체 약칭 근거로
+            // 유지한다(실제 모법 누락 방지).
+            if (1000..3000).contains(&code) {
+                if let Some(m) = c.get(1) {
+                    let quote_end = m.end() + '」'.len_utf8();
+                    let (_, rest) = skip_bracket_blocks(&body[quote_end..]);
+                    if purpose_tail(rest) {
+                        continue;
+                    }
+                }
             }
             if let Some(m) = c.get(1) {
                 let fk = family_key(m.as_str());
@@ -532,42 +598,20 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     // 닫는 낫표 뒤 괄호 삽입(`(이하 같다)`, 한정 약칭)이 있어도
                     // 그 뒤를 보고, 조·항·호·목·장·절·관·편 한정 약칭이 붙은
                     // 인용은 목적 구절이 없어도 제1조 후보에서 뺀다 (#123 blk-1).
-                    let after = body[c.get(0).unwrap().end()..].trim_start();
-                    let (paren_inner, rest) = if after.starts_with(['(', '（', '[', '［']) {
-                        let mut depth = 0i32;
-                        let mut end = None;
-                        for (i, ch) in after.char_indices() {
-                            match ch {
-                                '(' | '（' | '[' | '［' => depth += 1,
-                                ')' | '）' | ']' | '］' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        end = Some(i + ch.len_utf8());
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        match end {
-                            Some(e) => (Some(&after[..e]), &after[e..]),
-                            None => (None, after),
-                        }
-                    } else {
-                        (None, after)
-                    };
-                    if let Some(inner) = paren_inner {
+                    let (blocks, rest) =
+                        skip_bracket_blocks(&body[c.get(0).unwrap().end()..]);
+                    let scoped_alias = blocks.iter().any(|inner| {
                         let compact: String =
                             inner.chars().filter(|ch| !ch.is_whitespace()).collect();
-                        let scoped_alias = [
+                        [
                             "이조에서", "이항에서", "이호에서", "이목에서", "이장에서",
                             "이절에서", "이관에서", "이편에서",
                         ]
                         .iter()
-                        .any(|scope| compact.contains(scope));
-                        if scoped_alias {
-                            continue;
-                        }
+                        .any(|scope| compact.contains(scope))
+                    });
+                    if scoped_alias {
+                        continue;
                     }
                     if purpose_tail(rest) {
                         continue;
@@ -590,6 +634,11 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     if alias_fams.len() > 1 {
         if early_alias_fams.len() == 1 {
             return early_alias_fams.into_iter().next();
+        }
+        // 제1조 유일 인용(위임 등)은 조기 약칭이 없을 때 뒤 조 약칭이
+        // 몇 개든 우선한다(단독 약칭 1개일 때와 같은 규칙 — 비단조성 방지).
+        if early_alias_fams.is_empty() && cands.len() == 1 {
+            return cands.into_iter().next();
         }
         // 제1조 유일 인용이 약칭 후보 중 하나와 일치할 때만 그쪽으로 확정한다.
         if cands.len() == 1 && alias_fams.contains(&cands[0]) {
