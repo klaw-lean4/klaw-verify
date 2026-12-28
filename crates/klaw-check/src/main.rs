@@ -4849,6 +4849,8 @@ mod tests {
         let (_, a) = mk("txt_detc", vec![detc_txt]);
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        // .txt 파일은 건너뜀으로 세어 빈 디렉터리와 구분된다.
+        assert!(e.contains("건너뜀 1건"), "{e}");
 
         // 음성 5: 전부 읽지 못한 경우도 성공으로 접지 않는다.
         let detc_bad = root.join("detc_bad");
