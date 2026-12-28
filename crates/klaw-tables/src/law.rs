@@ -1239,7 +1239,7 @@ const READ_KEYS: [&str; 21] = [
 ];
 
 /// klaw-xml 이 실제로 내는 키. 오타 판정에서 제외한다(이 단계가 안 읽는 칸은 정상이다).
-const UPSTREAM_KEYS: [&str; 80] = [
+const UPSTREAM_KEYS: [&str; 81] = [
     "add_signals",
     "addendum",
     "addendum_date",
@@ -1283,6 +1283,7 @@ const UPSTREAM_KEYS: [&str; 80] = [
     "name",
     "no",
     "no_sem",
+    "no_sem_paras",
     "note_date",
     "note_detc",
     "old_version",

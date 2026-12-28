@@ -14,9 +14,10 @@ pub mod unit_cas;
 
 use sha2::{Digest, Sha256};
 
-/// 버전 해시 형식 표지. #19 에서 파일 경계 프레이밍과 `_meta.rows_sha256` 이
-/// 들어가 형식을 올렸다: 옛 캐시는 버전 불일치로 전면 무효화된다(과잉 무효화 허용).
-pub const SEM_FORMAT: &[u8] = b"sem-format-4";
+/// 버전 해시 형식 표지. #103(no_sem_paras 게이트)과 #19(파일 경계 프레이밍,
+/// `_meta.rows_sha256`)가 모두 들어가 형식을 올렸다: 옛 캐시는 버전 불일치로
+/// 전면 무효화된다(과잉 무효화 허용).
+pub const SEM_FORMAT: &[u8] = b"sem-format-5";
 
 /// 법령 id 는 출력 디렉터리의 파일 이름(`sem/<id>.jsonl`, `sem/_rec/<id>.pkl`)이 된다.
 /// 경로를 벗어나는 id 는 오류로 막는다 (#760).

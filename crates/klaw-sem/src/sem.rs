@@ -293,6 +293,10 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
             return true;
         }
     }
+    if art_no_sem_paras(art) {
+        // #103: 제외되는 항이 ΔR 거짓 미스를 만들지 않는다 (조 본문은 위에서 검사).
+        return false;
+    }
     let Some(paras) = art.get("paras").and_then(|v| v.as_array()) else {
         return true;
     };
@@ -667,6 +671,10 @@ fn law_surfaces_equiv(
         return true;
     };
     for art in arts {
+        if art_no_sem_paras(art) {
+            // #103: 분석에서 제외되는 이유·전문 표면이 TermTable 동치를 오격리하지 않는다.
+            continue;
+        }
         if let Some(at) = art.get("text").and_then(|v| v.as_str()) {
             let ct = ksem_front::clean(at, true);
             if !unit_surfaces_equiv(&ct, tbl, ref_tbl) {
@@ -2067,7 +2075,12 @@ pub fn sem_article_with_ctx(
             }
         }
     }
-    for para in list_of(art, "paras")? {
+    let paras = list_of(art, "paras")?;
+    if art_no_sem_paras(art) {
+        // #103: 이유·전문 항 전체 제외. list_of 형검증은 위에서 유지한다.
+        return Ok(out);
+    }
+    for para in paras {
         if flag_on(para.get("deleted")) {
             continue;
         }
@@ -2137,6 +2150,26 @@ pub fn flag_on(v: Option<&Value>) -> bool {
     match v {
         Some(Value::String(s)) => !s.is_empty() && s != "false",
         other => truthy(other),
+    }
+}
+
+/// 항(paras)까지 의미 분석에서 제외하는 조인가 (#103, INV-05).
+///
+/// 생산자(klaw-xml `Art.no_sem_paras`)가 명시하면 그 값을 `flag_on` 으로 읽는다
+/// (`"false"` 문자열 오판 방지, 명시 false 는 음성 대조로 존중).
+/// 키가 없는 구 생산자 JSONL 은 폴백으로 판정한다: `no_sem` 이면서 코드가
+/// 이유(19*SEC)..전문(20*SEC) 구간이면 항까지 제외해 반대의견 누수를 막고,
+/// 별표·서식·부록(6..8*SEC)은 기존대로 항을 분석한다.
+pub fn art_no_sem_paras(art: &Value) -> bool {
+    match art.get("no_sem_paras") {
+        Some(v) => flag_on(Some(v)),
+        None => {
+            truthy(art.get("no_sem"))
+                && art
+                    .get("code")
+                    .and_then(|c| c.as_i64())
+                    .is_some_and(|code| (1_900_000_000..=2_099_999_999).contains(&code))
+        }
     }
 }
 
@@ -9758,5 +9791,59 @@ mod tests {
         assert!(!sem_file_matches_default_table(&dir, "huge"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_103_no_sem_paras_reason_fulltext_excluded_annex_kept_inv10() {
+        // #103 가상 판결: 주문은 분석, 이유(19*SEC) 반대의견 항은 규범 레코드 0건.
+        let id = json!("PREC103");
+        let reason = json!({
+            "code": 1_900_000_000i64, "title": "이유", "text": "이유",
+            "deleted": false, "no_sem": true, "no_sem_paras": true,
+            "paras": [
+                {"no": 1, "text": "임대인은 보증금을 반환하여야 한다.", "items": [], "deleted": false},
+                {"no": 2, "text": "대법관 갑의 반대의견은 다음과 같다. 임대인은 보증금을 반환하여서는 아니 된다.", "items": [], "deleted": false}
+            ]
+        });
+        assert!(art_no_sem_paras(&reason));
+        assert!(sem_article(&id, &reason).unwrap().is_empty(), "이유 항 레코드 0건이어야 한다");
+
+        // 구 생산자 폴백: 키 없음 + no_sem + 19..20*SEC 구간이면 fail-closed 제외.
+        let mut old_reason = reason.clone();
+        old_reason.as_object_mut().unwrap().remove("no_sem_paras");
+        assert!(art_no_sem_paras(&old_reason), "구 JSONL 이유도 폴백으로 제외");
+        assert!(sem_article(&id, &old_reason).unwrap().is_empty());
+        let mut old_full = old_reason.clone();
+        old_full["code"] = json!(2_000_000_000i64);
+        assert!(art_no_sem_paras(&old_full), "전문(20*SEC) 폴백 제외");
+
+        // 음성 대조 1: 별표(6*SEC, no_sem=true, 키 없음)는 항 분석 유지.
+        let annex = json!({
+            "code": 600_000_000i64, "title": "기준표", "text": "기준표",
+            "deleted": false, "no_sem": true,
+            "paras": [{"no": 1, "text": "사업자는 안전기준을 준수하여야 한다.", "items": [], "deleted": false}]
+        });
+        assert!(!art_no_sem_paras(&annex));
+        assert!(!sem_article(&id, &annex).unwrap().is_empty(), "별표 항은 분석돼야 한다");
+
+        // 음성 대조 2: 명시 false / "false" 문자열은 제외하지 않는다.
+        let mut explicit_false = reason.clone();
+        explicit_false["no_sem_paras"] = json!(false);
+        assert!(!art_no_sem_paras(&explicit_false));
+        assert!(!sem_article(&id, &explicit_false).unwrap().is_empty());
+        let mut string_false = reason.clone();
+        string_false["no_sem_paras"] = json!("false");
+        assert!(!art_no_sem_paras(&string_false), "\"false\" 문자열 오판 금지");
+
+        // 양성 대조: 주문(1*SEC)은 기존대로 분석된다.
+        let order = json!({
+            "code": 100_000_000i64, "title": "주문", "text": "",
+            "deleted": false,
+            "paras": [{"no": 1, "text": "상고를 기각한다. 임대인은 보증금을 반환하여야 한다.", "items": [], "deleted": false}]
+        });
+        assert!(!sem_article(&id, &order).unwrap().is_empty());
+
+        // 캐시 무효화: SEM_FORMAT 상향 고정.
+        assert_eq!(crate::SEM_FORMAT, b"sem-format-5");
     }
 }
