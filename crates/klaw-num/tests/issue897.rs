@@ -576,7 +576,7 @@ fn issue897_7_call_streams_before_eof() {
 /// 8. `level_of` 의 종류 코드(유니코드 10진 숫자)·이름 접미사 앞뒤 공백 경계.
 #[test]
 fn issue897_8_level_of_code_and_name_suffix_boundaries() {
-    assert_eq!(laws::level_of(Some("C０００１"), "서울특별시 조례"), 5, "전각 숫자 코드가 조례가 아님");
+    assert_eq!(laws::level_of(Some("C０００１"), "서울특별시 조례"), 6, "전각 숫자 코드는 원문 C0001 이 아니라 조례(5)가 아님 (#20 생산자 계산)");
     assert_eq!(laws::level_of(Some("C０００２"), "서울특별시 규칙"), 6);
     assert_eq!(laws::level_of(None, "시험법 시행령 "), 2, "끝 공백 때문에 시행령이 아님");
     assert_eq!(laws::level_of(Some(""), "시험법 시행규칙\n"), 3);

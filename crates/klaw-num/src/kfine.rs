@@ -3,7 +3,7 @@
 
 use crate::frac::{dec_int, Frac};
 use crate::json::J;
-use crate::laws::{level_of, units, Article, Law};
+use crate::laws::{units, Article, Law};
 use crate::pyre::{back, fwd, int_sat, nchars, rm_ws, rstrip, sl, strip, tail};
 use crate::re;
 use num_bigint::BigInt;
@@ -1177,7 +1177,7 @@ impl<'a> Ctx<'a> {
                 byname.insert(k, i);
             }
         }
-        let levels = laws.iter().map(|l| level_of(l.kind.as_deref(), &l.name)).collect();
+        let levels = laws.iter().map(|l| l.hierarchy_level()).collect();
         Ctx { laws, byname, levels }
     }
 }

@@ -149,6 +149,9 @@ pub struct Law {
     pub prom_date: String,
     /// 효력 기한이 지난 단위 행 (#840).
     pub expired: Vec<ExpRow>,
+    /// 생산자(`klaw-xml`) 위계 `level` (#20). 결정례 9·별표 강제 위계처럼
+    /// 재계산으로 복원할 수 없는 값이 있어, 있으면 그대로 쓴다. 없으면 폴백 계산.
+    pub level: Option<i64>,
     pub articles: Vec<Article>,
     pub annexes: Vec<Annex>,
     /// sorted({a["code"] for a in articles if not a["deleted"]})
@@ -315,6 +318,12 @@ impl Law {
         };
         klaw_spec::RecordId::from_canonical_json(&payload)
             .expect("Law identity canonical JSON serialization must not fail")
+    }
+
+    /// 법령 위계: 생산자 `level` 이 있으면 그대로, 없으면 생산자 계산 폴백 (#20).
+    pub fn hierarchy_level(&self) -> i64 {
+        self.level
+            .unwrap_or_else(|| level_of(self.kind.as_deref(), &self.name))
     }
 
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
@@ -623,6 +632,16 @@ impl Law {
         };
         let old_version = identity_flag(v.get("old_version"), "법령 old_version");
         let expired = parse_expired(v.get("expired"));
+        // #20: 생산자 level 은 0..=9 정수만 받는다. 문자열·실수·범위 밖을
+        // 조용히 접으면 위계 비교가 뒤집힌 채 성공 처리된다(INV-03·INV-04).
+        let level = match v.get("level") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(i) if (0..=9).contains(&i) => Some(i),
+                _ => panic!("법령 level 은 0..=9 정수여야 한다: {}", n),
+            },
+            Some(other) => panic!("법령 level 은 0..=9 정수여야 한다: {}", other),
+        };
         // codes_sorted 도 units 와 같은 현행 범위다: 보조/연혁 문서와 조 전체가 만료된 코드는
         // 범위 전개(kfine)에 현행처럼 다시 들어오지 않게 뺀다 (#20 리뷰).
         if out_of_sem_scope(&doc, old_version) {
@@ -646,6 +665,7 @@ impl Law {
             mst: edition_of(v.get("mst"), "법령 mst"),
             prom_date: edition_of(v.get("prom_date"), "법령 prom_date"),
             expired,
+            level,
             articles,
             annexes,
             codes_sorted,
@@ -706,17 +726,18 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
     out
 }
 
+/// 생산자(`klaw-xml::kdocs`) 위계 표와 같은 순서 (#20). 부분열 검사가 이 순서를 탄다.
 const LEVEL: [(&str, i64); 17] = [
+    ("중앙선거관리위원회규칙", 3),
+    ("헌법재판소규칙", 3),
+    ("대법원규칙", 3),
+    ("감사원규칙", 3),
+    ("대통령령", 2),
+    ("국회규칙", 3),
+    ("총리령", 3),
     ("헌법", 0),
     ("법률", 1),
-    ("대통령령", 2),
-    ("총리령", 3),
     ("부령", 3),
-    ("대법원규칙", 3),
-    ("국회규칙", 3),
-    ("헌법재판소규칙", 3),
-    ("중앙선거관리위원회규칙", 3),
-    ("감사원규칙", 3),
     ("훈령", 4),
     ("예규", 4),
     ("고시", 4),
@@ -726,24 +747,23 @@ const LEVEL: [(&str, i64); 17] = [
     ("규칙", 6),
 ];
 
-/// `C` + 10진 숫자 4자리 종류 코드. #897: 파이썬 `\d` 가 받는 유니코드 숫자를 ASCII 로 옮겨 `C0001`(조례)과 견준다.
+/// `C` + 10진 숫자 4자리 종류 코드. 생산자와 같이 유니코드 10진 숫자도 코드로 보되,
+/// 조례 판정은 원문 `C0001` 과만 견준다 (#20).
 fn kind_code_level(kt: &str) -> Option<i64> {
     let cs: Vec<char> = kt.chars().collect();
-    if cs.len() != 5 || cs[0] != 'C' {
+    if cs.len() != 5 || cs[0] != 'C' || !cs[1..].iter().all(|&c| klaw_xml::py::is_decimal(c)) {
         return None;
     }
-    let mut digits = String::with_capacity(4);
-    for &c in &cs[1..] {
-        let d = klaw_xml::py::decimal_value(c)?;
-        digits.push(char::from_digit(d, 10)?);
-    }
-    Some(if digits == "0001" { 5 } else { 6 })
+    Some(if kt == "C0001" { 5 } else { 6 })
 }
 
-/// ksemcheck.level_of
+/// 생산자(`klaw-xml::kdocs::level_of`)와 같은 폴백 계산 (#20).
+/// 입력에 생산자 `level` 이 있으면 그 값을 쓰고, 없을 때만 이 계산으로 구한다.
 pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
-    let k = kind.unwrap_or("");
-    let kt = k.trim();
+    let kt = kind.unwrap_or("").trim();
+    if name == "대한민국헌법" || kt == "헌법" {
+        return 0;
+    }
     if let Some(v) = kind_code_level(kt) {
         return v;
     }
@@ -757,26 +777,23 @@ pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
     if let Some((_, v)) = LEVEL.iter().find(|(n, _)| *n == kt) {
         return *v;
     }
-    // 긴 이름부터 (sorted(key=len, reverse=True) 는 안정 정렬: 같은 길이는 표 순서)
-    let mut keys: Vec<(&str, i64)> = LEVEL.to_vec();
-    keys.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
-    for (n, v) in keys {
+    for (n, v) in LEVEL {
         if kt.contains(n) {
             return v;
         }
     }
-    // #897: 이름 끝의 공백·줄바꿈을 접미사 판정에 넣지 않는다.
-    let name = name.trim();
-    if name.ends_with("시행령") {
-        return 2;
+    let n = name.trim();
+    if n.ends_with("시행령") {
+        2
+    } else if n.ends_with("시행규칙") {
+        3
+    } else if n.ends_with("조례") {
+        5
+    } else if n.ends_with("법") || n.ends_with("법률") {
+        1
+    } else {
+        4
     }
-    if name.ends_with("시행규칙") {
-        return 3;
-    }
-    if name.ends_with("조례") {
-        return 5;
-    }
-    1
 }
 
 pub fn _unused(_: &Re) {}
@@ -791,6 +808,54 @@ mod level_tests {
         assert_eq!(level_of(Some("학교규칙"), "대학원 시행규칙"), 4);
         assert_eq!(level_of(Some("공단규정"), "인사규정"), 4);
         assert_eq!(level_of(Some("법률"), "민법"), 1);
+    }
+
+    #[test]
+    fn level_of_matches_producer_fallback() {
+        // #20: 생산자(klaw-xml) 계산과 같은 폴백이어야 한다.
+        assert_eq!(level_of(Some(""), "시험규정"), 4, "모르는 종류·이름은 4");
+        assert_eq!(level_of(None, "대한민국헌법"), 0, "헌법 이름은 0");
+        assert_eq!(level_of(Some(" 법률 "), "민법"), 1, "종류 앞뒤 공백 제거");
+        assert_eq!(level_of(Some(""), "시험법 시행령 "), 2, "이름 앞뒤 공백 제거");
+        assert_eq!(level_of(Some(""), "시험법"), 1, "법으로 끝나면 1");
+        assert_eq!(level_of(Some("C0001"), "서울특별시 조례"), 5);
+        assert_eq!(level_of(Some("C0002"), "서울특별시 규칙"), 6);
+    }
+
+    #[test]
+    fn producer_level_overrides_recompute() {
+        // #20: 결정례 level 9 는 종류·이름 재계산(1)으로 덮으면 안 된다.
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"id":"C1","name":"시험결정례","kind":"법률","level":9,"articles":[],"annexes":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::Law::from_value(&raw).hierarchy_level(), 9);
+        // level 이 없으면 생산자 계산 폴백(모르는 종류·이름은 4).
+        let bare: serde_json::Value = serde_json::from_str(
+            r#"{"id":"C2","name":"시험규정","kind":"","articles":[],"annexes":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::Law::from_value(&bare).hierarchy_level(), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "level 은 0..=9")]
+    fn producer_level_rejects_string() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"id":"C3","name":"시험법","kind":"법률","level":"9","articles":[],"annexes":[]}"#,
+        )
+        .unwrap();
+        let _ = super::Law::from_value(&raw);
+    }
+
+    #[test]
+    #[should_panic(expected = "level 은 0..=9")]
+    fn producer_level_rejects_out_of_range() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"id":"C4","name":"시험법","kind":"법률","level":10,"articles":[],"annexes":[]}"#,
+        )
+        .unwrap();
+        let _ = super::Law::from_value(&raw);
     }
 
     #[test]

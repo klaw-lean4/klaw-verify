@@ -1149,17 +1149,21 @@ fn parent_names(name: &str) -> Vec<String> {
     out
 }
 
+/// 생산자(`klaw-xml::kdocs::level_of`)와 같은 폴백 계산 (#20).
+/// 입력에 생산자 `level` 이 있으면 그 값을 쓰고, 없을 때만 이 계산으로 구한다.
 fn level_of(kind: &str, name: &str) -> i64 {
-    static R_CODE: OnceLock<Regex> = OnceLock::new();
-    let r_code = R_CODE.get_or_init(|| rx(r"^C\d{4}$"));
-    if r_code.is_match(kind) {
-        return if kind == "C0001" { 5 } else { 6 };
+    let kd = kind.trim();
+    if name == "대한민국헌법" || kd == "헌법" {
+        return 0;
     }
-    let kt = kind.trim();
-    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
-        || kt.starts_with("학교")
-        || kt.contains("공단")
-        || kt.contains("공공기관")
+    let cs: Vec<char> = kd.chars().collect();
+    if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| klaw_xml::py::is_decimal(c)) {
+        return if kd == "C0001" { 5 } else { 6 };
+    }
+    if matches!(kd, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kd.starts_with("학교")
+        || kd.contains("공단")
+        || kd.contains("공공기관")
     {
         return 4;
     }
@@ -1168,8 +1172,8 @@ fn level_of(kind: &str, name: &str) -> i64 {
         ("헌법재판소규칙", 3),
         ("대법원규칙", 3),
         ("감사원규칙", 3),
-        ("국회규칙", 3),
         ("대통령령", 2),
+        ("국회규칙", 3),
         ("총리령", 3),
         ("헌법", 0),
         ("법률", 1),
@@ -1183,25 +1187,32 @@ fn level_of(kind: &str, name: &str) -> i64 {
         ("규칙", 6),
     ];
     for &(k, v) in LEVELS {
-        if kind == k {
+        if kd == k {
             return v;
         }
     }
     for &(k, v) in LEVELS {
-        if kind.contains(k) {
+        if kd.contains(k) {
             return v;
         }
     }
-    if name.ends_with("시행령") {
-        return 2;
+    let n = name.trim();
+    if n.ends_with("시행령") {
+        2
+    } else if n.ends_with("시행규칙") {
+        3
+    } else if n.ends_with("조례") {
+        5
+    } else if n.ends_with("법") || n.ends_with("법률") {
+        1
+    } else {
+        4
     }
-    if name.ends_with("시행규칙") {
-        return 3;
-    }
-    if name.ends_with("조례") {
-        return 5;
-    }
-    1
+}
+
+/// 법령 위계: 생산자 `level` 이 있으면 그대로, 없으면 생산자 계산 폴백 (#20).
+fn law_level(l: &Law) -> i64 {
+    l.level.unwrap_or_else(|| level_of(&l.kind, &l.name))
 }
 
 fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<Rec>, usize, Vec<FailRec>) {
@@ -2005,7 +2016,7 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]
         }
     }
     let (recs, units_n, fails) = scan(laws, date, &paths);
-    let levels: HashMap<String, i64> = laws.iter().map(|l| (l.id_str(), level_of(&l.kind, &l.name))).collect();
+    let levels: HashMap<String, i64> = laws.iter().map(|l| (l.id_str(), law_level(l))).collect();
     let fam = families(laws, &recs);
     let (allows, caps) = compose(&recs, &levels);
     let by_id: HashMap<String, &Law> = laws.iter().map(|l| (l.id_str(), l)).collect();
@@ -2114,6 +2125,33 @@ pub fn main(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn level_of_matches_producer_fallback() {
+        // #20: 생산자(klaw-xml) 계산과 같은 폴백이어야 한다.
+        assert_eq!(super::level_of("", "시험규정"), 4, "모르는 종류·이름은 4");
+        assert_eq!(super::level_of("", "대한민국헌법"), 0, "헌법 이름은 0");
+        assert_eq!(super::level_of(" 법률 ", "민법"), 1, "종류 앞뒤 공백 제거");
+        assert_eq!(super::level_of("", "시험법 시행령 "), 2, "이름 앞뒤 공백 제거");
+        assert_eq!(super::level_of("", "시험법"), 1, "법으로 끝나면 1");
+        assert_eq!(super::level_of("C0001", "서울특별시 조례"), 5);
+        assert_eq!(super::level_of("C0002", "서울특별시 규칙"), 6);
+    }
+
+    #[test]
+    fn producer_level_overrides_recompute() {
+        // #20: 결정례 level 9 는 종류·이름 재계산(1)으로 덮으면 안 된다.
+        let case = crate::law::law_of(
+            r#"{"id":"C1","name":"시험결정례","kind":"법률","level":9,"articles":[]}"#,
+            false,
+        );
+        assert_eq!(super::law_level(&case), 9);
+        // level 이 없으면 생산자 계산 폴백(모르는 종류·이름은 4).
+        let bare = crate::law::law_of(
+            r#"{"id":"C2","name":"시험규정","kind":"","articles":[]}"#,
+            false,
+        );
+        assert_eq!(super::law_level(&bare), 4);
+    }
     use super::*;
 
     #[test]
