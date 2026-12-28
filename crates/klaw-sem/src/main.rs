@@ -909,6 +909,7 @@ fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
         o.get("kiwi-lib").map(String::as_str),
         o.contains_key("knp-collect"),
         o.get("ord-deleg").map(String::as_str),
+        o.get("knp-keep").map(String::as_str),
     )
 }
 
@@ -1301,16 +1302,25 @@ fn compute_knp_and_ord_env_sigs(o: &Opts, version: &str) -> Result<(String, Stri
     let _full_opt_sig = rec_opt_sig(o, version)?;
     let extra_ord_sig = match o.get("ord-deleg") {
         Some(p) if !p.is_empty() => {
-            klaw_rec::recpkl::opt_sig("", None, None, None, false, Some(p))?
+            klaw_rec::recpkl::opt_sig("", None, None, None, false, Some(p), None)?
         }
         _ => String::new(),
     };
     let knp_env_sig = if let Some(kp) = o.get("knp") {
-        let t_sig = klaw_rec::recpkl::opt_sig("", Some(kp), None, None, false, None)?;
+        let t_sig = klaw_rec::recpkl::opt_sig("", Some(kp), None, None, false, None, None)?;
         format!("knp-table:{t_sig}")
     } else if let Some(km) = o.get("kiwi-model") {
         let k_lib = o.get("kiwi-lib").map(String::as_str);
-        let k_sig = klaw_rec::recpkl::opt_sig("", None, Some(km), k_lib, false, None)?;
+        // --knp-keep 목록이 바뀌면 명사구 분석 범위가 달라지므로 환경 서명에도 넣는다 (#19).
+        let k_sig = klaw_rec::recpkl::opt_sig(
+            "",
+            None,
+            Some(km),
+            k_lib,
+            false,
+            None,
+            o.get("knp-keep").map(String::as_str),
+        )?;
         let (rm_ns, rg_ns) = klaw_knp::store::namespaces_with_lib(km, k_lib.map(Path::new));
         format!("kiwi-live:{k_sig}:rm={rm_ns}:rg={rg_ns}")
     } else {

@@ -133,6 +133,7 @@ pub fn safe_law_id(id: &str) -> bool {
 /// - 법령의 `sha256` 이 있고 `_meta.sha256` 과 같다 (없는 법령은 다른 법령의 캐시를 받아들이지 않는다)
 /// - `_meta.version` 이 `--sem-version` 과 같다
 /// - `_meta.rows` 가 정수이고 줄 경계로 끝난 본문 줄 수와 같다 (잘린 캐시를 거부한다, klaw-sem `read_cache_state` 와 같은 기준)
+/// - `_meta.rows_sha256` 이 본문 행 줄 바이트의 내용 해시와 같다 (같은 행 수 교체 캐시 거부, #19)
 /// - `_meta.ast` 가 `law_input_sig(law)` 와 같다 (다른 입력의 캐시를 거부한다)
 /// - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아니다
 pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
@@ -206,6 +207,7 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
         }
     }
     let mut res = vec![];
+    let mut rows_sha = util::SemRowsSha256::new();
     loop {
         line.clear();
         let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
@@ -215,10 +217,25 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
         if line.last() != Some(&b'\n') {
             return Err(format!("sem cache {}:{}: 줄 경계에서 잘린 캐시입니다", path.display(), res.len() + 2));
         }
+        rows_sha.update_line(&line);
         res.push(serde_json::from_slice(&line).map_err(|e| format!("sem row {}:{}: {e}", path.display(), res.len() + 2))?);
     }
     if res.len() as u64 != expect_rows {
         return Err(format!("sem cache {}: 행 수 불일치 (_meta.rows={expect_rows}, 실제={})", path.display(), res.len()));
+    }
+    // 행 내용 해시가 없거나 어긋나면 같은 행 수로 교체된 캐시로 보고 거부한다 (#19).
+    match meta.get("rows_sha256") {
+        Some(Value::String(expect)) if *expect == rows_sha.finish_hex() => {}
+        Some(Value::String(_)) => {
+            return Err(format!("sem cache {}: rows_sha256 불일치 (행 내용 교체 의심)", path.display()))
+        }
+        Some(_) => return Err("sem cache: _meta.rows_sha256 이 문자열이 아닙니다".into()),
+        None => {
+            return Err(format!(
+                "sem cache {}: _meta 에 rows_sha256(행 내용 해시)이 없습니다",
+                path.display()
+            ))
+        }
     }
     Ok(res)
 }
@@ -394,8 +411,19 @@ mod tests {
 
     fn sem_file(dir: &std::path::Path, meta: &Value, rows: &[Value]) -> std::path::PathBuf {
         let p = dir.join("L1.jsonl");
+        // 생산자처럼 행 내용 해시를 싣는다. 메타에 이미 있으면 그대로 둬
+        // 변조 시험(옛 해시 + 교체된 행)을 만들 수 있게 한다 (#19).
+        let mut meta = meta.clone();
+        if meta.get("rows_sha256").is_none() {
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+                .collect();
+            meta["rows_sha256"] =
+                json!(util::sem_rows_sha256(lines.iter().map(|l| l.as_bytes())));
+        }
         let mut s = String::new();
-        s.push_str(&serde_json::to_string(meta).unwrap());
+        s.push_str(&serde_json::to_string(&meta).unwrap());
         s.push('\n');
         for r in rows {
             s.push_str(&serde_json::to_string(r).unwrap());
@@ -532,6 +560,32 @@ mod tests {
             let p = sem_file(&d, &m, &[sem_row()]);
             assert!(err_of(read_sem(&p, &law, "v1")).contains("arts"), "{}", m["arts"]);
         }
+        // 음성 (#19): 같은 행 수로 다른 행으로 교체하면 rows_sha256 이 어긋난다
+        let orig_line = format!("{}\n", serde_json::to_string(&sem_row()).unwrap());
+        let mut m = good.clone();
+        m["rows_sha256"] = json!(util::sem_rows_sha256([orig_line.as_bytes()]));
+        let mut tampered = sem_row();
+        tampered["text"] = json!("다른 법령의 행이다.");
+        let p = sem_file(&d, &m, &[tampered]);
+        assert!(
+            err_of(read_sem(&p, &law, "v1")).contains("rows_sha256"),
+            "같은 행 수 교체 캐시를 받아들이면 안 됨"
+        );
+        // 양성 대조: 원래 행이면 같은 해시로 읽는다
+        let p = sem_file(&d, &m, &[sem_row()]);
+        assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
+        // 음성 (#19): rows_sha256 이 없는 옛 캐시는 행 수만으로 믿지 않는다
+        let p = d.join("no_hash.jsonl");
+        std::fs::write(
+            &p,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&good).unwrap(),
+                serde_json::to_string(&sem_row()).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(err_of(read_sem(&p, &law, "v1")).contains("rows_sha256"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

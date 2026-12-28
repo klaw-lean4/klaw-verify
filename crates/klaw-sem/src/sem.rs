@@ -2328,7 +2328,9 @@ enum SemCacheState {
 /// 동일 `--date` 재실행에서는 `Exact` 히트하고, `--date` 변경이나 일부 조문 수정 시에는 미변경 조문을 `Partial` 로 재사용한다.
 ///
 /// `_meta` 는 참 거짓이 아니라 **리터럴 `true`** 여야 하고(`"false"` 문자열 거부), 쓰인 행 수(`rows`)와
-/// 마지막 줄바꿈으로 절단을 가른다 (#760). 조문 색인(`arts`)이 없는 옛 `volatile` 캐시는 받지 않는다.
+/// 마지막 줄바꿈으로 절단을 가른다 (#760). 행 내용 해시(`rows_sha256`)가 없거나 어긋나면
+/// 같은 행 수로 교체된 캐시로 보고 받지 않는다 (#19).
+/// 조문 색인(`arts`)이 없는 옛 `volatile` 캐시는 받지 않는다.
 #[cfg(test)]
 fn read_cache_state(path: &Path, law: &Value, version: &str, sig: &str) -> R<SemCacheState> {
     read_cache_state_with_filter(path, law, version, sig, None)
@@ -2410,6 +2412,11 @@ fn read_cache_state_with_filter(
     let Some(expect_rows) = mo.get("rows").and_then(|v| v.as_u64()) else {
         return Ok(SemCacheState::Miss);
     };
+    // 행 내용 해시가 없는 옛 캐시는 행 수만으로 믿지 않고 다시 분석한다 (#19).
+    let Some(expect_rows_sha) = mo.get("rows_sha256").and_then(|v| v.as_str()) else {
+        return Ok(SemCacheState::Miss);
+    };
+    let mut rows_sha = klaw_rec::util::SemRowsSha256::new();
     let mut rows = vec![];
     let mut truncated = false;
     loop {
@@ -2424,6 +2431,7 @@ fn read_cache_state_with_filter(
             truncated = true;
             break;
         }
+        rows_sha.update_line(&line);
         match serde_json::from_slice::<Value>(&line) {
             Ok(v) => rows.push(v),
             Err(_) => return Ok(SemCacheState::Miss),
@@ -2431,6 +2439,10 @@ fn read_cache_state_with_filter(
     }
     // 줄 경계에서 잘린 캐시는 행 수가 메타와 다르다(메타만 남은 경우 포함, #760)
     if truncated || expect_rows != rows.len() as u64 {
+        return Ok(SemCacheState::Miss);
+    }
+    // 같은 행 수로 다른 행이 들어간 캐시는 내용 해시가 어긋난다 (#19).
+    if rows_sha.finish_hex() != expect_rows_sha {
         return Ok(SemCacheState::Miss);
     }
     let sha = key(law, "sha256")?;
@@ -3313,6 +3325,19 @@ fn work_inner_with_ctx(
             meta.insert("ast".into(), Value::String(sig));
             // 행 수를 적어 두면 줄 경계에서 잘린 캐시를 다음 실행이 알아챈다 (#760)
             meta.insert("rows".into(), Value::from(res.len() as u64));
+            // 행 내용 해시: 실제로 쓸 행 줄 바이트(스타일 포함) 기준으로 계산한다 (#19).
+            let rows_sha = {
+                let mut h = klaw_rec::util::SemRowsSha256::new();
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    h.update_line(&buf);
+                }
+                h.finish_hex()
+            };
+            meta.insert("rows_sha256".into(), Value::String(rows_sha));
             if vol {
                 meta.insert("has_future".into(), Value::Bool(true));
             }
@@ -4894,6 +4919,40 @@ mod tests {
         assert!(j.get("cache_io_ms").is_some());
     }
 
+    /// #19: `read_cache` 는 행 수만 대조해 같은 행 수로 교체된 다른 행이
+    /// 그대로 수용됐다. 행 내용 해시(`rows_sha256`)로 가려야 한다.
+    #[test]
+    fn issue_19_same_row_count_tampered_cache_is_reanalyzed() {
+        let d = tmp_dir("rows_sha");
+        let sem = d.join("sem");
+        let law = good_law();
+        let first = worker(&law, &env_of(&sem, "v1"));
+        assert!(first.err.is_none(), "{:?}", first.err);
+        assert!(!first.cached);
+        // 양성: 생산자가 쓴 캐시는 히트하고 메타에 행 내용 해시가 있다
+        let body = std::fs::read_to_string(sem.join("C760.jsonl")).unwrap();
+        let meta: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert!(
+            meta["rows_sha256"].as_str().is_some_and(|h| h.len() == 64),
+            "메타에 rows_sha256 이 있어야 함: {meta}"
+        );
+        let hit = worker(&law, &env_of(&sem, "v1"));
+        assert!(hit.cached, "내용 해시가 맞는 캐시는 히트여야 함");
+        // 음성: 행 수를 유지한 채 행 내용만 바꾸면 다시 분석해야 한다
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        assert!(lines.len() > 1);
+        // 원래 행 모양은 유지하고 내용만 바꾼다: 모양 검사로는 못 거르고
+        // 내용 해시로만 걸러지는 교체여야 한다.
+        let mut row: Value = serde_json::from_str(&lines[1]).unwrap();
+        row["text"] = json!("같은 행 수로 교체된 다른 내용이다.");
+        lines[1] = row.to_string();
+        std::fs::write(sem.join("C760.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+        let miss = worker(&law, &env_of(&sem, "v1"));
+        assert!(miss.err.is_none(), "{:?}", miss.err);
+        assert!(!miss.cached, "같은 행 수로 교체된 캐시를 받아들이면 안 됨");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// #760 리뷰: 캐시 메타 `rows` 가 없거나 비정수면 행 수 대조를 건너뛰어 절단 캐시가 수용됐다.
     #[test]
     fn issue_760_cache_rows_must_be_integer() {
@@ -4954,6 +5013,12 @@ mod tests {
             "rules_ver": "r1",
             "ast": "ast1",
             "rows": 4,
+            "rows_sha256": klaw_rec::util::sem_rows_sha256([
+                format!("{}\n", json!({"art": "a", "ok": true})).as_bytes(),
+                format!("{}\n", json!({"art": "b", "ok": false})).as_bytes(),
+                format!("{}\n", json!({"art": "c", "ok": true, "kb_term": ["N:상호"]})).as_bytes(),
+                format!("{}\n", json!({"art": "d", "ok": true})).as_bytes(),
+            ]),
             "arts": [
                 [0, 1000, "csig_a", "ssig_a", false, 1, ART_DEP_CLASS_A, ART_USED_RULES_NONE],
                 [1, 2000, "csig_b", "ssig_b", false, 1, ART_DEP_HAS_FAIL, ART_USED_RULES_UNSEALED],
@@ -5012,6 +5077,9 @@ mod tests {
             "version": "c1::r1",
             "ast": "ast2",
             "rows": 1,
+            "rows_sha256": klaw_rec::util::sem_rows_sha256([
+                format!("{}\n", json!({"art": "legacy", "ok": true})).as_bytes(),
+            ]),
             "arts": [
                 [0, 1000, "csig_legacy", "ssig_legacy", false, 1]
             ]
