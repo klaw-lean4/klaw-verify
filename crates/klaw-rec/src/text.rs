@@ -217,11 +217,22 @@ pub fn norm_np(x: &str) -> String {
 
 pub fn canon(x: &str) -> String {
     let mut x = norm(x);
+    let mut stripped = false;
     loop {
         let y = rx().canon_tail.sub(&x, "");
-        if y == x || y.is_empty() {
+        // 명사 끝 글자(제한·법인·국가·회의·유지·화면의 한·인·가·이·지·면)를
+        // 어미로 오인해 떼면 한 글자 원자로 접혀 서로 다른 조건이 충돌한다 (#22 잔여).
+        // 줄기가 두 글자 미만이 되는 제거는 하지 않는다.
+        if y == x || y.chars().count() < 2 {
             return x;
         }
+        // 어미를 한 번 뗀 뒤에는 한 글자 꼬리를 연쇄로 떼지 않는다:
+        // 제한된→제한, 법인인→법인, 신청인인→신청인에서 멈춘다.
+        // 공개하지는처럼 조사 뒤에 오는 두 글자 어미(하지·하는 등)는 계속 뗀다.
+        if stripped && x.chars().count() - y.chars().count() < 2 {
+            return x;
+        }
+        stripped = true;
         x = y;
     }
 }

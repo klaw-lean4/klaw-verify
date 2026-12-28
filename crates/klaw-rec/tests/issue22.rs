@@ -2,7 +2,7 @@
 
 use klaw_rec::qty::quantities_ex;
 use klaw_rec::rec::{expiry_of, extract_ord_deleg_law, law_ctx, load_ord_deleg, parse_expired};
-use klaw_rec::text::{family_key, lemma, level_of};
+use klaw_rec::text::{canon, cond_atom, family_key, lemma, level_of};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -415,4 +415,47 @@ fn level_family_key_and_lemma_edges() {
     // 한다·된다 단독 입력의 원형이 빈 글이 되지 않는다 (#22 리뷰)
     assert_eq!(lemma("한다"), "한다");
     assert_eq!(lemma("된다"), "된다");
+}
+
+#[test]
+fn canon_keeps_noun_final_syllable_but_strips_endings() {
+    // 음성: 명사 끝 글자(한·인·이·가·지·면)를 어미로 오인해 지우면
+    // 서로 다른 조건 원자가 한 글자로 충돌한다 (#22 잔여).
+    for noun in ["제한", "법인", "개인", "북한", "국가", "회의", "유지", "화면"] {
+        assert_eq!(canon(noun), noun, "{noun}");
+    }
+    // 음성: 어미를 한 번 떼고 난 뒤 명사 끝 글자까지 연쇄로 떼지 않는다.
+    for (input, want) in [
+        ("제한된", "제한"),
+        ("법인인", "법인"),
+        ("신청인인", "신청인"),
+        ("사용제한된", "사용제한"),
+        ("외국인인", "외국인"),
+        ("회의는", "회의"),
+        ("국가인", "국가"),
+        ("현상유지하는", "현상유지"),
+        ("제한이", "제한"),
+        ("법인이", "법인"),
+    ] {
+        assert_eq!(canon(input), want, "{input}");
+    }
+    // 양성: 진짜 어미·조사는 여전히 떼어 같은 원자로 맞춘다.
+    for (input, want) in [
+        ("공개하지", "공개"),
+        ("공개한", "공개"),
+        ("공개된", "공개"),
+        ("공개하는", "공개"),
+        ("공개하면", "공개"),
+        ("신청한", "신청"),
+        ("제한한", "제한"),
+        ("자격이", "자격"),
+        ("공개하지는", "공개"),
+    ] {
+        assert_eq!(canon(input), want, "{input}");
+    }
+    // 양성/음성 대조: 조건 원자에서도 제한·법인 조건이 한 글자로 접히지 않고,
+    // 어미만 다른 같은 조건은 같은 원자가 된다.
+    assert_eq!(cond_atom("제한된 경우"), ("제한".to_string(), false));
+    assert_eq!(cond_atom("법인인 경우"), ("법인".to_string(), false));
+    assert_eq!(cond_atom("공개한 경우").0, "공개");
 }
