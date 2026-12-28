@@ -105,6 +105,104 @@ impl P {
             ),
         }
     }
+
+    /// Python pickle(`0x80 0x04`...) 오피코드 없이 `P` 값을 정규화(canonical) 인코딩한 서명 바이트를
+    /// 돌려준다 (`#2` segpack pickle 제거). 타입·길이·구조는 태그와 길이 접두사로 구분되지만,
+    /// 의미 동등한 아래 정규화 동치류는 의도적으로 같은 바이트로 접히므로 값 전체에 대한
+    /// 1:1 단사(injective)는 아니다.
+    /// - `Dict`/`Counter` 항목은 직렬화된 `(key, val)` 바이트 순으로 정렬해 삽입 순서(중복 키의
+    ///   상대 순서 포함)에 비의존하는 결정성(`INV-06`)을 보장한다. 항목 개수 자체는 보존된다.
+    /// - `-0.0` 과 `+0.0`, 다양한 `NaN` 비트열을 단일 정규 비트패턴으로 접는다.
+    pub fn to_canonical_sig_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(b"KSIG1");
+        self.write_canonical_sig(&mut out);
+        out
+    }
+
+    fn write_canonical_sig(&self, out: &mut Vec<u8>) {
+        match self {
+            P::None => out.push(0x00),
+            P::Bool(false) => out.push(0x01),
+            P::Bool(true) => out.push(0x02),
+            P::Int(i) => {
+                out.push(0x03);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            P::UInt(u) => {
+                out.push(0x04);
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            P::Float(f) => {
+                out.push(0x05);
+                let bits = if f.is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else if *f == 0.0 {
+                    0u64
+                } else {
+                    f.to_bits()
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            P::Str(s) => {
+                out.push(0x06);
+                out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            P::List(items) => {
+                out.push(0x07);
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for x in items {
+                    x.write_canonical_sig(out);
+                }
+            }
+            P::Tuple(items) => {
+                out.push(0x08);
+                out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                for x in items {
+                    x.write_canonical_sig(out);
+                }
+            }
+            P::Dict(items) => {
+                out.push(0x09);
+                let mut enc_entries: Vec<(Vec<u8>, Vec<u8>)> = items
+                    .iter()
+                    .map(|(k, v)| {
+                        let mut kb = Vec::new();
+                        k.write_canonical_sig(&mut kb);
+                        let mut vb = Vec::new();
+                        v.write_canonical_sig(&mut vb);
+                        (kb, vb)
+                    })
+                    .collect();
+                enc_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                out.extend_from_slice(&(enc_entries.len() as u64).to_le_bytes());
+                for (kb, vb) in enc_entries {
+                    out.extend_from_slice(&kb);
+                    out.extend_from_slice(&vb);
+                }
+            }
+            P::Counter(items) => {
+                out.push(0x0A);
+                let mut enc_entries: Vec<(Vec<u8>, Vec<u8>)> = items
+                    .iter()
+                    .map(|(k, v)| {
+                        let mut kb = Vec::new();
+                        k.write_canonical_sig(&mut kb);
+                        let mut vb = Vec::new();
+                        v.write_canonical_sig(&mut vb);
+                        (kb, vb)
+                    })
+                    .collect();
+                enc_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                out.extend_from_slice(&(enc_entries.len() as u64).to_le_bytes());
+                for (kb, vb) in enc_entries {
+                    out.extend_from_slice(&kb);
+                    out.extend_from_slice(&vb);
+                }
+            }
+        }
+    }
 }
 
 /// `st_pickle` 의 역변환: `collections.Counter` 를 `[[k, v], ...]` 배열로 복원한다.

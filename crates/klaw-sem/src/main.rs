@@ -1136,7 +1136,7 @@ fn scan_laws_single_pass(
                                 .collect()),
                             Err(e) => Err(e),
                         };
-                        let (vol, sha_pkl, input_sig, pre_ctx) = if b.context {
+                        let (vol, sha_sig, input_sig, pre_ctx) = if b.context {
                             (
                                 false,
                                 Vec::new(),
@@ -1148,7 +1148,7 @@ fn scan_laws_single_pass(
                             let sha_p = klaw_rec::recpkl::P::from_json(
                                 law.get("sha256").unwrap_or(&Value::Null),
                             );
-                            let sha_bytes = klaw_rec::recpkl::dumps(&sha_p);
+                            let sha_bytes = sha_p.to_canonical_sig_bytes();
                             let sig = sem::law_input_sig(&law);
                             let pctx = klaw_rec::rec::PrecomputedLawCtx::from_law(&law);
                             (vol, sha_bytes, sig, pctx)
@@ -1161,7 +1161,7 @@ fn scan_laws_single_pass(
                                 kind: b.kind,
                                 context: b.context,
                                 volatile: vol,
-                                law_sha256_pickle: sha_pkl,
+                                law_sha256_sig: sha_sig,
                                 law_input_sig: input_sig,
                                 ord_result,
                                 pre_ctx,
@@ -1380,10 +1380,10 @@ fn compute_junyong_snapshot_sig(
         }
         h.update((s.len() as u32).to_le_bytes());
         h.update(s.as_bytes());
-        h.update((ent.law_sha256_pickle.len() as u32).to_le_bytes());
-        h.update(&ent.law_sha256_pickle);
-        h.update((ent.ctx_sig_pickle.len() as u32).to_le_bytes());
-        h.update(&ent.ctx_sig_pickle);
+        h.update((ent.law_sha256_sig.len() as u32).to_le_bytes());
+        h.update(&ent.law_sha256_sig);
+        h.update((ent.ctx_sig_bytes.len() as u32).to_le_bytes());
+        h.update(&ent.ctx_sig_bytes);
         h.update((ent.law_input_sig.len() as u32).to_le_bytes());
         h.update(ent.law_input_sig.as_bytes());
     }
@@ -1552,15 +1552,16 @@ fn cmd_run(o: Opts) {
     // 0. 기존 `_sem_rec_manifest.bin` 의 줄 단위 스캔 캐시(`line_sha256`)를 읽어
     //    `laws.jsonl` 단일 패스 중 미변경 줄의 전체 JSON 파싱과 조례 위임 추출을 생략하되,
     //    `code_build_sig`, `sem_version`, `rec_ver`, `json_style` 및 기본 규칙표 바인딩이 모두 일치할 때만 허용한다 (#36 B1).
-    let pre_rec_ver_pickle: Option<Vec<u8>> = rec_ver.as_ref().map(klaw_rec::recpkl::dumps);
+    let pre_rec_ver_sig: Option<Vec<u8>> =
+        rec_ver.as_ref().map(klaw_rec::recpkl::P::to_canonical_sig_bytes);
     let pre_line_cache: HashMap<[u8; 32], klaw_rec::segpack::CachedLawLineScan> =
-        if let Some(want_rv_pkl) = pre_rec_ver_pickle.as_ref() {
+        if let Some(want_rv_sig) = pre_rec_ver_sig.as_ref() {
             if sem_dir.is_dir() && sem::default_table_matches_version(&sem_dir, &version) {
                 match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
                     Ok(Some((m, _)))
                         if m.code_build_sig == junyong::JUNYONG_CODE_HASH
                             && m.sem_version == version
-                            && m.rec_ver_pickle == *want_rv_pkl
+                            && m.rec_ver_sig == *want_rv_sig
                             && m.json_style == style_u8 =>
                     {
                         m.line_scan_cache
@@ -1715,7 +1716,7 @@ fn cmd_run(o: Opts) {
             .unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
 
         let ver_p = rec_ver.as_ref().unwrap();
-        let rec_ver_pickle = klaw_rec::recpkl::dumps(ver_p);
+        let rec_ver_sig = ver_p.to_canonical_sig_bytes();
         let prev_pair = if segpack_attempt == 0 {
             match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
                 Ok(p) => p,
@@ -1740,7 +1741,7 @@ fn cmd_run(o: Opts) {
             default_tbl_ok
                 && m.code_build_sig == junyong::JUNYONG_CODE_HASH
                 && m.sem_version == version
-                && m.rec_ver_pickle == rec_ver_pickle
+                && m.rec_ver_sig == rec_ver_sig
                 && m.json_style == style_u8
                 && m.np_enabled == knp.is_some()
         });
@@ -1770,7 +1771,7 @@ fn cmd_run(o: Opts) {
                 updated_entry: klaw_rec::segpack::ManifestLawEntry,
             },
             Todo {
-                ctx_sig_pickle: Option<Vec<u8>>,
+                ctx_sig_bytes: Option<Vec<u8>>,
             },
         }
 
@@ -1811,7 +1812,10 @@ fn cmd_run(o: Opts) {
                 .pre_ctx
                 .as_ref()
                 .ok()
-                .map(|pctx| klaw_rec::recpkl::dumps(&pctx.eval_ctx_sig(Some(&chains), ord_deleg.as_ref())));
+                .map(|pctx| {
+                    pctx.eval_ctx_sig(Some(&chains), ord_deleg.as_ref())
+                        .to_canonical_sig_bytes()
+                });
 
             let mut matched_hit: Option<(u32, klaw_rec::segpack::ManifestLawEntry)> = None;
             if global_compat
@@ -1819,14 +1823,14 @@ fn cmd_run(o: Opts) {
                 && !unbound_markers.contains(lid)
                 && !given_todo.as_ref().is_some_and(|g| g.contains(lid))
             {
-                if let (Some(cs_pkl), Some(&(old_idx, old_ent)), Some(cur_stamp)) = (
+                if let (Some(cs_sig), Some(&(old_idx, old_ent)), Some(cur_stamp)) = (
                     ctx_sig_opt.as_ref(),
                     prev_law_by_id.get(lid.as_str()),
                     sem_stamps.get(lid),
                 ) {
                     if old_ent.law_input_sig != VOLATILE_NEVER_HIT_SIG
-                        && old_ent.law_sha256_pickle == item.line_scan.law_sha256_pickle
-                        && &old_ent.ctx_sig_pickle == cs_pkl
+                        && old_ent.law_sha256_sig == item.line_scan.law_sha256_sig
+                        && &old_ent.ctx_sig_bytes == cs_sig
                         && old_ent.law_input_sig == item.line_scan.law_input_sig
                         && &old_ent.sem_stamp == cur_stamp
                     {
@@ -1865,7 +1869,7 @@ fn cmd_run(o: Opts) {
                 todo_set.insert(lid.clone());
                 todo_item_indices.push(item_idx);
                 item_plans.push(ItemPlan::Todo {
-                    ctx_sig_pickle: ctx_sig_opt,
+                    ctx_sig_bytes: ctx_sig_opt,
                 });
             }
         }
@@ -2506,7 +2510,7 @@ fn cmd_run(o: Opts) {
                         updated_entry,
                     });
                 }
-                ItemPlan::Todo { ctx_sig_pickle } => {
+                ItemPlan::Todo { ctx_sig_bytes } => {
                     n_laws += 1;
                     let (w, exp_res, src_opt) = todo_results.remove(&ii).expect("todo result");
                     match exp_res {
@@ -2601,8 +2605,8 @@ fn cmd_run(o: Opts) {
                     let is_vol = scanned_items[ii].line_scan.volatile;
                     let mut entry = klaw_rec::segpack::ManifestLawEntry {
                         law_id: lid.clone(),
-                        law_sha256_pickle: scanned_items[ii].line_scan.law_sha256_pickle.clone(),
-                        ctx_sig_pickle: ctx_sig_pickle.unwrap_or_default(),
+                        law_sha256_sig: scanned_items[ii].line_scan.law_sha256_sig.clone(),
+                        ctx_sig_bytes: ctx_sig_bytes.unwrap_or_default(),
                         law_input_sig: if is_vol {
                             VOLATILE_NEVER_HIT_SIG.to_string()
                         } else {
@@ -2732,7 +2736,7 @@ fn cmd_run(o: Opts) {
                 sem_dir: &pack_commit_dir,
                 code_build_sig: junyong::JUNYONG_CODE_HASH.to_string(),
                 sem_version: &version,
-                rec_ver_pickle,
+                rec_ver_sig,
                 json_style: style_u8,
                 np_enabled: knp.is_some(),
                 knp_env_sig: knp_env_sig.clone(),

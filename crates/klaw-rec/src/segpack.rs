@@ -27,7 +27,9 @@ pub const REC_BLOBS_PACK_FILE: &str = "_rec_blobs.pack";
 const MANIFEST_MAGIC: &[u8; 8] = b"KLWSRM01";
 const PACK_MAGIC: &[u8; 8] = b"KLWRBP01";
 const FRAME_MAGIC: &[u8; 8] = b"KLWFRM01";
-const FORMAT_VERSION: u32 = 1;
+/// 포맷 버전 2: 매니페스트 내 `rec_ver`/`law_sha256`/`ctx_sig` 직렬화에서 Python pickle 바이트를 제거하고
+/// 태그·길이 접두 정규 바이너리 서명(`KSIG1`)으로 전환한다 (`#2`). 구 v1(pickle 기반) 파일은 버전 불일치로 안전하게 Miss 재계산한다.
+const FORMAT_VERSION: u32 = 2;
 
 const MANIFEST_HEADER_LEN: usize = 8 + 4 + 8 + 8 + 32; // 60B
 const PACK_HEADER_LEN: usize = 8 + 4 + 16; // 28B
@@ -163,7 +165,7 @@ pub struct CachedLawLineScan {
     pub kind: Option<String>,
     pub context: bool,
     pub volatile: bool,
-    pub law_sha256_pickle: Vec<u8>,
+    pub law_sha256_sig: Vec<u8>,
     pub law_input_sig: String,
     pub ord_result: Result<Vec<CachedOrdRow>, String>,
     pub pre_ctx: Result<PrecomputedLawCtx, String>,
@@ -173,8 +175,8 @@ pub struct CachedLawLineScan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestLawEntry {
     pub law_id: String,
-    pub law_sha256_pickle: Vec<u8>,
-    pub ctx_sig_pickle: Vec<u8>,
+    pub law_sha256_sig: Vec<u8>,
+    pub ctx_sig_bytes: Vec<u8>,
     pub law_input_sig: String,
     pub knp_sig: LawKnpSig,
     pub sem_sha256_hex: String,
@@ -308,7 +310,7 @@ pub struct SemRecManifest {
     pub pack_file_len: u64,
     pub code_build_sig: String,
     pub sem_version: String,
-    pub rec_ver_pickle: Vec<u8>,
+    pub rec_ver_sig: Vec<u8>,
     pub json_style: u8,
     pub np_enabled: bool,
     pub knp_env_sig: String,
@@ -821,7 +823,7 @@ impl SemRecManifest {
         w.write_u64(self.pack_file_len);
         w.write_str(&self.code_build_sig);
         w.write_str(&self.sem_version);
-        w.write_bytes(&self.rec_ver_pickle);
+        w.write_bytes(&self.rec_ver_sig);
         w.write_u8(self.json_style);
         w.write_bool(self.np_enabled);
         w.write_str(&self.knp_env_sig);
@@ -835,7 +837,7 @@ impl SemRecManifest {
             w.write_opt_str(&ls.kind);
             w.write_bool(ls.context);
             w.write_bool(ls.volatile);
-            w.write_bytes(&ls.law_sha256_pickle);
+            w.write_bytes(&ls.law_sha256_sig);
             w.write_str(&ls.law_input_sig);
             match &ls.ord_result {
                 Err(e) => {
@@ -859,8 +861,8 @@ impl SemRecManifest {
         w.write_u32(self.laws.len() as u32);
         for l in &self.laws {
             w.write_str(&l.law_id);
-            w.write_bytes(&l.law_sha256_pickle);
-            w.write_bytes(&l.ctx_sig_pickle);
+            w.write_bytes(&l.law_sha256_sig);
+            w.write_bytes(&l.ctx_sig_bytes);
             w.write_str(&l.law_input_sig);
             w.write_u32(l.knp_sig.np_queries.len() as u32);
             for q in &l.knp_sig.np_queries {
@@ -961,7 +963,7 @@ impl SemRecManifest {
         let pack_file_len = r.read_u64()?;
         let code_build_sig = r.read_str()?;
         let sem_version = r.read_str()?;
-        let rec_ver_pickle = r.read_bytes()?;
+        let rec_ver_sig = r.read_bytes()?;
         let json_style = r.read_u8()?;
         let np_enabled = r.read_bool()?;
         let knp_env_sig = r.read_str()?;
@@ -979,7 +981,7 @@ impl SemRecManifest {
             let kind = r.read_opt_str()?;
             let context = r.read_bool()?;
             let volatile = r.read_bool()?;
-            let law_sha256_pickle = r.read_bytes()?;
+            let law_sha256_sig = r.read_bytes()?;
             let law_input_sig = r.read_str()?;
             let ord_result = match r.read_u8()? {
                 0 => Err(r.read_str()?),
@@ -1008,7 +1010,7 @@ impl SemRecManifest {
                 kind,
                 context,
                 volatile,
-                law_sha256_pickle,
+                law_sha256_sig,
                 law_input_sig,
                 ord_result,
                 pre_ctx,
@@ -1022,8 +1024,8 @@ impl SemRecManifest {
         let mut laws = Vec::with_capacity(n_laws.min(4096));
         for _ in 0..n_laws {
             let law_id = r.read_str()?;
-            let law_sha256_pickle = r.read_bytes()?;
-            let ctx_sig_pickle = r.read_bytes()?;
+            let law_sha256_sig = r.read_bytes()?;
+            let ctx_sig_bytes = r.read_bytes()?;
             let law_input_sig = r.read_str()?;
             let nq = r.read_u32()? as usize;
             if nq > 1_000_000 {
@@ -1048,8 +1050,8 @@ impl SemRecManifest {
             let has_penalty_slice = r.read_bool()?;
             laws.push(ManifestLawEntry {
                 law_id,
-                law_sha256_pickle,
-                ctx_sig_pickle,
+                law_sha256_sig,
+                ctx_sig_bytes,
                 law_input_sig,
                 knp_sig: LawKnpSig {
                     np_queries,
@@ -1110,7 +1112,7 @@ impl SemRecManifest {
             pack_file_len,
             code_build_sig,
             sem_version,
-            rec_ver_pickle,
+            rec_ver_sig,
             json_style,
             np_enabled,
             knp_env_sig,
@@ -1917,7 +1919,7 @@ pub struct CommitPackInputs<'a> {
     pub sem_dir: &'a Path,
     pub code_build_sig: String,
     pub sem_version: &'a str,
-    pub rec_ver_pickle: Vec<u8>,
+    pub rec_ver_sig: Vec<u8>,
     pub json_style: u8,
     pub np_enabled: bool,
     pub knp_env_sig: String,
@@ -2195,7 +2197,7 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
         pack_file_len,
         code_build_sig: inp.code_build_sig,
         sem_version: inp.sem_version.to_string(),
-        rec_ver_pickle: inp.rec_ver_pickle,
+        rec_ver_sig: inp.rec_ver_sig,
         json_style: inp.json_style,
         np_enabled: inp.np_enabled,
         knp_env_sig: inp.knp_env_sig,
@@ -2421,8 +2423,8 @@ mod tests {
             FreshLawPackData {
                 entry: ManifestLawEntry {
                     law_id: lid.clone(),
-                    law_sha256_pickle: vec![i as u8],
-                    ctx_sig_pickle: vec![1, 2],
+                    law_sha256_sig: vec![i as u8],
+                    ctx_sig_bytes: vec![1, 2],
                     law_input_sig: format!("sig_{i}_{val}"),
                     knp_sig: LawKnpSig::default(),
                     sem_sha256_hex: "aa".repeat(32),
@@ -2467,7 +2469,7 @@ mod tests {
             sem_dir: &dir,
             code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
-            rec_ver_pickle: b"rv1".to_vec(),
+            rec_ver_sig: b"rv1".to_vec(),
             json_style: 0,
             np_enabled: false,
             knp_env_sig: "knp0".into(),
@@ -2504,7 +2506,7 @@ mod tests {
             sem_dir: &dir,
             code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
-            rec_ver_pickle: b"rv1".to_vec(),
+            rec_ver_sig: b"rv1".to_vec(),
             json_style: 0,
             np_enabled: false,
             knp_env_sig: "knp0".into(),
@@ -2541,7 +2543,7 @@ mod tests {
             sem_dir: &dir_cold,
             code_build_sig: "code_sig_1".into(),
             sem_version: "v1",
-            rec_ver_pickle: b"rv1".to_vec(),
+            rec_ver_sig: b"rv1".to_vec(),
             json_style: 0,
             np_enabled: false,
             knp_env_sig: "knp0".into(),
@@ -2600,8 +2602,8 @@ mod tests {
         let b_idx = shard_bucket_index("norm", 0).unwrap();
         let mut entry = ManifestLawEntry {
             law_id: "L000".into(),
-            law_sha256_pickle: vec![1],
-            ctx_sig_pickle: vec![2],
+            law_sha256_sig: vec![1],
+            ctx_sig_bytes: vec![2],
             law_input_sig: "sig0".into(),
             knp_sig: LawKnpSig::default(),
             sem_sha256_hex: "bb".repeat(32),
@@ -2639,7 +2641,7 @@ mod tests {
             sem_dir: &dir,
             code_build_sig: "csig".into(),
             sem_version: "v1",
-            rec_ver_pickle: b"rv1".to_vec(),
+            rec_ver_sig: b"rv1".to_vec(),
             json_style: 0,
             np_enabled: false,
             knp_env_sig: "k0".into(),
@@ -2688,7 +2690,7 @@ mod tests {
             sem_dir: &dir,
             code_build_sig: "csig".into(),
             sem_version: "v1",
-            rec_ver_pickle: b"rv1".to_vec(),
+            rec_ver_sig: b"rv1".to_vec(),
             json_style: 0,
             np_enabled: false,
             knp_env_sig: "k0".into(),
@@ -2712,6 +2714,188 @@ mod tests {
         bad_stats_ch.chunks[0].spans.clear();
         let wanted: std::collections::HashSet<u32> = [0u32].into_iter().collect();
         assert!(load_hit_stats_blobs(&pack_p, &bad_stats_ch, &wanted).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_segpack_canonical_sig_is_pickle_free_injective_and_rejects_v1_manifest() {
+        use crate::recpkl::{ver_of, P};
+
+        // 양성 1 (INV-10 / INV-06): 정규 서명은 Python pickle 헤더(0x80 0x04)를 쓰지 않고 `KSIG1` 로 시작하며,
+        // Dict/Counter 열쇠 순서 및 ±0.0/NaN 표현에 무관하게 결정적 동일 바이트를 만든다.
+        let rv = ver_of(r#"["sem-v3","rec-v1",false]"#).unwrap();
+        let rv_sig = rv.to_canonical_sig_bytes();
+        assert!(rv_sig.starts_with(b"KSIG1"));
+        assert!(!rv_sig.starts_with(&[0x80, 0x04]), "must not emit Python pickle protocol header");
+
+        let dict_ab = P::Dict(vec![
+            (P::Str("alpha".into()), P::Int(1)),
+            (P::Str("beta".into()), P::Float(0.0)),
+        ]);
+        let dict_ba = P::Dict(vec![
+            (P::Str("beta".into()), P::Float(-0.0)),
+            (P::Str("alpha".into()), P::Int(1)),
+        ]);
+        assert_eq!(
+            dict_ab.to_canonical_sig_bytes(),
+            dict_ba.to_canonical_sig_bytes(),
+            "Dict key order and signed zero must canonicalize identically"
+        );
+        assert_eq!(
+            P::Float(f64::NAN).to_canonical_sig_bytes(),
+            P::Float(f64::from_bits(0x7ff8_0000_0000_1234)).to_canonical_sig_bytes(),
+            "NaN payloads must canonicalize identically"
+        );
+
+        // 음성 1 (INV-10 단사성): 서로 다른 타입·컨테이너·문자열 경계가 절대 같은 서명으로 충돌하지 않는다.
+        let distinct_pairs: &[(P, P, &str)] = &[
+            (P::List(vec![P::Int(1)]), P::Tuple(vec![P::Int(1)]), "List vs Tuple"),
+            (P::Int(1), P::UInt(1), "Int vs UInt"),
+            (P::Int(1), P::Float(1.0), "Int vs Float"),
+            (P::Int(1), P::Str("1".into()), "Int vs Str"),
+            (P::None, P::Bool(false), "None vs Bool(false)"),
+            (P::Bool(false), P::Int(0), "Bool(false) vs Int(0)"),
+            (
+                P::Dict(vec![(P::Str("k".into()), P::Int(1))]),
+                P::Counter(vec![(P::Str("k".into()), P::Int(1))]),
+                "Dict vs Counter",
+            ),
+            (
+                P::Tuple(vec![P::Str("ab".into()), P::Str("c".into())]),
+                P::Tuple(vec![P::Str("a".into()), P::Str("bc".into())]),
+                "string concatenation boundary",
+            ),
+        ];
+        for (lhs, rhs, label) in distinct_pairs {
+            assert_ne!(
+                lhs.to_canonical_sig_bytes(),
+                rhs.to_canonical_sig_bytes(),
+                "canonical signature collision on {label}"
+            );
+        }
+
+        // 양성 2 + 음성 2 (INV-03 포맷 버전 회전): v2 매니페스트 왕복 성공 및 구 v1(pickle 기반) 헤더 즉시 거부.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_rec_segpack_v2_no_pickle_{}_{}",
+            std::process::id(),
+            NONCE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let b_idx = shard_bucket_index("norm", 0).unwrap();
+        let fresh = FreshLawPackData {
+            entry: ManifestLawEntry {
+                law_id: "L000".into(),
+                law_sha256_sig: P::Str("sha0".into()).to_canonical_sig_bytes(),
+                ctx_sig_bytes: P::Tuple(vec![P::Str("fam".into()), P::Int(1)]).to_canonical_sig_bytes(),
+                law_input_sig: "sig0".into(),
+                knp_sig: LawKnpSig::default(),
+                sem_sha256_hex: "aa".repeat(32),
+                sem_rows: 1,
+                sem_byte_len: 18,
+                sem_stamp: SemFileStamp {
+                    byte_len: 18,
+                    mtime_sec: 100,
+                    mtime_nsec: 1,
+                    ctime_sec: 100,
+                    ctime_nsec: 1,
+                    dev: 1,
+                    ino: 1,
+                },
+                shard_presence_bitmap: [0; 4],
+                has_typing_slice: false,
+                has_penalty_slice: false,
+            },
+            shard_slices: vec![(b_idx, b"{\"law\":\"L000\"}\n".to_vec(), 1)],
+            typing_bytes: Vec::new(),
+            typing_rows: 0,
+            penalty_bytes: Vec::new(),
+            penalty_rows: 0,
+            stats_blob: LawStatsBlob {
+                st_json_bytes: b"{}".to_vec(),
+                expired_counts: [0; 5],
+                penalty_counter_pairs: vec![],
+            },
+        };
+        let plan = vec![LawMergeSource::Fresh(Box::new(fresh))];
+        let res = commit_manifest_and_pack(CommitPackInputs {
+            sem_dir: &dir,
+            code_build_sig: "csig".into(),
+            sem_version: "v2",
+            rec_ver_sig: rv_sig.clone(),
+            json_style: 0,
+            np_enabled: false,
+            knp_env_sig: "k0".into(),
+            extra_ord_deleg_sig: String::new(),
+            line_scan_cache: vec![],
+            plan: &plan,
+            old_state: None,
+            allow_cow: false,
+            opts: PackBuildOptions::default(),
+            shards_out_dir: None,
+            typing_sink: None,
+            penalty_sink: None,
+            cached_coverage_base_json: None,
+            cached_penalty_stats_json: None,
+            cached_junyong: None,
+        })
+        .unwrap();
+        assert_eq!(res.manifest.rec_ver_sig, rv_sig);
+
+        let manifest_path = dir.join(SEM_REC_MANIFEST_FILE);
+        let mut raw_manifest = fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(raw_manifest[8..12].try_into().unwrap()),
+            2,
+            "on-disk manifest must carry FORMAT_VERSION == 2"
+        );
+        assert!(SemRecManifest::decode_compressed(&raw_manifest).is_ok());
+        // 양성 대조: v2 매니페스트+Pack 쌍은 쌍 단위 로드도 성공해야 아래 v1 거부가 공허하지 않다.
+        assert!(
+            matches!(SemRecManifest::try_load_pair(&dir), Ok(Some(_))),
+            "v2 manifest+pack pair must load before v1 downgrade"
+        );
+
+        // 구 v1 헤더(1u32) 매니페스트는 과소 무효화 없이 즉시 거부되어 안전하게 Miss 재계산된다.
+        raw_manifest[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let err = SemRecManifest::decode_compressed(&raw_manifest)
+            .expect_err("legacy v1 pickle manifest must be rejected");
+        assert!(
+            err.contains("version mismatch"),
+            "unexpected error for v1 manifest: {err}"
+        );
+
+        // 음성 3 (쌍 단위 회귀): 진짜 v1 매니페스트+Pack 쌍을 디스크에 둔 채 `try_load_pair` 가
+        // 거부하고, 호출자(`klaw-sem`)의 경고 후 폐기 경로(`purge_corrupt_pack_pair`, 공유
+        // 디렉터리 제외)가 쌍을 지우면 재조회는 전체 Miss(`Ok(None)`)로 떨어져 재구축된다.
+        fs::write(&manifest_path, &raw_manifest).unwrap();
+        let pack_path = dir.join(REC_BLOBS_PACK_FILE);
+        let mut raw_pack = fs::read(&pack_path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(raw_pack[8..12].try_into().unwrap()),
+            2,
+            "on-disk pack must carry FORMAT_VERSION == 2 before v1 downgrade"
+        );
+        raw_pack[8..12].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&pack_path, &raw_pack).unwrap();
+
+        let pair_err = SemRecManifest::try_load_pair(&dir)
+            .expect_err("legacy v1 manifest+pack pair must be rejected as a pair");
+        assert!(
+            pair_err.contains("version mismatch"),
+            "unexpected error for v1 pair: {pair_err}"
+        );
+
+        purge_corrupt_pack_pair(&dir);
+        assert!(
+            !manifest_path.exists() && !pack_path.exists(),
+            "caller discard path must remove both v1 pair files"
+        );
+        assert!(
+            matches!(SemRecManifest::try_load_pair(&dir), Ok(None)),
+            "after discarding the v1 pair, lookup must fall through to a full Miss"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
