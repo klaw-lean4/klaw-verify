@@ -1077,6 +1077,10 @@ pub struct Ctx {
     /// `ambiguous_ids` 의 id 마다 모든 법종에 공통인 조 코드 (#762). 어느 쪽 법령으로 읽어도 맞는 조만 낸다.
     pub shared_labels: HashMap<String, Vec<i64>>,
     byname_all: HashMap<String, Vec<(String, String)>>,
+    /// 같은 이름에 서로 다른 id 가 둘 이상인 이름 (#21). 기관으로 유일하게
+    /// 갈리지 않으면 `lookup_law_for` 가 마지막 등록을 침묵으로 고르지 않는다.
+    /// 이름 존재 판정(`has_bare_name`)은 그대로 둬 인용이 외부로 새지 않는다.
+    ambiguous_names: HashSet<String>,
     raw_entries: Vec<(String, String, String, bool)>,
     non_ctx_names: HashSet<String>,
     non_ctx_ids: HashSet<String>,
@@ -1246,6 +1250,20 @@ impl Ctx {
             .filter(|(_, v)| v.len() > 1 && v.iter().any(|(_, o)| !o.is_empty()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        // 기관이 둘 다 비어 `byname_orgs` 에 들지 않는 동명도 모호하다 (#21).
+        // 같은 id 의 중복 기록은 서로 다른 id 가 아니므로 모호로 세지 않는다.
+        self.ambiguous_names = self
+            .byname_all
+            .iter()
+            .filter(|(_, v)| {
+                let mut ids = v.iter().map(|(id, _)| id);
+                match ids.next() {
+                    Some(first) => ids.any(|id| id != first),
+                    None => false,
+                }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
         let mut g: HashMap<String, Option<&String>> = HashMap::new();
         for (n, i) in &self.byname_id {
             g.entry(name_key(n))
@@ -1261,6 +1279,10 @@ impl Ctx {
             .filter_map(|(k, v)| v.map(|i| (k, i.clone())))
             .collect();
         for n in self.byname_orgs.keys() {
+            self.fold_id.remove(&name_key(n));
+        }
+        // 가운뎃점 변형 질의가 모호한 동명을 우회해 마지막 등록으로 가지 않게 한다 (#21).
+        for n in &self.ambiguous_names {
             self.fold_id.remove(&name_key(n));
         }
         // 같은 id 의 법종이 여럿이면 그 id 의 조 범위는 하나로 정해지지 않는다: 모든 법종에 공통인 조만 남긴다 (#762).
@@ -1291,14 +1313,17 @@ impl Ctx {
         if name.is_empty() {
             return None;
         }
-        if let Some(cands) = self.byname_orgs.get(name) {
+        if self.ambiguous_names.contains(name) {
+            // 서로 다른 id 의 동명: 기관이 정확히 한 id 로만 갈릴 때만 해소한다.
+            // 기관이 비었거나 맞지 않거나 같은 기관에 여럿이면 해소 불가(None)이며,
+            // `byname_id` 의 마지막 등록을 침묵으로 고르지 않는다 (#21).
             let mut found: Option<&String> = None;
-            for (i, o) in cands {
+            for (i, o) in self.byname_all.get(name).into_iter().flatten() {
                 if !src_org.is_empty() && o == src_org {
-                    if found.is_some() {
-                        return None;
+                    match found {
+                        Some(prev) if prev != i => return None,
+                        _ => found = Some(i),
                     }
-                    found = Some(i);
                 }
             }
             return found;
@@ -6808,6 +6833,59 @@ mod tests {
         assert_eq!(
             octx.lookup_law_for(&norm("행정기구 설치 조례"), "대전광역시"),
             None
+        );
+    }
+
+    #[test]
+    fn issue_21_ambiguous_same_name_without_org_does_not_resolve_to_last() {
+        let mk = |id: &str, name: &str, org: &str| LawHead {
+            id: id.into(),
+            kind: "법률".into(),
+            name: name.into(),
+            org: org.into(),
+            context: false,
+            articles: vec![ArtHead {
+                code: PInt::small(1000),
+                deleted: false, future: false, }], expired: Vec::new(), };
+        // 기관이 둘 다 비어 구분할 수 없는 동명 법령 둘: 등록 순서와 무관하게
+        // 마지막 등록이 침묵으로 이기면 안 된다 (#21). 이름 존재(inb)는 유지돼
+        // 인용이 외부 인용으로 새지 않고 해소 불가로 남아야 한다.
+        for order in [["LAW_A", "LAW_B"], ["LAW_B", "LAW_A"]] {
+            let mut ctx = Ctx::default();
+            for id in order {
+                ctx.add(&mk(id, "시험·법", ""));
+            }
+            ctx.finish();
+            assert_eq!(ctx.lookup_law(&norm("시험·법")), None, "order={order:?}");
+            assert_eq!(ctx.lookup_law_for(&norm("시험·법"), "어느기관"), None);
+            // 가운뎃점 변형(fold) 질의도 같은 모호함을 우회하면 안 된다.
+            assert_eq!(ctx.lookup_law(&norm("시험ㆍ법")), None, "fold order={order:?}");
+            assert!(ctx.has_bare_name(&norm("시험·법")));
+            assert!(ctx.dup_names.contains(&norm("시험·법")));
+        }
+        // 양성 대조: 유일한 이름은 그대로 해소되고, 기관으로 갈리는 동명은
+        // 기관이 맞을 때만 해소되며, 같은 id 의 중복 기록은 모호하지 않다.
+        let mut ctx = Ctx::default();
+        ctx.add(&mk("LAW_ONLY", "유일법", ""));
+        ctx.add(&mk("ORD_SEOUL", "행정기구 설치 조례", "서울특별시"));
+        ctx.add(&mk("ORD_BUSAN", "행정기구 설치 조례", "부산광역시"));
+        ctx.add(&mk("LAW_DUP", "중복기록법", "어느기관"));
+        ctx.add(&mk("LAW_DUP", "중복기록법", "어느기관"));
+        ctx.finish();
+        assert_eq!(
+            ctx.lookup_law(&norm("유일법")).map(String::as_str),
+            Some("LAW_ONLY")
+        );
+        assert_eq!(
+            ctx.lookup_law_for(&norm("행정기구 설치 조례"), "서울특별시")
+                .map(String::as_str),
+            Some("ORD_SEOUL")
+        );
+        assert_eq!(ctx.lookup_law(&norm("행정기구 설치 조례")), None);
+        assert_eq!(
+            ctx.lookup_law_for(&norm("중복기록법"), "어느기관")
+                .map(String::as_str),
+            Some("LAW_DUP")
         );
     }
 
