@@ -699,6 +699,12 @@ pub struct Art {
     note_detc_cases: Vec<String>,
 }
 
+/// 부칙 범위 전개 상한 (#24). 실제 법령의 조문 수와 한 조의 항·호 수를
+/// 넉넉히 넘되 손상 입력의 무제한 전개는 막는다. 상한을 넘는 범위는
+/// 중간 단위를 침묵 절단하지 않고 명시 오류로 거부한다.
+const MAX_ADDENDUM_ART_RANGE: i64 = 10_000;
+const MAX_ADDENDUM_SUB_RANGE: i64 = 1_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Addendum {
     /// `l.get('addendum_date', '')` 의 str()
@@ -1222,6 +1228,10 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         };
         let self_norm = norm(&l.name);
         let mut other_law_art = false;
+        // 같은 조 개정규정이 문장마다 반복돼도 결함이 중복으로 쌓이지 않게
+        // 부칙 전체에서 한 번만 등록한다 (#24). 시행일 표는 반복 언급마다
+        // 기록해야 날짜 충돌을 볼 수 있어 그대로 둔다.
+        let mut seen_refs: HashSet<Code> = HashSet::new();
         for sent in add_sent_split(add_text) {
             let heads: Vec<(usize, bool)> = add_art_boundaries(sent);
             let effs: Vec<(usize, String)> = add_eff()
@@ -1291,7 +1301,6 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                     String,
                     String,
                 )> = None;
-                let mut seen_refs: HashSet<Code> = HashSet::new();
                 for am in add_unit_rx().captures_iter(m1) {
                     let am0 = am.get(0).unwrap();
                     let (code, cur_main, plain_art, pn, item_s, mok_s) = if let Some(g1) = am.get(1)
@@ -1383,7 +1392,12 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                             if let (true, true, Some(pm), Some(cm)) =
                                 (p_plain, plain_art, p_main, cur_main)
                             {
-                                if cm > pm && cm - pm <= 200 {
+                                if cm > pm {
+                                    if cm - pm > MAX_ADDENDUM_ART_RANGE {
+                                        return Err(format!(
+                                            "부칙 조 범위 전개 상한 초과: 제{pm}조부터 제{cm}조까지 (상한 {MAX_ADDENDUM_ART_RANGE}개)"
+                                        ));
+                                    }
                                     for n in (pm + 1)..cm {
                                         let mid = Code::S(n * 1000);
                                         if let Some(d) = dm {
@@ -1407,7 +1421,12 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     if let (Ok(pp), Ok(cp)) =
                                         (p_pn.parse::<i64>(), pn.parse::<i64>())
                                     {
-                                        if cp > pp && cp - pp <= 200 {
+                                        if cp > pp {
+                                            if cp - pp > MAX_ADDENDUM_SUB_RANGE {
+                                                return Err(format!(
+                                                    "부칙 항 범위 전개 상한 초과: 제{pp}항부터 제{cp}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)"
+                                                ));
+                                            }
                                             if let Some(d) = dm {
                                                 for mp in (pp + 1)..cp {
                                                     ad.dates
@@ -1427,7 +1446,12 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     if let (Ok(pi), Ok(ci)) =
                                         (p_item.parse::<i64>(), item_s.parse::<i64>())
                                     {
-                                        if ci > pi && ci - pi <= 200 {
+                                        if ci > pi {
+                                            if ci - pi > MAX_ADDENDUM_SUB_RANGE {
+                                                return Err(format!(
+                                                    "부칙 호 범위 전개 상한 초과: 제{pi}호부터 제{ci}호까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)"
+                                                ));
+                                            }
                                             if let Some(d) = dm {
                                                 for mi in (pi + 1)..ci {
                                                     ad.dates
@@ -6890,6 +6914,106 @@ mod tests {
         assert!(
             !keys.iter().any(|k| k == "addendumDangling:7000"),
             "타법개정 조문 안의 개정규정을 자법 것으로 오인하면 안 됨: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn addendum_range_over_200_expands_middle_and_dedups_repeated_refs() {
+        // #24: 부칙 범위 전개 상한 200을 넘으면 중간 조가 통째로 버려져
+        // 본문에 없어도 결함이 나지 않았다. 제2조~제1000조 범위에서는
+        // 중간 조(제500조)를 포함해 없는 조 전부가 결함이어야 한다.
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제1000조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        assert!(
+            keys.iter().any(|k| k == "addendumDangling:500000"),
+            "범위 중간 조 제500조 결함이 있어야 함 (총 {}건)",
+            keys.len()
+        );
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.starts_with("addendumDangling:"))
+                .count(),
+            999,
+            "제2조부터 제1000조까지 없는 조 999건 전부 결함이어야 함"
+        );
+
+        // 같은 조 개정규정이 문장마다 반복돼도 결함은 한 번만 쌓인다.
+        let dup = addendum_fault_keys(
+            "범위시험법",
+            concat!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제99조의 개정규정은 2026년 7월 1일부터 시행한다. ",
+                "제99조의 개정규정은 2026년 7월 1일부터 시행한다."
+            ),
+        );
+        assert_eq!(
+            dup.iter()
+                .filter(|k| *k == "addendumDangling:99000")
+                .count(),
+            1,
+            "반복 언급된 제99조 결함은 1건이어야 함: {dup:?}"
+        );
+
+        // 대조군: 범위 안 조문이 본문에 다 있으면 결함이 없다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제4조부터 제6조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "articles": [
+                { "code": 4000, "text": "제4조(가) 가." },
+                { "code": 5000, "text": "제5조(나) 나." },
+                { "code": 6000, "text": "제6조(다) 다." }
+            ],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        assert!(
+            ck.addendum_faults()
+                .iter()
+                .all(|f| f.get("kind").and_then(|v| v.as_str()) != Some("addendumDangling")),
+            "본문에 있는 범위 조문은 결함이 아니어야 함"
+        );
+
+        // 항·호 범위도 상한 200을 넘는 중간 단위 시행일이 전개되어야 한다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE2",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항부터 제500항까지의 개정규정은 2026년 7월 1일부터 시행하고, 제3조제1항제1호부터 제500호까지의 개정규정은 2026년 8월 1일부터 시행한다.",
+            "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let add = law.add.expect("addendum parsed");
+        assert!(
+            add.dates
+                .contains_key(&(Code::S(2000), "250".into(), String::new(), String::new())),
+            "항 범위 중간 제250항 시행일이 전개되어야 함"
+        );
+        assert!(
+            add.dates
+                .contains_key(&(Code::S(3000), "1".into(), "250".into(), String::new())),
+            "호 범위 중간 제250호 시행일이 전개되어야 함"
+        );
+
+        // 음성 대조: 전개 상한을 넘는 비현실적 범위는 침묵 절단이 아니라 명시 오류다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE3",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제20000조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+        }))
+        .unwrap();
+        assert!(
+            compact_law(law_in, "20260101", false).is_err(),
+            "상한 초과 범위는 명시 오류로 거부되어야 함"
         );
     }
 
