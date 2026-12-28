@@ -2842,6 +2842,11 @@ mod tests {
             "on-disk manifest must carry FORMAT_VERSION == 2"
         );
         assert!(SemRecManifest::decode_compressed(&raw_manifest).is_ok());
+        // 양성 대조: v2 매니페스트+Pack 쌍은 쌍 단위 로드도 성공해야 아래 v1 거부가 공허하지 않다.
+        assert!(
+            matches!(SemRecManifest::try_load_pair(&dir), Ok(Some(_))),
+            "v2 manifest+pack pair must load before v1 downgrade"
+        );
 
         // 구 v1 헤더(1u32) 매니페스트는 과소 무효화 없이 즉시 거부되어 안전하게 Miss 재계산된다.
         raw_manifest[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -2850,6 +2855,37 @@ mod tests {
         assert!(
             err.contains("version mismatch"),
             "unexpected error for v1 manifest: {err}"
+        );
+
+        // 음성 3 (쌍 단위 회귀): 진짜 v1 매니페스트+Pack 쌍을 디스크에 둔 채 `try_load_pair` 가
+        // 거부하고, 호출자(`klaw-sem`)의 경고 후 폐기 경로(`purge_corrupt_pack_pair`, 공유
+        // 디렉터리 제외)가 쌍을 지우면 재조회는 전체 Miss(`Ok(None)`)로 떨어져 재구축된다.
+        fs::write(&manifest_path, &raw_manifest).unwrap();
+        let pack_path = dir.join(REC_BLOBS_PACK_FILE);
+        let mut raw_pack = fs::read(&pack_path).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(raw_pack[8..12].try_into().unwrap()),
+            2,
+            "on-disk pack must carry FORMAT_VERSION == 2 before v1 downgrade"
+        );
+        raw_pack[8..12].copy_from_slice(&1u32.to_le_bytes());
+        fs::write(&pack_path, &raw_pack).unwrap();
+
+        let pair_err = SemRecManifest::try_load_pair(&dir)
+            .expect_err("legacy v1 manifest+pack pair must be rejected as a pair");
+        assert!(
+            pair_err.contains("version mismatch"),
+            "unexpected error for v1 pair: {pair_err}"
+        );
+
+        purge_corrupt_pack_pair(&dir);
+        assert!(
+            !manifest_path.exists() && !pack_path.exists(),
+            "caller discard path must remove both v1 pair files"
+        );
+        assert!(
+            matches!(SemRecManifest::try_load_pair(&dir), Ok(None)),
+            "after discarding the v1 pair, lookup must fall through to a full Miss"
         );
 
         let _ = fs::remove_dir_all(&dir);

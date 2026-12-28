@@ -106,9 +106,12 @@ impl P {
         }
     }
 
-    /// Python pickle(`0x80 0x04`...) 오피코드 없이 `P` 값의 타입·길이·구조를 1:1 단사(injective)로
-    /// 직렬화한 정규 서명 바이트를 돌려준다 (`#2` segpack pickle 제거).
-    /// - `Dict`/`Counter` 항목은 직렬화된 `(key, val)` 바이트 순으로 정렬해 삽입 순서 비의존 결정성(`INV-06`)을 보장한다.
+    /// Python pickle(`0x80 0x04`...) 오피코드 없이 `P` 값을 정규화(canonical) 인코딩한 서명 바이트를
+    /// 돌려준다 (`#2` segpack pickle 제거). 타입·길이·구조는 태그와 길이 접두사로 구분되지만,
+    /// 의미 동등한 아래 정규화 동치류는 의도적으로 같은 바이트로 접히므로 값 전체에 대한
+    /// 1:1 단사(injective)는 아니다.
+    /// - `Dict`/`Counter` 항목은 직렬화된 `(key, val)` 바이트 순으로 정렬해 삽입 순서(중복 키의
+    ///   상대 순서 포함)에 비의존하는 결정성(`INV-06`)을 보장한다. 항목 개수 자체는 보존된다.
     /// - `-0.0` 과 `+0.0`, 다양한 `NaN` 비트열을 단일 정규 비트패턴으로 접는다.
     pub fn to_canonical_sig_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32);
