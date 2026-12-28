@@ -459,8 +459,13 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     static LAW_ALIAS_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
     let qrx = LAW_QUOTE_RX.get_or_init(|| fancy_regex::Regex::new(r"「([^」]{1,80})」").unwrap());
     let arx = LAW_ALIAS_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*[\(（]\s*이하(?:\s*이\s*(?:조|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*[\(（]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
     });
+    // 약칭 후보는 첫 적중으로 확정하지 않는다 (#22): 조·항·호 한정 약칭은
+    // 법령 전체 모법 선언이 아니고, 서로 다른 법의 법령 전체 약칭이 여럿이면
+    // 제1·2조 정의만 우선하며 그 밖에는 모호로 격리한다.
+    let mut alias_fams: Vec<String> = Vec::new();
+    let mut early_alias_fams: Vec<String> = Vec::new();
     let mut cands: Vec<String> = Vec::new();
     for a in arts {
         if truthy(a.get("deleted")) {
@@ -478,17 +483,79 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 }
             }
         }
-        if let Ok(Some(c)) = arx.captures(&body) {
+        for c in arx.captures_iter(&body).flatten() {
+            // `이하 이 조에서 "법"` 같은 한정 약칭은 모법 선언이 아니다.
+            if matches!(c.get(2).map(|m| m.as_str()), Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")) {
+                continue;
+            }
             if let Some(m) = c.get(1) {
                 let fk = family_key(m.as_str());
                 if (fk.ends_with("법") || fk.ends_with("법률")) && !fk.ends_with("헌법") {
-                    return Some(fk);
+                    if !alias_fams.contains(&fk) {
+                        alias_fams.push(fk.clone());
+                    }
+                    if (1000..=2000).contains(&code) && !early_alias_fams.contains(&fk) {
+                        early_alias_fams.push(fk);
+                    }
                 }
             }
         }
         if code == 1000 {
             for c in qrx.captures_iter(&body).flatten() {
                 if let Some(m) = c.get(1) {
+                    // `「X법」의 목적을 달성하기 위하여` 같은 목적 인용만으로는
+                    // 모법으로 확정하지 않는다 (#22). 위임·근거 인용은 그대로 센다.
+                    // 닫는 낫표 뒤 괄호 삽입(`(이하 같다)`, 한정 약칭)이 있어도
+                    // 그 뒤를 보고, 조·항·호·목·장·절·관·편 한정 약칭이 붙은
+                    // 인용은 목적 구절이 없어도 제1조 후보에서 뺀다 (#123 blk-1).
+                    let after = body[c.get(0).unwrap().end()..].trim_start();
+                    let (paren_inner, rest) = if after.starts_with(['(', '（']) {
+                        let mut depth = 0i32;
+                        let mut end = None;
+                        for (i, ch) in after.char_indices() {
+                            match ch {
+                                '(' | '（' => depth += 1,
+                                ')' | '）' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = Some(i + ch.len_utf8());
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        match end {
+                            Some(e) => (Some(&after[..e]), &after[e..]),
+                            None => (None, after),
+                        }
+                    } else {
+                        (None, after)
+                    };
+                    if let Some(inner) = paren_inner {
+                        let compact: String =
+                            inner.chars().filter(|ch| !ch.is_whitespace()).collect();
+                        let scoped_alias = [
+                            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서",
+                            "이절에서", "이관에서", "이편에서",
+                        ]
+                        .iter()
+                        .any(|scope| compact.contains(scope));
+                        if scoped_alias {
+                            continue;
+                        }
+                    }
+                    let tail: String = rest
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace())
+                        .take(8)
+                        .collect();
+                    // `의 목적물` 같은 다른 낱말은 목적 인용이 아니다.
+                    let purpose_tail = (tail.starts_with("의목적") && !tail.starts_with("의목적물"))
+                        || tail.starts_with("의취지");
+                    if purpose_tail {
+                        continue;
+                    }
                     let fk = family_key(m.as_str());
                     if (fk.ends_with("법") || fk.ends_with("법률")) && !fk.ends_with("헌법") && !cands.contains(&fk) {
                         cands.push(fk);
@@ -496,6 +563,19 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 }
             }
         }
+    }
+    if alias_fams.len() == 1 {
+        return alias_fams.into_iter().next();
+    }
+    if alias_fams.len() > 1 {
+        if early_alias_fams.len() == 1 {
+            return early_alias_fams.into_iter().next();
+        }
+        // 제1조 유일 인용이 약칭 후보 중 하나와 일치할 때만 그쪽으로 확정한다.
+        if cands.len() == 1 && alias_fams.contains(&cands[0]) {
+            return cands.into_iter().next();
+        }
+        return None;
     }
     if cands.len() == 1 {
         cands.into_iter().next()
