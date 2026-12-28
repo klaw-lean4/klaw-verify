@@ -307,8 +307,8 @@ pub struct Ctx {
 
 /// 보조 문서의 `fams` (가족 목록). 결정례(Case 60종)는 개별 사건 처분이므로 인용 법령
 /// 이름으로 타 사건끼리 한 fam 에 묶지 않는다 (#493, Discussions #487).
-/// 중복·빈 원소(공백만 있는 값 포함)는 이중 계수·빈 fam 그룹을 만들므로 한 번만 남기고,
-/// 남는 값이 없으면 팬아웃 없이 문서 fam 하나로 간다 (#20, INV-02).
+/// 앞뒤 공백을 벗겨 정규화하고 중복·빈 원소(공백만 있는 값 포함)는 한 번만 남기며,
+/// 비정규 `@` 구분자(빈 base 또는 빈 기관 접미)는 하류 패닉 대신 명시적 오류로 거부한다 (#20, INV-02, INV-03).
 fn parse_fams(l: &Value, doc: &str) -> R<Option<Vec<String>>> {
     if klaw_xml::kdocs::is_case_kind(doc) {
         return Ok(None);
@@ -317,8 +317,22 @@ fn parse_fams(l: &Value, doc: &str) -> R<Option<Vec<String>>> {
         Some(Value::Array(a)) => {
             let mut v: Vec<String> = Vec::with_capacity(a.len());
             for x in a {
-                let f = as_s(x)?.to_string();
-                if !f.trim().is_empty() && !v.contains(&f) {
+                let raw = as_s(x)?.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let f = match raw.split_once('@') {
+                    Some((base, org)) => {
+                        let b = base.trim();
+                        let o = org.trim();
+                        if b.is_empty() || o.is_empty() {
+                            return Err(format!("invalid fam in fams: {raw:?}"));
+                        }
+                        format!("{b}@{o}")
+                    }
+                    None => raw.to_string(),
+                };
+                if !v.contains(&f) {
                     v.push(f);
                 }
             }
@@ -2800,6 +2814,81 @@ mod tests {
                 fanned
             );
             assert!(single.iter().all(|r| r["fam"] == "TERM98"), "art=100_000_000 {kind} 대조: {:?}", single);
+        }
+    }
+
+    #[test]
+    fn fams_trims_surrounding_whitespace_dedupes_shards_and_rejects_broken_at_20() {
+        // #20 합당 nb-1: 앞뒤 공백이 붙은 fams 원소(" 갑법 ", "\t을법\n")가 trim 없이
+        // 통과하면 중복 제거를 우회해 서로 다른 샤드(예: def 샤드 1 vs 47)로 이중 팬아웃된다 (INV-02).
+        let law = json!({
+            "id": "TERM_TRIM", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", " 갑법 ", "\t을법\n", "을법", "갑법 @ 기관 ", "갑법@기관", "", "   "],
+            "articles": [], "sha256": "deadbeef"
+        });
+        let ctx = law_ctx(&law, None, None).unwrap();
+        assert_eq!(
+            ctx.fams.as_deref(),
+            Some(&["갑법".to_string(), "을법".to_string(), "갑법@기관".to_string()][..]),
+            "앞뒤 공백 및 @ 주변 공백을 정규화한 뒤 중복 제거해야 한다"
+        );
+        let pre = PrecomputedLawCtx::from_law(&law).unwrap();
+        assert_eq!(
+            pre.eval_ctx_sig(None, None),
+            crate::recpkl::ctx_sig(&law, None, None).unwrap(),
+            "PrecomputedLawCtx::eval_ctx_sig 와 recpkl::ctx_sig 가 정규화된 fams 서명에서 일치해야 한다"
+        );
+
+        // 단일 가족("갑법" + " 갑법 ") 입력 시 모든 행 종류가 1벌만 생성되고 단일 샤드로만 모인다.
+        let dup_padded = json!({
+            "id": "TERM_PAD", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", " 갑법 ", "\t갑법 "],
+            "articles": []
+        });
+        let rows = vec![
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.",
+                "refs": [], "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]
+            }),
+            json!({
+                "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+                "sent": 1, "clause": 0, "role": "main", "unit": "para",
+                "text": "위원은 30일 이내에 1억원을 지급하여야 한다.",
+                "refs": [], "readings": 1,
+                "ir": [{"mod": "OBL", "subj": "위원", "act": "지급", "obj": "1억원",
+                        "args": ["30일 이내에"], "conds": [], "excs": []}]
+            }),
+            json!({
+                "ok": true, "art": 4000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+                "refs": [], "ir": []
+            }),
+        ];
+        let dctx = law_ctx(&dup_padded, None, None).unwrap();
+        let drecs = law_records(&dup_padded, &rows, &dctx, None).unwrap();
+        assert_eq!(drecs.norms.len(), 1);
+        assert_eq!(drecs.defs.len(), 1);
+        assert_eq!(drecs.dls.len(), 1);
+        assert_eq!(drecs.qtys.len(), 2);
+        let shards = crate::shard_lines(&drecs).unwrap();
+        let def_shards: Vec<u32> = shards.iter().filter(|x| x.0 == "def").map(|x| x.1).collect();
+        assert_eq!(def_shards.len(), 1, "공백 변형이 별도 샤드로 갈리면 안 된다: {:?}", def_shards);
+
+        // 음성 대조: 빈 base("@서울특별시") 또는 빈 기관 접미("임기시험법@  ")는 하류 fam_shard_base 패닉 대신 Err 를 돌려준다.
+        for bad in ["@서울특별시", " @서울특별시 ", "임기시험법@", "임기시험법@   ", "@"] {
+            let bad_law = json!({
+                "id": "TERM_BAD", "name": "용어 문서", "kind": "용어", "org": "",
+                "doc": "lstrm", "level": 9,
+                "fams": [bad],
+                "articles": []
+            });
+            assert!(law_ctx(&bad_law, None, None).is_err(), "비정규 fam 거부 실패: {bad:?}");
+            assert!(PrecomputedLawCtx::from_law(&bad_law).is_err(), "PrecomputedLawCtx 비정규 fam 거부 실패: {bad:?}");
         }
     }
 
