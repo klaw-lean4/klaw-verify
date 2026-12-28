@@ -266,6 +266,46 @@ pub struct SPara<'a> {
     pub items: Vec<(Code, String)>,
 }
 
+/// `add_signals` 내용 객체가 종류 계약과 맞는지 검증한다 (#24).
+/// 내용 칸은 종류별로 정해진 것만 받는다. grade·kind·law·art 같은 결함
+/// 정체성 칸이나 모르는 칸이 섞이면 결함 객체에 그대로 덮어써져 등급·
+/// 종류·법령이 변조되므로 명시 오류다. 날짜·인용 칸 타입도 함께 본다.
+fn validate_add_signal_info(kind: &str, info: &Obj) -> Result<(), String> {
+    let allowed: &[&str] = match kind {
+        "citeOrder" => {
+            get_str(info, "cite")?;
+            &["cite"]
+        }
+        "invalidDate" => {
+            let d = info
+                .get("date")
+                .and_then(|v| v.as_array())
+                .ok_or("add_signals 내용에 date 목록이 없다")?;
+            if d.len() != 3 || d.iter().any(|v| v.as_i64().is_none()) {
+                return Err(format!(
+                    "add_signals 내용의 date 가 [연, 월, 일] 정수 셋이 아니다: {:?}",
+                    info.get("date")
+                ));
+            }
+            get_str(info, "text")?;
+            &["date", "text"]
+        }
+        "repeatedWord" => {
+            get_str(info, "word")?;
+            &["word"]
+        }
+        k => return Err(format!("모르는 신호 종류: {k}")),
+    };
+    for k in info.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!(
+                "add_signals 내용에 허용되지 않은 칸 '{k}'가 있다(결함 등급·종류·법령 칸은 덮어쓸 수 없다)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `signal_faults([l])` (문맥 전용 법령이 아닐 때)
 pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -> Result<Vec<Obj>, String> {
     let base = |kind: &str| {
@@ -316,6 +356,10 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                 let t = x.as_array().filter(|t| t.len() == 4).ok_or("add_signals 항목이 4짝이 아니다")?;
                 let kind = t[1].as_str().ok_or("add_signals 종류")?;
                 let info = t[2].as_object().ok_or("add_signals 내용")?;
+                validate_add_signal_info(kind, info)?;
+                let quote = t[3]
+                    .as_str()
+                    .ok_or_else(|| format!("add_signals 인용(quote)이 문자열이 아니다: {}", t[3]))?;
                 // 부칙공포일자는 달력에 있는 YYYYMMDD 문자열이거나, 모르면 null 이다.
                 // 빈 문자열·부분 날짜를 조용히 addendum_date 로 내보내지 않는다 (#843).
                 let add_date = match &t[0] {
@@ -338,10 +382,12 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                 o.insert("para".into(), 0.into());
                 o.insert("item".into(), 0.into());
                 o.insert("addendum_date".into(), add_date.clone().map(Value::String).unwrap_or(Value::Null));
+                // 위에서 종류별 허용 칸만 남겼음을 검증했으므로 이 복사는
+                // 결함 정체성 칸(grade·kind·law·art 등)을 덮어쓰지 않는다.
                 for (k, v) in info {
                     o.insert(k.clone(), v.clone());
                 }
-                o.insert("quote".into(), t[3].clone());
+                o.insert("quote".into(), s(quote));
                 let day = match &add_date {
                     Some(d) => d.clone(),
                     None => "공포일자 미상".to_string(),
@@ -497,5 +543,57 @@ mod tests {
         assert!(!out.is_empty(), "no_sem 이 아니면 신호를 낸다");
         let none = signal_faults("L1", "시험법", &[art(true)], &Value::Null).unwrap();
         assert!(none.is_empty(), "no_sem 조는 신호를 내지 않는다: {none:?}");
+    }
+
+    #[test]
+    fn issue_24_add_signal_info_cannot_overwrite_fault_identity() {
+        // 양성 대조: 종류별 정상 내용은 등급·종류·법령·좌표가 검사기 값 그대로다.
+        for (kind, info) in [
+            ("citeOrder", serde_json::json!({"cite": "제3조제2조"})),
+            ("invalidDate", serde_json::json!({"date": [2023, 2, 29], "text": "2023년 2월 29일"})),
+            ("repeatedWord", serde_json::json!({"word": "및"})),
+        ] {
+            let v = serde_json::json!([["20240101", kind, info, "인용 조각"]]);
+            let out = signal_faults("000001", "시험법", &[], &v).unwrap();
+            assert_eq!(out.len(), 1, "{kind}: {out:?}");
+            assert_eq!(out[0]["grade"], serde_json::json!("M"), "{kind}");
+            assert_eq!(out[0]["kind"], serde_json::json!(kind), "{kind}");
+            assert_eq!(out[0]["law"], serde_json::json!("000001"), "{kind}");
+            assert_eq!(out[0]["law_name"], serde_json::json!("시험법"), "{kind}");
+            assert_eq!(out[0]["art"], serde_json::json!(0), "{kind}");
+            assert_eq!(out[0]["addendum_date"], serde_json::json!("20240101"), "{kind}");
+            assert_eq!(out[0]["quote"], serde_json::json!("인용 조각"), "{kind}");
+        }
+
+        // 음성 대조: 내용 객체에 결함 정체성 칸이나 모르는 칸이 있으면 명시 오류다.
+        for key in [
+            "grade", "kind", "law", "law_name", "art", "para", "item",
+            "addendum_date", "quote", "msg", "unknown_field",
+        ] {
+            let mut info = serde_json::json!({"word": "및"});
+            info[key] = serde_json::json!("A");
+            let v = serde_json::json!([["20240101", "repeatedWord", info, "및 및"]]);
+            assert!(signal_faults("000001", "시험법", &[], &v).is_err(), "{key}");
+        }
+        // 인용 칸은 문자열이어야 한다(숫자·null·목록이 그대로 실리지 않는다).
+        for quote in [serde_json::json!(123), Value::Null, serde_json::json!(["및 및"])] {
+            let v = serde_json::json!([["20240101", "repeatedWord", {"word": "및"}, quote]]);
+            assert!(signal_faults("000001", "시험법", &[], &v).is_err(), "{quote:?}");
+        }
+        // 내용 칸 타입·모양이 종류 계약과 다르면 명시 오류다.
+        for (what, kind, info) in [
+            ("cite 숫자", "citeOrder", serde_json::json!({"cite": 123})),
+            ("cite 없음", "citeOrder", serde_json::json!({})),
+            ("date 문자열", "invalidDate", serde_json::json!({"date": "20230229", "text": "2023년 2월 29일"})),
+            ("date 짧음", "invalidDate", serde_json::json!({"date": [2023, 2], "text": "2023년 2월 29일"})),
+            ("date 김", "invalidDate", serde_json::json!({"date": [2023, 2, 29, 1], "text": "2023년 2월 29일"})),
+            ("date 원소 문자열", "invalidDate", serde_json::json!({"date": [2023, 2, "29"], "text": "2023년 2월 29일"})),
+            ("text 숫자", "invalidDate", serde_json::json!({"date": [2023, 2, 29], "text": 123})),
+            ("word 숫자", "repeatedWord", serde_json::json!({"word": 123})),
+            ("모르는 종류", "unknownKind", serde_json::json!({"word": "및"})),
+        ] {
+            let v = serde_json::json!([["20240101", kind, info, "인용 조각"]]);
+            assert!(signal_faults("000001", "시험법", &[], &v).is_err(), "{what}");
+        }
     }
 }
