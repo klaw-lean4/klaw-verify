@@ -401,4 +401,16 @@ fn context_key_typo_is_rejected_instead_of_unmarking_context_law() {
     let input = t.write("ok.jsonl", &body);
     let o = resolve(t.dir(), &[input.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
+
+    // 깊은 중첩(50,000) 모르는 칸도 abort 없이 건너뛰고, 그 뒤 오타 키는 거부한다 (#21 blk-1).
+    let deep = "[".repeat(50_000) + &"]".repeat(50_000);
+    let deep_ok = LAWS[2].replace("\"articles\"", &format!("\"junk\":{},\"articles\"", deep));
+    let input = t.write("deep.jsonl", &format!("{}\n", wrapped(&deep_ok)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let deep_typo = deep_ok.replace("\"context\"", "\"contex\"");
+    let input = t.write("deep_typo.jsonl", &format!("{}\n", wrapped(&deep_typo)));
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
 }

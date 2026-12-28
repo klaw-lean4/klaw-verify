@@ -1158,65 +1158,52 @@ fn scan_json_string(b: &[u8], i: &mut usize) -> Option<String> {
 }
 
 /// JSON 값 하나를 건너뛴다. 모양이 깨지면 `false`.
+/// 깊은 중첩에서도 스택이 넘치지 않게 명시적 스택으로 반복한다 (#21 blk-1).
+/// 깊이 상한에서 조기 반환하면 그 뒤의 오타 키를 놓치므로 상한을 두지 않는다.
 fn skip_json_value(b: &[u8], i: &mut usize) -> bool {
     skip_json_ws(b, i);
     match b.get(*i) {
         Some(b'"') => scan_json_string(b, i).is_some(),
-        Some(b'{') => {
-            *i += 1;
-            skip_json_ws(b, i);
-            if b.get(*i) == Some(&b'}') {
-                *i += 1;
-                return true;
-            }
+        Some(b'{' | b'[') => {
+            let mut stack: Vec<u8> = Vec::new();
             loop {
                 skip_json_ws(b, i);
-                if scan_json_string(b, i).is_none() {
-                    return false;
-                }
-                skip_json_ws(b, i);
-                if b.get(*i) != Some(&b':') {
-                    return false;
-                }
-                *i += 1;
-                if !skip_json_value(b, i) {
-                    return false;
-                }
-                skip_json_ws(b, i);
                 match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
-                        return true;
+                    Some(b'"') => {
+                        if scan_json_string(b, i).is_none() {
+                            return false;
+                        }
                     }
-                    _ => return false,
-                }
-            }
-        }
-        Some(b'[') => {
-            *i += 1;
-            skip_json_ws(b, i);
-            if b.get(*i) == Some(&b']') {
-                *i += 1;
-                return true;
-            }
-            loop {
-                if !skip_json_value(b, i) {
-                    return false;
-                }
-                skip_json_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
+                    Some(c @ (b'{' | b'[')) => {
+                        stack.push(*c);
                         *i += 1;
-                        return true;
                     }
-                    _ => return false,
+                    Some(c @ (b'}' | b']')) => {
+                        let want = if *c == b'}' { b'{' } else { b'[' };
+                        if stack.pop() != Some(want) {
+                            return false;
+                        }
+                        *i += 1;
+                        if stack.is_empty() {
+                            return true;
+                        }
+                    }
+                    Some(b',' | b':') => *i += 1,
+                    Some(_) => {
+                        // 숫자·true·false·null: 구분자까지 읽는다.
+                        let start = *i;
+                        while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b':' | b' ' | b'\t' | b'\n' | b'\r')) {
+                            *i += 1;
+                        }
+                        if *i == start {
+                            return false;
+                        }
+                    }
+                    None => return false,
                 }
             }
         }
         Some(_) => {
-            // 숫자·true·false·null: 구분자까지 읽는다.
             let start = *i;
             while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')) {
                 *i += 1;
@@ -1251,8 +1238,13 @@ pub fn check_law_identity_key_typos(raw: &str) -> Result<(), String> {
             && !LAW_KNOWN_EXTRA_KEYS.contains(&key.as_str())
         {
             let mut best: Option<(usize, &str)> = None;
+            let key_len = key.chars().count();
             for known in LAW_IDENTITY_KEYS {
                 let limit = if known.len() <= 4 { 1 } else { 2 };
+                // 길이 차가 한계를 넘으면 거리도 한계를 넘으므로 행렬을 만들지 않는다.
+                if key_len.abs_diff(known.len()) > limit {
+                    continue;
+                }
                 let dist = if key.eq_ignore_ascii_case(known) {
                     1
                 } else {
@@ -9765,6 +9757,11 @@ mod tests {
             (r#"{"id":"B","knd":"법률","articles":[]}"#, "kind"),
             (r#"{"id":"B","prom_dat":"20260101","articles":[]}"#, "prom_date"),
             ("{\"id\":\"B\",\"conte\\u0078\":true,\"articles\":[]}", "context"),
+            // 짧은 칸(한계 1)은 인접 전위 오타도 거부된다.
+            (r#"{"id":"B","dco":"x","articles":[]}"#, "doc"),
+            (r#"{"id":"B","odc":"x","articles":[]}"#, "doc"),
+            (r#"{"id":"B","mts":"1","articles":[]}"#, "mst"),
+            (r#"{"id":"B","ogr":"x","articles":[]}"#, "org"),
         ] {
             let e = check_law_identity_key_typos(raw).unwrap_err();
             assert!(e.contains(want), "{raw} -> {e}");
@@ -9777,10 +9774,19 @@ mod tests {
             r#"{"id":"B","articles":[{"code":1000,"contex":true}]}"#,
             "{\"id\":\"B\",\"conte\\u0078t\":true,\"articles\":[]}",
             r#"{"id":"B","name":"제1조 \"contex\" 인용","articles":[]}"#,
+            // 짧은 칸 거리 2는 오타로 보지 않는다(한계 1 고정).
+            r#"{"id":"B","dk":1,"kd":1,"ox":1,"err":null,"articles":[]}"#,
             "not json",
             "{}",
         ] {
             assert!(check_law_identity_key_typos(raw).is_ok(), "{raw}");
         }
+        // 깊은 중첩 값(50,000)도 스택 오버플로 없이 건너뛰고, 그 뒤 오타 키는 거부한다.
+        let deep = "[".repeat(50_000) + &"]".repeat(50_000);
+        let ok = format!(r#"{{"id":"B","junk":{deep},"articles":[]}}"#);
+        assert!(check_law_identity_key_typos(&ok).is_ok());
+        let typo = format!(r#"{{"id":"B","junk":{deep},"contex":true,"articles":[]}}"#);
+        let e = check_law_identity_key_typos(&typo).unwrap_err();
+        assert!(e.contains("context"), "{e}");
     }
 }
