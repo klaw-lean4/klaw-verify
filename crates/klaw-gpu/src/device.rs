@@ -73,26 +73,24 @@ pub struct WgpuEngine {
     pub queue: wgpu::Queue,
     pub earley_bgl: wgpu::BindGroupLayout,
     pub earley_pipeline: wgpu::ComputePipeline,
-    pub cyk_bgl: wgpu::BindGroupLayout,
-    pub cyk_pipeline: wgpu::ComputePipeline,
-    pub norm_sat_bgl: wgpu::BindGroupLayout,
-    pub norm_sat_pipeline: wgpu::ComputePipeline,
     pub max_dispatch_bytes: usize,
 }
 
 impl WgpuEngine {
     pub fn try_new() -> Option<Self> {
         let allow_sw = std::env::var("KLAW_GPU_ALLOW_SOFTWARE").ok().as_deref() == Some("1");
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
-            ..Default::default()
-        });
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends =
+            wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(instance_desc);
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
-        }))?;
+            ..Default::default()
+        }))
+        .ok()?;
 
         let info = adapter.get_info();
         if !allow_sw && matches!(info.device_type, wgpu::DeviceType::Cpu) {
@@ -126,8 +124,8 @@ impl WgpuEngine {
                 required_features: wgpu::Features::empty(),
                 required_limits: req_limits.clone(),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
             },
-            None,
         ))
         .ok()?;
 
@@ -149,69 +147,14 @@ impl WgpuEngine {
         });
         let earley_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("klaw-earley-pl"),
-            bind_group_layouts: &[&earley_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&earley_bgl)],
+            immediate_size: 0,
         });
         let earley_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("klaw-earley-pipeline"),
             layout: Some(&earley_pl),
             module: &earley_shader,
             entry_point: Some("earley_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        let cyk_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("klaw-cyk-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/cyk.wgsl").into()),
-        });
-        let cyk_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("klaw-cyk-bgl"),
-            entries: &[
-                bgl_entry(0, wgpu::BufferBindingType::Uniform),
-                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
-                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
-            ],
-        });
-        let cyk_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("klaw-cyk-pl"),
-            bind_group_layouts: &[&cyk_bgl],
-            push_constant_ranges: &[],
-        });
-        let cyk_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("klaw-cyk-pipeline"),
-            layout: Some(&cyk_pl),
-            module: &cyk_shader,
-            entry_point: Some("cyk_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        let norm_sat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("klaw-norm-sat-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/norm_sat.wgsl").into()),
-        });
-        let norm_sat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("klaw-norm-sat-bgl"),
-            entries: &[
-                bgl_entry(0, wgpu::BufferBindingType::Uniform),
-                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
-                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
-            ],
-        });
-        let norm_sat_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("klaw-norm-sat-pl"),
-            bind_group_layouts: &[&norm_sat_bgl],
-            push_constant_ranges: &[],
-        });
-        let norm_sat_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("klaw-norm-sat-pipeline"),
-            layout: Some(&norm_sat_pl),
-            module: &norm_sat_shader,
-            entry_point: Some("norm_sat_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -225,10 +168,6 @@ impl WgpuEngine {
             queue,
             earley_bgl,
             earley_pipeline,
-            cyk_bgl,
-            cyk_pipeline,
-            norm_sat_bgl,
-            norm_sat_pipeline,
             max_dispatch_bytes,
         })
     }
@@ -261,15 +200,14 @@ impl GpuContext {
             GpuBackendKind::Cuda => {
                 let cuda = CudaEngine::try_new()?;
                 let max_dispatch_bytes = cuda.max_dispatch_bytes;
-                let adapter_info = wgpu::AdapterInfo {
-                    name: format!("{} [CUDA]", cuda.device_name),
-                    vendor: 0x10de,
-                    device: 0,
-                    device_type: wgpu::DeviceType::DiscreteGpu,
-                    driver: "NVIDIA CUDA Driver API".into(),
-                    driver_info: cuda.arch_label.clone(),
-                    backend: wgpu::Backend::Empty,
-                };
+                let mut adapter_info = wgpu::AdapterInfo::new(
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Noop,
+                );
+                adapter_info.name = format!("{} [CUDA]", cuda.device_name);
+                adapter_info.vendor = 0x10de;
+                adapter_info.driver = "NVIDIA CUDA Driver API".into();
+                adapter_info.driver_info = cuda.arch_label.clone();
                 Some(Arc::new(Self {
                     backend: GpuBackendKind::Cuda,
                     adapter_info,
@@ -280,15 +218,15 @@ impl GpuContext {
             GpuBackendKind::Rocm => {
                 let rocm = RocmEngine::try_new()?;
                 let max_dispatch_bytes = rocm.max_dispatch_bytes;
-                let adapter_info = wgpu::AdapterInfo {
-                    name: format!("{} [ROCm/HIP]", rocm.device_name),
-                    vendor: 0x1002,
-                    device: 0,
-                    device_type: wgpu::DeviceType::DiscreteGpu,
-                    driver: "AMD ROCm HIP + HIPRTC".into(),
-                    driver_info: format!("VRAM {} MiB", rocm.total_mem_bytes / (1024 * 1024)),
-                    backend: wgpu::Backend::Empty,
-                };
+                let mut adapter_info = wgpu::AdapterInfo::new(
+                    wgpu::DeviceType::DiscreteGpu,
+                    wgpu::Backend::Noop,
+                );
+                adapter_info.name = format!("{} [ROCm/HIP]", rocm.device_name);
+                adapter_info.vendor = 0x1002;
+                adapter_info.driver = "AMD ROCm HIP + HIPRTC".into();
+                adapter_info.driver_info =
+                    format!("VRAM {} MiB", rocm.total_mem_bytes / (1024 * 1024));
                 Some(Arc::new(Self {
                     backend: GpuBackendKind::Rocm,
                     adapter_info,

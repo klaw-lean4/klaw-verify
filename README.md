@@ -8,7 +8,7 @@ Verification, semantic checking, citation resolution, normative IR conflict chec
 | --- | --- |
 | [`crates/klaw-check`](crates/klaw-check/README.md) | Structural verification (`check`, `detc_check`) |
 | [`crates/klaw-g1-gate`](crates/klaw-g1-gate/README.md) | Part 3 Gate G1 verifier: 8 non-local mutation scenarios byte-level 0-Diff verification |
-| [`crates/klaw-gpu`](crates/klaw-gpu/README.md) | Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with CPU fallback |
+| [`crates/klaw-gpu`](crates/klaw-gpu/README.md) | Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley kernels with CPU fallback |
 | [`crates/klaw-impact`](crates/klaw-impact/README.md) | Counterfactual legislative bill patch application and broken citation/delegation impact verifier (`M4`) |
 | [`crates/klaw-norm`](crates/klaw-norm/README.md) | Normative IR shard checker (`run_checks`, `group_conflicts`) |
 | [`crates/klaw-num`](crates/klaw-num/README.md) | Numerical, fine, and penalty cap extraction (`karith`, `kfine`, `kcap`) |

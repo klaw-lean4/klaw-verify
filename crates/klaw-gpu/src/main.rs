@@ -1,11 +1,9 @@
 //! `klaw-gpu` 독립 실행 바이너리: `probe` 및 파이프라인 상주형 `worker` (`stdin`/`stdout` 이진 프레임).
 
-use klaw_gpu::cyk::cyk_derivable_batch;
 use klaw_gpu::remote;
 use klaw_gpu::{
-    earley_parse_batch, global_gpu_context, grammar_sha256, norm_sat_solve_batch,
-    release_global_gpu_context, BatchEarleyResp, BatchNormSatReq, BatchNormSatResp, CykBackend,
-    EarleyBackend, EarleyItemResp, GpuBackendKind, NormSatBackend, NormSatProblem,
+    earley_parse_batch, global_gpu_context, grammar_sha256, release_global_gpu_context,
+    BatchEarleyResp, EarleyBackend, EarleyItemResp, GpuBackendKind,
 };
 use ksem_front::grammar::TABLES;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -16,8 +14,7 @@ use std::time::Instant;
 const REQ_MAGIC: [u8; 4] = *b"KGW1";
 const RESP_MAGIC: [u8; 4] = *b"KGR1";
 const OP_EARLEY_LATTICE_BATCH: u8 = 1;
-const OP_CYK_DERIVABLE_BATCH: u8 = 2;
-const OP_NORM_SAT_BATCH: u8 = 3;
+// OP 2 (CYK) and OP 3 (norm SAT) were removed with their dead GPU paths; do not reuse.
 const OP_RELEASE: u8 = 4;
 const OP_EARLEY_LATTICE_BATCH_COMPACT: u8 = 5;
 
@@ -105,14 +102,12 @@ fn local_earley(lattices: &[Vec<Vec<usize>>], start_sym: usize, prune: bool) -> 
 
 /// 원격으로 보낼 문장/문제 비율(‰). 양쪽 처리율을 재서 두 경로가 비슷하게 끝나도록 맞춘다.
 static EARLEY_REMOTE_SHARE: AtomicU64 = AtomicU64::new(500);
-static SAT_REMOTE_SHARE: AtomicU64 = AtomicU64::new(500);
 /// 이보다 적으면 원격 왕복 비용이 더 커서 로컬만 쓴다.
 const MIN_REMOTE_ITEMS: usize = 32;
 /// 로컬에서 이 시간보다 빨리 끝날 배치는 원격 왕복(수백 ms)이 이득이 없어 보내지 않는다.
 const MIN_LOCAL_EST_NS: u64 = 400_000_000;
 /// 항목당 로컬 처리 시간(ns) 이동평균. 0 은 아직 모름.
 static EARLEY_LOCAL_NS: AtomicU64 = AtomicU64::new(0);
-static SAT_LOCAL_NS: AtomicU64 = AtomicU64::new(0);
 
 fn note_local_rate(slot: &AtomicU64, n: usize, secs: f64) {
     if n == 0 {
@@ -223,110 +218,6 @@ fn earley_with_remote(
     Ok((items, gpu_r + gpu_l, code))
 }
 
-fn local_norm_sat(probs: &[NormSatProblem]) -> (Vec<klaw_gpu::NormSatCert>, u32) {
-    let mut gpu = 0u32;
-    let certs = norm_sat_solve_batch(probs)
-        .into_iter()
-        .map(|(c, be)| {
-            if be == NormSatBackend::Gpu {
-                gpu += 1;
-            }
-            c
-        })
-        .collect();
-    (certs, gpu)
-}
-
-fn handle_cyk(payload: &[u8]) -> Result<Vec<u8>, String> {
-    if payload.len() < 4 {
-        return Err("cyk payload too short".into());
-    }
-    let count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let mut pos = 4usize;
-    let mut items = Vec::with_capacity(count.min(65_536));
-    for _ in 0..count {
-        if pos + 2 > payload.len() {
-            return Err("cyk truncated item len".into());
-        }
-        let n = u16::from_le_bytes([payload[pos], payload[pos + 1]]) as usize;
-        pos += 2;
-        if pos + n > payload.len() {
-            return Err("cyk truncated codes".into());
-        }
-        items.push(payload[pos..pos + n].to_vec());
-        pos += n;
-    }
-    if pos != payload.len() {
-        return Err("cyk trailing bytes".into());
-    }
-    let res = cyk_derivable_batch(&items);
-    let mut gpu_exec = 0u32;
-    let mut flags = Vec::with_capacity(res.len());
-    for (ok, be) in res {
-        if be == CykBackend::Gpu {
-            gpu_exec += 1;
-        }
-        flags.push(u8::from(ok));
-    }
-    let mut out = Vec::with_capacity(5 + flags.len());
-    out.extend_from_slice(&gpu_exec.to_le_bytes());
-    out.push(active_backend_code());
-    out.extend_from_slice(&flags);
-    Ok(out)
-}
-
-fn handle_norm_sat(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let req = BatchNormSatReq::decode(payload).map_err(|e| format!("KNS1 decode: {e:?}"))?;
-    let mut probs = Vec::with_capacity(req.problems.len());
-    for cl in req.problems {
-        probs.push(NormSatProblem::from_cnf(cl).map_err(|e| format!("from_cnf: {e:?}"))?);
-    }
-    let k = match remote::remote_url() {
-        Some(_) if worth_remote(&SAT_LOCAL_NS, probs.len()) => remote_take(&SAT_REMOTE_SHARE, probs.len()),
-        _ => 0,
-    };
-    let (certs, gpu_exec, code) = if let (Some(base), true) = (remote::remote_url(), k > 0) {
-        let (r_probs, l_probs) = probs.split_at(k);
-        let (r_res, t_r, (l_certs, gpu_l), t_l) = std::thread::scope(|sc| {
-            let h = sc.spawn(|| {
-                let t0 = Instant::now();
-                (remote::norm_sat_remote(&base, r_probs), t0.elapsed().as_secs_f64())
-            });
-            let t0 = Instant::now();
-            let l = local_norm_sat(l_probs);
-            let t_l = t0.elapsed().as_secs_f64();
-            let (r, t_r) = h.join().unwrap_or_else(|_| (Err("remote thread panicked".into()), 0.0));
-            (r, t_r, l, t_l)
-        });
-        note_local_rate(&SAT_LOCAL_NS, l_probs.len(), t_l);
-        let (mut certs, gpu_r) = match r_res {
-            Ok((c, g)) => {
-                update_share(&SAT_REMOTE_SHARE, r_probs.len(), t_r, l_probs.len(), t_l);
-                (c, g as u32)
-            }
-            Err(_) => (local_norm_sat(r_probs).0, 0),
-        };
-        certs.extend(l_certs);
-        let code = if gpu_r > 0 {
-            remote::REMOTE_BACKEND_CODE.load(Ordering::Relaxed) as u8
-        } else {
-            active_backend_code()
-        };
-        (certs, gpu_r + gpu_l, code)
-    } else {
-        let t0 = Instant::now();
-        let (c, g) = local_norm_sat(&probs);
-        note_local_rate(&SAT_LOCAL_NS, probs.len(), t0.elapsed().as_secs_f64());
-        (c, g, active_backend_code())
-    };
-    let resp_bytes = BatchNormSatResp { certs }.encode();
-    let mut out = Vec::with_capacity(5 + resp_bytes.len());
-    out.extend_from_slice(&gpu_exec.to_le_bytes());
-    out.push(code);
-    out.extend_from_slice(&resp_bytes);
-    Ok(out)
-}
-
 fn run_worker() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -363,8 +254,6 @@ fn run_worker() -> ExitCode {
         let result = match op {
             OP_EARLEY_LATTICE_BATCH => handle_earley(&payload, false),
             OP_EARLEY_LATTICE_BATCH_COMPACT => handle_earley(&payload, true),
-            OP_CYK_DERIVABLE_BATCH => handle_cyk(&payload),
-            OP_NORM_SAT_BATCH => handle_norm_sat(&payload),
             OP_RELEASE => {
                 let released = release_global_gpu_context();
                 Ok(vec![u8::from(released)])

@@ -2,7 +2,7 @@
 
 use crate::frac::{commas, dec_int, f64_g, fraction_str, int, q_f64, q_int, q_str, ValueError, Q};
 use crate::json::J;
-use crate::ktax::{krw, rate, rxs};
+use crate::ktax::{krw, note_bad_number, rate, rxs};
 use crate::law::{truthy, units, Law};
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::{is_decimal, is_space};
@@ -182,16 +182,26 @@ pub fn extract_numbers(art: i64, para: i64, item: i64, mok: i64, text: &str, wit
         }
         found.push((s, e, v, unit));
     };
+    // 잘못된 쉼표 표기(`1,0000분의 1`·`31,0000원`)는 값을 만들지 않고 항목만
+    // 건너뛰되 경고·통계에 남긴다. 예전에는 비율만 `?` 로 전파돼 법령 하나의
+    // 원문 오타가 샤드 전체를 실패시켰고, 금액은 침묵 건너뜀이었다 (#105).
     for c in tr.rate.finditer(text) {
-        if let Some((n, d)) = rate(&c)? {
-            let m = c.get(0).unwrap();
-            add(m.start(), m.end(), Q::new(n, d), "rate", &mut found);
+        match rate(&c) {
+            Ok(Some((n, d))) => {
+                let m = c.get(0).unwrap();
+                add(m.start(), m.end(), Q::new(n, d), "rate", &mut found);
+            }
+            Ok(None) => {}
+            Err(e) => note_bad_number(&e),
         }
     }
     for c in tr.money.finditer(text) {
-        if let Ok(v) = krw(&c[1]) {
-            let m = c.get(0).unwrap();
-            add(m.start(), m.end(), q_int(v), "won", &mut found);
+        match krw(&c[1]) {
+            Ok(v) => {
+                let m = c.get(0).unwrap();
+                add(m.start(), m.end(), q_int(v), "won", &mut found);
+            }
+            Err(e) => note_bad_number(&e),
         }
     }
     for (x, unit) in [(&r.person, "person"), (&r.year, "year")] {

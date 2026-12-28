@@ -52,7 +52,8 @@
   이름을 바꿔 쓰므로 중간 오류 시 옛 산출물이 절단되지 않습니다. `ok` 는 리터럴 `true`, `제2조제0항` 같은 0 인용과
   가운데를 채울 수 없는 범위(역방향·100개 초과)는 범위 밖으로 셉니다. `⟦Rk⟧` 가 refs 밖이면 `ref_out_of_range` 로,
   대상 행의 `ir` 이 배열이 아니면 오류로, `ir` 이 없으면 `held_failed` 로 셉니다.
-- **합계·coverage**: Counter 쌍은 원소 2개·음수 없음, `absorb` 의 집계값·`local_reserve` 값은 음수 없는 정수,
+- **합계·coverage**: Counter 쌍은 원소 2개·음수 없음, unit/level 키는 정확히 원소 2개(`[이름, "ok"|"fail"]`)여야 하며
+  여분·부족 원소가 있으면 오류이고, `absorb` 의 집계값·`local_reserve` 값은 음수 없는 정수,
   `local_reserve`·`examples` 는 객체이며, 오류 시 부분 반영 없이 통째로 거부합니다.
   (examples 는 확장한 뒤 40건으로 자름)여야 합니다. `by_mod`·`by_rule` 처럼 열쇠를 글로 바꾸는 자리에서 글이 같아지는
   열쇠는 덮어쓰지 않고 합산하고, 단위가 0이면 `coverage` 는 `null` 에 `coverage_defined: false` 입니다.
@@ -76,7 +77,7 @@ target/release/klaw-sem version --ksem-dir DIR
 입력
 
 - `--laws`: `b.laws` 전체(문맥 전용 법령 포함, 순서 그대로) 한 줄에 하나. `klaw-xml parse` 의 `{"file","law","err"}` 줄도 받습니다.
-  세 번 훑습니다: 요약(id·name·kind·context), run_sem(문맥 전용이 아닌 법령을 창 단위로), 준용 간선의 src 법령만 다시 읽기.
+  단일 파일 오픈·단일 스트리밍 패스(`scan_laws_single_pass`)로 요약(`LawBrief`), 조례 위임 문구 추출, 문맥 서명 재료를 한 번에 수집하며, 미변경 줄은 `_sem_rec_manifest.bin` 의 `line_sha256` 스캔 캐시로 전체 JSON 역직렬화를 생략합니다 (`#36`).
 - `--refs`, `--junyong`: `klaw-resolve` 출력(`refs.jsonl`, `junyong.jsonl`). `--refs` 대신 `--chains`(미리 계산한 사슬 JSON)도 됩니다.
   `--refs` 줄에 `status` 가 있으면(`klaw-check` 검사 뒤 `refs.checked.jsonl`) `ok` 인 인용만 위임 사슬 간선으로 읽고 `fault`·`unverifiable`·`external` 은 건너뜁니다(#846). 알 수 없는 `status` 는 오류입니다.
   `--junyong` 이 없으면 준용 옮기기를 하지 않습니다. 치환쌍이 없어 전파에서 버린 준용 간선 수는 `coverage.json` 의 `junyong_edges`(`rows`·`kept`·`no_subs`·`outside`·`cyclic`)에 남습니다.
@@ -92,9 +93,11 @@ norm_checks 가 덧붙이는 열쇠는 없음), `--typing`(`dump_jsonl` 꼴의 t
 
 법령 단위 병렬(rayon 스레드, `--jobs`)이고 `--window`(기본 jobs×4) 개씩 읽어 처리한 뒤 법령 순서대로 합칩니다. 스레드마다 한 번에
 법령 하나의 sem 줄만 듭니다. 준용 옮기기는 피준용 법령의 sem 줄 가운데 간선이 고를 수 있는 것(`ok` 인 해당 조의 조·항 줄)만 듭니다.
-`--rec-ver JSON`(`[VERSION, REC_VERSION, np_avail]`)을 주면 파이썬 `run_sem`(#186)의 법령별 레코드 캐시를 맡습니다: 실행 머리에서
-`sem/_rec_index.pkl` 과 파일 유무로 다시 분석할 법령(todo, volatile 은 늘)을 정하고(`--rec-todo` 로 받거나 `--rec-todo-out` 으로 남김),
-그 법령의 `sem/_rec/<법령>.pkl` 을 작업 스레드가 한 법령씩 쓰며, 색인을 고치고 옛 `_rec_cache.pkl` 을 지웁니다(`--knp-collect` 실행은 쓰지 않음).
+`--rec-ver JSON`(`[VERSION, REC_VERSION, np_avail]`)을 주면 단일 세그먼트 캐시(`OUT/sem/_sem_rec_manifest.bin` + 사전 직렬화 Zstd 세그먼트 Pack `OUT/sem/_rec_blobs.pack`, `#36`)를 구동합니다(`--knp-collect` 실행은 쓰지 않음):
+- 개별 `sem/_rec/<법령>.pkl` 수만 개를 열람·생성하지 않고, 256개 샤드 버킷(`{norm,qty,def,dl}-00..63`)·`typing`·`penalty`·통계 슬라이스를 청크 단위(`KLWFRM01` + SHA-256 무결성 검증)로 압축 저장합니다.
+- 각 법령이 실제로 질의한 고유 명사구 목록과 결과 다이제스트(`LawKnpSig`)를 기록해 `--knp` 표나 Kiwi `(rm_ns, rg_ns)` 가 바뀌었을 때 해당 명사구 결과가 실제로 바뀐 법령만 부분 재계산하고, 무관한 법령은 즉시 적중합니다.
+- 100% 적중 시 개별 `sem/<id>.jsonl` 디스크 재열람 0회로 샤드·`typing`·`penalty`·준용 스냅샷을 스트리밍 복원하며, 변경 법령 비율 10% 미만(`0 < dirty * 10 < total`)에서는 클린 Zstd 청크 프레임을 재압축 없이 스트리밍 CoW 병합해 콜드 빌드 대비 바이트 `0-Diff` 를 보장합니다.
+- `--rec-todo` 로 강제 재분석 목록을 받거나 `--rec-todo-out` 으로 미스 법령 목록을 기록하며, 옛 `_rec_cache.pkl` 과 실패 법령의 레거시 `_rec/<id>.pkl` 잔재를 정리합니다.
 libkiwi 로 그 자리에서 분석할 때 `--knp-templates` 는 todo 법령에서, 준용 옮기기 전까지 부른 글만 씁니다. `_knp_cache.pkl` 은 다루지 않습니다.
 
 ## 환경변수
@@ -102,6 +105,8 @@ libkiwi 로 그 자리에서 분석할 때 `--knp-templates` 는 todo 법령에�
 | 환경변수 | 참조 위치 | 설명 |
 |---|---|---|
 | `KLAW_SEM_UNIT_CACHE` | `src/sem.rs` | 법령 내 조문/단위 증분 캐시 활성화 여부 (기본 활성; `0` 설정 시 비활성화) |
+| `KLAW_SEM_CODE_DELTA` | `src/main.rs` | `--code-delta` 미지정 시 `code_ver` 전이 델타 명세 JSON 경로 |
+| `KLAW_REC_PACK_CHUNK_BYTES` | `klaw-rec/src/segpack.rs` | `_rec_blobs.pack` 의 Zstd 청크 분할 목표 비압축 바이트 크기 (`64..=67108864`, 기본 `262144`) |
 
 내장 의존 크레이트(`ksem-front`, `klaw-knp`) 경유로 `KLAW_KB_TERMS`, `KLAW_KIWI_LIB`, `KLAW_KIWI_MODEL`, `KLAW_KNP_CACHE`, `XDG_CACHE_HOME`, `HOME`, `KLAW_GPU_FORCE_CPU`, `KLAW_GPU_BACKEND`, `KLAW_GPU`, `KLAW_GPU_BIN` 도 함께 적용됩니다.
 

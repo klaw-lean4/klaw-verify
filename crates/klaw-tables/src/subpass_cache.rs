@@ -1,7 +1,8 @@
 //! `klaw-tables` 10개 서브패스 개별 결과 캐시 (`#39`, Slice 1 모듈).
 //! 키: SHA-256(`subpass_name`, `subpass_code_hash`, `input_sha`).
-//! 무결성 봉투(`KLWTS01\0` + 길이 + SHA-256 다이제스트)와
-//! 고유 임시 파일 + `sync_all` + `rename` (`INV-07`)으로 손상·절단·공허 통과(`INV-03`)를 차단한다.
+//! 무결성 봉투(`KLWTS01\0` + 길이 + 기대 키 바인딩 SHA-256 다이제스트),
+//! 고유 임시 파일(`create_new`) + `flush` + `close` + 잠금 `rename` (`INV-07` 등급 B),
+//! 그리고 `(dev, ino)` 신원 대조 퇴거로 손상·절단·동시 복구 레이스·공허 통과(`INV-03`)를 차단한다.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -60,12 +61,78 @@ pub fn subpass_path(cache_dir: &Path, subpass: &str, sig: &str) -> PathBuf {
     cache_dir.join(format!("{subpass}_{sig}.pack"))
 }
 
-pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8>> {
+fn acquire_repair_lock(cache_dir: &Path) -> Option<File> {
+    let lock_path = cache_dir.join(".subpass_repair.lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 팩(`opened_md`)과 현재 경로 `path` 의 파일 신원(`dev`/`ino`)을 `.subpass_repair.lock`
+/// 배타 잠금 아래에서 재확인해, 동시 실행 프로세스가 이미 유효 팩으로 원자 교체(`rename`)한 경우에는
+/// 새 유효 팩을 삭제하지 않는다 (`#66`, `klaw-norm` `#62` 와 동일 규율).
+/// 잠금 획득에 실패하면 퇴거를 건너뛰고 미스로만 처리한다(fail-closed).
+pub fn evict_corrupt_if_same_file(cache_dir: &Path, path: &Path, opened_md: &fs::Metadata) {
+    let Some(_guard) = acquire_repair_lock(cache_dir) else {
+        return;
+    };
+    let Ok(link_md) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        match fs::metadata(path) {
+            Ok(md) => md,
+            Err(_) => return,
+        }
+    } else {
+        link_md
+    };
+    if same_file_identity(opened_md, &cur_md) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn load_subpass_with_meta(
+    cache_dir: &Path,
+    subpass: &str,
+    sig: &str,
+) -> Option<(Vec<u8>, fs::Metadata)> {
     if !is_valid_subpass(subpass) || !is_valid_sig(sig) {
         return None;
     }
     let p = subpass_path(cache_dir, subpass, sig);
     let mut f = File::open(&p).ok()?;
+    let opened_md = match f.metadata() {
+        Ok(md) => md,
+        Err(e) => {
+            eprintln!(
+                "klaw-tables: subpass_cache 메타 읽기 실패({}): {e} — 미스로 처리합니다",
+                p.display()
+            );
+            return None;
+        }
+    };
     let mut buf = Vec::new();
     if let Err(e) = f.read_to_end(&mut buf) {
         eprintln!(
@@ -74,13 +141,14 @@ pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8
         );
         return None;
     }
+    drop(f);
     if buf.len() < ENVELOPE_HEADER_LEN || &buf[..8] != ENVELOPE_MAGIC {
         eprintln!(
             "klaw-tables: subpass_cache 무결성 불일치({}): 매직/헤더 손상(len={}) — 재계산합니다",
             p.display(),
             buf.len()
         );
-        let _ = fs::remove_file(&p);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
     let stored_len = u64::from_le_bytes([
@@ -93,7 +161,7 @@ pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8
             "klaw-tables: subpass_cache 무결성 불일치({}): 길이 불일치 — 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
     let expected_hash = envelope_digest(subpass, sig, payload);
@@ -102,12 +170,17 @@ pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8
             "klaw-tables: subpass_cache 체크섬 불일치({}) — 손상 캐시를 폐기하고 재계산합니다",
             p.display()
         );
-        let _ = fs::remove_file(&p);
+        evict_corrupt_if_same_file(cache_dir, &p, &opened_md);
         return None;
     }
-    Some(payload.to_vec())
+    Some((payload.to_vec(), opened_md))
 }
 
+pub fn load_subpass(cache_dir: &Path, subpass: &str, sig: &str) -> Option<Vec<u8>> {
+    load_subpass_with_meta(cache_dir, subpass, sig).map(|(b, _)| b)
+}
+
+/// `KLWTS01\0` 해시 봉투 캐시 팩을 원자적으로 기록한다 (`INV-07` 등급 B: 파일당 `sync_all` 생략, `.subpass_repair.lock` 잠금 발행).
 pub fn store_subpass(
     cache_dir: &Path,
     subpass: &str,
@@ -137,17 +210,24 @@ pub fn store_subpass(
         f.write_all(&digest).map_err(|e| e.to_string())?;
         f.write_all(payload).map_err(|e| e.to_string())?;
         f.flush().map_err(|e| e.to_string())?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("rename {}: {e}", dst.display()));
+    {
+        let Some(_guard) = acquire_repair_lock(cache_dir) else {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "repair lock unavailable; skip publishing {}",
+                dst.display()
+            ));
+        };
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("rename {}: {e}", dst.display()));
+        }
     }
     Ok(())
 }
@@ -158,13 +238,15 @@ pub struct SubpassStats {
     pub misses: usize,
 }
 
+#[cfg(test)]
 pub type SubpassRows = Vec<(String, Vec<u8>)>;
+pub type SubpassMetaRows = Vec<(String, Vec<u8>, Option<fs::Metadata>)>;
 
-pub fn run_subpasses_cached<F>(
+pub fn run_subpasses_cached_with_meta<F>(
     cache_dir: &Path,
     keys: &[(&str, String)],
     mut compute: F,
-) -> Result<(SubpassRows, SubpassStats), String>
+) -> Result<(SubpassMetaRows, SubpassStats), String>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
@@ -192,17 +274,31 @@ where
     let mut out = Vec::with_capacity(keys.len());
     let mut stats = SubpassStats::default();
     for (name, sig) in keys {
-        if let Some(hit) = load_subpass(cache_dir, name, sig) {
+        if let Some((hit, md)) = load_subpass_with_meta(cache_dir, name, sig) {
             stats.hits += 1;
-            out.push(((*name).to_string(), hit));
+            out.push(((*name).to_string(), hit, Some(md)));
         } else {
             stats.misses += 1;
             let bytes = compute(name)?;
             store_subpass(cache_dir, name, sig, &bytes)?;
-            out.push(((*name).to_string(), bytes));
+            out.push(((*name).to_string(), bytes, None));
         }
     }
     Ok((out, stats))
+}
+
+#[cfg(test)]
+pub fn run_subpasses_cached<F>(
+    cache_dir: &Path,
+    keys: &[(&str, String)],
+    compute: F,
+) -> Result<(SubpassRows, SubpassStats), String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let (rows, stats) = run_subpasses_cached_with_meta(cache_dir, keys, compute)?;
+    let plain = rows.into_iter().map(|(n, b, _)| (n, b)).collect();
+    Ok((plain, stats))
 }
 
 const PACK_MAGIC: &[u8; 8] = b"KLWTPK1\0";
@@ -463,6 +559,7 @@ pub fn materialize_stage_files(
                 .map_err(|e| format!("create {}: {e}", tmp.display()))?;
             f.write_all(bytes).map_err(|e| e.to_string())?;
             f.flush().map_err(|e| e.to_string())?;
+            // stage_dir 은 Stage::commit 이 최종 --out 산출물로 rename 하는 등급 A 스테이징이므로 sync_all 을 유지한다 (INV-07).
             f.sync_all()
                 .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
             Ok(())
@@ -746,6 +843,220 @@ mod tests {
         assert!(harvested.iter().any(|(r, b)| r == "sub/out.jsonl" && b == b"{\"r\":1}\n"));
         #[cfg(unix)]
         assert!(harvested.iter().any(|(r, b)| r == "linked.txt" && b == b"from-symlink\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_corrupt_repair_does_not_delete_newly_published_valid_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_tbl_scache_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sig = subpass_key("ktax", "code_race", "in_race");
+        let p = subpass_path(&dir, "ktax", &sig);
+
+        // 1) A가 열었을 때는 내측 KLWTPK1 패킷이 깨진 구 inode였고, 디코딩 실패 직전 B가 유효 팩을 원자 발행한 경우:
+        //    A의 신원 대조 퇴거는 B가 발행한 새 유효 팩 inode를 지우면 안 된다.
+        store_subpass(&dir, "ktax", &sig, b"BAD_INNER_SUBPASS_PACK").unwrap();
+        let (raw_a, opened_corrupt_md) =
+            load_subpass_with_meta(&dir, "ktax", &sig).expect("outer envelope valid");
+        assert!(SubpassPack::decode(&raw_a).is_err());
+
+        let valid_pack = SubpassPack {
+            summary_json: "{\"rows\":7}".into(),
+            extra_jsons: vec!["[]".into()],
+            mods: Vec::new(),
+            warnings: Vec::new(),
+            files: vec![("brackets.jsonl".into(), b"{\"ok\":1}\n".to_vec())],
+        };
+        let valid_enc = valid_pack.encode().unwrap();
+        store_subpass(&dir, "ktax", &sig, &valid_enc).unwrap();
+
+        evict_corrupt_if_same_file(&dir, &p, &opened_corrupt_md);
+        assert!(
+            p.exists(),
+            "stale reader A must NOT delete writer B's newly renamed valid subpass pack"
+        );
+        let reloaded = load_subpass(&dir, "ktax", &sig).expect("B's valid pack must hit");
+        assert_eq!(SubpassPack::decode(&reloaded).unwrap(), valid_pack);
+
+        // 2) 대조(양성): 교체 없이 동일한 손상 inode가 남아 있을 때는 정상 퇴거되어야 한다.
+        fs::write(&p, b"KLWTS01\0SHORT").unwrap();
+        assert!(load_subpass(&dir, "ktax", &sig).is_none());
+        assert!(!p.exists(), "unreplaced corrupt subpass pack must be evicted");
+
+        // 3) 외측 체크섬 불일치 경합: 열었던 손상 메타데이터와 현재 교체된 유효 파일 메타데이터가 다르면 보존
+        let mut corrupt_outer = vec![0u8; ENVELOPE_HEADER_LEN + 32];
+        corrupt_outer[..8].copy_from_slice(ENVELOPE_MAGIC);
+        corrupt_outer[8..16].copy_from_slice(&32u64.to_le_bytes());
+        corrupt_outer[16..48].copy_from_slice(&[0xeeu8; 32]);
+        fs::write(&p, &corrupt_outer).unwrap();
+        let stale_outer_md = fs::symlink_metadata(&p).unwrap();
+        store_subpass(&dir, "ktax", &sig, &valid_enc).unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &stale_outer_md);
+        assert_eq!(
+            load_subpass(&dir, "ktax", &sig).as_deref(),
+            Some(valid_enc.as_slice()),
+            "evict_corrupt_if_same_file must preserve atomically replaced valid pack"
+        );
+
+        // 4) 잠금 획득 실패 시 fail-closed: 잠금 경로를 디렉터리로 막으면 무잠금 퇴거/발행 금지 + .tmp 잔재 0건
+        let lock_path = dir.join(".subpass_repair.lock");
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        let cur_valid_md = fs::metadata(&p).unwrap();
+        evict_corrupt_if_same_file(&dir, &p, &cur_valid_md);
+        assert!(p.exists(), "eviction without repair lock must be skipped");
+        assert!(
+            store_subpass(&dir, "ktax", &sig, b"MUST_NOT_PUBLISH").is_err(),
+            "publish without repair lock must fail closed"
+        );
+        assert_eq!(
+            load_subpass(&dir, "ktax", &sig).as_deref(),
+            Some(valid_enc.as_slice())
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed-closed publish must remove tmp file");
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 5) 심링크(unix): 손상 대상을 가리키는 링크만 제거하고 원본 파일 보존, 유효 대상으로 바뀐 링크 보존
+        #[cfg(unix)]
+        {
+            let corrupt_target = dir.join("corrupt_target.bin");
+            fs::write(&corrupt_target, b"KLWTS01\0SHORT").unwrap();
+            let _ = fs::remove_file(&p);
+            std::os::unix::fs::symlink(&corrupt_target, &p).unwrap();
+            assert!(load_subpass(&dir, "ktax", &sig).is_none());
+            assert!(fs::symlink_metadata(&p).is_err());
+            assert!(corrupt_target.exists());
+
+            let valid_target = dir.join("valid_target.bin");
+            store_subpass(&dir, "ktax", &sig, &valid_enc).unwrap();
+            fs::rename(&p, &valid_target).unwrap();
+            std::os::unix::fs::symlink(&valid_target, &p).unwrap();
+            let stale_md = fs::metadata(&corrupt_target).unwrap();
+            evict_corrupt_if_same_file(&dir, &p, &stale_md);
+            assert_eq!(
+                load_subpass(&dir, "ktax", &sig).as_deref(),
+                Some(valid_enc.as_slice())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv07_tier_b_four_corruption_classes_miss_evict_and_zero_diff() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_tbl_tier_b_inv07_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let keys: Vec<(&'static str, String)> = SUBPASSES
+            .iter()
+            .map(|&n| (n, subpass_key(n, "code_v1", "input_v1")))
+            .collect();
+        // 다중 4KiB 페이지(>12KiB) KLWTPK1 SubpassPack 생성
+        let make_pack_bytes = |name: &str| -> Vec<u8> {
+            let mut body = Vec::with_capacity(14 * 1024);
+            for i in 0..700 {
+                body.extend_from_slice(format!("{{\"sub\":\"{name}\",\"row\":{i}}}\n").as_bytes());
+            }
+            SubpassPack {
+                summary_json: format!("{{\"subpass\":\"{name}\",\"count\":700}}"),
+                extra_jsons: vec!["[]".into()],
+                mods: vec![format!("KLawC.Tables.{name}")],
+                warnings: Vec::new(),
+                files: vec![(format!("{name}.jsonl"), body)],
+            }
+            .encode()
+            .unwrap()
+        };
+
+        let cold_dir = dir.join("cold");
+        let (cold_rows, st_cold) =
+            run_subpasses_cached(&cold_dir, &keys, |n| Ok(make_pack_bytes(n))).unwrap();
+        assert_eq!(st_cold, SubpassStats { hits: 0, misses: 10 });
+
+        let cdir = dir.join("tier_b");
+        let (seed_rows, _) =
+            run_subpasses_cached(&cdir, &keys, |n| Ok(make_pack_bytes(n))).unwrap();
+        assert_eq!(seed_rows, cold_rows);
+
+        // (a) 0B 빈 파일 (keys[0] = ktax)
+        fs::write(subpass_path(&cdir, keys[0].0, &keys[0].1), b"").unwrap();
+
+        // (b-1) 헤더 중간 절단 (keys[1] = kequiv) 및 (b-2) 페이로드 중간 절단 (keys[2] = ktrty)
+        let p1 = subpass_path(&cdir, keys[1].0, &keys[1].1);
+        fs::write(&p1, &fs::read(&p1).unwrap()[..15]).unwrap();
+        let p2 = subpass_path(&cdir, keys[2].0, &keys[2].1);
+        fs::write(&p2, &fs::read(&p2).unwrap()[..ENVELOPE_HEADER_LEN + 4096]).unwrap();
+
+        // (c) 파일 길이·외측 헤더·내측 KLWTPK1 헤더/푸터는 유지된 채 내부 4KiB 페이지가 0x00 인 비순차 플러시 손상 (keys[3] = kdeleg)
+        let p3 = subpass_path(&cdir, keys[3].0, &keys[3].1);
+        let mut raw3 = fs::read(&p3).unwrap();
+        assert!(raw3.len() > ENVELOPE_HEADER_LEN + 8192 + 512);
+        for byte in &mut raw3[ENVELOPE_HEADER_LEN + 4096..ENVELOPE_HEADER_LEN + 8192] {
+            *byte = 0;
+        }
+        fs::write(&p3, &raw3).unwrap();
+
+        // (d-1) 다른 입력 서명(sig)으로 생성된 유효 봉투 복사 치환 (keys[4] = ksurch)
+        let other_sig = subpass_key("ksurch", "code_v1", "other_input");
+        store_subpass(&cdir, "ksurch", &other_sig, &make_pack_bytes("ksurch")).unwrap();
+        let other_p = subpass_path(&cdir, "ksurch", &other_sig);
+        fs::copy(&other_p, subpass_path(&cdir, keys[4].0, &keys[4].1)).unwrap();
+        fs::remove_file(&other_p).unwrap();
+
+        // (d-2) 다른 서브패스(klimit = keys[5])의 유효 봉투를 kmirror(keys[6]) 경로로 복사 치환
+        fs::copy(
+            subpass_path(&cdir, keys[5].0, &keys[5].1),
+            subpass_path(&cdir, keys[6].0, &keys[6].1),
+        )
+        .unwrap();
+
+        for &idx in &[0usize, 1, 2, 3, 4, 6] {
+            assert!(
+                load_subpass(&cdir, keys[idx].0, &keys[idx].1).is_none(),
+                "corrupted subpass {} must miss safely",
+                keys[idx].0
+            );
+            assert!(
+                !subpass_path(&cdir, keys[idx].0, &keys[idx].1).exists(),
+                "corrupted subpass {} must be evicted",
+                keys[idx].0
+            );
+        }
+
+        let (healed_rows, st_heal) =
+            run_subpasses_cached(&cdir, &keys, |n| Ok(make_pack_bytes(n))).unwrap();
+        assert_eq!(st_heal, SubpassStats { hits: 4, misses: 6 });
+        assert_eq!(healed_rows, cold_rows, "Tier B self-heal must be 0-Diff vs cold");
+        for (_, raw) in &healed_rows {
+            assert!(SubpassPack::decode(raw).is_ok());
+        }
+
+        let (_, st_post) = run_subpasses_cached(&cdir, &keys, |_| {
+            panic!("all 10 subpasses must hit after Tier B self-heal")
+        })
+        .unwrap();
+        assert_eq!(st_post, SubpassStats { hits: 10, misses: 0 });
 
         let _ = fs::remove_dir_all(&dir);
     }

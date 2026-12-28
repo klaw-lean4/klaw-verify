@@ -1,7 +1,7 @@
 //! ksemcheck.quantities_ex / quantities / mask_nonbounds / qual_template / qual_window 포팅.
 use crate::py::{py_int, pyre, strip_all_ws};
 use num_bigint::BigInt;
-use num_rational::BigRational;
+type BigRational = num_rational::Ratio<BigInt>;
 use num_traits::{One, Signed, Zero};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -637,4 +637,58 @@ mod tests {
         assert_eq!(masked, "  10일 이내");
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "mask_nonbounds too slow: {:?}", t.elapsed());
     }
+    #[test]
+    fn non_unit_fraction_ratio_is_numerator_over_denominator() {
+        // "3분의 2" -> ratio 2/3: numerator=2, denominator=3 (swap mutant [3, 2] must fail).
+        let qs = quantities_ex("3분의 2");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].0, "ratio");
+        assert_eq!((qs[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!(
+            (qs[0].1).1,
+            Some(BigRational::new(BigInt::from(2), BigInt::from(3)))
+        );
+        let qs2 = quantities_ex("3분의 2 이상");
+        assert_eq!(qs2.len(), 1);
+        assert_eq!((qs2[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!((qs2[0].1).1, None);
+    }
+
+    #[test]
+    fn decimal_frac_of_and_quantities_preserve_exact_power_of_ten_scale() {
+        // frac_of("12.34") = 1234/100 = 617/50; scaling by 10^(digits +/- 1) must fail.
+        assert_eq!(
+            frac_of("12.34"),
+            BigRational::new(BigInt::from(617), BigInt::from(50))
+        );
+        assert_eq!(
+            frac_of("0.125"),
+            BigRational::new(BigInt::from(1), BigInt::from(8))
+        );
+
+        // "연 2.5퍼센트 이상" -> ratio 2.5/100 = 1/40 exactly, 이상 so lower bound only.
+        let pct = quantities_ex("연 2.5퍼센트 이상");
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].0, "ratio");
+        assert_eq!(
+            (pct[0].1).0,
+            BigRational::new(BigInt::from(1), BigInt::from(40))
+        );
+        assert_eq!((pct[0].1).1, None);
+        assert!(!(pct[0].1).2);
+        assert!(!(pct[0].1).3);
+
+        // "1.5억원 이하" -> won interval [0, 150,000,000].
+        let won = quantities_ex("1.5억원 이하");
+        assert_eq!(won.len(), 1);
+        assert_eq!(won[0].0, "won");
+        assert_eq!((won[0].1).0, BigRational::zero());
+        assert_eq!(
+            (won[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(150_000_000)))
+        );
+        assert!(!(won[0].1).2);
+        assert!(!(won[0].1).3);
+    }
+
 }

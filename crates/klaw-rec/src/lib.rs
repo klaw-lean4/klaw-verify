@@ -8,15 +8,27 @@ pub mod pyre;
 pub mod qty;
 pub mod rec;
 pub mod recpkl;
+pub mod segpack;
 pub mod stats;
 pub mod text;
 pub mod util;
 
 use md5::{Digest, Md5};
-use rec::{law_ctx, law_records, KnpTable, Records};
+use rec::{law_ctx, KnpTable, LawKnpSig, Records};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicU64, Ordering};
 use util::*;
+
+static READ_SEM_OPENS: AtomicU64 = AtomicU64::new(0);
+
+pub fn read_sem_open_count() -> u64 {
+    READ_SEM_OPENS.load(Ordering::Relaxed)
+}
+
+pub fn reset_read_sem_open_count() {
+    READ_SEM_OPENS.store(0, Ordering::Relaxed);
+}
 
 pub const NSHARD: u32 = 64;
 
@@ -25,6 +37,53 @@ pub fn shard_of(key: &str) -> u32 {
     let d = Md5::digest(key.as_bytes());
     let v = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
     v % NSHARD
+}
+
+/// 규범·수치(Norm·Qty) 샤드 열쇠에 쓰는 fam: 자치법규의 `fam@지자체명`
+/// 접미를 첫 `@` 앞 base fam 으로 접어 국가법령과 같은 샤드로 모은다 (verify#3 M1).
+/// 소비자 `klaw-norm` 의 `fam_group_key` 와 같은 기준이다: 기관명 앞뒤 공백을 벗긴 뒤
+/// 빈 base·빈 지자체 접미를 거부한다(fail-closed, verify#104 2차 validNB-2).
+pub fn fam_shard_base(fam: &str) -> &str {
+    let base = match fam.split_once('@') {
+        Some((base, org)) => {
+            assert!(
+                !org.trim().is_empty(),
+                "fam 지자체 접미가 비어 있다: {fam:?}"
+            );
+            base
+        }
+        None => fam,
+    };
+    assert!(!base.is_empty(), "fam 이 비어 있다: {fam:?}");
+    base
+}
+
+/// def·dl 레코드의 자치법규 표지(`ordinance: true`)를 읽는다 (verify#3 M1, blk-1).
+/// 표지가 없는 레코드(국가법령·행정규칙·학칙, 표지 도입 전 레코드)는 거짓으로 보고 `fam@기관` 격리를 지킨다.
+/// 표지가 있으면 반드시 불리언이어야 한다(엄격 타이핑).
+pub fn record_ordinance(v: &Value) -> bool {
+    match v.get("ordinance") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(x) => panic!("키 \"ordinance\" 가 불리언이 아니다: {x}"),
+    }
+}
+
+/// def·dl 샤드 열쇠에 쓰는 fam: 자치법규(`ordinance`) 레코드만 `fam@지자체명` 접미를 base fam 으로
+/// 접고, 행정규칙(`부모법률명@부처`)·학칙처럼 자치법규가 아닌 `@기관` fam 은 기관명 앞뒤 공백만 벗긴
+/// `fam@기관` 으로 유지해 격리를 지킨다. 소비자 `klaw-norm` 의 def·dl 그룹 열쇠
+/// (`fam_group_key_ordinance`)와 같은 기준·같은 열쇠 모양이며, 공백 변형 레코드도 같은 샤드로 모인다
+/// (verify#104 2차 validNB-2). 빈 base·빈 접미는 거부한다(fail-closed).
+pub fn fam_shard_base_ordinance(fam: &str, ordinance: bool) -> String {
+    let base = fam_shard_base(fam);
+    if ordinance {
+        base.to_string()
+    } else {
+        match fam.split_once('@') {
+            Some((base, org)) => format!("{base}@{}", org.trim()),
+            None => fam.to_string(),
+        }
+    }
 }
 
 /// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
@@ -77,6 +136,7 @@ pub fn safe_law_id(id: &str) -> bool {
 /// - `_meta.ast` 가 `law_input_sig(law)` 와 같다 (다른 입력의 캐시를 거부한다)
 /// - `volatile` 표지가 켜졌는데 조문 색인(`arts`)이 없는 옛 캐시가 아니다
 pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Value>> {
+    READ_SEM_OPENS.fetch_add(1, Ordering::Relaxed);
     let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
@@ -171,10 +231,22 @@ pub fn process_rows(
     knp: Option<&KnpTable>,
     ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
 ) -> R<(Value, Records)> {
-    let ctx = law_ctx(law, chains, ord_deleg)?;
-    let recs = law_records(law, res, &ctx, knp)?;
-    let st = stats::stats(law, res, ctx.level, &recs)?;
+    let (st, recs, _) = process_rows_with_knp_sig(law, res, chains, knp, ord_deleg)?;
     Ok((st, recs))
+}
+
+/// `process_rows` 와 동일하되 법령별 고유 명사구 질의 목록 `NP_queries(L)` 및 결과 해시 `knp_res_hash(L)` 을 함께 반환한다 (#36).
+pub fn process_rows_with_knp_sig(
+    law: &Value,
+    res: &[Value],
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> R<(Value, Records, LawKnpSig)> {
+    let ctx = law_ctx(law, chains, ord_deleg)?;
+    let (recs, knp_sig) = rec::law_records_with_knp_sig(law, res, &ctx, knp)?;
+    let st = stats::stats(law, res, ctx.level, &recs)?;
+    Ok((st, recs, knp_sig))
 }
 
 pub fn process_law(
@@ -209,22 +281,28 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     let mut out = vec![];
     let g = |v: &Value, k: &str| -> R<String> { Ok(text::py_str(req(v, k)?)) };
     for n in &r.norms {
-        out.push(("norm", shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
+        let fam = g(n, "fam")?;
+        out.push(("norm", shard_of(&format!("{}|{}|{}", fam_shard_base(&fam), g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
     }
     // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
     for q in &r.qtys {
         if !flag_on(q.get("expired")) {
-            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
+            let fam = g(q, "fam")?;
+            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", fam_shard_base(&fam), g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
         }
     }
     for d in &r.defs {
         if !flag_on(d.get("expired")) {
-            out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
+            out.push(("def", shard_of(&format!("{}|{}", base, g(d, "term")?)), dumps_line(d)));
         }
     }
     for d in &r.dls {
         if !flag_on(d.get("expired")) {
-            out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
+            let fam = g(d, "fam")?;
+            let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
+            out.push(("dl", shard_of(&base), dumps_line(d)));
         }
     }
     Ok(out)
@@ -566,6 +644,133 @@ mod tests {
         assert_eq!(shard_of("a|b|c"), 62);
         assert_eq!(shard_of("민법|채권자|이행|청구"), 56);
         assert_eq!(shard_of(""), 25);
+    }
+
+    #[test]
+    fn shard_lines_group_national_and_ordinance_by_base_fam_m1() {
+        let rec = |fam: &str, ordinance: bool| {
+            // def·dl 은 자치법규 표지(`ordinance: true`)가 있는 레코드만 base fam 으로 접힌다 (verify#3 M1, blk-1).
+            let def = if ordinance {
+                json!({"fam": fam, "term": "공직자", "ordinance": true})
+            } else {
+                json!({"fam": fam, "term": "공직자"})
+            };
+            let dl = if ordinance {
+                json!({"fam": fam, "ordinance": true})
+            } else {
+                json!({"fam": fam})
+            };
+            rec::Records {
+                norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
+                qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+                defs: vec![def],
+                typing: vec![],
+                dls: vec![dl],
+                qty_dropped: 0,
+                local_reserve: Default::default(),
+            }
+        };
+        let national = shard_lines(&rec("임기시험법", false)).unwrap();
+        let seoul = shard_lines(&rec("임기시험법@서울특별시", true)).unwrap();
+        // 국가법령과 조례가 4종 샤드 모두 같은 fam base 로 같은 샤드 번호에 모인다.
+        assert_eq!(national.len(), 4);
+        assert_eq!(national[0].1, seoul[0].1, "norm 샤드 번호");
+        assert_eq!(national[1].1, seoul[1].1, "qty 샤드 번호");
+        assert_eq!(national[2].1, seoul[2].1, "def 샤드 번호");
+        assert_eq!(national[3].1, seoul[3].1, "dl 샤드 번호");
+        assert_ne!(shard_of("임기시험법@서울특별시|장관|허가"), national[0].1);
+        assert_ne!(shard_of("임기시험법@서울특별시|공직자"), national[2].1);
+        assert_ne!(shard_of("임기시험법@서울특별시"), national[3].1);
+
+        // 자치법규가 아닌 `fam@부처`(행정규칙) def·dl 은 표지가 없어 원본 fam 샤드로 격리를 지킨다.
+        let admin = shard_lines(&rec("임기시험법@재외동포청", false)).unwrap();
+        assert_eq!(admin[0].1, national[0].1, "norm 은 기존대로 base fam 샤드");
+        assert_eq!(admin[1].1, national[1].1, "qty 도 기존대로 base fam 샤드");
+        assert_eq!(admin[2].1, shard_of("임기시험법@재외동포청|공직자"), "행정규칙 def 는 원본 fam 샤드");
+        assert_eq!(admin[3].1, shard_of("임기시험법@재외동포청"), "행정규칙 dl 은 원본 fam 샤드");
+        assert_ne!(admin[2].1, national[2].1);
+        assert_ne!(admin[3].1, national[3].1);
+    }
+
+    #[test]
+    fn fam_shard_base_ordinance_folds_only_autonomous_records() {
+        assert_eq!(fam_shard_base_ordinance("고성군건축조례@경상남도 고성군", true), "고성군건축조례");
+        assert_eq!(fam_shard_base_ordinance("부패방지및국민권익위원회의설치와운영에관한법률@재외동포청", false), "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청");
+        assert_eq!(fam_shard_base_ordinance("임기시험법", false), "임기시험법");
+    }
+
+    #[test]
+    fn record_ordinance_reads_missing_as_false_and_true_flag_as_true() {
+        assert!(!record_ordinance(&json!({"fam": "a"})));
+        assert!(record_ordinance(&json!({"fam": "a", "ordinance": true})));
+        assert!(!record_ordinance(&json!({"fam": "a", "ordinance": false})));
+    }
+
+    #[test]
+    #[should_panic(expected = "키 \"ordinance\" 가 불리언이 아니다")]
+    fn record_ordinance_rejects_non_bool() {
+        let _ = record_ordinance(&json!({"fam": "a", "ordinance": "true"}));
+    }
+
+    #[test]
+    fn fam_shard_base_folds_org_suffix_matching_consumer_contract() {
+        assert_eq!(fam_shard_base("임기시험법@서울특별시"), "임기시험법");
+        assert_eq!(fam_shard_base("임기시험법"), "임기시험법");
+    }
+
+    #[test]
+    fn fam_shard_base_trims_org_whitespace_matching_consumer_contract() {
+        // verify#104 2차 validNB-2: 소비자 fam_group_key 는 org 앞뒤 공백을 벗긴 뒤 빈 접미를 거부한다.
+        // 생산자도 같은 기준을 써서 공백 변형 기관명이 같은 base 를 내고 공백뿐 접미는 거부된다.
+        assert_eq!(fam_shard_base("임기시험법@ 서울특별시 "), "임기시험법");
+        assert_eq!(fam_shard_base("임기시험법@서울특별시\t"), "임기시험법");
+    }
+
+    #[test]
+    fn fam_shard_base_ordinance_normalizes_non_autonomous_org_whitespace_104() {
+        // verify#104 2차 validNB-2: 비자치 def·dl 은 소비자 fam_group_key_ordinance 와 같은
+        // `base@trim(org)` 열쇠로 샤딩해 공백 변형 레코드가 같은 샤드에서 비교된다.
+        assert_eq!(
+            fam_shard_base_ordinance("근로자참여법@ 국립과천과학관 ", false),
+            "근로자참여법@국립과천과학관"
+        );
+        assert_eq!(
+            fam_shard_base_ordinance("근로자참여법@국립과천과학관", false),
+            "근로자참여법@국립과천과학관"
+        );
+        assert_eq!(
+            fam_shard_base_ordinance("임기시험법@ 서울특별시 ", true),
+            "임기시험법"
+        );
+        // 안쪽 공백은 소비자처럼 그대로 둔다(과잉 병합 방지).
+        assert_eq!(
+            fam_shard_base_ordinance("건축법@경상남도  고성군", false),
+            "건축법@경상남도  고성군"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 지자체 접미가 비어 있다")]
+    fn fam_shard_base_rejects_empty_org_suffix() {
+        let _ = fam_shard_base("임기시험법@");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 지자체 접미가 비어 있다")]
+    fn fam_shard_base_rejects_whitespace_only_org_suffix() {
+        let _ = fam_shard_base("임기시험법@  ");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 이 비어 있다")]
+    fn fam_shard_base_rejects_empty_base_with_org() {
+        let _ = fam_shard_base("@서울특별시");
+    }
+
+    #[test]
+    #[should_panic(expected = "fam 이 비어 있다")]
+    fn fam_shard_base_rejects_empty_fam() {
+        let _ = fam_shard_base("");
     }
 
     #[test]

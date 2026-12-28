@@ -61,7 +61,7 @@ fn qty_rec(
 ) -> String {
     serde_json::json!({
         "fam": "시험법", "subj": subj, "act": "|정하다", "kind": "명",
-        "law": law, "law_name": "시험법", "art": art, "para": 1, "item": 0,
+        "law": law, "law_name": "시험법", "level": 1, "art": art, "para": 1, "item": 0,
         "lo": lo, "hi": hi, "lo_open": false, "hi_open": hi_open,
         "mod": "OBL", "conds": [], "qqual": null, "anaph": false, "defin": true,
         "ext": false, "readings": 1, "text": text

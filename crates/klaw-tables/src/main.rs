@@ -713,6 +713,7 @@ fn work_all(line: &str, linen: usize) -> Result<AllItem, String> {
 #[derive(Clone, Copy, Default)]
 struct CounterBase {
     box_before: i64,
+    bad_before: i64,
     unk_before: i64,
     code_before: i64,
     empty_before: i64,
@@ -722,6 +723,7 @@ impl CounterBase {
     fn capture() -> Self {
         Self {
             box_before: ktax::box_problem_count(),
+            bad_before: ktax::bad_number_count(),
             unk_before: law::unknown_key_count(),
             code_before: law::code_problem_count(),
             empty_before: law::empty_law_count(),
@@ -774,6 +776,11 @@ fn finish_run_summary(
         (
             "box_problems",
             J::I(ktax::box_problem_count() - cbase.box_before),
+        ),
+        // 잘못된 숫자 표기라 값을 만들지 않고 건너뛴 수 (#105).
+        (
+            "bad_numbers",
+            J::I(ktax::bad_number_count() - cbase.bad_before),
         ),
     ]);
 
@@ -1063,7 +1070,7 @@ fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1194,7 +1201,7 @@ fn khours_files_sig(laws_path: &str, files: &[String]) -> Option<String> {
             }
         }
     }
-    Some(format!("{:x}", h.finalize()))
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -1303,8 +1310,8 @@ pub(crate) fn run_all_with_hashes(
     hashes: SubHashes<'_>,
 ) -> (J, Option<subpass_cache::SubpassStats>) {
     use subpass_cache::{
-        harvest_stage_files, load_subpass, materialize_stage_files, run_subpasses_cached,
-        subpass_key, SubpassPack,
+        evict_corrupt_if_same_file, harvest_stage_files, load_subpass, materialize_stage_files,
+        run_subpasses_cached_with_meta, subpass_key, SubpassPack,
     };
 
     std::fs::create_dir_all(out)
@@ -1333,6 +1340,9 @@ pub(crate) fn run_all_with_hashes(
         };
         // 서브패스 간 전이적 코드 의존 그래프 반영 (#51 B1: INV-06)
         // kequiv <- ktax, kmirror <- ktax, ksurch <- ktax, kamend <- ktax + kmirror
+        // ktax 패의 `tax.bad_numbers` 는 본문 추출 스캔(kmirror::extract_numbers)이 센 값이므로
+        // kmirror 코드 해시도 ktax 패 키에 넣는다 (#105 validNB-1).
+        let ktax_code = format!("{}|{}", hashes.ktax, hashes.kmirror);
         let kequiv_code = format!("{}|{}", hashes.ktax, hashes.kequiv);
         let kmirror_code = format!("{}|{}", hashes.ktax, hashes.kmirror);
         let ksurch_code = format!("{}|{}", hashes.ktax, hashes.ksurch);
@@ -1347,7 +1357,7 @@ pub(crate) fn run_all_with_hashes(
         }
         // 실행 순서(ksurch 후 annexes 해제, kamend 후 amendment 해제)를 그대로 유지해 부분 히트에서도 100% 0-Diff 보장
         let keys = vec![
-            ("ktax", subpass_key("ktax", hashes.ktax, &base_in)),
+            ("ktax", subpass_key("ktax", &ktax_code, &base_in)),
             ("kequiv", subpass_key("kequiv", &kequiv_code, &base_in)),
             ("kmirror", subpass_key("kmirror", &kmirror_code, &base_in)),
             ("ksurch", subpass_key("ksurch", &ksurch_code, &base_in)),
@@ -1412,6 +1422,7 @@ pub(crate) fn run_all_with_hashes(
             keep: HashMap<String, Law>,
             seen: Seen,
             box_problems: i64,
+            bad_numbers: i64,
             unknown_keys: i64,
             code_problems: i64,
             empty_law: i64,
@@ -1427,6 +1438,7 @@ pub(crate) fn run_all_with_hashes(
             });
             let mut input: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, f));
             let box_before = ktax::box_problem_count();
+            let bad_before = ktax::bad_number_count();
             let unk_before = law::unknown_key_count();
             let code_before = law::code_problem_count();
             let empty_before = law::empty_law_count();
@@ -1494,6 +1506,7 @@ pub(crate) fn run_all_with_hashes(
                 keep,
                 seen,
                 box_problems: ktax::box_problem_count() - box_before,
+                bad_numbers: ktax::bad_number_count() - bad_before,
                 unknown_keys: law::unknown_key_count() - unk_before,
                 code_problems: law::code_problem_count() - code_before,
                 empty_law: law::empty_law_count() - empty_before,
@@ -1507,7 +1520,7 @@ pub(crate) fn run_all_with_hashes(
         let stage = Stage::new(out);
         let mut corpus_opt: Option<LoadedCorpus> = None;
 
-        let cached_res = run_subpasses_cached(&cdir, &keys, |subpass| {
+        let cached_res = run_subpasses_cached_with_meta(&cdir, &keys, |subpass| {
             if subpass == "ktrty" {
                 return Ok(Vec::new());
             }
@@ -1517,7 +1530,10 @@ pub(crate) fn run_all_with_hashes(
                 .map_err(|e| format!("mkdir {}: {e}", sub_dir.display()))?;
 
             let req_ktax = hint_ktax || matches!(subpass, "ktax" | "kequiv");
-            let req_kmirror = hint_kmirror || subpass == "kmirror";
+            // ktax 패의 `tax.bad_numbers` 는 본문 추출 스캔(kmirror)이 센 값이다. ktax 만
+            // 재실행되는 선택 실행에서도 같은 스캔을 켜 0 이 기록되지 않게 한다. 이미 적재한
+            // 코퍼스는 다시 읽지 않으므로 kmirror 서브패스와 이중 집계되지 않는다 (#105 validNB-1).
+            let req_kmirror = hint_kmirror || matches!(subpass, "kmirror" | "ktax");
             let must_reload = match corpus_opt.as_ref() {
                 None => true,
                 Some(ex) => {
@@ -1570,6 +1586,7 @@ pub(crate) fn run_all_with_hashes(
                             J::I(c.tables.iter().map(|t| t.faults.len() as i64).sum()),
                         ),
                         ("box_problems", J::I(c.box_problems)),
+                        ("bad_numbers", J::I(c.bad_numbers)),
                     ]);
                     let tax_grades = J::Arr(
                         grades
@@ -1806,16 +1823,44 @@ pub(crate) fn run_all_with_hashes(
             Ok((rows, stats)) => {
                 let mut by_name: HashMap<String, SubpassPack> = HashMap::with_capacity(rows.len());
                 let mut decode_ok = true;
-                for (name, raw) in rows {
+                for (name, raw, opened_md_opt) in rows {
                     if name == "ktrty" {
                         continue;
                     }
                     match SubpassPack::decode(&raw) {
                         Ok(p) => {
+                            if name == "ktax" && p.extra_jsons.len() != 2 {
+                                eprintln!(
+                                    "[주의] klaw-tables: subpass_cache 패킷 스키마 손상(ktax extra_jsons={} != 2) — 폐기 후 비캐시 재실행합니다",
+                                    p.extra_jsons.len()
+                                );
+                                if let (Some((_, sig)), Some(opened_md)) = (
+                                    keys.iter().find(|(n, _)| *n == name),
+                                    opened_md_opt.as_ref(),
+                                ) {
+                                    evict_corrupt_if_same_file(
+                                        &cdir,
+                                        &subpass_cache::subpass_path(&cdir, &name, sig),
+                                        opened_md,
+                                    );
+                                }
+                                decode_ok = false;
+                                break;
+                            }
                             if let Err(e) = materialize_stage_files(&stage.dir, &p.files) {
                                 eprintln!(
-                                    "[주의] klaw-tables: subpass_cache 산출물 복원 실패({name}): {e} — 비캐시 재실행합니다"
+                                    "[주의] klaw-tables: subpass_cache 산출물 복원 실패({name}): {e} — 폐기 후 비캐시 재실행합니다"
                                 );
+                                if let (Some((_, sig)), Some(opened_md)) = (
+                                    keys.iter().find(|(n, _)| *n == name),
+                                    opened_md_opt.as_ref(),
+                                ) {
+                                    evict_corrupt_if_same_file(
+                                        &cdir,
+                                        &subpass_cache::subpass_path(&cdir, &name, sig),
+                                        opened_md,
+                                    );
+                                }
                                 decode_ok = false;
                                 break;
                             }
@@ -1825,10 +1870,15 @@ pub(crate) fn run_all_with_hashes(
                             eprintln!(
                                 "[주의] klaw-tables: subpass_cache 패킷 손상({name}): {e} — 폐기 후 비캐시 재실행합니다"
                             );
-                            if let Some((_, sig)) = keys.iter().find(|(n, _)| *n == name) {
-                                let _ = std::fs::remove_file(subpass_cache::subpass_path(
-                                    &cdir, &name, sig,
-                                ));
+                            if let (Some((_, sig)), Some(opened_md)) = (
+                                keys.iter().find(|(n, _)| *n == name),
+                                opened_md_opt.as_ref(),
+                            ) {
+                                evict_corrupt_if_same_file(
+                                    &cdir,
+                                    &subpass_cache::subpass_path(&cdir, &name, sig),
+                                    opened_md,
+                                );
                             }
                             decode_ok = false;
                             break;
@@ -2300,6 +2350,10 @@ fn main() {
 mod tests {
     use super::*;
 
+    /// 같은 프로세스 안에서 전역 `BAD_NUMBERS` 원자 카운터를 쓰는 테스트끼리 겹치지 않게 한다.
+    /// (통합 시험은 별도 프로세스라 무관하다.)
+    static INPROC_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(unix)]
     #[test]
     fn stage_new_does_not_delete_or_follow_preexisting_symlink_at_slot_zero() {
@@ -2553,7 +2607,396 @@ mod tests {
     }
 
     #[test]
+    fn inv10_buildsig_toml_multiline_lock_closure_and_non_item_cfg_test_controls() {
+        use super::buildsig_for_test::{
+            extract_crate_lock_closure, hash_files, normalize_rust_tokens,
+            push_common_crate_build_meta, strip_toml_comments,
+        };
+
+        // 1. TOML 인라인 주석·공백 불변성 (음성) 대 다중 줄 문자열 선두 공백 보존 (양성, 과소 무효화 금지)
+        let toml_a = "[package]\nname = \"demo\" # inline comment A\nversion=\"0.1.0\"\nhash_lit = \"a # not comment\"\n";
+        let toml_b = "# header\r\n[package]\r\nname=\"demo\"   # inline comment B\r\nversion = \"0.1.0\"\r\nhash_lit = \"a # not comment\"\r\n";
+        assert_eq!(
+            strip_toml_comments(toml_a),
+            strip_toml_comments(toml_b),
+            "TOML inline comments, CRLF, and key/value spacing outside strings must be invariant"
+        );
+        let ml_indented = "desc = \"\"\"\n  hello\n\"\"\"\n";
+        let ml_unindented = "desc = \"\"\"\nhello\n\"\"\"\n";
+        assert_ne!(
+            strip_toml_comments(ml_indented),
+            strip_toml_comments(ml_unindented),
+            "TOML multiline string leading whitespace must never collide"
+        );
+        let ml_lit_a = "desc = '''\n  literal #1\n'''\n";
+        let ml_lit_b = "desc = '''\nliteral #1\n'''\n";
+        assert_ne!(
+            strip_toml_comments(ml_lit_a),
+            strip_toml_comments(ml_lit_b),
+            "TOML multiline literal string leading whitespace must never collide"
+        );
+
+        // 2. 비아이템 #[cfg(test)] (구조체 필드·열거형 변형·함수 매개변수·매치 암·let·else) 및 #[cfg_attr(test, ...)] 대조
+        let non_item_a = r#"
+            #![cfg_attr(test, allow(dead_code))]
+            #[derive(Clone)]
+            #[cfg_attr(test, derive(Debug))]
+            pub struct S {
+                pub a: u32,
+                #[cfg(test)]
+                pub debug_hook: Option<Vec<Result<u32, String>>>,
+                pub b: u8,
+                #[cfg(test)]
+                pub tail_only: u64
+            }
+            pub enum E {
+                Live(u32),
+                #[cfg(test)]
+                Mock { x: u32 }
+            }
+            #[derive(Debug)]
+            #[cfg(test)]
+            struct HelperOnly { v: usize }
+            pub fn run(
+                x: u32,
+                #[cfg(test)] _probe: u32
+            ) -> u32 {
+                #[cfg(test)]
+                let _guard = if x < 10 { 1 } else { 2 } + 3;
+                match x {
+                    #[cfg(test)]
+                    999 if x < 1000 => 42,
+                    v => v + 1,
+                }
+            }
+        "#;
+        let non_item_b = non_item_a
+            .replace("allow(dead_code)", "allow(unused_imports)")
+            .replace("derive(Debug)", "derive(PartialEq)")
+            .replace("Option<Vec<Result<u32, String>>>", "String")
+            .replace("tail_only: u64", "tail_only: u128")
+            .replace("Mock { x: u32 }", "Mock { x: u64, y: bool }")
+            .replace("v: usize", "v: u128")
+            .replace("_probe: u32", "_probe: &str")
+            .replace("{ 1 } else { 2 } + 3", "{ 100 } else { 200 } + 999")
+            .replace("999 if x < 1000 => 42", "888 if x < 900 => 77");
+        let norm_a = normalize_rust_tokens(non_item_a);
+        let norm_b = normalize_rust_tokens(&non_item_b);
+        assert!(
+            !norm_a.starts_with("RAW\0"),
+            "valid non-item #[cfg(test)] constructs must not trigger whole-file RAW fallback"
+        );
+        assert_eq!(
+            norm_a, norm_b,
+            "edits inside non-item #[cfg(test)] fields/variants/params/arms/let-else and #[cfg_attr(test, ...)] must be invariant"
+        );
+        let non_item_prod_edit = non_item_a.replace("v + 1", "v + 2");
+        assert_ne!(
+            norm_a,
+            normalize_rust_tokens(&non_item_prod_edit),
+            "production logic after non-item #[cfg(test)] arms/fields must rotate hash"
+        );
+        // 과소 무효화 금지: #[cfg(any(test, unix))] 는 프로덕션 빌드에 살아 있으므로 절대 제거되면 안 된다.
+        let cfg_any_a = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 1 }\n";
+        let cfg_any_b = "#[cfg(any(test, unix))]\npub fn plat() -> u32 { 2 }\n";
+        assert_ne!(
+            normalize_rust_tokens(cfg_any_a),
+            normalize_rust_tokens(cfg_any_b),
+            "#[cfg(any(test, ...))] may be active in production and must NEVER be stripped"
+        );
+
+        // 3. Cargo.lock#<pkg> 전이 의존 클로저 격리 및 공통 빌드 메타(루트 Cargo.toml·rust-toolchain.toml·buildsig.rs·build.rs) 감도
+        let lock_base = r#"version = 4
+
+[[package]]
+name = "alpha-bin"
+version = "0.1.0"
+dependencies = [
+ "shared-dep",
+]
+
+[[package]]
+name = "sibling-gpu"
+version = "0.1.0"
+dependencies = [
+ "gpu-only",
+]
+
+[[package]]
+name = "shared-dep"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111"
+
+[[package]]
+name = "gpu-only"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaa"
+"#;
+        let lock_sibling_changed = lock_base.replace("checksum = \"aaaa\"", "checksum = \"bbbb\"");
+        let lock_transitive_changed =
+            lock_base.replace("checksum = \"1111\"", "checksum = \"2222\"");
+        assert_eq!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_sibling_changed, "alpha-bin"),
+            "unrelated sibling crate dependency bump must not invalidate alpha-bin lock closure"
+        );
+        assert_ne!(
+            extract_crate_lock_closure(lock_base, "alpha-bin"),
+            extract_crate_lock_closure(&lock_transitive_changed, "alpha-bin"),
+            "transitive dependency checksum/tag change must invalidate alpha-bin lock closure"
+        );
+
+        let ws = std::env::temp_dir().join(format!(
+            "klaw_verify_meta_closure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let crate_dir = ws.join("crates").join("alpha-bin");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), lock_base).unwrap();
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"alpha-bin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 1; }\n").unwrap();
+        std::fs::write(
+            crate_dir.join("src").join("main.rs"),
+            "fn main() { println!(\"ok\"); }\n",
+        )
+        .unwrap();
+
+        let eval_ws = || -> String {
+            let mut rels = vec!["src/main.rs".to_string()];
+            push_common_crate_build_meta(&mut rels, "alpha-bin");
+            let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+            hash_files(&crate_dir, &refs, "KLW_ALPHA")
+        };
+
+        let h0 = eval_ws();
+        // 형제 전용 lock 변경 -> 불변
+        std::fs::write(ws.join("Cargo.lock"), &lock_sibling_changed).unwrap();
+        assert_eq!(eval_ws(), h0);
+
+        // 전이 의존 lock 변경 -> 회전
+        std::fs::write(ws.join("Cargo.lock"), &lock_transitive_changed).unwrap();
+        let h1 = eval_ws();
+        assert_ne!(h1, h0);
+
+        // 워크스페이스 루트 Cargo.toml 프로파일 변경 -> 회전
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[profile.release]\noverflow-checks = true\n",
+        )
+        .unwrap();
+        let h2 = eval_ws();
+        assert_ne!(h2, h1);
+
+        // rust-toolchain.toml 변경 -> 회전
+        std::fs::write(
+            ws.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.101.0\"\n",
+        )
+        .unwrap();
+        let h3 = eval_ws();
+        assert_ne!(h3, h2);
+
+        // crates/buildsig.rs 변경 -> 회전
+        std::fs::write(
+            ws.join("crates").join("buildsig.rs"),
+            "pub const SIG_VER: u32 = 2;\n",
+        )
+        .unwrap();
+        let h4 = eval_ws();
+        assert_ne!(h4, h3);
+
+        // build.rs 변경 -> 회전
+        std::fs::write(crate_dir.join("build.rs"), "fn main() { let _v = 2; }\n").unwrap();
+        let h5 = eval_ws();
+        assert_ne!(h5, h4);
+
+        // Cargo.lock 삭제 시 침묵 폴백 없이 패닉 (과소 무효화 절대 금지)
+        std::fs::remove_file(ws.join("Cargo.lock")).unwrap();
+        assert!(
+            std::panic::catch_unwind(eval_ws).is_err(),
+            "missing Cargo.lock must fail loudly instead of silently omitting lock closure"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn inv10_buildsig_generic_param_cfg_test_preserves_production_body() {
+        use super::buildsig_for_test::normalize_rust_tokens;
+
+        // 양성: 제네릭 매개변수 목록의 `#[cfg(test)]` 뒤에 오는 프로덕션 본문·필드·변형·타입이
+        // 토큰 스킵에 소비되지 않아야 한다 (구 `skip_annotated_item` 은 지역 `angle=0` 으로 `>` 를
+        // 처리하지 못해 뒤따르는 `{ ... }` 를 통째로 버려 과소 무효화가 났다, #38 validNB-2).
+        let rotate_cases: [(&str, &str, &str); 11] = [
+            (
+                "struct tail cfg(test) generic param: field type edit",
+                "pub struct S<#[cfg(test)] T> { pub x: u32 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+                "pub struct S<#[cfg(test)] T> { pub x: u64 }\npub fn use_s(_: S<u8>) -> u32 { 0 }\n",
+            ),
+            (
+                "struct prior param + tail cfg(test) generic param: field edit",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A }\n",
+                "struct S<A, #[cfg(test)] T> { pub x: u32, pub y: A, pub z: bool }\n",
+            ),
+            (
+                "fn tail cfg(test) generic param: body edit",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 1 }\n",
+                "pub fn f<#[cfg(test)] T>(t: u32) -> u32 { t + 2 }\n",
+            ),
+            (
+                "enum tail cfg(test) generic param: variant edit",
+                "pub enum E<#[cfg(test)] T> { A(u32), B }\n",
+                "pub enum E<#[cfg(test)] T> { A(u64), B }\n",
+            ),
+            (
+                "impl tail cfg(test) generic param: method body edit",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 1 } }\n",
+                "impl<#[cfg(test)] T> Foo for Bar { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "trait tail cfg(test) generic param: default body edit",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 1 } }\n",
+                "trait Tr<#[cfg(test)] T> { fn f(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "type alias tail cfg(test) generic param: rhs edit",
+                "type Al<#[cfg(test)] T> = Vec<u32>;\n",
+                "type Al<#[cfg(test)] T> = Vec<u64>;\n",
+            ),
+            (
+                "const generic param tail cfg(test): array length edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N + 1] }\n",
+            ),
+            (
+                "prior bound `Into<Vec<u8>>` + tail cfg(test) param: body edit",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { let _ = a; a }\n",
+            ),
+            (
+                "impl block method tail cfg(test) generic param: body edit",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 1 } }\n",
+                "impl Foo { fn f<#[cfg(test)] T>(&self) -> u32 { 2 } }\n",
+            ),
+            (
+                "lifetime generic param tail cfg(test): field type edit",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u32 }\n",
+                "pub struct L<#[cfg(test)] 'a> { pub x: &'a u64 }\n",
+            ),
+        ];
+        for (name, a, b) in rotate_cases {
+            let na = normalize_rust_tokens(a);
+            let nb = normalize_rust_tokens(b);
+            assert!(
+                !na.starts_with("RAW\0"),
+                "{name}: valid generic-param #[cfg(test)] must not trigger whole-file RAW fallback"
+            );
+            assert_ne!(
+                na, nb,
+                "{name}: production code after generic-param #[cfg(test)] must rotate the hash"
+            );
+        }
+
+        // 음성: 테스트 전용 제네릭 매개변수의 이름·경계·기본값 변경은 정규화 출력을 바꾸지 않는다.
+        // 일반 `#[cfg(test)]` 필드·아이템·매개변수 제거도 그대로 보존된다.
+        let invariant_cases: [(&str, &str, &str); 7] = [
+            (
+                "test-only generic param name edit",
+                "pub struct S<A, #[cfg(test)] T> { pub x: A }\n",
+                "pub struct S<A, #[cfg(test)] U> { pub x: A }\n",
+            ),
+            (
+                "test-only generic param bound edit",
+                "pub struct S<#[cfg(test)] T: Clone> { pub x: u32 }\n",
+                "pub struct S<#[cfg(test)] T: Copy + Send> { pub x: u32 }\n",
+            ),
+            (
+                "test-only generic param default type edit (nested `>>`)",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u8>>(a: A) -> A { a }\n",
+                "fn g<A: Into<Vec<u8>>, #[cfg(test)] T = Vec<u64>>(a: A) -> A { a }\n",
+            ),
+            (
+                "test-only const generic param name/default edit",
+                "pub struct CS<#[cfg(test)] const N: usize> { pub x: [u8; N] }\n",
+                "pub struct CS<#[cfg(test)] const M: usize = 4> { pub x: [u8; N] }\n",
+            ),
+            (
+                "regular #[cfg(test)] struct field type edit",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n",
+                "pub struct S { pub a: u32, #[cfg(test)] pub hook: Vec<u8> }\n",
+            ),
+            (
+                "regular #[cfg(test)] item body edit",
+                "#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n",
+                "#[cfg(test)]\nfn helper() -> u32 { 99 }\npub fn live() -> u32 { 2 }\n",
+            ),
+            (
+                "regular #[cfg(test)] fn parameter edit",
+                "pub fn run(x: u32, #[cfg(test)] _probe: u32) -> u32 { x + 1 }\n",
+                "pub fn run(x: u32, #[cfg(test)] _probe: &str) -> u32 { x + 1 }\n",
+            ),
+        ];
+        for (name, a, b) in invariant_cases {
+            assert_eq!(
+                normalize_rust_tokens(a),
+                normalize_rust_tokens(b),
+                "{name}: test-only edit must stay invariant"
+            );
+        }
+
+        // 일반 `#[cfg(test)]` 필드·아이템은 실제로 제거되어 프로덕션 토큰만 남아야 한다.
+        let with_test_items = "pub struct S { pub a: u32, #[cfg(test)] pub hook: u32 }\n#[cfg(test)]\nfn helper() -> u32 { 1 }\npub fn live() -> u32 { 2 }\n";
+        let without_test_items = "pub struct S { pub a: u32, }\npub fn live() -> u32 { 2 }\n";
+        let norm_with = normalize_rust_tokens(with_test_items);
+        assert_eq!(norm_with, normalize_rust_tokens(without_test_items));
+        assert!(
+            !norm_with.contains("hook"),
+            "#[cfg(test)] field must be stripped: {norm_with}"
+        );
+        assert!(
+            !norm_with.contains("helper"),
+            "#[cfg(test)] item must be stripped: {norm_with}"
+        );
+        assert_ne!(
+            norm_with,
+            normalize_rust_tokens(
+                &with_test_items
+                    .replace("pub fn live() -> u32 { 2 }", "pub fn live() -> u32 { 3 }")
+            ),
+            "production edit after removed #[cfg(test)] items must still rotate"
+        );
+    }
+
+    #[test]
     fn inv10_run_all_subpass_cache_cold_warm_partial_and_corrupt_zero_diff() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         let root = std::env::temp_dir().join(format!(
             "klaw_tables_e2e_cache_{}_{}",
@@ -2743,7 +3186,8 @@ mod tests {
         );
         assert_eq!(sum_tax.dumps(), sum_ref.dumps());
 
-        // 5b) kmirror 서브해시 변경 시 kmirror -> kamend 2개 의존 연쇄 무효화 (8 히트 2 미스, #51 B1)
+        // 5b) kmirror 서브해시 변경 시 kmirror -> kamend 의존 연쇄 + ktax 패 키(kmirror 해시 포함,
+        //     #105 validNB-1: ktax 패의 tax.bad_numbers 는 kmirror 스캔이 센 값)까지 7 히트 3 미스
         let mut h_tax_v2 = h_tax_v2;
         h_tax_v2.kmirror = "KLW_TBL_KMIRROR_mutated_v2";
         let (sum_mir, st_mir) = run_all_with_hashes(
@@ -2758,8 +3202,8 @@ mod tests {
         );
         assert_eq!(
             st_mir,
-            Some(subpass_cache::SubpassStats { hits: 8, misses: 2 }),
-            "kmirror change must invalidate both kmirror and dependent kamend"
+            Some(subpass_cache::SubpassStats { hits: 7, misses: 3 }),
+            "kmirror change must invalidate ktax (bad_numbers key), kmirror, and dependent kamend"
         );
         assert_eq!(sum_mir.dumps(), sum_ref.dumps());
 
@@ -2842,6 +3286,9 @@ mod tests {
 
     #[test]
     fn inv10_issue51_cross_subpass_deps_gt4mib_gt512_files_and_probe_race() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "klaw_tables_51_guards_{}_{}",
             std::process::id(),
@@ -3252,6 +3699,648 @@ mod tests {
             ref_race_tree
         );
 
+        // E. INV-10 자가 치유 대조:
+        //    (E-1) 외측 KLWTS01 SHA-256 과 내측 KLWTPK1 문법은 유효하지만 ktax 필수 extra_jsons(2개)가
+        //          누락된 스키마 손상 팩이 주입된 경우, 영구 폴백 루프에 빠지지 않고 신원 대조 퇴거 +
+        //          임시 stage_dir 무잔재 정리 + 비캐시 폴백 0-Diff 를 달성하고 다음 실행에서 정상 재시드되어야 함.
+        //    (E-2) 중간 서브패스(kamend)의 내측 KLWTPK1 패킷이 손상되어 ktax 등의 stage 파일이 일부만
+        //          복원된 뒤 중단되더라도, 해당 kamend 팩만 퇴거되고 부분 stage_dir 이 완전히 정리된 채
+        //          비캐시 폴백이 콜드 기준과 바이트 0-Diff 산출물을 내고 다음 실행에서 9 hit / 1 miss 로 복구되어야 함.
+        {
+            let cdir_many = cache_many.join("tables_v1");
+            let find_sig = |target: &str| -> String {
+                let laws_sha = super::sha256_file_streaming(&many_laws_path).unwrap();
+                let base_in = format!("{laws_sha}|no_lean=0");
+                match target {
+                    // ktax 패 키에는 kmirror 해시가 함께 들어간다 (#105 validNB-1).
+                    "ktax" => {
+                        let ktax_code = format!("{}|{}", base_h.ktax, base_h.kmirror);
+                        subpass_cache::subpass_key("ktax", &ktax_code, &base_in)
+                    }
+                    "kamend" => {
+                        let kamend_code =
+                            format!("{}|{}|{}", base_h.ktax, base_h.kmirror, base_h.kamend);
+                        subpass_cache::subpass_key("kamend", &kamend_code, &base_in)
+                    }
+                    "klimit" => subpass_cache::subpass_key("klimit", base_h.klimit, &base_in),
+                    _ => unreachable!(),
+                }
+            };
+
+            let ktax_sig = find_sig("ktax");
+            let bad_ktax_pack = subpass_cache::SubpassPack {
+                summary_json: "{\"tables\":0}".into(),
+                extra_jsons: vec!["[]".into()], // expected 2 (tax_grades, input), got 1
+                mods: Vec::new(),
+                warnings: Vec::new(),
+                files: vec![("brackets.jsonl".into(), b"{\"stale\":true}\n".to_vec())],
+            };
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "ktax",
+                &ktax_sig,
+                &bad_ktax_pack.encode().unwrap(),
+            )
+            .unwrap();
+
+            let out_bad_ktax = root.join("out_bad_ktax");
+            let (sum_bad_ktax, st_bad_ktax) = run_all_with_hashes(
+                &many_laws_str,
+                &out_bad_ktax,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(
+                st_bad_ktax, None,
+                "malformed ktax extra_jsons pack must fall back cleanly to non-cache path"
+            );
+            assert!(
+                !subpass_cache::subpass_path(&cdir_many, "ktax", &ktax_sig).exists(),
+                "malformed ktax extra_jsons pack must be evicted so subsequent runs self-heal"
+            );
+            assert_eq!(sum_bad_ktax.dumps(), sum_race_ref.dumps());
+            assert_eq!(
+                subpass_cache::harvest_stage_files(&out_bad_ktax).unwrap(),
+                ref_race_tree
+            );
+
+            // 퇴거 직후 재실행 시 ktax 만 재계산(9 hit / 1 miss)되어 영구 폴백이 해소됨을 검증
+            let out_reseed_ktax = root.join("out_reseed_ktax");
+            let (sum_reseed_ktax, st_reseed_ktax) = run_all_with_hashes(
+                &many_laws_str,
+                &out_reseed_ktax,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(
+                st_reseed_ktax,
+                Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+            );
+            assert_eq!(sum_reseed_ktax.dumps(), sum_race_ref.dumps());
+
+            // (E-2) 사전 프로브(10/10 히트) 직후 중간 서브패스(kamend)에 외측 봉투만 유효하고 내측 KLWTPK1 이
+            //       깨진 패킷이 들어온 경우: 선행 서브패스(ktax 등)가 stage.dir 에 파일을 먼저 썼더라도
+            //       폴백 시 오염 없이 제거되고 kamend 가 퇴거되어 다음 실행에서 9 hit / 1 miss 로 복구됨
+            let kamend_sig = find_sig("kamend");
+            let kamend_sig_clone = kamend_sig.clone();
+            super::POST_PROBE_RACE_HOOK.lock().unwrap().push((
+                cdir_many.clone(),
+                Box::new(move |cdir, _| {
+                    subpass_cache::store_subpass(
+                        cdir,
+                        "kamend",
+                        &kamend_sig_clone,
+                        b"BAD_INNER_KLWTPK1_PAYLOAD",
+                    )
+                    .unwrap();
+                }),
+            ));
+            let out_mid_corrupt = root.join("out_mid_corrupt");
+            let (sum_mid_corrupt, st_mid_corrupt) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mid_corrupt,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(st_mid_corrupt, None);
+            assert!(
+                !subpass_cache::subpass_path(&cdir_many, "kamend", &kamend_sig).exists(),
+                "mid-loop corrupt inner SubpassPack must be evicted"
+            );
+            assert_eq!(sum_mid_corrupt.dumps(), sum_race_ref.dumps());
+            assert_eq!(
+                subpass_cache::harvest_stage_files(&out_mid_corrupt).unwrap(),
+                ref_race_tree
+            );
+            let stage_leftovers: Vec<_> = std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".klaw_tables_stage")
+                })
+                .collect();
+            assert!(
+                stage_leftovers.is_empty(),
+                "aborted cached stage.dir must leave zero leftover stage dirs"
+            );
+
+            let out_mid_recover = root.join("out_mid_recover");
+            let (sum_mid_recover, st_mid_recover) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mid_recover,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(
+                st_mid_recover,
+                Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+            );
+            assert_eq!(sum_mid_recover.dumps(), sum_race_ref.dumps());
+
+            // (E-3) 외측 봉투(KLWTS01)와 내측 SubpassPack::decode(KLWTPK1)를 모두 통과하지만
+            //       materialize_stage_files 에서 결정적으로 실패하는 패킷(동일 경로의 파일/디렉터리 충돌):
+            //       폴백으로 출력 무결성을 지키는 동시에 해당 패킷을 신원 대조 퇴거해 영구 폴백을 방지하고,
+            //       다음 실행에서 9 hit / 1 miss 로 자기치유되어야 한다 (#67 validNB-1, INV-03/INV-10).
+            let klimit_sig = find_sig("klimit");
+            let valid_klimit_raw =
+                subpass_cache::load_subpass(&cdir_many, "klimit", &klimit_sig).unwrap();
+            let unmaterializable_pack = subpass_cache::SubpassPack {
+                summary_json: "{}".to_string(),
+                extra_jsons: Vec::new(),
+                mods: Vec::new(),
+                warnings: Vec::new(),
+                files: vec![
+                    ("conflict_entry".to_string(), b"as-file\n".to_vec()),
+                    (
+                        "conflict_entry/nested.jsonl".to_string(),
+                        b"as-child\n".to_vec(),
+                    ),
+                ],
+            };
+            let unmaterializable_bytes = unmaterializable_pack.encode().unwrap();
+            assert!(
+                subpass_cache::SubpassPack::decode(&unmaterializable_bytes).is_ok(),
+                "precondition: pack must pass decode() so materialize_stage_files Err branch is exercised"
+            );
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            assert!(subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists());
+
+            let out_mat_fail = root.join("out_mat_fail");
+            let (sum_mat_fail, st_mat_fail) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_fail,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(st_mat_fail, None);
+            assert!(
+                !subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists(),
+                "unmaterializable subpass pack must be evicted on materialize_stage_files failure"
+            );
+            assert_eq!(sum_mat_fail.dumps(), sum_race_ref.dumps());
+            assert_eq!(
+                subpass_cache::harvest_stage_files(&out_mat_fail).unwrap(),
+                ref_race_tree
+            );
+
+            // 동시 복구 신원 보존 대조: 이미 열었던 깨진 inode 가 다른 프로세스에 의해 유효 팩으로 교체된 뒤에는
+            // evict_corrupt_if_same_file 이 새 유효 팩을 지우지 않아야 한다.
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            let (_, stale_bad_md) =
+                subpass_cache::load_subpass_with_meta(&cdir_many, "klimit", &klimit_sig).unwrap();
+            subpass_cache::store_subpass(&cdir_many, "klimit", &klimit_sig, &valid_klimit_raw)
+                .unwrap();
+            subpass_cache::evict_corrupt_if_same_file(
+                &cdir_many,
+                &subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig),
+                &stale_bad_md,
+            );
+            assert!(
+                subpass_cache::subpass_path(&cdir_many, "klimit", &klimit_sig).exists(),
+                "concurrently replaced valid pack must not be deleted by stale inode eviction"
+            );
+            // 다시 깨진 팩을 심고 퇴거 -> 직후 실행에서 9 hit / 1 miss 로 자기치유 확인
+            subpass_cache::store_subpass(
+                &cdir_many,
+                "klimit",
+                &klimit_sig,
+                &unmaterializable_bytes,
+            )
+            .unwrap();
+            let out_mat_fail2 = root.join("out_mat_fail2");
+            let (_, st_mat_fail2) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_fail2,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(st_mat_fail2, None);
+
+            let out_mat_recover = root.join("out_mat_recover");
+            let (sum_mat_recover, st_mat_recover) = run_all_with_hashes(
+                &many_laws_str,
+                &out_mat_recover,
+                "20260101",
+                "20260101",
+                &many_files,
+                false,
+                Some(&cache_many),
+                base_h,
+            );
+            assert_eq!(
+                st_mat_recover,
+                Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+            );
+            assert_eq!(sum_mat_recover.dumps(), sum_race_ref.dumps());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv10_validnb1_bad_numbers_cache_key_and_selective_zero_diff() {
+        let _inproc = INPROC_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "klaw_tables_badnum_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 본문 잘못된 표기 1건(31,0000원) + 상자 표 잘못된 표기 2건(1,0000만원 이하,
+        // 1,0000분의 20). `all` 의 tax.bad_numbers 는 정확히 3 이어야 한다.
+        let box_text = "┌──────────────────────┬────────────────────────────────────────┐\n\
+                        │과세표준              │세율                                    │\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │1,0000만원 이하       │과세표준의 100분의 10                   │\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │1천만원 초과 5천만원 이하│100만원 + (1천만원을 초과하는 금액의 1,0000분의 20)│\n\
+                        ├──────────────────────┼────────────────────────────────────────┤\n\
+                        │5천만원 초과          │200만원 + (5천만원을 초과하는 금액의 100분의 30)│\n\
+                        └──────────────────────┴────────────────────────────────────────┘";
+        let laws_jsonl = root.join("laws.jsonl");
+        let law = serde_json::json!({
+            "id": "009901",
+            "name": "시험세법",
+            "kind": "법률",
+            "effective": "20260101",
+            "context": false,
+            "amendment": "",
+            "annexes": [],
+            "articles": [{
+                "code": 386000,
+                "title": "세율",
+                "text": "제386조(세율)",
+                "deleted": false,
+                "paras": [
+                    {"no": 1, "text": "수수료는 31,0000원 이상으로 한다. 정상 금액 1,000원도 있다.", "deleted": false, "items": []},
+                    {"no": 2, "text": box_text, "deleted": false, "items": []}
+                ]
+            }]
+        });
+        std::fs::write(&laws_jsonl, format!("{law}\n")).unwrap();
+        let laws_str = laws_jsonl.to_string_lossy().into_owned();
+        let files: Vec<String> = Vec::new();
+        let base_hashes = SubHashes::compiled();
+        let bad_numbers_of = |sum: &J| -> i64 {
+            let v: serde_json::Value = serde_json::from_str(&sum.dumps()).unwrap();
+            v["run"]["tax"]["bad_numbers"].as_i64().unwrap()
+        };
+
+        // 1) 비캐시 기준 실행
+        let out_ref = root.join("out_ref");
+        let (sum_ref, st_ref) = run_all_with_hashes(
+            &laws_str,
+            &out_ref,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            None,
+            base_hashes,
+        );
+        assert!(st_ref.is_none());
+        assert_eq!(bad_numbers_of(&sum_ref), 3, "본문 1 + 표 2 = 3");
+        let ref_tree = subpass_cache::harvest_stage_files(&out_ref).unwrap();
+
+        // 2) 콜드 캐시: 10 미스 + 비캐시와 요약·산출물 바이트 0-Diff
+        let cache_dir = root.join("cache");
+        let out_cold = root.join("out_cold");
+        let (sum_cold, st_cold) = run_all_with_hashes(
+            &laws_str,
+            &out_cold,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_cold,
+            Some(subpass_cache::SubpassStats { hits: 0, misses: 10 })
+        );
+        assert_eq!(sum_cold.dumps(), sum_ref.dumps());
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_cold).unwrap(),
+            ref_tree
+        );
+        assert_eq!(bad_numbers_of(&sum_cold), 3);
+
+        // 3) 웜 캐시: 10 히트 + 0-Diff
+        let out_warm = root.join("out_warm");
+        let (sum_warm, st_warm) = run_all_with_hashes(
+            &laws_str,
+            &out_warm,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_warm,
+            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+        );
+        assert_eq!(sum_warm.dumps(), sum_ref.dumps());
+        assert_eq!(bad_numbers_of(&sum_warm), 3);
+
+        // 4) 선택 실행: ktax 팩만 지운 상태(kmirror 팩은 히트)에서 ktax 만 재실행된다.
+        //    ktax 패의 tax.bad_numbers 가 0 으로 떨어지지 않고, 다시 쓴 팩으로 이어지는
+        //    다음 웜 실행까지 0-Diff 여야 한다 (#105 validNB-1).
+        let tdir = cache_dir.join("tables_v1");
+        let mut removed_ktax = 0usize;
+        for ent in std::fs::read_dir(&tdir).unwrap().flatten() {
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if nm.starts_with("ktax_") && nm.ends_with(".pack") {
+                std::fs::remove_file(ent.path()).unwrap();
+                removed_ktax += 1;
+            }
+        }
+        assert_eq!(removed_ktax, 1, "ktax 캐시 팩 하나를 지워 선택 실행을 만든다");
+        let out_sel = root.join("out_sel");
+        let (sum_sel, st_sel) = run_all_with_hashes(
+            &laws_str,
+            &out_sel,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_sel,
+            Some(subpass_cache::SubpassStats { hits: 9, misses: 1 })
+        );
+        assert_eq!(
+            sum_sel.dumps(),
+            sum_ref.dumps(),
+            "ktax 단독 재실행이 요약을 바꾸면 안 된다"
+        );
+        assert_eq!(
+            bad_numbers_of(&sum_sel),
+            3,
+            "선택 실행에서 bad_numbers 가 0 으로 떨어짐"
+        );
+        assert_eq!(
+            subpass_cache::harvest_stage_files(&out_sel).unwrap(),
+            ref_tree
+        );
+        let out_sel_warm = root.join("out_sel_warm");
+        let (sum_sel_warm, st_sel_warm) = run_all_with_hashes(
+            &laws_str,
+            &out_sel_warm,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            base_hashes,
+        );
+        assert_eq!(
+            st_sel_warm,
+            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+        );
+        assert_eq!(
+            sum_sel_warm.dumps(),
+            sum_ref.dumps(),
+            "선택 실행이 다시 쓴 ktax 팩이 0-Diff 여야 함"
+        );
+        assert_eq!(bad_numbers_of(&sum_sel_warm), 3);
+
+        // 5) kmirror 서브해시만 바뀐 경우: ktax 패의 bad_numbers 는 kmirror 스캔이 세므로
+        //    ktax 키도 함께 무효화돼야 한다 (ktax·kmirror·kamend 3 미스, 7 히트).
+        let mut h_mir = base_hashes;
+        h_mir.kmirror = "KLW_TBL_KMIRROR_mutated_badnum";
+        let out_ref_mir = root.join("out_ref_mir");
+        let (sum_ref_mir, st_ref_mir) = run_all_with_hashes(
+            &laws_str,
+            &out_ref_mir,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            None,
+            h_mir,
+        );
+        assert!(st_ref_mir.is_none());
+        let out_mir = root.join("out_mir");
+        let (sum_mir, st_mir) = run_all_with_hashes(
+            &laws_str,
+            &out_mir,
+            "20260101",
+            "20260101",
+            &files,
+            true,
+            Some(&cache_dir),
+            h_mir,
+        );
+        assert_eq!(
+            st_mir,
+            Some(subpass_cache::SubpassStats { hits: 7, misses: 3 }),
+            "kmirror 해시 변경은 ktax 패의 bad_numbers 도 다시 세야 한다 (ktax·kmirror·kamend 미스)"
+        );
+        assert_eq!(sum_mir.dumps(), sum_ref_mir.dumps());
+        assert_eq!(bad_numbers_of(&sum_mir), 3);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 알려진 SHA-256 고정값(Python hashlib 실측). "abc"는 0x01·0x03·0x00 바이트를,
+    // 65537B는 선행 0x00 바이트를 포함하므로 `{b:02x}` → `{b:x}` 뮤턴트를 검출한다.
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const SHA256_A_65535: &str = "6e1bebca6a8229364a162a72ef064826c4cd7457bf54f190ef782bd9deff3e42";
+    const SHA256_A_65536: &str = "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a";
+    const SHA256_A_65537: &str = "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430";
+
+    fn assert_canonical_sha256_hex(got: &str, want: &str, label: &str) {
+        assert_eq!(got.len(), 64, "{label}: SHA-256 hex는 64자여야 함: {got}");
+        assert!(
+            got.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "{label}: 소문자 hex 64자여야 함: {got}"
+        );
+        assert_eq!(
+            got, want,
+            "{label}: 알려진 SHA-256 벡터와 바이트 동일해야 함"
+        );
+    }
+
+    /// 독립 hex 인코딩(니블 조회표). 프로덕션의 `format!("{b:02x}")` 경로를 쓰지 않는다.
+    fn hex_lower_independent(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        s
+    }
+
+    /// INV-10: `sha256_file_streaming`의 64 KiB 스트리밍 루프와 `{b:02x}` hex 인코딩을 고정한다.
+    #[test]
+    fn inv10_sha256_file_streaming_pins_zero_padded_lowercase_hex_and_64k_boundaries() {
+        let root =
+            std::env::temp_dir().join(format!("klaw_tables_sha_hex76_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let abc = root.join("abc.bin");
+        std::fs::write(&abc, b"abc").unwrap();
+        assert_canonical_sha256_hex(
+            &sha256_file_streaming(&abc).unwrap(),
+            SHA256_ABC,
+            "sha256_file_streaming abc",
+        );
+
+        let empty = root.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert_canonical_sha256_hex(
+            &sha256_file_streaming(&empty).unwrap(),
+            SHA256_EMPTY,
+            "sha256_file_streaming empty",
+        );
+
+        for (n, want) in [
+            (65535usize, SHA256_A_65535),
+            (65536usize, SHA256_A_65536),
+            (65537usize, SHA256_A_65537),
+        ] {
+            let p = root.join(format!("a-{n}.bin"));
+            std::fs::write(&p, vec![b'a'; n]).unwrap();
+            let got = sha256_file_streaming(&p).unwrap();
+            assert_canonical_sha256_hex(&got, want, &format!("sha256_file_streaming {n}B 경계"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// INV-10: `khours_files_sig`가 최종 시그니처를 64자 zero-padded 소문자 hex로 내고,
+    /// 파일 내용 해시도 `sha256_file_streaming`의 zero-padded hex를 그대로 접어 넣는지 고정한다.
+    /// 경로 문자열이 해시에 들어가므로, 실행 환경 경로에 무관하게 최종 다이제스트에 선행 0
+    /// 바이트가 있는 고정 입력을 파일 내용 변형으로 결정적으로 찾는다.
+    #[test]
+    fn inv10_khours_files_sig_pins_zero_padded_64_char_lowercase_hex() {
+        use sha2::{Digest, Sha256};
+        let root = std::env::temp_dir().join(format!(
+            "klaw_tables_khours_sig_hex76_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let abc = root.join("abc.xml");
+        let boundary = root.join("a-65537.bin");
+        std::fs::write(&boundary, vec![b'a'; 65537]).unwrap();
+        let abc_s = abc.to_string_lossy().into_owned();
+        let boundary_s = boundary.to_string_lossy().into_owned();
+        let laws = root.join("laws.jsonl");
+        let laws_s = laws.to_string_lossy().into_owned();
+        let boundary_hex = SHA256_A_65537.to_string();
+
+        // (파일 내용, 기대 시그니처) — 내부 파일 해시와 최종 다이제스트 모두 선행 0 바이트를
+        // 포함해야 `sha256_file_streaming` 뮤턴트와 최종 hex 포맷 뮤턴트가 둘 다 검출된다.
+        let mut chosen_want: Option<String> = None;
+        for i in 0..64u32 {
+            let content = if i == 0 {
+                b"abc".to_vec()
+            } else {
+                format!("abc-{i}").into_bytes()
+            };
+            std::fs::write(&abc, &content).unwrap();
+            let abc_digest = Sha256::digest(&content);
+            if !abc_digest.iter().any(|&b| b < 0x10) {
+                continue;
+            }
+            let abc_hex = hex_lower_independent(&abc_digest);
+            std::fs::write(
+                &laws,
+                format!("{{\"file\":{}}}\n", serde_json::to_string(&abc_s).unwrap()),
+            )
+            .unwrap();
+
+            // 프로덕션 알고리즘 독립 재현: 파일 해시는 전체 버퍼 1회 다이제스트로 구하고,
+            // 최종 hex는 니블 조회표로 인코딩한다.
+            let files = vec![abc_s.clone(), boundary_s.clone()];
+            let mut h = Sha256::new();
+            h.update(b"klaw-tables-khours-files-v2\0");
+            h.update((files.len() as u64).to_le_bytes());
+            for (p, digest_hex) in [(&abc_s, &abc_hex), (&boundary_s, &boundary_hex)] {
+                h.update((p.len() as u64).to_le_bytes());
+                h.update(p.as_bytes());
+                h.update([1u8]);
+                h.update(digest_hex.as_bytes());
+            }
+            // laws.jsonl의 {"file": abc_s} → law_file_refs 1건(전체 경로는 basename 후보가
+            // 아니라 digest_map 조회 경로로 접힌다).
+            h.update(1u64.to_le_bytes());
+            h.update((abc_s.len() as u64).to_le_bytes());
+            h.update(abc_s.as_bytes());
+            h.update([1u8]);
+            h.update(abc_hex.as_bytes());
+            let digest: [u8; 32] = h.finalize().into();
+            if digest.iter().any(|&b| b < 0x10) {
+                chosen_want = Some(hex_lower_independent(&digest));
+                break;
+            }
+        }
+        let want = chosen_want
+            .expect("64회 내용 변형 안에서 선행 0 바이트를 포함한 고정 픽스처를 찾지 못함");
+
+        let files = vec![abc_s.clone(), boundary_s.clone()];
+        let sig = khours_files_sig(&laws_s, &files).expect("khours_files_sig");
+        assert_eq!(sig.len(), 64, "khours_files_sig hex 길이 64 위반: {sig}");
+        assert!(
+            sig.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "khours_files_sig 소문자 hex 64자 위반: {sig}"
+        );
+        assert_eq!(sig, want, "khours_files_sig 고정 기대값과 불일치");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

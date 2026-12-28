@@ -9,10 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../buildsig.rs");
 
     let mut rels = buildsig::collect_rs_rel(root, "src", &[]);
-    rels.push("Cargo.toml".to_string());
-    if root.join("../../Cargo.lock").is_file() {
-        rels.push("../../Cargo.lock".to_string());
-    }
+    buildsig::push_common_crate_build_meta(&mut rels, "klaw-check");
     let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
     let sem = buildsig::hash_files(root, &rel_refs, "KLW_CHECK_ALL");
     println!("cargo:rustc-env=KLAW_CHECK_SRC_HASH={sem}");

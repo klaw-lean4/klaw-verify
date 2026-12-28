@@ -428,6 +428,7 @@ fn qty_mod_null_accepted_empty_or_non_string_rejected() {
     let mk = |art: i64, lo: i64, hi: i64, md: serde_json::Value| {
         serde_json::json!({
             "fam": "시험법", "law": "000001", "law_name": "시험법",
+            "level": 1,
             "art": art, "para": 1, "item": 0, "sent": 0, "role": "main",
             "subj": "위원회의 위원", "act": "|정하다", "mod": md,
             "kind": "명", "defin": true, "anaph": false,

@@ -3,21 +3,25 @@ name: GPU Parity
 on:
   push:
     branches: [main]
-    paths:
-      - "crates/klaw-gpu/**"
+    paths: ["crates/klaw-gpu/**"]
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: gpu-parity-${{ github.ref }}
+  group: "gpu-parity-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
   gpu-parity:
     runs-on: [self-hosted, klaw-gpu]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Require NVIDIA / Vulkan GPU (no vacuous pass)
         run: |
           set -euo pipefail
@@ -30,4 +34,10 @@ jobs:
             vulkaninfo --summary | head -n 40
           fi
       - name: Run klaw-gpu parity tests
+        env:
+          # Force the wgpu/Vulkan backend and assert it actually initialized:
+          # without these, an adapter-init failure would let the parity tests
+          # pass vacuously on the CPU fallback (SKIPPED) despite nvidia-smi.
+          KLAW_GPU_BACKEND: wgpu
+          KLAW_ASSERT_BACKEND: wgpu
         run: cargo test --locked -p klaw-gpu -- --nocapture

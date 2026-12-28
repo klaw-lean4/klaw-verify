@@ -299,7 +299,10 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
 /// 법령 하나: (후보 행, 집계) — 디스크에서 `sem/<id>.jsonl` 을 읽어 `law_targets_from_rows` 로 위임한다.
 pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, Counter)> {
     let f = match std::fs::File::open(sem_path) {
-        Ok(f) => f,
+        Ok(f) => {
+            crate::sem::record_sem_file_open();
+            f
+        }
         // sem 파일이 없는 법령을 빈 결과로 성공시키지 않는다(`--sem-dir` 오타가 조용히 지나갔다, #760)
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("sem 파일이 없습니다: {}", sem_path.display()))

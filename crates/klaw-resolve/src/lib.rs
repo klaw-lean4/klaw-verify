@@ -11,8 +11,9 @@ use regex::{Captures, Regex};
 use serde::de::{Deserializer, Error as _};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
 /// 빌드 시점의 `klaw-resolve` 소스 해시(캐시 버전 디렉터리 이름에 포함).
 pub const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
@@ -37,7 +38,18 @@ pub fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
     s
 }
 
-/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 캐시 파일 경로 (`<version_dir>/<ckey[0..2]>/<ckey>.json`).
+const LAW_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRL01\0";
+const LAW_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedResolveLaw` 봉투 파일 최대 바이트 상한 (`64 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_LAW_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 봉투 캐시(v1) 버전 서브디렉터리. 무봉투 구파일(`<version_dir>/<ckey[0..2]>/<ckey>.json`)과
+/// 섞이지 않도록 `CachedResolveLaw` 봉투 캐시는 `laws/env1/` 아래에만 쓰고 읽는다 (`#66` BLK-1).
+const LAW_CACHE_SUBDIR: &str = "laws";
+const LAW_CACHE_ENV_DIR: &str = "env1";
+
+/// 실제 `klaw-resolve`의 2자리 16진 접두사 샤딩 봉투 캐시 경로
+/// (`<version_dir>/laws/env1/<ckey[0..2]>/<ckey>.pack`).
 pub fn resolve_cache_entry_path(
     version_dir: &std::path::Path,
     wrapped: bool,
@@ -45,13 +57,459 @@ pub fn resolve_cache_entry_path(
     line: &str,
 ) -> std::path::PathBuf {
     let ckey = cache_key_hex(wrapped, annex, line);
-    version_dir.join(&ckey[0..2]).join(format!("{ckey}.json"))
+    version_dir
+        .join(LAW_CACHE_SUBDIR)
+        .join(LAW_CACHE_ENV_DIR)
+        .join(&ckey[0..2])
+        .join(format!("{ckey}.pack"))
 }
 
-/// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`).
+/// `CachedResolveLaw` 봉투 다이제스트: `(RESOLVE_SRC_HASH, ckey(wrapped, annex, line), payload)`.
+fn law_envelope_digest(ckey: &str, payload: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-law-envelope-v1\0");
+    h.update((RESOLVE_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(RESOLVE_SRC_HASH.as_bytes());
+    h.update((ckey.len() as u64).to_le_bytes());
+    h.update(ckey.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+fn law_cache_key_from_path(path: &std::path::Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?;
+    (stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)
+}
+
+const HEAD_ENVELOPE_MAGIC: &[u8; 8] = b"KLWRH01\0";
+const HEAD_ENVELOPE_HEADER_LEN: usize = 8 + 8 + 32;
+/// 단일 법령 `CachedLawHead` 봉투 파일 최대 바이트 상한 (`16 MiB`, `#68` nb-3).
+pub const MAX_RESOLVE_HEAD_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 1차 패스 경량 `LawHead` 인덱스 캐시 키 (`sha256("klaw-resolve-head-v1\0" || [wrapped] || line)`).
+pub fn head_cache_key_hex(wrapped: bool, line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-head-v1\0");
+    h.update([wrapped as u8]);
+    h.update(line.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// 1차 패스 경량 `LawHead` 캐시 파일 경로 (`<version_dir>/heads/<hkey[0..2]>/<hkey>.pack`).
+pub fn resolve_head_cache_entry_path(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+) -> std::path::PathBuf {
+    let hkey = head_cache_key_hex(wrapped, line);
+    version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"))
+}
+
+fn head_envelope_digest(hkey: &str, payload: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"klaw-resolve-head-envelope-v2\0");
+    h.update((RESOLVE_SRC_HASH.len() as u64).to_le_bytes());
+    h.update(RESOLVE_SRC_HASH.as_bytes());
+    h.update((hkey.len() as u64).to_le_bytes());
+    h.update(hkey.as_bytes());
+    h.update((payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    h.finalize().into()
+}
+
+/// 캐시 파일 퇴거·발행을 직렬화하는 샤드 디렉터리 배타 잠금 (`#62` nb-3, klaw-norm과 동일 규율).
+fn acquire_cache_repair_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".resolve_repair.lock"))
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+#[cfg(unix)]
+fn same_cache_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_cache_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    // 비-unix에는 std만으로 inode에 해당하는 안정 신원이 없다. 길이·수정·생성시각을 모두
+    // 대조하고 하나라도 읽을 수 없으면 신원 불확실로 보아 퇴거하지 않는다(fail-closed).
+    // 퇴거를 건너뛰어도 미스 후 재계산·원자 교체로 자가 치유된다. 잔여 한계와 최악 결과
+    // (유효 팩 삭제 시 재계산뿐)는 klaw-norm bucket_cache의 동일 함수 주석 참조.
+    a.len() == b.len()
+        && a.modified().ok().is_some()
+        && a.modified().ok() == b.modified().ok()
+        && a.created().ok().is_some()
+        && a.created().ok() == b.created().ok()
+}
+
+/// 열었던 손상 캐시 파일(`opened_md`)과 현재 경로의 신원이 같을 때만 잠금 아래에서 삭제한다.
+/// 동시 실행이 이미 유효 항목으로 원자 교체했으면 보존하고, 잠금 획득에 실패하면 삭제 자체를
+/// 건너뛴다(fail-closed, 미스 처리만). 심링크면 대상 신원을 대조해 링크 자체만 제거한다.
+pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Metadata) {
+    let Some(parent) = path.parent() else { return };
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return;
+    };
+    let Ok(link_md) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let cur_md = if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Never follow a path-level reparse point while evicting; it may target a pipe.
+            return;
+        }
+        #[cfg(not(windows))]
+        match std::fs::metadata(path) {
+            Ok(md) => md,
+            // 끊긴 심링크: 링크 자체의 신원이 대조 대상과 같을 때만 링크를 제거한다.
+            // 대상 신원(`opened_md`가 대상 파일)을 들고 온 기존 호출자는 링크 신원과
+            // 일치할 수 없으므로 그대로 보존된다(fail-closed).
+            Err(_) => link_md,
+        }
+    } else {
+        link_md
+    };
+    if same_cache_file_identity(opened_md, &cur_md) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `open` 전에 정규 파일 여부를 선확인한다 (`#68` validNB-1). FIFO·소켓·장치를
+/// `File::open` 하면 쓰기 쪽이 붙을 때까지 무기한 멈추므로, 비정규 항목은 열지 않고
+/// 즉시 미스+신원 대조 퇴거로 닫는다. Unix/기타 지원 플랫폼에서는 심링크 대상을 판정해 정규 파일만
+/// 읽고, 비정규 대상이면 링크만 퇴거해 대상을 보존한다.
+/// Windows는 경로상의 reparse point를 따라가지 않고 캐시 미스로 처리한다.
+/// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
+/// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
+fn precheck_regular_cache_file_info(
+    path: &std::path::Path,
+) -> Option<(std::fs::Metadata, bool)> {
+    let link_md = std::fs::symlink_metadata(path).ok()?;
+    if link_md.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            // Windows cache contract: path-level symlinks/reparse points are misses, never followed.
+            return None;
+        }
+        #[cfg(not(windows))]
+        match std::fs::metadata(path) {
+            Ok(md) if md.is_file() => Some((md, true)),
+            Ok(md) => {
+                evict_corrupt_cache_file(path, &md);
+                None
+            }
+            Err(_) => {
+                evict_corrupt_cache_file(path, &link_md);
+                None
+            }
+        }
+    } else if link_md.is_file() {
+        Some((link_md, false))
+    } else {
+        if !link_md.is_dir() {
+            evict_corrupt_cache_file(path, &link_md);
+        }
+        None
+    }
+}
+
+fn handle_open_cache_error(
+    path: &std::path::Path,
+    err: &std::io::Error,
+    precheck_md: &std::fs::Metadata,
+) {
+    if let Some((current_md, _)) = precheck_regular_cache_file_info(path) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            && same_cache_file_identity(precheck_md, &current_md)
+        {
+            evict_corrupt_cache_file(path, precheck_md);
+        }
+    }
+}
+
+fn verify_opened_regular_cache_file(
+    path: &std::path::Path,
+    f: std::fs::File,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let opened_md = f.metadata().ok()?;
+    if !opened_md.is_file() {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    Some((f, opened_md))
+}
+
+/// 플랫폼별 TOCTOU 방어 계약:
+/// - Unix: `O_NONBLOCK` open + fd `is_file()` 재확인 + `open` 오류 시 `handle_open_cache_error` 퇴거.
+/// - Windows: 선확인 시 정규 파일(`!was_symlink`)이었으면 `FILE_FLAG_OPEN_REPARSE_POINT`(`0x0020_0000`)로
+///   열어 `regular -> NTFS reparse/심링크(\.\pipe\...)` 교체 경합을 파이프 연결 없이 차단·퇴거한다.
+/// - 기타 비-Unix/비-Windows: 표준 `File::open` + `handle_open_cache_error` (동일 캐시 디렉터리 쓰기 권한자 전제).
+#[cfg(unix)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Windows cache contract: symlink/reparse candidates are misses and are never followed or opened.
+    if was_symlink {
+        return None;
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_regular_cache_file_checked(
+    path: &std::path::Path,
+    _was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    match std::fs::File::open(path) {
+        Ok(f) => verify_opened_regular_cache_file(path, f),
+        Err(err) => {
+            handle_open_cache_error(path, &err, precheck_md);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+fn open_regular_cache_file_after_precheck(
+    path: &std::path::Path,
+    was_symlink: bool,
+    precheck_md: &std::fs::Metadata,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    open_regular_cache_file_checked(path, was_symlink, precheck_md)
+}
+
+#[cfg(test)]
+fn open_regular_cache_file(
+    path: &std::path::Path,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
+    open_regular_cache_file_after_precheck(path, was_symlink, &precheck_md)
+}
+
+/// 임시 캐시 파일을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않고
+/// 오류를 돌려준다(fail-closed). 호출자는 재계산 결과로 진행하거나 오류를 전파한다.
+fn publish_cache_file(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("cache path has no parent: {}", dst.display()))?;
+    let Some(_guard) = acquire_cache_repair_lock(parent) else {
+        return Err(format!(
+            "repair lock unavailable; skip publishing {}",
+            dst.display()
+        ));
+    };
+    std::fs::rename(tmp, dst).map_err(|e| format!("cache atomic rename: {e}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedArtHead {
+    pub v: i64,
+    pub big: Option<String>,
+    pub deleted: bool,
+    pub future: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedExpRow {
+    pub art: i64,
+    pub para: i64,
+    pub item: i64,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLawHead {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub org: String,
+    pub context: bool,
+    pub expired: Vec<CachedExpRow>,
+    pub articles: Vec<CachedArtHead>,
+}
+
+/// 무결성 봉투(`KLWRH01\0` + 길이 + SHA-256)를 검증해 경량 `LawHead` 를 복원한다 (`#39`).
+/// 손상된 파일은 잠금+신원 대조로 폐기하고 `None` 을 반환해 풀 스키마 재파싱으로 자가 치유한다.
+pub fn load_resolve_head_cache(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+) -> Option<LawHead> {
+    use std::io::Read as _;
+    let hkey = head_cache_key_hex(wrapped, line);
+    let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(&path, was_symlink, &precheck_md)?;
+    // 손상·상한 초과 판정 시 페이로드 전체를 힙에 올리기 전에 헤더·길이를 선검증하고,
+    // 잠금+신원 대조로 동시 발행된 유효 팩을 보존하며 손상 파일만 퇴거한다 (`#62` nb-3, `#68` nb-3).
+    let evict = |f: std::fs::File| {
+        drop(f);
+        evict_corrupt_cache_file(&path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < HEAD_ENVELOPE_HEADER_LEN as u64 || file_len > MAX_RESOLVE_HEAD_ENVELOPE_BYTES {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; HEAD_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != HEAD_ENVELOPE_MAGIC {
+        evict(f);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if stored_len != file_len - HEAD_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != head_envelope_digest(&hkey, &payload) {
+        evict_corrupt_cache_file(&path, &opened_md);
+        return None;
+    }
+    match serde_json::from_slice::<CachedLawHead>(&payload) {
+        Ok(ch) => Some(ch.into_head()),
+        Err(_) => {
+            evict_corrupt_cache_file(&path, &opened_md);
+            None
+        }
+    }
+}
+
+/// 풀 `Law` 스키마 검증을 통과한 법령 줄의 경량 `LawHead` 를 원자적으로 기록한다 (`INV-07` 등급 B).
+/// 로드 시 `(RESOLVE_SRC_HASH, wrapped, line, payload_len, payload)` 전 축 `SHA-256` 선검증·퇴거가 보장되므로
+/// 파일당 `sync_all` 없이 `create_new` + `flush` + `close` + 잠금 `rename` 만 수행한다.
+pub fn store_resolve_head_cache_atomic(
+    version_dir: &std::path::Path,
+    wrapped: bool,
+    line: &str,
+    head: &LawHead,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static HEAD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let hkey = head_cache_key_hex(wrapped, line);
+    let dst = version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"));
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("head cache path has no parent: {}", dst.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("head cache mkdir: {e}"))?;
+    let payload =
+        serde_json::to_vec(&head.to_cached()).map_err(|e| format!("head cache encode: {e}"))?;
+    let digest = head_envelope_digest(&hkey, &payload);
+    let seq = HEAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("head cache open tmp: {e}"))?;
+        f.write_all(HEAD_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
+        f.write_all(&payload).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = publish_cache_file(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("head cache publish: {e}"));
+    }
+    Ok(())
+}
+
+/// `klaw-resolve`와 `klaw-g1-gate`가 공유하는 단일 법령별 증인 캐시 항목 스키마 (`INV-01`, `#39`).
+/// 키 축: `(RESOLVE_SRC_HASH, law_sha, cited_targets_head_hash)`. 파일은 `KLWRL01\0` 봉투
+/// (매직 + 길이 + 키 바인딩 SHA-256)로만 쓰고 읽는다 (`#66` PR-1b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedResolveLaw {
     pub witness: ResolveWitness,
+    /// 피인용 대상 `LawHead` 구조 지문 (`SHA-256` 64자 hex; 구 캐시 호환용 기본값 빈 문자열은 미스 처리).
+    #[serde(default)]
+    pub cited_targets_head_hash: String,
     pub r: String,
     pub d: String,
     pub j: String,
@@ -59,27 +517,124 @@ pub struct CachedResolveLaw {
     pub counts: [usize; 4],
 }
 
-/// 임시 파일 작성 후 원자적 `rename`으로 `CachedResolveLaw` 항목을 기록한다 (`INV-07`).
+impl CachedResolveLaw {
+    pub fn is_valid_in(&self, ctx: &Ctx) -> bool {
+        self.witness.is_valid(ctx)
+            && !self.cited_targets_head_hash.is_empty()
+            && self.cited_targets_head_hash == self.witness.cited_targets_head_hash(ctx)
+    }
+}
+
+/// `KLWRL01\0` 봉투(매직 + 길이 + 키 바인딩 SHA-256)를 선검증해 `CachedResolveLaw`를 복원한다.
+/// 봉투 또는 JSON 손상 시 잠금+신원 대조로 퇴거하고 `None`을 반환해 미스·재계산으로 자가 치유한다
+/// (`INV-07`). 파일명 stem(`ckey`)을 다이제스트에 바인딩하므로 다른 키의 유효 봉투를 복사해 와도
+/// 거부된다.
+pub fn load_resolve_cache_entry(path: &std::path::Path) -> Option<CachedResolveLaw> {
+    load_resolve_cache_entry_with_max(path, MAX_RESOLVE_LAW_ENVELOPE_BYTES)
+}
+
+fn load_resolve_cache_entry_with_max(
+    path: &std::path::Path,
+    max_envelope_bytes: u64,
+) -> Option<CachedResolveLaw> {
+    use std::io::Read as _;
+    let ckey = law_cache_key_from_path(path)?;
+    let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
+    // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
+    let (mut f, opened_md) = open_regular_cache_file_checked(path, was_symlink, &precheck_md)?;
+    let evict = |f: std::fs::File| {
+        drop(f);
+        evict_corrupt_cache_file(path, &opened_md);
+    };
+    let file_len = opened_md.len();
+    if file_len < LAW_ENVELOPE_HEADER_LEN as u64 || file_len > max_envelope_bytes {
+        evict(f);
+        return None;
+    }
+    let mut hdr = [0u8; LAW_ENVELOPE_HEADER_LEN];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..8] != LAW_ENVELOPE_MAGIC {
+        evict(f);
+        return None;
+    }
+    let stored_len = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    if stored_len != file_len - LAW_ENVELOPE_HEADER_LEN as u64 {
+        evict(f);
+        return None;
+    }
+    let stored_hash = &hdr[16..48];
+    let cap = usize::try_from(stored_len).ok()?;
+    let mut payload = Vec::with_capacity(cap);
+    if (&mut f)
+        .take(stored_len.saturating_add(1))
+        .read_to_end(&mut payload)
+        .is_err()
+        || payload.len() as u64 != stored_len
+    {
+        evict(f);
+        return None;
+    }
+    drop(f);
+    if stored_hash != law_envelope_digest(ckey, &payload) {
+        evict_corrupt_cache_file(path, &opened_md);
+        return None;
+    }
+    match serde_json::from_slice::<CachedResolveLaw>(&payload) {
+        Ok(entry) => Some(entry),
+        Err(_) => {
+            evict_corrupt_cache_file(path, &opened_md);
+            None
+        }
+    }
+}
+
+/// 등급 B(`INV-07`): `create_new` 임시 파일에 `KLWRL01\0` 봉투를 쓰고 `flush`·닫기 후 잠금 아래
+/// 원자 `rename`만 한다. 파일당 `sync_all` 생략은 `load_resolve_cache_entry`가 소비 전에 매직·
+/// 길이·기대 키 바인딩 SHA-256을 선검증하고 불일치 시 신원 대조 퇴거+미스로 자가 치유하기
+/// 때문에 크래시 뒤 0B·절단·내부 0x00 페이지를 0-Diff 재계산으로 흡수한다.
 pub fn write_resolve_cache_atomic(
     dst: &std::path::Path,
     entry: &CachedResolveLaw,
 ) -> Result<(), String> {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    let ckey = law_cache_key_from_path(dst).ok_or_else(|| {
+        format!("resolve cache path has no 64-hex key stem: {}", dst.display())
+    })?;
     let parent = dst
         .parent()
         .ok_or_else(|| format!("resolve cache path has no parent: {}", dst.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| format!("resolve cache mkdir: {e}"))?;
     let bytes = serde_json::to_vec(entry).map_err(|e| format!("resolve cache encode: {e}"))?;
+    let digest = law_envelope_digest(ckey, &bytes);
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = std::path::PathBuf::from(tmp_os);
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("resolve cache write tmp: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp, dst) {
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("resolve cache write tmp: {e}"))?;
+        f.write_all(LAW_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(&(bytes.len() as u64).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        f.write_all(&digest).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("resolve cache atomic rename: {e}"));
+        return Err(e);
+    }
+    if let Err(e) = publish_cache_file(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("resolve cache publish: {e}"));
     }
     Ok(())
 }
@@ -240,13 +795,28 @@ fn de_expired<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ExpRow>, D::Error> 
 pub struct Law {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    /// 정체성 칸은 `klaw.law_identity.v1` 규약대로 null·누락·빈값을 같게 접는다 (#85).
+    #[serde(default, deserialize_with = "de_null_string")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_string")]
     pub doc: String,
+    #[serde(default, deserialize_with = "de_null_bool")]
+    pub old_version: bool,
+    /// 판본 칸(`effective` 시행일·`doc_date` 문서일·`mst` 법령일련번호·`prom_date` 공포일·발령일).
+    /// `record_id`에서 같은 `id`의 다중 판본을 가른다 (#2).
+    #[serde(default, deserialize_with = "de_edition")]
+    pub effective: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub doc_date: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub mst: String,
+    #[serde(default, deserialize_with = "de_edition")]
+    pub prom_date: String,
     #[serde(default)]
     pub own_name: Option<String>,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     #[serde(default)]
     pub annex_known: bool,
@@ -258,7 +828,100 @@ pub struct Law {
     pub articles: Vec<Art>,
 }
 
+
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
+/// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
+/// 판본 칸(`doc_date`·`effective`·`mst`·`prom_date`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    prom_date: String,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// 정체성 문자열 칸(`kind`·`doc`). null·누락은 빈 문자열로 접고(klaw-num·klaw-check와
+/// 동일 규약, #85), 문자열이 아닌 다른 형은 손상 입력이라 오류로 낸다.
+fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
+/// 정체성 참거짓 칸(`old_version`·`context`). null·누락은 거짓으로 접고(#85),
+/// 문자열 `"false"`·숫자 등 다른 형은 판정이 뒤집히지 않게 오류로 낸다.
+fn de_null_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::Bool(b) => Ok(b),
+        other => Err(D::Error::custom(format!("정체성 칸이 참거짓이 아니다: {other}"))),
+    }
+}
+
+/// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null은 빈 문자열, 문자열은 그대로,
+/// 정수는 십진 문자열로 접는다. 그 밖의 형은 손상 입력이라 읽기 오류로 낸다(#83 규약).
+fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(i.to_string()),
+            None => Err(D::Error::custom(format!("판본 칸이 문자열도 정수도 아니다: {n}"))),
+        },
+        other => Err(D::Error::custom(format!("판본 칸이 문자열이 아니다: {other}"))),
+    }
+}
+
 impl Law {
+    /// klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
+    ///
+    /// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst·prom_date)을
+    /// NFC 정규화해 정규 JSON 해시한다. 같은 법령이 타 크레이트에서 같은 참조를 갖고,
+    /// 다중 판본·연혁본·보조 문서·문맥 사본은 갈린다(INV-04·INV-06).
+    /// `prom_date` 는 행정규칙처럼 `mst`·`doc_date`·`effective` 가 비어도 같은 행정규칙ID 의
+    /// 두 판본을 가르는 `klaw-xml` 공포일·발령일이다 (#2 BLK-1).
+    pub fn record_id(&self) -> klaw_spec::RecordId {
+        let payload = CanonicalLawIdentityPayload {
+            context: self.context,
+            doc: nfc(&self.doc),
+            doc_date: nfc(&self.doc_date),
+            effective: nfc(&self.effective),
+            id: nfc(&self.id),
+            kind: nfc(&self.kind),
+            mst: nfc(&self.mst),
+            name: nfc(&self.name),
+            old_version: self.old_version,
+            prom_date: nfc(&self.prom_date),
+            schema: LAW_IDENTITY_SCHEMA_V1,
+            record_type: LAW_RECORD_TYPE,
+        };
+        klaw_spec::RecordId::from_canonical_json(&payload)
+            .expect("Law identity canonical JSON serialization must not fail")
+    }
+
     /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
     pub fn expired_at(&self, art: i64, para: i64, item: i64) -> bool {
         let mut covered = false;
@@ -292,12 +955,12 @@ pub struct ArtHead {
 #[derive(Clone, Deserialize)]
 pub struct LawHead {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_string")]
     pub kind: String,
     pub name: String,
     #[serde(default)]
     pub org: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_bool")]
     pub context: bool,
     /// 효력 기한이 지난 단위 행 (#840). 조 전체가 지난 경우 `live_labels` 에서 뺀다.
     #[serde(default, deserialize_with = "de_expired")]
@@ -317,6 +980,70 @@ impl LawHead {
             }
         }
         covered
+    }
+
+    pub fn to_cached(&self) -> CachedLawHead {
+        CachedLawHead {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            name: self.name.clone(),
+            org: self.org.clone(),
+            context: self.context,
+            expired: self
+                .expired
+                .iter()
+                .map(|r| CachedExpRow {
+                    art: r.art,
+                    para: r.para,
+                    item: r.item,
+                    passed: r.passed,
+                })
+                .collect(),
+            articles: self
+                .articles
+                .iter()
+                .map(|a| CachedArtHead {
+                    v: a.code.v,
+                    big: a.code.big.as_deref().map(str::to_string),
+                    deleted: a.deleted,
+                    future: a.future,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl CachedLawHead {
+    pub fn into_head(self) -> LawHead {
+        LawHead {
+            id: self.id,
+            kind: self.kind,
+            name: self.name,
+            org: self.org,
+            context: self.context,
+            expired: self
+                .expired
+                .into_iter()
+                .map(|r| ExpRow {
+                    art: r.art,
+                    para: r.para,
+                    item: r.item,
+                    passed: r.passed,
+                })
+                .collect(),
+            articles: self
+                .articles
+                .into_iter()
+                .map(|a| ArtHead {
+                    code: PInt {
+                        v: a.v,
+                        big: a.big.map(String::into_boxed_str),
+                    },
+                    deleted: a.deleted,
+                    future: a.future,
+                })
+                .collect(),
+        }
     }
 }
 
@@ -357,6 +1084,8 @@ pub struct Ctx {
     /// (id, kind) 별 살아 있는 조 코드 (오름차순). `shared_labels` 를 만들 때만 쓴다.
     kind_labels: HashMap<(String, String), Vec<i64>>,
     kind_full: HashSet<(String, String)>,
+    /// id → 대표 `LawHead` 메타 `(kind, norm_name, org, is_non_ctx)` (비문맥 본본 우선, `#39` 역인용 지문용).
+    head_meta: HashMap<String, (String, String, String, bool)>,
     finished: bool,
 }
 
@@ -391,9 +1120,19 @@ impl Ctx {
             }
         }
         self.raw_entries
-            .push((n, id.to_string(), org.to_string(), context));
+            .push((n.clone(), id.to_string(), org.to_string(), context));
         // 같은 id 가 다른 kind 로 오면 살아 있는 조 범위가 둘로 갈린다: 모든 kind 에 공통인 조만 범위 전개에 쓴다 (#762).
         let k = kind.trim().to_string();
+        let replace_head_meta = match self.head_meta.get(id) {
+            None => true,
+            Some((_, _, _, prev_non_ctx)) => !*prev_non_ctx && !context,
+        };
+        if replace_head_meta {
+            self.head_meta.insert(
+                id.to_string(),
+                (k.clone(), n, org.to_string(), !context),
+            );
+        }
         match self.id_kind.get(id) {
             Some(prev) => {
                 if *prev != k {
@@ -604,6 +1343,39 @@ impl Ctx {
             None => Vec::new(),
         }
     }
+
+    /// 피인용 대상 `dst_id` 의 `LawHead` 구조 상태(존재 여부, kind/name/org/non_ctx, 동종 충돌 여부, 살아 있는 조 목록)를 해시에 반영한다 (`#39`).
+    pub fn target_head_digest_into(&self, dst_id: &str, h: &mut sha2::Sha256) {
+        use sha2::Digest as _;
+        h.update((dst_id.len() as u64).to_le_bytes());
+        h.update(dst_id.as_bytes());
+        if let Some((kind, nm, org, non_ctx)) = self.head_meta.get(dst_id) {
+            h.update([1u8, u8::from(*non_ctx)]);
+            for s in [kind.as_str(), nm.as_str(), org.as_str()] {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        } else {
+            h.update([0u8]);
+        }
+        let is_ambig = self.ambiguous_ids.contains(dst_id);
+        h.update([u8::from(is_ambig)]);
+        let labels = if is_ambig {
+            self.shared_labels.get(dst_id)
+        } else {
+            self.live_labels.get(dst_id)
+        };
+        match labels {
+            Some(codes) => {
+                h.update([1u8]);
+                h.update((codes.len() as u64).to_le_bytes());
+                for &c in codes {
+                    h.update(c.to_le_bytes());
+                }
+            }
+            None => h.update([0u8]),
+        }
+    }
 }
 
 /// `resolve_one` 이 전역 `Ctx` 에 던지는 5종 비국소 질의 추상화 (`#388` Part 3 비국소 계약 3, #861 fold 질의 추가).
@@ -667,6 +1439,85 @@ impl ResolveWitness {
                 .ranges
                 .iter()
                 .all(|(dst, lo, hi, exp)| &ctx.range_labels(dst, *lo, *hi) == exp)
+    }
+
+    /// 현재 `Ctx` 상에서 이 법령이 조회·인용한 모든 대상 `LawHead` 구조 지문을 계산한다 (`#39`: 역인용 dirty 클로저).
+    /// 피인용 법령의 조문이 삭제·신설·만료되면 `live_labels`/`shared_labels` 가 달라져 지문이 즉시 변동되고,
+    /// 이 법령과 무관한 비인용 법령이 수정되면 지문이 유지되어 재해석 0회를 보장한다.
+    pub fn cited_targets_head_hash(&self, ctx: &Ctx) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"klaw-resolve-cited-targets-head-v1\0");
+
+        h.update((self.bare_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.bare_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.has_bare_name(cand))]);
+        }
+
+        h.update((self.fold_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.fold_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.has_fold_name(cand))]);
+        }
+
+        h.update((self.dup_probes.len() as u64).to_le_bytes());
+        for (cand, _) in &self.dup_probes {
+            h.update((cand.len() as u64).to_le_bytes());
+            h.update(cand.as_bytes());
+            h.update([u8::from(ctx.is_dup_name(cand))]);
+        }
+
+        let mut target_ids: BTreeSet<&str> = BTreeSet::new();
+
+        h.update((self.lookups.len() as u64).to_le_bytes());
+        for (nm, org, exp) in &self.lookups {
+            h.update((nm.len() as u64).to_le_bytes());
+            h.update(nm.as_bytes());
+            h.update((org.len() as u64).to_le_bytes());
+            h.update(org.as_bytes());
+            if let Some(id) = exp.as_deref() {
+                target_ids.insert(id);
+            }
+            match ctx.lookup_law_for(nm, org) {
+                Some(cur_id) => {
+                    h.update([1u8]);
+                    h.update((cur_id.len() as u64).to_le_bytes());
+                    h.update(cur_id.as_bytes());
+                    target_ids.insert(cur_id.as_str());
+                }
+                None => h.update([0u8]),
+            }
+        }
+
+        h.update((self.ranges.len() as u64).to_le_bytes());
+        for (dst, lo, hi, _) in &self.ranges {
+            target_ids.insert(dst.as_str());
+            h.update((dst.len() as u64).to_le_bytes());
+            h.update(dst.as_bytes());
+            h.update(lo.to_le_bytes());
+            h.update(hi.to_le_bytes());
+            let mids = ctx.range_labels(dst, *lo, *hi);
+            h.update((mids.len() as u64).to_le_bytes());
+            for m in mids {
+                h.update(m.to_le_bytes());
+            }
+        }
+
+        h.update((target_ids.len() as u64).to_le_bytes());
+        for dst_id in target_ids {
+            ctx.target_head_digest_into(dst_id, &mut h);
+        }
+
+        let d = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
     }
 }
 
@@ -5765,6 +6616,58 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn corrupt_cache_eviction_preserves_replaced_valid_entry_and_fails_closed_without_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_evict_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let entry = shard.join("deadbeef.pack");
+        std::fs::write(&entry, b"CORRUPT").unwrap();
+        let corrupt_md = std::fs::metadata(&entry).unwrap();
+        evict_corrupt_cache_file(&entry, &corrupt_md);
+        assert!(!entry.exists(), "unreplaced corrupt entry must be evicted");
+        std::fs::write(&entry, b"CORRUPT_AGAIN").unwrap();
+        let stale_md = std::fs::metadata(&entry).unwrap();
+        let tmp = shard.join("valid.tmp");
+        std::fs::write(&tmp, b"VALID_FROM_B").unwrap();
+        publish_cache_file(&tmp, &entry).unwrap();
+        evict_corrupt_cache_file(&entry, &stale_md);
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            b"VALID_FROM_B",
+            "delayed eviction must not delete a concurrently published valid entry"
+        );
+        let lock_path = shard.join(".resolve_repair.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir(&lock_path).unwrap();
+        let valid_md = std::fs::metadata(&entry).unwrap();
+        evict_corrupt_cache_file(&entry, &valid_md);
+        assert!(entry.exists(), "eviction without repair lock must be skipped");
+        std::fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
+        assert!(publish_cache_file(&tmp, &entry).is_err(), "publishing without repair lock must fail closed");
+        assert_eq!(std::fs::read(&entry).unwrap(), b"VALID_FROM_B");
+        std::fs::remove_dir(&lock_path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.join("corrupt_target.bin");
+            std::fs::write(&target, b"CORRUPT_TARGET").unwrap();
+            let _ = std::fs::remove_file(&entry);
+            std::os::unix::fs::symlink(&target, &entry).unwrap();
+            let target_md = std::fs::metadata(&entry).unwrap();
+            evict_corrupt_cache_file(&entry, &target_md);
+            assert!(std::fs::symlink_metadata(&entry).is_err(), "corrupt symlink must be evicted");
+            assert!(target.exists(), "eviction must remove only the link");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 작은 결정적 의사난수(xorshift)
     struct Rng(u64);
     impl Rng {
@@ -5941,6 +6844,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt {
@@ -6026,6 +6935,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt { v: 100_000_001, big: None },
@@ -6091,6 +7006,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -6136,6 +7057,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -6181,6 +7108,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(600_000_001),
                 text: "[별표 1] 기준표(제8조 관련)".into(),
@@ -6262,6 +7195,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -6292,6 +7231,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -6329,6 +7274,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -6372,6 +7323,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(2000),
                 text: String::new(),
@@ -6440,6 +7397,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(10000),
@@ -6503,6 +7466,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(10000),
                 text: String::new(),
@@ -6526,6 +7495,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(13000),
                 text: String::new(),
@@ -6578,6 +7553,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(600_000_001),
                 text: "[별표 1] 기준표".into(),
@@ -6668,6 +7649,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -6722,6 +7709,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: "「건축법」(이하 “기준법”이라 한다) 제11조와 관련하여 문의한다.".into(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(500_000_000),
                 text: String::new(),
@@ -6782,6 +7775,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 // 1) 공백·전각·중첩 괄호 조문 머리말 제거 + 부칙 공포번호/병렬 억제
                 Art {
@@ -6959,6 +7958,12 @@ mod tests {
             context: false,
             annex_known: true,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(5000),
                 text: String::new(),
@@ -7022,6 +8027,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(3000),
                 text: String::new(),
@@ -7051,6 +8062,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(1000),
@@ -7079,6 +8096,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![
                 Art {
                     code: PInt::small(1000),
@@ -7222,6 +8245,12 @@ mod tests {
             context: false,
             annex_known: true,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -7402,6 +8431,12 @@ mod tests {
             context: false,
             annex_known: false,
             alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
             articles, expired: Vec::new(), }
     }
 
@@ -7698,5 +8733,673 @@ mod tests {
             v["expired"] = bad.clone();
             assert!(serde_json::from_str::<Law>(&v.to_string()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn resolve_envelope_loaders_enforce_size_cap_and_evict_all_corrupt_branches_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_env68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let line = r#"{"id":"000100","name":"기본법","articles":[]}"#;
+        let law_path = resolve_cache_entry_path(&dir, false, true, line);
+        let ckey = law_cache_key_from_path(&law_path).unwrap().to_string();
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: "{\"ref\":1}\n".into(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let exact_len = valid_bytes.len() as u64;
+        assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry.clone()));
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len),
+            Some(valid_entry.clone()),
+            "exact max_envelope_bytes boundary must load"
+        );
+        assert!(law_path.is_file(), "valid law envelope must remain on disk");
+        assert_eq!(
+            load_resolve_cache_entry_with_max(&law_path, exact_len - 1),
+            None,
+            "valid envelope exceeding max_envelope_bytes by 1 byte must be rejected"
+        );
+        assert!(
+            !law_path.exists(),
+            "valid envelope exceeding max_envelope_bytes must be evicted"
+        );
+
+        {
+            let f = std::fs::File::create(&law_path).unwrap();
+            f.set_len(MAX_RESOLVE_LAW_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(
+            !law_path.exists(),
+            "oversize law envelope (> 64 MiB) must be evicted without loading payload"
+        );
+
+        std::fs::create_dir_all(&law_path).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(law_path.is_dir(), "non-regular directory entry must not be unlinked");
+        std::fs::remove_dir(&law_path).unwrap();
+
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0] ^= 0xff;
+        let mut bad_len = valid_bytes.clone();
+        let fake_len = ((valid_bytes.len() - LAW_ENVELOPE_HEADER_LEN + 1) as u64).to_le_bytes();
+        bad_len[8..16].copy_from_slice(&fake_len);
+        let mut bad_digest = valid_bytes.clone();
+        let last_idx = bad_digest.len() - 1;
+        bad_digest[last_idx] ^= 0x01;
+        let bad_json_payload = b"{not_valid_json";
+        let mut bad_json = Vec::with_capacity(LAW_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        bad_json.extend_from_slice(LAW_ENVELOPE_MAGIC);
+        bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        bad_json.extend_from_slice(&law_envelope_digest(&ckey, bad_json_payload));
+        bad_json.extend_from_slice(bad_json_payload);
+
+        for (label, corrupt_bytes) in [
+            ("short_header", &b"KLWRL01\0short"[..]),
+            ("bad_magic", bad_magic.as_slice()),
+            ("bad_stored_len", bad_len.as_slice()),
+            ("bad_sha256", bad_digest.as_slice()),
+            ("valid_envelope_bad_json", bad_json.as_slice()),
+        ] {
+            std::fs::write(&law_path, corrupt_bytes).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None, "{label}");
+            assert!(!law_path.exists(), "corrupt branch `{label}` must evict pack");
+        }
+
+        let h = head("000100", "법률", "기본법", "", false, &[1000]);
+        store_resolve_head_cache_atomic(&dir, false, line, &h).unwrap();
+        let head_path = resolve_head_cache_entry_path(&dir, false, line);
+        assert!(load_resolve_head_cache(&dir, false, line).is_some());
+        assert!(head_path.is_file());
+
+        {
+            let f = std::fs::File::create(&head_path).unwrap();
+            f.set_len(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1).unwrap();
+        }
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "oversize LawHead envelope must be evicted");
+
+        let hkey = head_cache_key_hex(false, line);
+        let mut head_bad_json = Vec::with_capacity(HEAD_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        head_bad_json.extend_from_slice(HEAD_ENVELOPE_MAGIC);
+        head_bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
+        head_bad_json.extend_from_slice(&head_envelope_digest(&hkey, bad_json_payload));
+        head_bad_json.extend_from_slice(bad_json_payload);
+        std::fs::write(&head_path, &head_bad_json).unwrap();
+        assert!(load_resolve_head_cache(&dir, false, line).is_none());
+        assert!(!head_path.exists(), "LawHead bad JSON must be evicted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1/3: FIFO·심링크→FIFO는 open 없이 즉시 미스+퇴거, 심링크→정규
+    /// 파일은 정상 로드, head 봉투 `== 16 MiB` 경계 양성/`+1` 음성 대조 (INV-10).
+    #[test]
+    fn cache_loaders_fifo_precheck_and_head_exact_cap_boundary_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_fifo68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"id":"000100","name":"기본법","articles":[]}"#;
+        let law_path = resolve_cache_entry_path(&dir, false, true, line);
+        let head_path = resolve_head_cache_entry_path(&dir, false, line);
+        std::fs::create_dir_all(law_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+
+        // head == MAX(16 MiB) 유효 봉투는 로드되고, MAX+1 유효 봉투는 퇴거된다.
+        // `>`를 `>=`로 바꾸는 뮤테이션을 이 양성 대조가 사살한다.
+        let hkey = head_cache_key_hex(false, line);
+        let make_head_envelope = |total_len: u64| -> Vec<u8> {
+            let payload_len = (total_len - HEAD_ENVELOPE_HEADER_LEN as u64) as usize;
+            let base = CachedLawHead {
+                id: "000100".into(),
+                kind: "법률".into(),
+                name: String::new(),
+                org: String::new(),
+                context: false,
+                expired: Vec::new(),
+                articles: Vec::new(),
+            };
+            let base_len = serde_json::to_vec(&base).unwrap().len();
+            let padded = CachedLawHead {
+                name: "x".repeat(payload_len - base_len),
+                ..base
+            };
+            let payload = serde_json::to_vec(&padded).unwrap();
+            assert_eq!(payload.len(), payload_len);
+            let mut env = Vec::with_capacity(total_len as usize);
+            env.extend_from_slice(HEAD_ENVELOPE_MAGIC);
+            env.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            env.extend_from_slice(&head_envelope_digest(&hkey, &payload));
+            env.extend_from_slice(&payload);
+            assert_eq!(env.len() as u64, total_len);
+            env
+        };
+        std::fs::write(
+            &head_path,
+            make_head_envelope(MAX_RESOLVE_HEAD_ENVELOPE_BYTES),
+        )
+        .unwrap();
+        let loaded = load_resolve_head_cache(&dir, false, line)
+            .expect("head envelope exactly at 16 MiB cap must load");
+        assert_eq!(loaded.id, "000100");
+        assert!(head_path.is_file(), "exact-cap head envelope must remain");
+        std::fs::write(
+            &head_path,
+            make_head_envelope(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1),
+        )
+        .unwrap();
+        assert!(
+            load_resolve_head_cache(&dir, false, line).is_none(),
+            "head envelope at cap + 1 must be rejected"
+        );
+        assert!(!head_path.exists(), "cap + 1 head envelope must be evicted");
+
+        #[cfg(unix)]
+        {
+            let mkfifo = |p: &std::path::Path| {
+                use std::os::unix::ffi::OsStrExt as _;
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            };
+            // 직접 놓인 FIFO: 멈추지 않고 즉시 미스+퇴거 (law·head 모두).
+            mkfifo(&law_path);
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "FIFO law entry must be evicted without opening it"
+            );
+            mkfifo(&head_path);
+            assert!(load_resolve_head_cache(&dir, false, line).is_none());
+            assert!(
+                std::fs::symlink_metadata(&head_path).is_err(),
+                "FIFO head entry must be evicted without opening it"
+            );
+            // 심링크→FIFO: 링크만 퇴거하고 FIFO 대상은 보존한다.
+            let fifo_target = dir.join("fifo_target");
+            mkfifo(&fifo_target);
+            std::os::unix::fs::symlink(&fifo_target, &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "symlink to FIFO must be evicted"
+            );
+            assert!(
+                std::fs::symlink_metadata(&fifo_target).is_ok(),
+                "FIFO target must be preserved"
+            );
+            // 끊긴 심링크: 링크만 퇴거한다.
+            std::os::unix::fs::symlink(dir.join("missing_target"), &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), None);
+            assert!(
+                std::fs::symlink_metadata(&law_path).is_err(),
+                "dangling symlink must be evicted"
+            );
+            // 심링크→정규 파일(유효 봉투)은 정상 로드되고 링크·대상 모두 남는다.
+            let valid_entry = CachedResolveLaw {
+                witness: ResolveWitness::default(),
+                cited_targets_head_hash: "a".repeat(64),
+                r: String::new(),
+                d: String::new(),
+                j: String::new(),
+                a: String::new(),
+                counts: [0, 0, 0, 0],
+            };
+            let real_path = dir.join("real_entry.pack");
+            // 파일명 stem이 ckey와 달라 다이제스트 바인딩에 걸리므로, 유효 봉투를
+            // law_path에 쓴 뒤 대상 파일로 옮기고 링크를 건다.
+            write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+            std::fs::rename(&law_path, &real_path).unwrap();
+            std::os::unix::fs::symlink(&real_path, &law_path).unwrap();
+            assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry));
+            assert!(std::fs::symlink_metadata(&law_path).is_ok());
+            assert!(real_path.is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `#68` validNB-1 TOCTOU 회귀: 선확인을 통과한 경로가 `open` 직전에 FIFO로 교체된
+    /// 상황을 실제 FIFO로 재현해 `open_regular_cache_file`을 직접 통과시킨다.
+    /// `O_NONBLOCK` open이므로 쓰기 쪽이 없어도 즉시 반환하고, 디스크립터 메타데이터의
+    /// `is_file()` 재확인으로 미스+즉시 신원 대조 퇴거되어야 한다(INV-10). `O_NONBLOCK`을
+    /// 떼면 open이 무기한 블록되어 이 시험이 시간 초과로 실패한다(뮤테이션 사살).
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_cache_file_fifo_toctou_nonblocking_eviction_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_fifo_toctou68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkfifo = |p: &std::path::Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
+        let open_with_timeout = |p: &std::path::Path,
+                                 was_symlink: bool,
+                                 precheck_md: &std::fs::Metadata|
+         -> bool {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = p.to_path_buf();
+            let precheck_md = precheck_md.clone();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(
+                    open_regular_cache_file_after_precheck(&path, was_symlink, &precheck_md)
+                        .is_some(),
+                );
+            });
+            let opened = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO open must return immediately via O_NONBLOCK");
+            worker.join().unwrap();
+            opened
+        };
+
+        // 선확인 시점엔 정규 파일을 통과시키고, open 직전 FIFO로 교체한 상태.
+        let entry = dir.join("entry.pack");
+        std::fs::write(&entry, b"placeholder").unwrap();
+        let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&entry).unwrap();
+        std::fs::remove_file(&entry).unwrap();
+        mkfifo(&entry);
+        assert!(
+            !open_with_timeout(&entry, was_symlink, &precheck_md),
+            "FIFO replacement must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "FIFO replacement must be evicted immediately"
+        );
+
+        // 심링크→FIFO 교체: 링크만 퇴거하고 FIFO 대상은 보존한다.
+        let fifo_target = dir.join("fifo_target");
+        mkfifo(&fifo_target);
+        std::os::unix::fs::symlink(&fifo_target, &entry).unwrap();
+        assert!(
+            open_regular_cache_file(&entry).is_none(),
+            "symlink to FIFO must be rejected as non-regular"
+        );
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "symlink to FIFO must be evicted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_target).is_ok(),
+            "FIFO target must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_error_eviction_and_concurrent_reader_race_68() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("kr68_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = dir.join("01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let law_path = shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+
+        // 1) TOCTOU AF_UNIX socket + symlink-to-socket (target preserved, link evicted)
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (socket_precheck_md, socket_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(&law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            socket_was_symlink,
+            &socket_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "AF_UNIX socket must be evicted");
+        drop(sock);
+
+        let sock_target = dir.join("ext_sock");
+        let _sock2 = std::os::unix::net::UnixListener::bind(&sock_target).unwrap();
+        std::os::unix::fs::symlink(&sock_target, &law_path).unwrap();
+        assert!(open_regular_cache_file(&law_path).is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "symlink to socket must be evicted");
+        assert!(std::fs::symlink_metadata(&sock_target).is_ok(), "external socket target must be preserved");
+        drop(_sock2);
+
+        // 2) TOCTOU dangling & ELOOP self-symlink
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (link_precheck_md, link_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), &law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            link_was_symlink,
+            &link_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "dangling symlink must be evicted"
+        );
+
+        std::fs::write(&law_path, b"placeholder").unwrap();
+        let (loop_precheck_md, loop_was_symlink) =
+            precheck_regular_cache_file_info(&law_path).unwrap();
+        std::fs::remove_file(&law_path).unwrap();
+        std::os::unix::fs::symlink(&law_path, &law_path).unwrap();
+        assert!(open_regular_cache_file_after_precheck(
+            &law_path,
+            loop_was_symlink,
+            &loop_precheck_md,
+        )
+        .is_none());
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "ELOOP self-symlink must be evicted");
+
+        // 3) 0o000 unreadable regular file via full public load_resolve_cache_entry (klaw-g1-gate read-only path)
+        let valid_entry = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: String::new(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        std::fs::set_permissions(&law_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(load_resolve_cache_entry(&law_path), None);
+        assert!(std::fs::symlink_metadata(&law_path).is_err(), "0o000 unreadable entry must be evicted on first miss");
+
+        // 4) Concurrent full-reader swap race (load_resolve_cache_entry vs atomic swaps)
+        write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
+        let valid_bytes = std::fs::read(&law_path).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = std::sync::Arc::clone(&stop);
+        let shard_w = shard.clone();
+        let law_w = law_path.clone();
+        let writer = std::thread::spawn(move || {
+            for step in 0..120u32 {
+                let stage = shard_w.join(format!(".swap_{step}"));
+                let _ = std::fs::remove_file(&stage);
+                match step % 4 {
+                    0 => {
+                        std::fs::write(&stage, &valid_bytes).unwrap();
+                    }
+                    1 => {
+                        let c = std::ffi::CString::new(stage.as_os_str().as_bytes()).unwrap();
+                        unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+                    }
+                    2 => {
+                        let _s = std::os::unix::net::UnixListener::bind(&stage).unwrap();
+                    }
+                    _ => {
+                        let _ = std::os::unix::fs::symlink(shard_w.join("nonexistent"), &stage);
+                    }
+                }
+                let _ = std::fs::rename(&stage, &law_w);
+            }
+            stop_w.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let law_r = law_path.clone();
+        let expected_r = valid_entry.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) || reads < 40 {
+                if let Some(ent) = load_resolve_cache_entry(&law_r) {
+                    assert_eq!(ent, expected_r);
+                }
+                reads += 1;
+            }
+            let _ = tx.send(reads);
+        });
+        let reads = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("concurrent load_resolve_cache_entry must not block");
+        assert!(reads >= 40);
+        writer.join().unwrap();
+        reader.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_error_eviction_is_bound_to_precheck_identity_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_precheck_identity68_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shard = dir.join("01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let entry =
+            shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+        let expected = CachedResolveLaw {
+            witness: ResolveWitness::default(),
+            cited_targets_head_hash: "a".repeat(64),
+            r: String::new(),
+            d: String::new(),
+            j: String::new(),
+            a: String::new(),
+            counts: [1, 0, 0, 0],
+        };
+        let permission_denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "probe");
+
+        // Positive control: the exact prechecked inode is still evicted on PermissionDenied.
+        std::fs::write(&entry, b"unreadable-entry").unwrap();
+        let (same_md, _) = precheck_regular_cache_file_info(&entry).unwrap();
+        handle_open_cache_error(&entry, &permission_denied, &same_md);
+        assert!(std::fs::symlink_metadata(&entry).is_err());
+
+        // Negative control (INV-10): atomically publish a new valid file after precheck;
+        // a delayed PermissionDenied for the old inode must not evict the replacement.
+        std::fs::write(&entry, b"stale-entry").unwrap();
+        let (stale_md, _) = precheck_regular_cache_file_info(&entry).unwrap();
+        write_resolve_cache_atomic(&entry, &expected).unwrap();
+        handle_open_cache_error(&entry, &permission_denied, &stale_md);
+        assert!(
+            entry.is_file(),
+            "delayed error must preserve the concurrent cache publish"
+        );
+        assert_eq!(load_resolve_cache_entry(&entry), Some(expected));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prechecked_symlink_is_miss_without_opening_68() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_resolve_windows_link68_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("entry.pack");
+        std::fs::write(&entry, b"regular target stays intact").unwrap();
+        let precheck_md = std::fs::metadata(&entry).unwrap();
+        assert!(open_regular_cache_file_checked(&entry, true, &precheck_md).is_none());
+        assert_eq!(
+            std::fs::read(&entry).unwrap(),
+            b"regular target stays intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2: record_id KAT(klaw-num #83과 동일 해시)와 INV-10 양성·음성 대조.
+    #[test]
+    fn record_id_matches_num_kat_and_edition_rules() {
+        let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "articles": []});
+        let mk = |v: serde_json::Value| -> Law { serde_json::from_value(v).expect("law") };
+        let a = mk(base.clone());
+        assert_eq!(
+            a.record_id().0,
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            "klaw-num KAT와 같은 정체성 해시여야 한다"
+        );
+        for (key, val) in [
+            ("effective", serde_json::json!("20260101")),
+            ("doc_date", serde_json::json!("20251225")),
+            ("mst", serde_json::json!("123456")),
+            ("prom_date", serde_json::json!("20250101")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+            ("doc", serde_json::json!("thdCmp_cite")),
+        ] {
+            let mut v = base.clone();
+            v[key] = val;
+            assert_ne!(mk(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
+        }
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
+            for val in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut v = base.clone();
+                v[key] = val;
+                assert_eq!(mk(v).record_id(), a.record_id(), "{key} null/빈값은 누락과 같다");
+            }
+        }
+        let mut eff_int = base.clone();
+        eff_int["effective"] = serde_json::json!(20260101);
+        let mut eff_str = base.clone();
+        eff_str["effective"] = serde_json::json!("20260101");
+        assert_eq!(mk(eff_int).record_id(), mk(eff_str).record_id(), "effective 정수=십진 문자열");
+        let mut nfd = base.clone();
+        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(mk(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
+        // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        full["prom_date"] = serde_json::json!("20250101");
+        assert_eq!(
+            mk(full).record_id().0,
+            "9c9f241284168d2e345e83f71cc07c94b223b1a0fdd18fc4d41a2de5486e8f3c",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // 정체성 칸 null 접기 (#85 validNB1): kind/doc null = "", old_version/context null = false = 누락.
+        let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
+            "old_version": false, "context": false, "articles": []});
+        let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
+        assert_eq!(mk(empty.clone()).record_id(), mk(missing).record_id(), "빈값·거짓은 누락과 같다");
+        for key in ["kind", "doc", "old_version", "context"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::Value::Null;
+            assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
+        }
+        // 음성 대조: null 접기가 다른 형까지 삼키면 안 된다.
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("doc", serde_json::json!(3)),
+            ("old_version", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut v = empty.clone();
+            v[key] = val;
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 비문자열·비참거짓은 오류다");
+        }
+        for key in ["effective", "doc_date", "mst", "prom_date"] {
+            let mut v = empty.clone();
+            v[key] = serde_json::json!(1.5);
+            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 실수 판본 값은 오류다");
+        }
+        // 1차 패스 LawHead도 Law와 같은 kind/context null 접기 규약을 따른다 (#90 validNB-1).
+        let mut head_null = empty.clone();
+        head_null["kind"] = serde_json::Value::Null;
+        head_null["context"] = serde_json::Value::Null;
+        let parsed_head: LawHead =
+            serde_json::from_value(head_null).expect("LawHead kind/context null 접기");
+        assert_eq!(parsed_head.kind, "");
+        assert!(!parsed_head.context);
+        for (key, val) in [
+            ("kind", serde_json::json!(3)),
+            ("context", serde_json::json!("false")),
+            ("context", serde_json::json!(0)),
+        ] {
+            let mut bad = empty.clone();
+            bad[key] = val;
+            assert!(
+                serde_json::from_value::<LawHead>(bad).is_err(),
+                "LawHead {key} 비문자열·비참거짓은 오류다"
+            );
+        }
+    }
+
+    /// #2 BLK-1: `klaw-xml` 실제 출력 모양 그대로인 행정규칙 두 판본의 충돌 방지(INV-10 양성/음성 대조).
+    /// 공포일자(`prom_date`)만 다른 두 판본이 다른 `record_id` 를 받고, 같은 판본은 파일 이름·
+    /// 조문 본문에 흔들리지 않는다. 4크레이트 정렬을 위해 해시를 `klaw-num` 과 같이 고정한다.
+    #[test]
+    fn record_id_admrul_prom_date_separates_editions_from_xml_shape() {
+        let mk = |s: &str| -> Law { serde_json::from_str(s).expect("law") };
+        let xml = |prom: &str, body: &str| {
+            format!(
+                r#"<AdmRulService>
+            <행정규칙기본정보>
+                <행정규칙ID>2100000200001</행정규칙ID>
+                <행정규칙명>시험 행정규칙</행정규칙명>
+                <행정규칙종류>훈령</행정규칙종류>
+                <공포일자>{prom}</공포일자>
+            </행정규칙기본정보>
+            <조문내용>{body}</조문내용>
+        </AdmRulService>"#
+            )
+        };
+        let out = |file: &str, prom: &str, body: &str| -> String {
+            let law = klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                .expect("klaw-xml parse");
+            serde_json::to_string(&law).expect("klaw-xml json")
+        };
+        let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
+        let a = out("2100000276532.xml", "20260326", body);
+        let b = out("2100000289876.xml", "20261217", body);
+        let ja: serde_json::Value = serde_json::from_str(&a).unwrap();
+        let jb: serde_json::Value = serde_json::from_str(&b).unwrap();
+        for j in [&ja, &jb] {
+            assert_eq!(j["effective"], "", "klaw-xml 행정규칙은 effective 가 빈다: {j}");
+            assert!(j.get("mst").is_none(), "klaw-xml 출력에는 mst 키가 없다: {j}");
+            assert!(j.get("doc_date").is_none(), "klaw-xml 출력에는 doc_date 키가 없다: {j}");
+        }
+        assert_eq!(ja["id"], jb["id"], "두 입력은 같은 행정규칙ID 다");
+        assert_ne!(ja["prom_date"], jb["prom_date"], "두 판본은 공포일만 다르다");
+        let ra = mk(&a).record_id();
+        let rb = mk(&b).record_id();
+        assert_ne!(ra, rb, "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다");
+        let a2 = out("renamed.xml", "20260326", "제1조(목적) 이 훈령은 다른 조문이다.");
+        assert_eq!(
+            mk(&a2).record_id(),
+            ra,
+            "같은 판본은 파일 이름·본문에 결합하지 않는다"
+        );
+        assert_eq!(
+            ra.0,
+            "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
+        );
     }
 }

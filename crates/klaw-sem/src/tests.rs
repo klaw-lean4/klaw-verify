@@ -835,3 +835,16 @@ fn inv10_run_penalty_with_cache_byte_identical_and_zero_reopen_for_precomputed()
     assert_eq!(std::fs::read(&pre_stats_p).unwrap(), std::fs::read(&disk_stats_p).unwrap());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// 배치는 순서와 개수를 보존하고 두 상한을 지키며, 상한보다 큰 법령도 빠뜨리지 않는다 (INV-02, #66).
+#[test]
+fn batches_by_bytes_keeps_every_item_within_both_limits() {
+    let sizes = [10usize, 10, 10, 50, 1, 1, 1, 1, 1, 30, 25];
+    let got = batches_by_bytes(&sizes, 4, 40, |&b| b);
+    let want: [&[usize]; 5] = [&[10, 10, 10], &[50], &[1, 1, 1, 1], &[1, 30], &[25]];
+    assert_eq!(got, want);
+    assert_eq!(got.concat(), sizes);
+    assert!(batches_by_bytes(&[] as &[usize], 4, 40, |&b| b).is_empty());
+    // 개수 상한 1 은 예전 `--window 1` 처럼 하나씩 처리한다.
+    assert_eq!(batches_by_bytes(&sizes, 1, usize::MAX, |&b| b).len(), sizes.len());
+}

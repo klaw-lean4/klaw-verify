@@ -3,7 +3,7 @@
 use crate::py::{decimal_value, INT_MAX_STR_DIGITS};
 use num_bigint::{BigInt, Sign};
 use num_integer::Integer;
-use num_rational::BigRational;
+type BigRational = num_rational::Ratio<BigInt>;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 pub type Q = BigRational;
