@@ -266,6 +266,8 @@ fn line_is_wrapped(line: &str) -> Result<bool, String> {
 }
 
 fn decode<L: DeserializeOwned>(raw: &str) -> Result<L, String> {
+    // 정체성 칸 오타(`contex` 등)는 모르는 칸으로 버려져 기본값으로 접히므로 먼저 거부한다 (#21).
+    klaw_resolve::check_law_identity_key_typos(raw)?;
     serde_json::from_str(raw).map_err(|e| e.to_string())
 }
 

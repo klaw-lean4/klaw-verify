@@ -375,3 +375,30 @@ fn bare_law_line_with_law_and_err_fields_is_not_read_as_a_wrapper() {
     assert_eq!(read(&t.path("out/refs.jsonl")).lines().count(), 1);
     assert!(stderr(&o).contains("법령 1 (풀 대상 1)"), "{}", stderr(&o));
 }
+
+#[test]
+fn context_key_typo_is_rejected_instead_of_unmarking_context_law() {
+    // `contex: true` 오타는 모르는 칸으로 버려져 문맥 전용 법령이 풀 대상으로 바뀌면 안 된다 (#21).
+    let t = Tmp::new("contex");
+    let full = LAWS[1].replace(
+        "{\"code\":1000,\"deleted\":false}",
+        "{\"code\":1000,\"deleted\":false,\"text\":\"제1조(본문) 본문\",\"paras\":[]}",
+    );
+    let typo = full.replace("\"context\"", "\"contex\"");
+    let body = format!("{}\n{}\n", wrapped(&typo), wrapped(LAWS[2]));
+    let input = t.write("laws.jsonl", &body);
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("contex"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("context"), "{}", stderr(&o));
+
+    // 양성 대조: 바른 `context: true` 와 생산자 칸(`expiry` 등)은 그대로 통과한다.
+    let ok_law = full.replace(
+        "\"articles\"",
+        "\"expiry\":null,\"annexes\":[],\"articles\"",
+    );
+    let body = format!("{}\n{}\n", wrapped(&ok_law), wrapped(LAWS[2]));
+    let input = t.write("ok.jsonl", &body);
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+}
