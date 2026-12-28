@@ -75,6 +75,18 @@ const REF: &str = concat!(
     "\n"
 );
 
+/// 필수 입력 0건 오류(#24)를 피하는 중립 위임 행: 총리령 위임은 검사 대상이 아니다.
+const DELEG: &str = concat!(
+    r#"{"law":"L1","law_name":"가시험법","art":1000,"para":0,"to":"총리령","quote":"총리령으로 정한다"}"#,
+    "\n"
+);
+/// 중립 인용 행: 외부 인용이라 법령 집합과 무관하게 결함을 내지 않는다.
+const REF_EXTERNAL: &str = concat!(
+    r#"{"src":"L1","src_name":"가시험법","src_art":1000,"src_para":0,"src_item":0,"#,
+    r#""dst":null,"dst_name":"외부법령","dst_art":1000,"dst_para":0,"dst_item":0,"quote":"외부법령 제1조"}"#,
+    "\n"
+);
+
 struct Case {
     dir: PathBuf,
 }
@@ -132,7 +144,7 @@ impl Case {
             "--refs".into(),
             self.write("refs.jsonl", REF),
             "--deleg".into(),
-            self.write("deleg.jsonl", ""),
+            self.write("deleg.jsonl", DELEG),
             "--junyong-idx".into(),
             self.write("jidx.txt", ""),
             "--faults-out".into(),
@@ -176,7 +188,7 @@ fn faults_out_equal_to_refs_input_is_refused_and_input_kept() {
     let c = Case::new("faults_eq_refs");
     let refs = c.write("refs.jsonl", REF);
     let laws = c.write("laws.jsonl", LAW);
-    let deleg = c.write("deleg.jsonl", "");
+    let deleg = c.write("deleg.jsonl", DELEG);
     let jidx = c.write("jidx.txt", "");
     let o = c.run(&[
         "--laws".into(),
@@ -231,7 +243,7 @@ fn failure_mid_run_keeps_previous_outputs_and_stats() {
         &format!("{REF}{REF}not json\n"),
     );
     let laws = c.write("laws.jsonl", LAW);
-    let deleg = c.write("deleg.jsonl", "");
+    let deleg = c.write("deleg.jsonl", DELEG);
     let jidx = c.write("jidx.txt", "");
     c.write("faults.jsonl", "{\"old\":true}\n");
     c.write("s.json", "{\"laws\": 99}\n");
@@ -502,9 +514,11 @@ fn wrapped_line_without_err_key_is_detected_per_line() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = with_stats(vec!["--laws".into(), laws], &c);
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -521,13 +535,15 @@ fn plain_line_with_law_key_needs_explicit_flag() {
         "\n"
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let build = |extra: &[&str]| -> Vec<String> {
         let mut args = vec!["--laws".to_string(), c.s("mixed.jsonl")];
         for e in extra {
             args.push((*e).to_string());
         }
-        arg(&mut args, "--refs", &empty);
-        arg(&mut args, "--deleg", &empty);
+        arg(&mut args, "--refs", &refs_neutral);
+        arg(&mut args, "--deleg", &deleg_neutral);
         arg(&mut args, "--junyong-idx", &empty);
         arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
         with_stats(args, &c)
@@ -551,9 +567,11 @@ fn wrapped_line_with_empty_err_and_null_law_is_an_error() {
     let c = Case::new("wrapped_empty");
     let laws = c.write("w.jsonl", "{\"file\":\"a.xml\",\"err\":\"   \",\"law\":null}\n");
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws, "--laws-wrapped".into()];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -573,9 +591,11 @@ fn falsy_nonstring_err_is_not_a_law_error() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = with_stats(vec!["--laws".to_string(), laws, "--laws-wrapped".into()], &c);
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -587,9 +607,11 @@ fn law_without_articles_is_an_error() {
     let c = Case::new("no_articles");
     let laws = c.write("l.jsonl", "{\"id\":\"L1\",\"name\":\"가시험법\",\"artikles\":[]}\n");
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -602,9 +624,11 @@ fn duplicate_law_id_is_reported() {
     let c = Case::new("dup_law_id");
     let laws = c.write("l.jsonl", &format!("{LAW}{LAW}"));
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = with_stats(vec!["--laws".to_string(), laws], &c);
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -626,9 +650,10 @@ fn duplicate_ref_key_is_an_error() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
     arg(&mut args, "--refs", &refs);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -650,9 +675,11 @@ fn string_false_context_is_an_error() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -664,6 +691,7 @@ fn string_false_context_is_an_error() {
 fn bool_and_negative_codes_are_errors() {
     let c = Case::new("bad_codes");
     let empty = c.write("empty.jsonl", "");
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     for (name, art) in [("bool", "true"), ("neg", "-99999999999999999999")] {
         let refs = c.write(
             &format!("refs_{name}.jsonl"),
@@ -678,7 +706,7 @@ fn bool_and_negative_codes_are_errors() {
         );
         let mut args = vec!["--laws".to_string(), c.write("laws.jsonl", LAW)];
         arg(&mut args, "--refs", &refs);
-        arg(&mut args, "--deleg", &empty);
+        arg(&mut args, "--deleg", &deleg_neutral);
         arg(&mut args, "--junyong-idx", &empty);
         arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
         let o = c.run(&args);
@@ -699,9 +727,10 @@ fn numeric_src_is_an_error() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
     arg(&mut args, "--refs", &refs);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -723,9 +752,11 @@ fn addendum_date_array_is_an_error_not_a_panic() {
         ),
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -810,9 +841,11 @@ fn duplicate_law_key_is_an_error() {
         "{\"id\":\"L1\",\"id\":\"L2\",\"name\":\"가시험법\",\"articles\":[]}\n",
     );
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let mut args = vec!["--laws".to_string(), laws];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -859,6 +892,7 @@ fn refs_out_directory_keeps_previous_outputs_and_stats() {
 fn external_ref_and_src_unit_types_are_checked() {
     let c = Case::new("external_ref_types");
     let empty = c.write("empty.jsonl", "");
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     for (name, bad_ref) in [
         (
             "ext_numeric_src",
@@ -880,7 +914,7 @@ fn external_ref_and_src_unit_types_are_checked() {
         let refs = c.write(&format!("{name}.jsonl"), &format!("{bad_ref}\n"));
         let mut args = vec!["--laws".to_string(), c.write("laws.jsonl", LAW)];
         arg(&mut args, "--refs", &refs);
-        arg(&mut args, "--deleg", &empty);
+        arg(&mut args, "--deleg", &deleg_neutral);
         arg(&mut args, "--junyong-idx", &empty);
         arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
         let o = c.run(&args);
@@ -920,6 +954,8 @@ fn non_string_annex_and_deleg_to_are_errors() {
 fn huge_eff_clause_n_and_non_object_expiry_are_errors() {
     let c = Case::new("eff_expiry_bounds");
     let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
     let laws_huge_n = c.write(
         "huge_n.jsonl",
         concat!(
@@ -929,8 +965,8 @@ fn huge_eff_clause_n_and_non_object_expiry_are_errors() {
         ),
     );
     let mut args = vec!["--laws".to_string(), laws_huge_n];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -945,8 +981,8 @@ fn huge_eff_clause_n_and_non_object_expiry_are_errors() {
         ),
     );
     let mut args = vec!["--laws".to_string(), laws_bad_exp];
-    arg(&mut args, "--refs", &empty);
-    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
@@ -1106,7 +1142,7 @@ fn cli_cache_dir_tier_b_envelopes_roundtrip_and_evict_zero_byte_annex_and_compac
     let cache_dir = c.mkdir("cache");
     let laws = c.write("laws.jsonl", LAW);
     let refs = c.write("refs.jsonl", REF);
-    let deleg = c.write("deleg.jsonl", "");
+    let deleg = c.write("deleg.jsonl", DELEG);
     let jidx = c.write("jidx.txt", "");
     let run_with_tag = |tag: &str| {
         let mut args = vec![
@@ -1218,7 +1254,7 @@ fn m2s3_prec_cli_positive_negative_boundaries_and_incremental_cache_zero_diff() 
     );
     let laws = c.write("laws_prec.jsonl", laws_body);
     let refs = c.write("refs_prec.jsonl", REF);
-    let deleg = c.write("deleg_prec.jsonl", "");
+    let deleg = c.write("deleg_prec.jsonl", DELEG);
     let jidx = c.write("jidx_prec.txt", "");
 
     // 1. 인자·경로 경계 검사: 빈 항목 거부, 없는 디렉터리 거부, 출력/캐시 겹침 거부
@@ -1409,8 +1445,8 @@ fn m2s4_expc_cli_cross_verify_cache_roundtrip_prom_date_invalidation_and_guards(
         r#"{"id":"A2","name":"나시험 훈령","kind":"훈령","doc":"admrul","effective":"","prom_date":"20240210","articles":[{"code":3000,"text":"제3조(거부) 내부 지침 거부 사유를 적용한다. <개정 2026. 3. 1.>"}]}"#, "\n"
     );
     let laws_p = c.write("laws_expc.jsonl", laws_v1);
-    let refs_p = c.write("refs_expc.jsonl", "");
-    let deleg_p = c.write("deleg_expc.jsonl", "");
+    let refs_p = c.write("refs_expc.jsonl", REF_EXTERNAL);
+    let deleg_p = c.write("deleg_expc.jsonl", DELEG);
     let jidx_p = c.write("jidx_expc.txt", "");
 
     let xml_moleg = r#"<ExpcService>
@@ -1530,8 +1566,8 @@ fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10
         "\n"
     );
     let laws_p = c.write("laws.jsonl", laws);
-    let refs_p = c.write("refs.jsonl", "");
-    let deleg_p = c.write("deleg.jsonl", "");
+    let refs_p = c.write("refs.jsonl", REF_EXTERNAL);
+    let deleg_p = c.write("deleg.jsonl", DELEG);
     let jidx_p = c.write("jidx.txt", "");
 
     // (1) validNB-3 (P7): 사건번호 태그가 없는 동명 파일(01.xml)의 서로 다른 해석일자(AmendedAfter vs InForce)가 침묵 병합되면 안 된다.

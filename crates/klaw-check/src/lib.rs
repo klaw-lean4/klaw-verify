@@ -3274,6 +3274,11 @@ pub fn glob_xml(d: &str) -> R<Globbed> {
             } else if name.to_ascii_lowercase().ends_with(".xml") {
                 out.skipped
                     .push(format!("대문자 확장자(.xml 이 아님): {}", p.display()));
+            } else {
+                // .txt 같은 다른 확장자도 건너뛴 목록에 세어, 빈 디렉터리와
+                // 확장자가 다른 파일만 있는 디렉터리를 구분한다 (#24).
+                out.skipped
+                    .push(format!("xml 파일이 아님: {}", p.display()));
             }
         }
         Ok(())
@@ -7343,7 +7348,13 @@ mod tests {
         std::fs::write(base.join("note.txt"), "x").unwrap();
         let g = glob_xml(base.to_str().unwrap()).unwrap();
         assert_eq!(g.files.len(), 2, "{:?}", g.files);
-        assert_eq!(g.skipped.len(), 2, "{:?}", g.skipped);
+        // 대문자 확장자·숨김 파일에 더해 .txt 파일도 건너뜀으로 센다 (#24).
+        assert_eq!(g.skipped.len(), 3, "{:?}", g.skipped);
+        assert!(
+            g.skipped.iter().any(|x| x.contains("note.txt")),
+            "{:?}",
+            g.skipped
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

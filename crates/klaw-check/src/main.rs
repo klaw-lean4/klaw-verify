@@ -2183,6 +2183,16 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         }
         Ok(())
     })?;
+    // 필수 입력인 --refs 가 0건이면 인용 검사 전체가 공허 통과한다. 상류 산출물이
+    // 절단돼 빈 것과 원래 인용이 없는 것을 구분할 수 없으므로 법령 0건과 같은
+    // 규칙으로 명시 오류로 멈춘다(INV-03, #24). 준용 인덱스는 refs 의 부분집합이라
+    // 0건이 유효한 상태이므로 여기서 막지 않는다.
+    if nrefs == 0 {
+        return Err(format!(
+            "--refs: 인용이 0건이다 — 검사할 인용이 없는 것인지 상류 산출물이 절단된 것인지 구분되지 않는다: {}",
+            a.refs.display()
+        ));
+    }
     // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
     // 시행령 부재·문맥 전용·수신 완료·미수신을 통계로 나눠 남기고, 같은 조·항의 중복 위임은 한 결함으로 접는다 (#846).
     let (mut deleg_rows, mut deleg_decree, mut deleg_received, mut deleg_unreceived) = (0usize, 0usize, 0usize, 0usize);
@@ -2227,6 +2237,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         }
         Ok(())
     })?;
+    // --deleg 도 필수 입력이라 0건이면 위임 검사 전체가 공허 통과한다(#24).
+    if deleg_rows == 0 {
+        return Err(format!(
+            "--deleg: 위임 행이 0건이다 — 검사할 위임이 없는 것인지 상류 산출물이 절단된 것인지 구분되지 않는다: {}",
+            a.deleg.display()
+        ));
+    }
     // 6. 부칙
     for f in ck.addendum_faults() {
         fo.obj(&f, "--faults-out")?;
@@ -2266,6 +2283,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut skip_samples: Vec<String> = Vec::new();
     let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
     for d in &detc_dirs {
+        let (seen0, unreadable0, skipped0) = (seen, unreadable, skipped);
         let ds = d
             .to_str()
             .ok_or_else(|| format!("--detc 경로가 UTF-8 이 아니다: {}", d.display()))?;
@@ -2365,6 +2383,19 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     nfaults += 1;
                 }
             }
+        }
+        // --detc 를 명시했는데 이 디렉터리에서 읽은 결정례가 0건이면 헌재 대조가
+        // 수행되지 않은 채 성공으로 끝난다. 빈 디렉터리·.xml 아닌 파일만·전건
+        // 읽기 실패를 모두 명시 오류로 멈추고, 서로소 디렉터리를 함께 줘도 다른
+        // 디렉터리의 seen 합산에 가려지지 않게 디렉터리별로 본다(INV-03, #24).
+        // 일부만 못 읽은 경우는 아래 경고로 남긴다.
+        if seen == seen0 {
+            return Err(format!(
+                "--detc: 읽은 헌재결정례가 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 결정례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
+                unreadable - unreadable0,
+                skipped - skipped0,
+                d.display()
+            ));
         }
     }
     if unreadable > 0 || skipped > 0 {
@@ -2909,7 +2940,7 @@ mod tests {
             "{\"src\":\"000302\",\"src_name\":\"독립회계법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"독립절차법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"독립절차법 제1조\",\"dst\":\"000301\"}\n",
         );
         fs::write(&refs_p, refs_body).unwrap();
-        fs::write(&deleg_p, "").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
         fs::write(
             &annex_p,
             "{\"law\":\"000301\",\"law_name\":\"독립절차법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":2000,\"quote\":\"별표 2\"}\n",
@@ -3108,7 +3139,7 @@ mod tests {
         )
         .unwrap();
         fs::write(&jidx_p, "3\n").unwrap();
-        fs::write(&deleg_p, "").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
         fs::write(
             &annex_p,
             "{\"law\":\"000601\",\"law_name\":\"상류일반법\",\"art\":1000,\"para\":0,\"item\":0,\"kind\":1,\"annex\":2000,\"quote\":\"별표 2\"}\n",
@@ -3584,8 +3615,9 @@ mod tests {
         let refs_p = root.join("refs.jsonl");
         let deleg_p = root.join("deleg.jsonl");
         let jidx_p = root.join("jidx.txt");
-        fs::write(&refs_p, "").unwrap();
-        fs::write(&deleg_p, "").unwrap();
+        // 필수 입력 0건 오류(#24)를 피하는 중립 행: 외부 인용이라 법령 집합 교체와 무관하다.
+        fs::write(&refs_p, "{\"src\":\"000100\",\"src_name\":\"기본법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"외부법령\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"외부법령 제1조\",\"dst\":null}\n").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
         fs::write(&jidx_p, "").unwrap();
 
         let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
@@ -4642,8 +4674,8 @@ mod tests {
             "{\"id\":\"A100\",\"name\":\"캐시시험 고시\",\"kind\":\"고시\",\"doc\":\"admrul\",\"effective\":\"\",\"prom_date\":\"20240101\",\"articles\":[{\"code\":5000,\"text\":\"제5조(기준) 제한 규정.\"}]}\n",
         )
         .unwrap();
-        fs::write(&refs_p, "").unwrap();
-        fs::write(&deleg_p, "").unwrap();
+        fs::write(&refs_p, "{\"src\":\"A100\",\"src_name\":\"캐시시험 고시\",\"src_art\":5000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"외부법령\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"외부법령 제1조\",\"dst\":null}\n").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
         fs::write(&jidx_p, "").unwrap();
         fs::write(
             expc_dir.join("e1.xml"),
@@ -4721,6 +4753,145 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn inv03_empty_required_refs_deleg_and_explicit_detc_are_errors_24() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_empty24_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+        fs::write(
+            &laws_p,
+            "{\"id\":\"000100\",\"name\":\"기본법\",\"effective\":\"20240101\",\"base_date\":\"20240101\",\"articles\":[{\"code\":1000,\"deleted\":false,\"text\":\"제1조 본문이다.\",\"paras\":[]}],\"annexes\":[],\"addendum\":\"\",\"addendum_date\":\"\"}\n",
+        )
+        .unwrap();
+        let refs_row = "{\"src\":\"000100\",\"src_name\":\"기본법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"기본법 제1조\",\"dst\":\"000100\"}\n";
+        let deleg_row = "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n";
+        // 준용은 refs 의 부분집합 인덱스라 0건이 유효한 상태다(반례로 고정한다).
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk = |tag: &str, detc: Vec<PathBuf>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            // 실패 시 이전 산출물이 그대로 남는지 보기 위한 표지.
+            fs::write(d.join("faults.jsonl"), "sentinel\n").unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc,
+                prec: Vec::new(),
+                expc: Vec::new(),
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: None,
+                ok_out: None,
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: None,
+                jobs: 1,
+            };
+            (d, a)
+        };
+
+        // 양성: refs·deleg 각 1건 + 빈 준용 인덱스는 성공하고 통계에 1건씩 남는다.
+        fs::write(&refs_p, refs_row).unwrap();
+        fs::write(&deleg_p, deleg_row).unwrap();
+        let (d_ok, a_ok) = mk("ok", Vec::new());
+        run_check(&a_ok).unwrap();
+        let stats = fs::read_to_string(d_ok.join("stats.json")).unwrap();
+        assert!(stats.contains("\"refs\": 1"), "{stats}");
+        assert!(stats.contains("\"rows\": 1"), "{stats}");
+        assert!(stats.contains("\"junyong\": 0"), "{stats}");
+
+        // 음성 1: 빈 --refs 는 인용 검사 전체의 공허 통과라 오류다.
+        fs::write(&refs_p, "").unwrap();
+        let (d, a) = mk("empty_refs", Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--refs") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        fs::write(&refs_p, refs_row).unwrap();
+
+        // 음성 2: 빈 --deleg 도 위임 검사 전체의 공허 통과라 오류다.
+        fs::write(&deleg_p, "").unwrap();
+        let (d, a) = mk("empty_deleg", Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--deleg") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        fs::write(&deleg_p, deleg_row).unwrap();
+
+        // 음성 3: --detc 를 명시했는데 읽은 결정례가 0건이면(빈 디렉터리) 오류다.
+        let detc_empty = root.join("detc_empty");
+        fs::create_dir_all(&detc_empty).unwrap();
+        let (d, a) = mk("empty_detc", vec![detc_empty]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        // 음성 4: .xml 이 아닌 파일만 있어도 seen 0건이라 오류다.
+        let detc_txt = root.join("detc_txt");
+        fs::create_dir_all(&detc_txt).unwrap();
+        fs::write(detc_txt.join("note.txt"), "x").unwrap();
+        let (_, a) = mk("txt_detc", vec![detc_txt]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        // .txt 파일은 건너뜀으로 세어 빈 디렉터리와 구분된다.
+        assert!(e.contains("건너뜀 1건"), "{e}");
+
+        // 음성 5: 전부 읽지 못한 경우도 성공으로 접지 않는다.
+        let detc_bad = root.join("detc_bad");
+        fs::create_dir_all(&detc_bad).unwrap();
+        fs::write(detc_bad.join("bad.xml"), "<결정례><주문>닫히지 않음").unwrap();
+        let (_, a) = mk("bad_detc", vec![detc_bad]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+
+        // 양성 2: 읽을 수 있는 결정례 1건이면 성공하고 detc_seen 에 남는다.
+        let detc_ok = root.join("detc_ok");
+        fs::create_dir_all(&detc_ok).unwrap();
+        fs::write(
+            detc_ok.join("d1.xml"),
+            "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>",
+        )
+        .unwrap();
+        let (d, a) = mk("ok_detc", vec![detc_ok]);
+        run_check(&a).unwrap();
+        let stats = fs::read_to_string(d.join("stats.json")).unwrap();
+        assert!(stats.contains("\"detc_seen\": 1"), "{stats}");
+
+        // 음성 6: 서로소 디렉터리 2개 중 하나만 비어도 다른 쪽 seen 합산에
+        // 가려지지 않고 오류다.
+        let detc_ok2 = root.join("detc_ok2");
+        fs::create_dir_all(&detc_ok2).unwrap();
+        fs::write(
+            detc_ok2.join("d1.xml"),
+            "<결정례><사건번호>2024헌가2</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>",
+        )
+        .unwrap();
+        let detc_empty2 = root.join("detc_empty2");
+        fs::create_dir_all(&detc_empty2).unwrap();
+        let (d, a) = mk("multi_detc_second_empty", vec![detc_ok2, detc_empty2]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }
 
 fn cache_sig_json() -> String {
