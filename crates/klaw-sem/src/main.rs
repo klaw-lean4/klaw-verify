@@ -339,6 +339,10 @@ fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &m
                 }
             }
         }
+        if sem::art_no_sem_paras(art) {
+            // #103: 이유·전문 항은 분석 대상이 아니므로 프리웜에서도 모으지 않는다.
+            continue;
+        }
         let Some(paras) = art.get("paras").and_then(|v| v.as_array()) else {
             continue;
         };

@@ -15,7 +15,8 @@ pub mod unit_cas;
 use sha2::{Digest, Sha256};
 
 /// `ksemcheck.VERSION`: sha256(ksem.py + _ksem_fast.c(있으면) + SEM_FORMAT) 앞 16자리
-pub const SEM_FORMAT: &[u8] = b"sem-format-3";
+/// #103: no_sem_paras 게이트로 이유·전문 항 레코드가 사라지므로 구 캐시를 무효화한다.
+pub const SEM_FORMAT: &[u8] = b"sem-format-4";
 
 /// 법령 id 는 출력 디렉터리의 파일 이름(`sem/<id>.jsonl`, `sem/_rec/<id>.pkl`)이 된다.
 /// 경로를 벗어나는 id 는 오류로 막는다 (#760).
