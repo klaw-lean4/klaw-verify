@@ -305,6 +305,60 @@ pub struct Ctx {
     pub ord_deleg: Option<std::sync::Arc<OrdDeleg>>,
 }
 
+/// 보조 문서의 `fams` (가족 목록). 결정례(Case 60종)는 개별 사건 처분이므로 인용 법령
+/// 이름으로 타 사건끼리 한 fam 에 묶지 않는다 (#493, Discussions #487).
+/// 앞뒤 공백을 벗겨 정규화하고 중복·빈 원소(공백만 있는 값 포함)는 한 번만 남기며,
+/// 비정규 `@` 구분자(빈 base 또는 빈 기관 접미)는 하류 패닉 대신 명시적 오류로 거부한다 (#20, INV-02, INV-03).
+fn parse_fams(l: &Value, doc: &str) -> R<Option<Vec<String>>> {
+    if klaw_xml::kdocs::is_case_kind(doc) {
+        return Ok(None);
+    }
+    match l.get("fams") {
+        Some(Value::Array(a)) => {
+            let mut v: Vec<String> = Vec::with_capacity(a.len());
+            for x in a {
+                let raw = as_s(x)?.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let f = match raw.split_once('@') {
+                    Some((base, org)) => {
+                        let b = base.trim();
+                        let o = org.trim();
+                        if b.is_empty() || o.is_empty() {
+                            return Err(format!("invalid fam in fams: {raw:?}"));
+                        }
+                        format!("{b}@{o}")
+                    }
+                    None => raw.to_string(),
+                };
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+            }
+            Ok(if v.is_empty() { None } else { Some(v) })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `fams` 가 있으면 행을 가족마다 복제해 넣고, 없으면 그대로 한 행만 넣는다 (#20).
+/// 규범·수량·정의·기한 행이 같은 팬아웃을 써야 같은 문서의 충돌 그룹이 갈리지 않는다.
+/// 주문 절(`art == 100_000_000`)은 종전 규범 행과 같이 팬아웃하지 않는다.
+fn push_fanned(rows: &mut Vec<Value>, obj: Obj, fams: Option<&[String]>, art: i64) {
+    if art != 100_000_000 {
+        if let Some(fams) = fams {
+            for fx in fams {
+                let mut o = obj.clone();
+                o.insert("fam".into(), s(fx));
+                rows.push(Value::Object(o));
+            }
+            return;
+        }
+    }
+    rows.push(Value::Object(obj));
+}
+
 fn is_active_statute_doc(doc: &str) -> bool {
     matches!(
         klaw_xml::kdocs::category_of(doc),
@@ -330,21 +384,7 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         };
-        let fams = if klaw_xml::kdocs::is_case_kind(&doc) {
-            // 결정례(Case 60종)는 개별 사건 처분이므로 인용 법령 이름으로 타 사건끼리 한 fam 에 묶지 않는다 (#493, Discussions #487).
-            None
-        } else {
-            match l.get("fams") {
-                Some(Value::Array(a)) if !a.is_empty() => {
-                    let mut v = Vec::with_capacity(a.len());
-                    for x in a {
-                        v.push(as_s(x)?.to_string());
-                    }
-                    Some(v)
-                }
-                _ => None,
-            }
-        };
+        let fams = parse_fams(l, &doc)?;
         return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, expired: vec![], doc, case_atom, fams, ord_deleg: None });
     }
     let mut skip = HashSet::new();
@@ -524,20 +564,7 @@ impl PrecomputedLawCtx {
                 Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
                 _ => None,
             };
-            let fams = if klaw_xml::kdocs::is_case_kind(&doc) {
-                None
-            } else {
-                match l.get("fams") {
-                    Some(Value::Array(a)) if !a.is_empty() => {
-                        let mut v = Vec::with_capacity(a.len());
-                        for x in a {
-                            v.push(as_s(x)?.to_string());
-                        }
-                        Some(v)
-                    }
-                    _ => None,
-                }
-            };
+            let fams = parse_fams(l, &doc)?;
             return Ok(Self::NonStatute {
                 fam,
                 level,
@@ -637,6 +664,11 @@ impl PrecomputedLawCtx {
                             .map(P::Str)
                             .collect(),
                     ));
+                    if fams.as_ref().is_some_and(|f| !f.is_empty()) {
+                        // #20: 수량·정의·기한 행까지 fams 팬아웃이 넓어져, 같은 입력이라도
+                        // 산출 행이 달라진다. 옛 캐시 행을 재사용하지 않게 표지를 넣는다.
+                        items.push(P::Str(crate::recpkl::FAMS_FANOUT_SIG.into()));
+                    }
                 }
                 P::Tuple(items)
             }
@@ -1673,7 +1705,7 @@ pub fn law_records_with_knp_sig(
                     if ordinance {
                         o.insert("ordinance".into(), Value::Bool(true));
                     }
-                    defs.push(Value::Object(o));
+                    push_fanned(&mut defs, o, ctx.fams.as_deref(), art);
                 }
                 continue;
             }
@@ -1816,7 +1848,7 @@ pub fn law_records_with_knp_sig(
                                 o.insert("hi".into(), match &iv.hi { None => Value::Null, Some(h) => frac_json(h)? });
                                 o.insert("lo_open".into(), Value::Bool(iv.lo_o));
                                 o.insert("hi_open".into(), Value::Bool(iv.hi_o));
-                                qtys.push(Value::Object(o));
+                                push_fanned(&mut qtys, o, ctx.fams.as_deref(), art);
                             }
                         }
                     }
@@ -1869,17 +1901,7 @@ pub fn law_records_with_knp_sig(
                 o.insert("refs".into(), gv_list(r, "refs"));
                 o.insert("art_refs".into(), str_arr(&ar));
                 o.insert("para_refs".into(), str_arr(&pr));
-                if art != 100_000_000 {
-                    if let Some(fams) = &ctx.fams {
-                        for fx in fams {
-                            let mut o2 = o.clone();
-                            o2.insert("fam".into(), s(fx));
-                            norms.push(Value::Object(o2));
-                        }
-                        continue;
-                    }
-                }
-                norms.push(Value::Object(o));
+                push_fanned(&mut norms, o, ctx.fams.as_deref(), art);
             }
             let doc = matches!(lv, 8..=12) || (!ctx.doc.is_empty() && !is_active_statute_doc(&ctx.doc));
             if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
@@ -1946,6 +1968,17 @@ pub fn law_records_with_knp_sig(
                 o.insert("expired".into(), json!(xp));
             }
         }
+    }
+    if let Some(fams) = &ctx.fams {
+        let mut fanned: Vec<Value> = Vec::with_capacity(dls.len() * fams.len());
+        for d in dls {
+            let a = gi_or(&d, "art", 0)?;
+            match d {
+                Value::Object(o) => push_fanned(&mut fanned, o, Some(fams), a),
+                other => fanned.push(other),
+            }
+        }
+        dls = fanned;
     }
     let knp_sig = LawKnpSig {
         np_queries: observed_knp.keys().cloned().collect(),
@@ -2671,6 +2704,192 @@ mod tests {
         let srecs = law_records(&school, &res0, &sctx, None).unwrap();
         assert!(srecs.defs[0].get("ordinance").is_none(), "{:?}", srecs.defs);
         assert!(srecs.dls[0].get("ordinance").is_none(), "{:?}", srecs.dls);
+    }
+
+    #[test]
+    fn fams_fanout_covers_qty_def_dl_rows_20() {
+        // #20/#841: 규범 행만 fams 로 복제되고 수량·정의·기한 행은 문서 fam 하나로
+        // 나가면 같은 문서의 충돌 그룹이 갈린다. 네 행 종류 모두 가족별로 복제돼야 한다.
+        let rows = vec![
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.",
+                "refs": [], "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]
+            }),
+            json!({
+                "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+                "sent": 1, "clause": 0, "role": "main", "unit": "para",
+                "text": "위원은 30일 이내에 1억원을 지급하여야 한다.",
+                "refs": [], "readings": 1,
+                "ir": [{"mod": "OBL", "subj": "위원", "act": "지급", "obj": "1억원",
+                        "args": ["30일 이내에"], "conds": [], "excs": []}]
+            }),
+            json!({
+                "ok": true, "art": 4000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+                "refs": [], "ir": []
+            }),
+        ];
+        let fams_of = |rows: &[Value]| -> Vec<String> {
+            let mut v: Vec<String> = rows
+                .iter()
+                .map(|r| r["fam"].as_str().unwrap_or("<none>").to_string())
+                .collect();
+            v.sort();
+            v
+        };
+        // 양성: 중복·빈 fams 원소(공백만 있는 "  " 포함)는 한 번만, 빈 값은 버린다 (이중 계수 금지 INV-02).
+        let law = json!({
+            "id": "TERM99", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", "을법", "갑법", "", "  "],
+            "articles": []
+        });
+        let ctx = law_ctx(&law, None, None).unwrap();
+        assert_eq!(
+            ctx.fams.as_deref(),
+            Some(&["갑법".to_string(), "을법".to_string()][..]),
+            "공백만 있는 fams 원소는 버려야 한다: {:?}",
+            ctx.fams
+        );
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert_eq!(fams_of(&recs.norms), ["갑법", "을법"], "norms: {:?}", recs.norms);
+        assert_eq!(fams_of(&recs.defs), ["갑법", "을법"], "defs: {:?}", recs.defs);
+        assert!(!recs.qtys.is_empty(), "qtys: {:?}", recs.qtys);
+        assert_eq!(recs.qtys.len() % 2, 0, "qtys: {:?}", recs.qtys);
+        let mut qf = fams_of(&recs.qtys);
+        qf.dedup();
+        assert_eq!(qf, ["갑법", "을법"], "qtys: {:?}", recs.qtys);
+        assert!(!recs.dls.is_empty(), "dls: {:?}", recs.dls);
+        assert_eq!(recs.dls.len() % 2, 0, "dls: {:?}", recs.dls);
+        let mut df = fams_of(&recs.dls);
+        df.dedup();
+        assert_eq!(df, ["갑법", "을법"], "dls: {:?}", recs.dls);
+        // 음성: fams 가 없으면 종전대로 문서 fam 한 행만 나간다.
+        let plain = json!({
+            "id": "TERM98", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9, "articles": []
+        });
+        let pctx = law_ctx(&plain, None, None).unwrap();
+        let precs = law_records(&plain, &rows, &pctx, None).unwrap();
+        assert_eq!(fams_of(&precs.norms), ["TERM98"], "norms: {:?}", precs.norms);
+        assert_eq!(fams_of(&precs.defs), ["TERM98"], "defs: {:?}", precs.defs);
+        assert!(precs.qtys.iter().all(|r| r["fam"] == "TERM98"), "qtys: {:?}", precs.qtys);
+        assert!(precs.dls.iter().all(|r| r["fam"] == "TERM98"), "dls: {:?}", precs.dls);
+        assert_eq!(recs.norms.len(), precs.norms.len() * 2, "norm 팬아웃 배수");
+        assert_eq!(recs.defs.len(), precs.defs.len() * 2, "def 팬아웃 배수");
+        assert_eq!(recs.qtys.len(), precs.qtys.len() * 2, "qty 팬아웃 배수");
+        assert_eq!(recs.dls.len(), precs.dls.len() * 2, "dl 팬아웃 배수");
+        // 주문 절(`art == 100_000_000`)은 네 행 종류 모두 팬아웃하지 않고 문서 fam 한 벌만 낸다.
+        // 같은 행을 일반 art(2000/3000/4000)로 넣은 위 양성 대조와 짝을 이룬다 (INV-10).
+        let sentinel_rows: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["art"] = json!(100_000_000);
+                r
+            })
+            .collect();
+        let srecs = law_records(&law, &sentinel_rows, &ctx, None).unwrap();
+        let sprecs = law_records(&plain, &sentinel_rows, &pctx, None).unwrap();
+        for (kind, fanned, single) in [
+            ("norms", &srecs.norms, &sprecs.norms),
+            ("defs", &srecs.defs, &sprecs.defs),
+            ("qtys", &srecs.qtys, &sprecs.qtys),
+            ("dls", &srecs.dls, &sprecs.dls),
+        ] {
+            assert!(!fanned.is_empty(), "art=100_000_000 {kind} 가 비면 공허하다 (INV-03)");
+            assert!(!single.is_empty(), "art=100_000_000 {kind} 대조 행이 비면 공허하다 (INV-03)");
+            assert_eq!(
+                fanned.len(),
+                single.len(),
+                "art=100_000_000 {kind} 는 팬아웃하면 안 된다: {:?}",
+                fanned
+            );
+            assert!(
+                fanned.iter().all(|r| r["fam"] == "TERM99"),
+                "art=100_000_000 {kind} 는 문서 fam 이어야 한다: {:?}",
+                fanned
+            );
+            assert!(single.iter().all(|r| r["fam"] == "TERM98"), "art=100_000_000 {kind} 대조: {:?}", single);
+        }
+    }
+
+    #[test]
+    fn fams_trims_surrounding_whitespace_dedupes_shards_and_rejects_broken_at_20() {
+        // #20 합당 nb-1: 앞뒤 공백이 붙은 fams 원소(" 갑법 ", "\t을법\n")가 trim 없이
+        // 통과하면 중복 제거를 우회해 서로 다른 샤드(예: def 샤드 1 vs 47)로 이중 팬아웃된다 (INV-02).
+        let law = json!({
+            "id": "TERM_TRIM", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", " 갑법 ", "\t을법\n", "을법", "갑법 @ 기관 ", "갑법@기관", "", "   "],
+            "articles": [], "sha256": "deadbeef"
+        });
+        let ctx = law_ctx(&law, None, None).unwrap();
+        assert_eq!(
+            ctx.fams.as_deref(),
+            Some(&["갑법".to_string(), "을법".to_string(), "갑법@기관".to_string()][..]),
+            "앞뒤 공백 및 @ 주변 공백을 정규화한 뒤 중복 제거해야 한다"
+        );
+        let pre = PrecomputedLawCtx::from_law(&law).unwrap();
+        assert_eq!(
+            pre.eval_ctx_sig(None, None),
+            crate::recpkl::ctx_sig(&law, None, None).unwrap(),
+            "PrecomputedLawCtx::eval_ctx_sig 와 recpkl::ctx_sig 가 정규화된 fams 서명에서 일치해야 한다"
+        );
+
+        // 단일 가족("갑법" + " 갑법 ") 입력 시 모든 행 종류가 1벌만 생성되고 단일 샤드로만 모인다.
+        let dup_padded = json!({
+            "id": "TERM_PAD", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", " 갑법 ", "\t갑법 "],
+            "articles": []
+        });
+        let rows = vec![
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "\"공유재산\"이란 지방자치단체가 소유하는 재산을 말한다.",
+                "refs": [], "ir": [{"mod": "DEF", "term": "공유재산", "body": "지방자치단체가 소유하는 재산"}]
+            }),
+            json!({
+                "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+                "sent": 1, "clause": 0, "role": "main", "unit": "para",
+                "text": "위원은 30일 이내에 1억원을 지급하여야 한다.",
+                "refs": [], "readings": 1,
+                "ir": [{"mod": "OBL", "subj": "위원", "act": "지급", "obj": "1억원",
+                        "args": ["30일 이내에"], "conds": [], "excs": []}]
+            }),
+            json!({
+                "ok": true, "art": 4000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+                "refs": [], "ir": []
+            }),
+        ];
+        let dctx = law_ctx(&dup_padded, None, None).unwrap();
+        let drecs = law_records(&dup_padded, &rows, &dctx, None).unwrap();
+        assert_eq!(drecs.norms.len(), 1);
+        assert_eq!(drecs.defs.len(), 1);
+        assert_eq!(drecs.dls.len(), 1);
+        assert_eq!(drecs.qtys.len(), 2);
+        let shards = crate::shard_lines(&drecs).unwrap();
+        let def_shards: Vec<u32> = shards.iter().filter(|x| x.0 == "def").map(|x| x.1).collect();
+        assert_eq!(def_shards.len(), 1, "공백 변형이 별도 샤드로 갈리면 안 된다: {:?}", def_shards);
+
+        // 음성 대조: 빈 base("@서울특별시") 또는 빈 기관 접미("임기시험법@  ")는 하류 fam_shard_base 패닉 대신 Err 를 돌려준다.
+        for bad in ["@서울특별시", " @서울특별시 ", "임기시험법@", "임기시험법@   ", "@"] {
+            let bad_law = json!({
+                "id": "TERM_BAD", "name": "용어 문서", "kind": "용어", "org": "",
+                "doc": "lstrm", "level": 9,
+                "fams": [bad],
+                "articles": []
+            });
+            assert!(law_ctx(&bad_law, None, None).is_err(), "비정규 fam 거부 실패: {bad:?}");
+            assert!(PrecomputedLawCtx::from_law(&bad_law).is_err(), "PrecomputedLawCtx 비정규 fam 거부 실패: {bad:?}");
+        }
     }
 
     #[test]

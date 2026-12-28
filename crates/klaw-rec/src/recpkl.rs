@@ -209,6 +209,10 @@ pub fn recs_pickle(r: &Records) -> P {
     P::Tuple(vec![P::List(norms), list(&r.qtys), list(&r.defs), list(&r.typing), list(&r.dls)])
 }
 
+/// `fams` 팬아웃이 수량·정의·기한 행까지 넓어진 뒤의 ctx_sig 표지 (#20).
+/// 표지가 없는 옛 캐시 항목과는 서명이 갈려 재분석된다 (과소 무효화 방지).
+pub const FAMS_FANOUT_SIG: &str = "fams-fanout:qty-def-dl-v1";
+
 /// `_ctx_sig(law_ctx(l, chains, ord_deleg))`
 pub fn ctx_sig(
     law: &Value,
@@ -249,7 +253,13 @@ pub fn ctx_sig(
             Some(a) => P::Str(a),
             None => P::None,
         });
-        items.push(P::Tuple(c.fams.unwrap_or_default().into_iter().map(P::Str).collect()));
+        let fams = c.fams.unwrap_or_default();
+        let has_fams = !fams.is_empty();
+        items.push(P::Tuple(fams.into_iter().map(P::Str).collect()));
+        if has_fams {
+            // #20: 수량·정의·기한 행까지 fams 팬아웃이 넓어져 옛 캐시 행과 산출이 다르다.
+            items.push(P::Str(FAMS_FANOUT_SIG.into()));
+        }
     }
     if let Some(od) = c.ord_deleg {
         items.push(P::Str(od.sig.clone()));
@@ -1254,6 +1264,113 @@ mod tests {
         assert!(read_rec(&dir, &ver, &wrong_law, &csig).unwrap().is_none());
         let wrong_csig = P::Tuple(vec![P::Str("fam".into()), P::Int(3)]);
         assert!(read_rec(&dir, &ver, &law, &wrong_csig).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #20 nb-2: fams 팬아웃 표지(FAMS_FANOUT_SIG)가 `ctx_sig` 와 `PrecomputedLawCtx::eval_ctx_sig`
+    /// 양쪽에 들어가고, 표지 없는 옛 서명으로 쓴 캐시가 새 `ctx_sig` 로는 재사용되지 않는다
+    /// (과소 무효화 방지, INV-10 양성/음성).
+    #[test]
+    fn fams_ctx_sig_carries_marker_and_old_cache_entry_misses_20() {
+        let law = serde_json::json!({
+            "id": "TERM99", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9,
+            "fams": ["갑법", "을법", "갑법", ""],
+            "articles": [], "sha256": "deadbeef"
+        });
+        let base8 = |fams: Vec<P>| {
+            P::Tuple(vec![
+                P::Str("TERM99".into()),
+                P::Int(9),
+                P::Tuple(vec![]),
+                P::Tuple(vec![]),
+                P::Tuple(vec![]),
+                P::Str("lstrm".into()),
+                P::None,
+                P::Tuple(fams),
+            ])
+        };
+        let csig = ctx_sig(&law, None, None).unwrap();
+        let expect = P::Tuple(vec![
+            P::Str("TERM99".into()),
+            P::Int(9),
+            P::Tuple(vec![]),
+            P::Tuple(vec![]),
+            P::Tuple(vec![]),
+            P::Str("lstrm".into()),
+            P::None,
+            P::Tuple(vec![P::Str("갑법".into()), P::Str("을법".into())]),
+            P::Str(FAMS_FANOUT_SIG.into()),
+        ]);
+        assert_eq!(csig, expect, "fams 문서 ctx_sig 는 거른 fams 튜플 뒤에 FAMS_FANOUT_SIG 표지를 달아야 한다");
+        let marked = crate::rec::PrecomputedLawCtx::from_law(&law).unwrap().eval_ctx_sig(None, None);
+        assert_eq!(marked, csig, "PrecomputedLawCtx::eval_ctx_sig 도 같은 표지를 달아야 한다");
+
+        // 표지 없는 서명(현재 fams 튜플만)과 pre-PR 원본 서명(중복·빈 원소 그대로, 표지 없음).
+        let unmarked = base8(vec![P::Str("갑법".into()), P::Str("을법".into())]);
+        let pre_pr = base8(vec![
+            P::Str("갑법".into()),
+            P::Str("을법".into()),
+            P::Str("갑법".into()),
+            P::Str("".into()),
+        ]);
+        assert_ne!(csig, unmarked, "표지가 있어야 서명이 갈린다");
+        assert_ne!(csig, pre_pr, "pre-PR 서명과 달라야 한다");
+
+        let dir = std::env::temp_dir().join(format!("klaw_recpkl_fams_sig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ver = ver_of(r#"["V1","R1",false]"#).unwrap();
+        let st = serde_json::json!({
+            "unit": [["text", 3]], "level": [], "mod": [], "rule": [], "fail": [],
+            "tail": [], "at": [], "tags": [], "expired": [], "total": 1
+        });
+        let recs = Records {
+            norms: vec![serde_json::json!({"fam": "갑법", "act": "지급"})],
+            qtys: vec![],
+            defs: vec![],
+            typing: vec![],
+            dls: vec![],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        };
+
+        // 표지 없는 서명으로 쓴 캐시는 새 ctx_sig 로 미스 → 재분석(과소 무효화 없음).
+        write_rec(&dir, &ver, &law, unmarked.clone(), &st, &recs).unwrap();
+        assert!(
+            read_rec(&dir, &ver, &law, &csig).unwrap().is_none(),
+            "표지 없는 구 서명 캐시가 새 ctx_sig 로 재사용되면 안 된다"
+        );
+        // pre-PR 원본 서명으로 쓴 캐시도 미스.
+        write_rec(&dir, &ver, &law, pre_pr.clone(), &st, &recs).unwrap();
+        assert!(
+            read_rec(&dir, &ver, &law, &csig).unwrap().is_none(),
+            "pre-PR 서명 캐시가 새 ctx_sig 로 재사용되면 안 된다"
+        );
+        // 새 표지 서명으로 쓴 캐시는 히트.
+        write_rec(&dir, &ver, &law, csig.clone(), &st, &recs).unwrap();
+        assert!(read_rec(&dir, &ver, &law, &csig).unwrap().is_some(), "새 ctx_sig 캐시는 히트해야 한다");
+
+        // 음성 대조: fams 없는 문서는 종전과 같은 8-튜플(표지 없음) → 과잉 무효화 없음.
+        let plain = serde_json::json!({
+            "id": "TERM98", "name": "용어 문서", "kind": "용어", "org": "",
+            "doc": "lstrm", "level": 9, "articles": [], "sha256": "deadbeef"
+        });
+        assert_eq!(
+            ctx_sig(&plain, None, None).unwrap(),
+            P::Tuple(vec![
+                P::Str("TERM98".into()),
+                P::Int(9),
+                P::Tuple(vec![]),
+                P::Tuple(vec![]),
+                P::Tuple(vec![]),
+                P::Str("lstrm".into()),
+                P::None,
+                P::Tuple(vec![]),
+            ]),
+            "fams 없는 문서 서명은 그대로여야 한다"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
