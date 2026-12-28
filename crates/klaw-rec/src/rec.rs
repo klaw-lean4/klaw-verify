@@ -307,8 +307,8 @@ pub struct Ctx {
 
 /// 보조 문서의 `fams` (가족 목록). 결정례(Case 60종)는 개별 사건 처분이므로 인용 법령
 /// 이름으로 타 사건끼리 한 fam 에 묶지 않는다 (#493, Discussions #487).
-/// 중복·빈 원소는 이중 계수·빈 fam 그룹을 만들므로 한 번만 남기고, 남는 값이 없으면
-/// 팬아웃 없이 문서 fam 하나로 간다 (#20, INV-02).
+/// 중복·빈 원소(공백만 있는 값 포함)는 이중 계수·빈 fam 그룹을 만들므로 한 번만 남기고,
+/// 남는 값이 없으면 팬아웃 없이 문서 fam 하나로 간다 (#20, INV-02).
 fn parse_fams(l: &Value, doc: &str) -> R<Option<Vec<String>>> {
     if klaw_xml::kdocs::is_case_kind(doc) {
         return Ok(None);
@@ -318,7 +318,7 @@ fn parse_fams(l: &Value, doc: &str) -> R<Option<Vec<String>>> {
             let mut v: Vec<String> = Vec::with_capacity(a.len());
             for x in a {
                 let f = as_s(x)?.to_string();
-                if !f.is_empty() && !v.contains(&f) {
+                if !f.trim().is_empty() && !v.contains(&f) {
                     v.push(f);
                 }
             }
@@ -2726,14 +2726,20 @@ mod tests {
             v.sort();
             v
         };
-        // 양성: 중복·빈 fams 원소는 한 번만, 빈 값은 버린다 (이중 계수 금지 INV-02).
+        // 양성: 중복·빈 fams 원소(공백만 있는 "  " 포함)는 한 번만, 빈 값은 버린다 (이중 계수 금지 INV-02).
         let law = json!({
             "id": "TERM99", "name": "용어 문서", "kind": "용어", "org": "",
             "doc": "lstrm", "level": 9,
-            "fams": ["갑법", "을법", "갑법", ""],
+            "fams": ["갑법", "을법", "갑법", "", "  "],
             "articles": []
         });
         let ctx = law_ctx(&law, None, None).unwrap();
+        assert_eq!(
+            ctx.fams.as_deref(),
+            Some(&["갑법".to_string(), "을법".to_string()][..]),
+            "공백만 있는 fams 원소는 버려야 한다: {:?}",
+            ctx.fams
+        );
         let recs = law_records(&law, &rows, &ctx, None).unwrap();
         assert_eq!(fams_of(&recs.norms), ["갑법", "을법"], "norms: {:?}", recs.norms);
         assert_eq!(fams_of(&recs.defs), ["갑법", "을법"], "defs: {:?}", recs.defs);
@@ -2758,8 +2764,43 @@ mod tests {
         assert_eq!(fams_of(&precs.defs), ["TERM98"], "defs: {:?}", precs.defs);
         assert!(precs.qtys.iter().all(|r| r["fam"] == "TERM98"), "qtys: {:?}", precs.qtys);
         assert!(precs.dls.iter().all(|r| r["fam"] == "TERM98"), "dls: {:?}", precs.dls);
+        assert_eq!(recs.norms.len(), precs.norms.len() * 2, "norm 팬아웃 배수");
+        assert_eq!(recs.defs.len(), precs.defs.len() * 2, "def 팬아웃 배수");
         assert_eq!(recs.qtys.len(), precs.qtys.len() * 2, "qty 팬아웃 배수");
         assert_eq!(recs.dls.len(), precs.dls.len() * 2, "dl 팬아웃 배수");
+        // 주문 절(`art == 100_000_000`)은 네 행 종류 모두 팬아웃하지 않고 문서 fam 한 벌만 낸다.
+        // 같은 행을 일반 art(2000/3000/4000)로 넣은 위 양성 대조와 짝을 이룬다 (INV-10).
+        let sentinel_rows: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["art"] = json!(100_000_000);
+                r
+            })
+            .collect();
+        let srecs = law_records(&law, &sentinel_rows, &ctx, None).unwrap();
+        let sprecs = law_records(&plain, &sentinel_rows, &pctx, None).unwrap();
+        for (kind, fanned, single) in [
+            ("norms", &srecs.norms, &sprecs.norms),
+            ("defs", &srecs.defs, &sprecs.defs),
+            ("qtys", &srecs.qtys, &sprecs.qtys),
+            ("dls", &srecs.dls, &sprecs.dls),
+        ] {
+            assert!(!fanned.is_empty(), "art=100_000_000 {kind} 가 비면 공허하다 (INV-03)");
+            assert!(!single.is_empty(), "art=100_000_000 {kind} 대조 행이 비면 공허하다 (INV-03)");
+            assert_eq!(
+                fanned.len(),
+                single.len(),
+                "art=100_000_000 {kind} 는 팬아웃하면 안 된다: {:?}",
+                fanned
+            );
+            assert!(
+                fanned.iter().all(|r| r["fam"] == "TERM99"),
+                "art=100_000_000 {kind} 는 문서 fam 이어야 한다: {:?}",
+                fanned
+            );
+            assert!(single.iter().all(|r| r["fam"] == "TERM98"), "art=100_000_000 {kind} 대조: {:?}", single);
+        }
     }
 
     #[test]
