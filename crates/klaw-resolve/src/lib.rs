@@ -1304,7 +1304,8 @@ impl Ctx {
         }
     }
 
-    /// `lookup_law(byname_id, fold_id, name, src_org, byname_orgs)`: 정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키. 빈 이름은 None.
+    /// 정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키. 빈 이름은 None.
+    /// 서로 다른 id 의 동명(`ambiguous_names`)은 기관이 한 id 로 갈릴 때만 해소된다.
     pub fn lookup_law(&self, name: &str) -> Option<&String> {
         self.lookup_law_for(name, "")
     }
@@ -6871,6 +6872,11 @@ mod tests {
         ctx.add(&mk("ORD_BUSAN", "행정기구 설치 조례", "부산광역시"));
         ctx.add(&mk("LAW_DUP", "중복기록법", "어느기관"));
         ctx.add(&mk("LAW_DUP", "중복기록법", "어느기관"));
+        ctx.add(&mk("LAW_DUP_ORG", "기관상이중복법", "서울특별시"));
+        ctx.add(&mk("LAW_DUP_ORG", "기관상이중복법", "부산광역시"));
+        ctx.add(&mk("LAW_MIX_A", "혼합중복법", "어느기관"));
+        ctx.add(&mk("LAW_MIX_A", "혼합중복법", "어느기관"));
+        ctx.add(&mk("LAW_MIX_B", "혼합중복법", "다른기관"));
         ctx.finish();
         assert_eq!(
             ctx.lookup_law(&norm("유일법")).map(String::as_str),
@@ -6887,6 +6893,35 @@ mod tests {
                 .map(String::as_str),
             Some("LAW_DUP")
         );
+        // 같은 id 중복은 기관이 비었거나 맞지 않아도 모호하지 않다. 이 단언이
+        // 없으면 distinct-id 조건을 지워도 기관 일치 조회가 중복 제거로 통과한다.
+        assert_eq!(
+            ctx.lookup_law(&norm("중복기록법")).map(String::as_str),
+            Some("LAW_DUP")
+        );
+        assert_eq!(
+            ctx.lookup_law_for(&norm("중복기록법"), "다른기관")
+                .map(String::as_str),
+            Some("LAW_DUP")
+        );
+        // 같은 id 가 기관만 다르게 중복돼도 대상은 하나로 정해지므로 해소된다.
+        assert_eq!(
+            ctx.lookup_law(&norm("기관상이중복법")).map(String::as_str),
+            Some("LAW_DUP_ORG")
+        );
+        assert_eq!(
+            ctx.lookup_law_for(&norm("기관상이중복법"), "대전광역시")
+                .map(String::as_str),
+            Some("LAW_DUP_ORG")
+        );
+        // 같은 id 중복이 섞인 동명도 기관이 한 id 로 갈리면 해소되고,
+        // 기관 없이는 서로 다른 id 가 남아 해소되지 않는다.
+        assert_eq!(
+            ctx.lookup_law_for(&norm("혼합중복법"), "어느기관")
+                .map(String::as_str),
+            Some("LAW_MIX_A")
+        );
+        assert_eq!(ctx.lookup_law(&norm("혼합중복법")), None);
     }
 
     #[test]
