@@ -1009,7 +1009,8 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
     }
     // 상대 경로(바이트, `/` 구분) 집합으로 모은다. 같은 정규 파일(canonical)에
     // 별칭 여러 개로 닿으면 닿은 상대 경로를 전부 남긴다.
-    let mut dirs: std::collections::BTreeSet<Vec<u8>> = Default::default();
+    // (상대 경로, 순환 절단된 조상 별칭이면 그 조상의 상대 경로)
+    let mut dirs: std::collections::BTreeSet<(Vec<u8>, Option<Vec<u8>>)> = Default::default();
     let mut files: std::collections::BTreeMap<
         PathBuf,
         (std::collections::BTreeSet<Vec<u8>>, [u8; 32]),
@@ -1017,8 +1018,8 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
     // (실제 경로, 상대 경로, 조상 canonical 집합) — 별칭 디렉터리는 조상이
     // 아닐 때만 내려가 순환을 끊되, 별칭 이름 자체는 dirs 에 남긴다.
     let root_canon = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
-    let mut stack: Vec<(PathBuf, Vec<u8>, Vec<PathBuf>)> =
-        vec![(PathBuf::from(p), Vec::new(), vec![root_canon])];
+    let mut stack: Vec<(PathBuf, Vec<u8>, Vec<(PathBuf, Vec<u8>)>)> =
+        vec![(PathBuf::from(p), Vec::new(), vec![(root_canon, Vec::new())])];
     let mut expansions = 0usize;
     while let Some((dir, rel, ancestors)) = stack.pop() {
         expansions += 1;
@@ -1040,13 +1041,21 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
             child_rel.extend_from_slice(e.file_name().as_encoded_bytes());
             let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if m.is_dir() {
-                dirs.insert(child_rel.clone());
                 let canon = std::fs::canonicalize(&path)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
-                if !ancestors.contains(&canon) {
-                    let mut next = ancestors.clone();
-                    next.push(canon);
-                    stack.push((path, child_rel, next));
+                // 조상을 가리키는 별칭은 순환이라 내려가지 않되, 어느 조상을
+                // 가리키는지를 기록한다: 빈 디렉터리나 다른 조상 별칭과
+                // 같은 서명으로 접히면 안 된다 (PR #114 nb-1).
+                match ancestors.iter().find(|(a, _)| *a == canon) {
+                    Some((_, ancestor_rel)) => {
+                        dirs.insert((child_rel, Some(ancestor_rel.clone())));
+                    }
+                    None => {
+                        dirs.insert((child_rel.clone(), None));
+                        let mut next = ancestors.clone();
+                        next.push((canon, child_rel.clone()));
+                        stack.push((path, child_rel, next));
+                    }
                 }
             } else if m.is_file() {
                 let canon = std::fs::canonicalize(&path)
@@ -1070,8 +1079,12 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
     }
     framed(h, b"path:dir", p.as_bytes());
     h.update((dirs.len() as u64).to_le_bytes());
-    for rel in &dirs {
+    for (rel, ancestor_rel) in &dirs {
         framed(h, b"dir-entry", rel);
+        match ancestor_rel {
+            Some(a) => framed(h, b"dir-alias-target", a),
+            None => framed(h, b"dir-plain", &[]),
+        }
     }
     // 파일은 이름 집합 순으로 정렬해 넣는다 (canonical 순서는 기계마다 다를 수 있다).
     let mut file_entries: Vec<&(std::collections::BTreeSet<Vec<u8>>, [u8; 32])> =
@@ -1114,6 +1127,10 @@ pub fn opt_sig(
             match std::fs::read(p) {
                 Ok(bytes) => framed(&mut h, b"content", &Sha256::digest(&bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // 깨진 심볼릭 링크는 부재가 아니라 설정 오류다 (PR #114 nb-2).
+                    if std::fs::symlink_metadata(p).is_ok() {
+                        return Err(format!("knp {p}: {e}"));
+                    }
                     framed(&mut h, b"content:missing", &[])
                 }
                 Err(e) => return Err(format!("knp {p}: {e}")),

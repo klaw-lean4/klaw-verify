@@ -67,6 +67,10 @@ pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
     match std::fs::read(ksem_dir.join("_ksem_fast.c")) {
         Ok(b) => framed(&mut h, b"_ksem_fast.c:present", &b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 깨진 심볼릭 링크는 부재가 아니라 설정 오류다 (PR #114 nb-2).
+            if std::fs::symlink_metadata(ksem_dir.join("_ksem_fast.c")).is_ok() {
+                return Err(e);
+            }
             framed(&mut h, b"_ksem_fast.c:absent", &[])
         }
         Err(e) => return Err(e),
