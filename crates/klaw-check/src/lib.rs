@@ -700,8 +700,9 @@ pub struct Art {
 }
 
 /// 부칙 범위 전개 상한 (#24). 실제 법령의 조문 수와 한 조의 항·호 수를
-/// 넉넉히 넘되 손상 입력의 무제한 전개는 막는다. 상한을 넘는 범위는
-/// 중간 단위를 침묵 절단하지 않고 명시 오류로 거부한다.
+/// 넉넉히 넘되 손상 입력의 무제한 전개는 막는다. 상한은 끝점을 포함한
+/// 전개 개수 기준이며 (#127 N3), 상한을 넘는 범위는 중간 단위를 침묵
+/// 절단하지 않고 명시 오류로 거부한다.
 const MAX_ADDENDUM_ART_RANGE: i64 = 10_000;
 const MAX_ADDENDUM_SUB_RANGE: i64 = 1_000;
 
@@ -1289,90 +1290,92 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         }
                     });
                 let m1 = m.get(1).unwrap().as_str();
-                let mut cur_art: Option<(Code, Option<i64>, i64, bool)> = None;
+                // 조 본번호와 가지번호를 함께 들고 다닌다. 가지조 끝점 범위에서도
+                // 중간 plain 조를 전개해야 하기 때문이다 (#127 B1).
+                let mut cur_art: Option<(Code, Option<i64>, Option<i64>)> = None;
                 let mut cur_pn = String::new();
                 let mut cur_item_s = String::new();
                 let mut prev_unit: Option<(
                     usize,
                     Code,
                     Option<i64>,
-                    i64,
-                    bool,
+                    Option<i64>,
                     String,
                     String,
                     String,
                 )> = None;
                 for am in add_unit_rx().captures_iter(m1) {
                     let am0 = am.get(0).unwrap();
-                    let (code, cur_main, cur_branch, plain_art, pn, item_s, mok_s) =
-                        if let Some(g1) = am.get(1)
-                    {
-                        let main_s = g1.as_str();
-                        let sub_s = am.get(2).map_or("", |x| x.as_str());
-                        let pn = am.get(3).map_or("", |x| x.as_str()).to_string();
-                        let item_s = match (am.get(4), am.get(5)) {
-                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
-                            (Some(i), None) => i.as_str().to_string(),
-                            _ => String::new(),
-                        };
-                        let mok_s = am.get(6).map_or("", |x| x.as_str()).to_string();
-                        let code = artnum(main_s, sub_s)?;
-                        // 가지조(제5조의2) 끝점도 조 범위 전개 대상이다 (#24 blk).
-                        // 항·호·목이 붙은 단위만 조 범위에서 제외한다.
-                        let plain_art = pn.is_empty() && item_s.is_empty() && mok_s.is_empty();
-                        let cm = main_s.parse::<i64>().ok();
-                        let cb = if sub_s.is_empty() {
-                            0
+                    let (code, cur_main, cur_sub, pn, item_s, mok_s) =
+                        if let Some(g1) = am.get(1) {
+                            let main_s = g1.as_str();
+                            let sub_s = am.get(2).map_or("", |x| x.as_str());
+                            let pn = am.get(3).map_or("", |x| x.as_str()).to_string();
+                            let item_s = match (am.get(4), am.get(5)) {
+                                (Some(i), Some(ib)) => {
+                                    format!("{}의{}", i.as_str(), ib.as_str())
+                                }
+                                (Some(i), None) => i.as_str().to_string(),
+                                _ => String::new(),
+                            };
+                            let mok_s = am.get(6).map_or("", |x| x.as_str()).to_string();
+                            let code = artnum(main_s, sub_s)?;
+                            let cm = main_s.parse::<i64>().ok();
+                            let cs = if sub_s.is_empty() {
+                                Some(0)
+                            } else {
+                                sub_s.parse::<i64>().ok()
+                            };
+                            cur_art = Some((code.clone(), cm, cs));
+                            cur_pn = pn.clone();
+                            cur_item_s = item_s.clone();
+                            (code, cm, cs, pn, item_s, mok_s)
+                        } else if let Some(g7) = am.get(7) {
+                            let Some((ref c, cm, cs)) = cur_art else {
+                                continue;
+                            };
+                            let pn = g7.as_str().to_string();
+                            let item_s = match (am.get(8), am.get(9)) {
+                                (Some(i), Some(ib)) => {
+                                    format!("{}의{}", i.as_str(), ib.as_str())
+                                }
+                                (Some(i), None) => i.as_str().to_string(),
+                                _ => String::new(),
+                            };
+                            let mok_s = am.get(10).map_or("", |x| x.as_str()).to_string();
+                            cur_pn = pn.clone();
+                            cur_item_s = item_s.clone();
+                            (c.clone(), cm, cs, pn, item_s, mok_s)
+                        } else if let Some(g11) = am.get(11) {
+                            let Some((ref c, cm, cs)) = cur_art else {
+                                continue;
+                            };
+                            let item_s = match (Some(g11), am.get(12)) {
+                                (Some(i), Some(ib)) => {
+                                    format!("{}의{}", i.as_str(), ib.as_str())
+                                }
+                                (Some(i), None) => i.as_str().to_string(),
+                                _ => String::new(),
+                            };
+                            let mok_s = am.get(13).map_or("", |x| x.as_str()).to_string();
+                            cur_item_s = item_s.clone();
+                            (c.clone(), cm, cs, cur_pn.clone(), item_s, mok_s)
+                        } else if let Some(g14) = am.get(14) {
+                            let Some((ref c, cm, cs)) = cur_art else {
+                                continue;
+                            };
+                            let mok_s = g14.as_str().to_string();
+                            (
+                                c.clone(),
+                                cm,
+                                cs,
+                                cur_pn.clone(),
+                                cur_item_s.clone(),
+                                mok_s,
+                            )
                         } else {
-                            sub_s.parse::<i64>().unwrap_or(i64::MAX)
-                        };
-                        cur_art = Some((code.clone(), cm, cb, plain_art));
-                        cur_pn = pn.clone();
-                        cur_item_s = item_s.clone();
-                        (code, cm, cb, plain_art, pn, item_s, mok_s)
-                    } else if let Some(g7) = am.get(7) {
-                        let Some((ref c, _, _, _)) = cur_art else {
                             continue;
                         };
-                        let pn = g7.as_str().to_string();
-                        let item_s = match (am.get(8), am.get(9)) {
-                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
-                            (Some(i), None) => i.as_str().to_string(),
-                            _ => String::new(),
-                        };
-                        let mok_s = am.get(10).map_or("", |x| x.as_str()).to_string();
-                        cur_pn = pn.clone();
-                        cur_item_s = item_s.clone();
-                        (c.clone(), None, 0, false, pn, item_s, mok_s)
-                    } else if let Some(g11) = am.get(11) {
-                        let Some((ref c, _, _, _)) = cur_art else {
-                            continue;
-                        };
-                        let item_s = match (Some(g11), am.get(12)) {
-                            (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
-                            (Some(i), None) => i.as_str().to_string(),
-                            _ => String::new(),
-                        };
-                        let mok_s = am.get(13).map_or("", |x| x.as_str()).to_string();
-                        cur_item_s = item_s.clone();
-                        (c.clone(), None, 0, false, cur_pn.clone(), item_s, mok_s)
-                    } else if let Some(g14) = am.get(14) {
-                        let Some((ref c, _, _, _)) = cur_art else {
-                            continue;
-                        };
-                        let mok_s = g14.as_str().to_string();
-                        (
-                            c.clone(),
-                            None,
-                            0,
-                            false,
-                            cur_pn.clone(),
-                            cur_item_s.clone(),
-                            mok_s,
-                        )
-                    } else {
-                        continue;
-                    };
                     let q = *qi.get_or_insert_with(|| {
                         ad.quotes.push(prefix_chars(sent, 120).to_string());
                         (ad.quotes.len() - 1) as u32
@@ -1381,8 +1384,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         pe,
                         ref p_code,
                         p_main,
-                        p_branch,
-                        p_plain,
+                        p_sub,
                         ref p_pn,
                         ref p_item,
                         ref p_mok,
@@ -1393,137 +1395,387 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                             matches!(sep, "부터" | "내지" | "~" | "∼" | "～" | "–" | "—" | "-")
                                 || (sep == "에서" && strip(&m1[am0.end()..]).starts_with("까지"));
                         if is_rng {
-                            if p_plain && plain_art {
-                                let (Some(pm), Some(cm)) = (p_main, cur_main) else {
-                                    return Err(
-                                        "부칙 조 범위 끝점 번호가 너무 커서 전개할 수 없다"
-                                            .to_string(),
-                                    );
-                                };
-                                if (cm, cur_branch) < (pm, p_branch) {
-                                    return Err(format!(
-                                        "부칙 조 범위가 역방향이다: {}부터 {}까지",
-                                        artlabel(p_code),
-                                        artlabel(&code)
-                                    ));
-                                }
-                                if cm - pm > MAX_ADDENDUM_ART_RANGE
-                                    || (pm == cm
-                                        && cur_branch - p_branch > MAX_ADDENDUM_ART_RANGE)
-                                {
-                                    return Err(format!(
-                                        "부칙 조 범위 전개 상한 초과: {}부터 {}까지 (허용 폭 {MAX_ADDENDUM_ART_RANGE} 이하)",
-                                        artlabel(p_code),
-                                        artlabel(&code)
-                                    ));
-                                }
-                                if cm > i64::MAX / 1000 - 1 {
-                                    return Err(format!(
-                                        "부칙 조 범위 끝점 번호가 너무 크다: {}부터 {}까지",
-                                        artlabel(p_code),
-                                        artlabel(&code)
-                                    ));
-                                }
-                                // 끝점 사이에 엄격히 끼는 본조를 전개한다. 가지조
-                                // 끝점(제2조~제5조의2)이면 제3·4·5조가 중간이다.
-                                // 다른 본조의 가지조 중간(제3조의2 등)은 범위만으로
-                                // 존재를 열거할 수 없어 끝점 등록으로 남긴다.
-                                let mut mids: Vec<Code> = Vec::new();
-                                if pm == cm {
-                                    for b in (p_branch + 1)..cur_branch {
-                                        mids.push(Code::S(pm * 1000 + b));
-                                    }
-                                } else {
-                                    for n in pm..=cm {
-                                        if (pm, p_branch) < (n, 0)
-                                            && (n, 0) < (cm, cur_branch)
-                                        {
-                                            mids.push(Code::S(n * 1000));
-                                        }
-                                    }
-                                }
-                                for mid in mids {
+                            // 범위 전개 (#127): 끝점이 가지조·가지호여도 열거 가능한
+                            // 중간 plain 단위는 전부 전개하고, 역방향 범위와 상한
+                            // 초과(끝점 포함 개수 기준)는 명시 오류로 거부한다.
+                            // 범위만으로 열거할 수 없는 잔여(중간 가지조·가지호,
+                            // 시작 단위 뒤의 하위 단위 개수)는 전개 대상이 아니며
+                            // 이 주석으로 명시한다. 침묵 절단으로 숨기지 않는다.
+                            macro_rules! reg_date {
+                                ($c:expr, $pn:expr, $it:expr, $mk:expr) => {
                                     if let Some(d) = dm {
                                         ad.dates
-                                            .entry((
-                                                mid.clone(),
-                                                String::new(),
-                                                String::new(),
-                                                String::new(),
-                                            ))
+                                            .entry(($c, $pn, $it, $mk))
                                             .or_default()
                                             .insert(d.to_string());
                                     }
+                                };
+                            }
+                            macro_rules! reg_art {
+                                ($main:expr, $sub:expr) => {{
+                                    let mid = artnum(
+                                        &$main.to_string(),
+                                        &if $sub == 0 {
+                                            String::new()
+                                        } else {
+                                            $sub.to_string()
+                                        },
+                                    )?;
+                                    reg_date!(
+                                        mid.clone(),
+                                        String::new(),
+                                        String::new(),
+                                        String::new()
+                                    );
                                     if seen_refs.insert(mid.clone()) {
                                         ad.refs.push((mid, q));
                                     }
+                                }};
+                            }
+                            let parse_item = |s: &str| -> Option<(i64, i64)> {
+                                if let Some((a, b)) = s.split_once('의') {
+                                    Some((a.parse().ok()?, b.parse().ok()?))
+                                } else {
+                                    Some((s.parse().ok()?, 0))
                                 }
-                            } else if *p_code == code && p_mok.is_empty() && mok_s.is_empty() {
-                                if p_item.is_empty() && item_s.is_empty() {
-                                    if let (Ok(pp), Ok(cp)) =
-                                        (p_pn.parse::<i64>(), pn.parse::<i64>())
-                                    {
-                                        if cp < pp {
-                                            return Err(format!(
-                                                "부칙 항 범위가 역방향이다: {}제{pp}항부터 제{cp}항까지",
-                                                artlabel(&code)
-                                            ));
-                                        }
-                                        if cp > pp {
-                                            if cp - pp > MAX_ADDENDUM_SUB_RANGE {
-                                                return Err(format!(
-                                                    "부칙 항 범위 전개 상한 초과: {}제{pp}항부터 제{cp}항까지 (허용 폭 {MAX_ADDENDUM_SUB_RANGE} 이하)",
-                                                    artlabel(&code)
-                                                ));
-                                            }
-                                            if let Some(d) = dm {
-                                                for mp in (pp + 1)..cp {
-                                                    ad.dates
-                                                        .entry((
-                                                            code.clone(),
-                                                            mp.to_string(),
-                                                            String::new(),
-                                                            String::new(),
-                                                        ))
-                                                        .or_default()
-                                                        .insert(d.to_string());
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if *p_pn == pn {
-                                    if let (Ok(pi), Ok(ci)) =
-                                        (p_item.parse::<i64>(), item_s.parse::<i64>())
-                                    {
-                                        if ci < pi {
-                                            return Err(format!(
-                                                "부칙 호 범위가 역방향이다: {}제{pn}항제{pi}호부터 제{ci}호까지",
-                                                artlabel(&code)
-                                            ));
-                                        }
-                                        if ci > pi {
-                                            if ci - pi > MAX_ADDENDUM_SUB_RANGE {
-                                                return Err(format!(
-                                                    "부칙 호 범위 전개 상한 초과: {}제{pn}항제{pi}호부터 제{ci}호까지 (허용 폭 {MAX_ADDENDUM_SUB_RANGE} 이하)",
-                                                    artlabel(&code)
-                                                ));
-                                            }
-                                            if let Some(d) = dm {
-                                                for mi in (pi + 1)..ci {
-                                                    ad.dates
-                                                        .entry((
-                                                            code.clone(),
-                                                            pn.clone(),
-                                                            mi.to_string(),
-                                                            String::new(),
-                                                        ))
-                                                        .or_default()
-                                                        .insert(d.to_string());
-                                                }
-                                            }
-                                        }
+                            };
+                            let item_label = |(m, b): (i64, i64)| -> String {
+                                if b == 0 {
+                                    format!("제{m}호")
+                                } else {
+                                    format!("제{m}호의{b}")
+                                }
+                            };
+                            let unit_label = |c: &Code,
+                                              pn: &str,
+                                              item: &str,
+                                              mok: &str|
+                             -> String {
+                                let mut out = artlabel(c);
+                                if !pn.is_empty() {
+                                    out.push_str(&format!("제{pn}항"));
+                                }
+                                if !item.is_empty() {
+                                    if let Some(it) = parse_item(item) {
+                                        out.push_str(&item_label(it));
                                     }
                                 }
+                                if !mok.is_empty() {
+                                    out.push_str(&format!("{mok}목"));
+                                }
+                                out
+                            };
+                            let (Some(pm), Some(ps), Some(cm), Some(cs)) =
+                                (p_main, p_sub, cur_main, cur_sub)
+                            else {
+                                return Err(
+                                    "부칙 범위 전개 불가: 조 번호가 너무 큼".to_string()
+                                );
+                            };
+                            let pn_num = |s: &str| -> Result<i64, String> {
+                                if s.is_empty() {
+                                    Ok(0)
+                                } else {
+                                    s.parse::<i64>().map_err(|_| {
+                                        "부칙 범위 전개 불가: 항 번호가 너무 큼".to_string()
+                                    })
+                                }
+                            };
+                            let item_num = |s: &str| -> Result<(i64, i64), String> {
+                                if s.is_empty() {
+                                    Ok((0, 0))
+                                } else {
+                                    parse_item(s).ok_or_else(|| {
+                                        "부칙 범위 전개 불가: 호 번호가 너무 큼".to_string()
+                                    })
+                                }
+                            };
+                            let mok_num = |s: &str| -> i64 {
+                                GANADA
+                                    .iter()
+                                    .position(|&g| g == s)
+                                    .map(|i| i as i64 + 1)
+                                    .unwrap_or(0)
+                            };
+                            let p_pn_n = pn_num(p_pn)?;
+                            let c_pn_n = pn_num(&pn)?;
+                            let p_item_n = item_num(p_item)?;
+                            let c_item_n = item_num(&item_s)?;
+                            let p_mok_n = mok_num(p_mok);
+                            let c_mok_n = mok_num(&mok_s);
+                            // 역방향 범위는 손상·오타 입력으로 보고 fail-closed (#127 N1).
+                            let p_key = (pm, ps, p_pn_n, p_item_n.0, p_item_n.1, p_mok_n);
+                            let c_key = (cm, cs, c_pn_n, c_item_n.0, c_item_n.1, c_mok_n);
+                            if c_key < p_key {
+                                return Err(format!(
+                                    "부칙 범위 역방향 거부: {}부터 {}까지",
+                                    unit_label(p_code, p_pn, p_item, p_mok),
+                                    unit_label(&code, &pn, &item_s, &mok_s)
+                                ));
+                            }
+                            // 끝 단위 앞의 형제 단위 전개 (항/호/목 접두).
+                            macro_rules! expand_para_prefix {
+                                () => {{
+                                    if c_pn_n > MAX_ADDENDUM_SUB_RANGE {
+                                        return Err(format!(
+                                            "부칙 항 범위 전개 상한 초과: {}제1항부터 제{c_pn_n}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                            artlabel(&code)
+                                        ));
+                                    }
+                                    for mp in 1..c_pn_n {
+                                        reg_date!(
+                                            code.clone(),
+                                            mp.to_string(),
+                                            String::new(),
+                                            String::new()
+                                        );
+                                    }
+                                }};
+                            }
+                            macro_rules! expand_mok_prefix {
+                                () => {{
+                                    if !mok_s.is_empty() {
+                                        for i in 0..(c_mok_n - 1) {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                item_s.clone(),
+                                                GANADA[i as usize].to_string()
+                                            );
+                                        }
+                                    }
+                                }};
+                            }
+                            macro_rules! expand_item_prefix {
+                                () => {{
+                                    if !item_s.is_empty() {
+                                        let plain_before = c_item_n.0 - 1
+                                            + if c_item_n.1 > 0 { 1 } else { 0 };
+                                        if plain_before + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                            return Err(format!(
+                                                "부칙 호 범위 전개 상한 초과: {}제1호부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                                artlabel(&code),
+                                                item_label(c_item_n)
+                                            ));
+                                        }
+                                        for mi in 1..c_item_n.0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                mi.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                        if c_item_n.1 > 0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                c_item_n.0.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                    }
+                                    expand_mok_prefix!();
+                                }};
+                            }
+                            let p_art_level =
+                                p_pn.is_empty() && p_item.is_empty() && p_mok.is_empty();
+                            let c_art_level =
+                                pn.is_empty() && item_s.is_empty() && mok_s.is_empty();
+                            // 중간 조 전개: 같은 본번호면 중간 가지조, 다르면 중간
+                            // plain 조와 (끝점이 가지조면) 끝 본번호 plain 조까지.
+                            macro_rules! expand_middle_arts {
+                                () => {{
+                                    let middles: i128 = if pm == cm {
+                                        (cs - ps.max(1) - 1).max(0) as i128
+                                    } else {
+                                        (cm - pm - 1) as i128
+                                            + if cs > 0 { 1 } else { 0 }
+                                    };
+                                    if middles + 2 > MAX_ADDENDUM_ART_RANGE as i128 {
+                                        return Err(format!(
+                                            "부칙 조 범위 전개 상한 초과: {}부터 {}까지 (상한 {MAX_ADDENDUM_ART_RANGE}개)",
+                                            artlabel(p_code),
+                                            artlabel(&code)
+                                        ));
+                                    }
+                                    if pm == cm {
+                                        for s in (ps.max(1) + 1)..cs {
+                                            reg_art!(cm, s);
+                                        }
+                                    } else {
+                                        for n in (pm + 1)..cm {
+                                            reg_art!(n, 0);
+                                        }
+                                        if cs > 0 {
+                                            reg_art!(cm, 0);
+                                        }
+                                    }
+                                }};
+                            }
+                            if p_art_level && c_art_level {
+                                expand_middle_arts!();
+                            } else if *p_code == code {
+                                if !p_pn.is_empty()
+                                    && !pn.is_empty()
+                                    && p_item.is_empty()
+                                    && item_s.is_empty()
+                                    && p_mok.is_empty()
+                                    && mok_s.is_empty()
+                                {
+                                    if c_pn_n - p_pn_n + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                        return Err(format!(
+                                            "부칙 항 범위 전개 상한 초과: {}제{p_pn_n}항부터 제{c_pn_n}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                            artlabel(&code)
+                                        ));
+                                    }
+                                    for mp in (p_pn_n + 1)..c_pn_n {
+                                        reg_date!(
+                                            code.clone(),
+                                            mp.to_string(),
+                                            String::new(),
+                                            String::new()
+                                        );
+                                    }
+                                } else if p_pn == &pn
+                                    && !p_item.is_empty()
+                                    && !item_s.is_empty()
+                                    && p_mok.is_empty()
+                                    && mok_s.is_empty()
+                                {
+                                    // 가지호 끝점 포함 호 범위 (#127 N2).
+                                    let middles: i128 = if p_item_n.0 == c_item_n.0 {
+                                        (c_item_n.1 - p_item_n.1.max(1) - 1).max(0) as i128
+                                    } else {
+                                        (c_item_n.0 - p_item_n.0 - 1) as i128
+                                            + if c_item_n.1 > 0 { 1 } else { 0 }
+                                    };
+                                    if middles + 2 > MAX_ADDENDUM_SUB_RANGE as i128 {
+                                        return Err(format!(
+                                            "부칙 호 범위 전개 상한 초과: {}{}부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                            artlabel(&code),
+                                            item_label(p_item_n),
+                                            item_label(c_item_n)
+                                        ));
+                                    }
+                                    if p_item_n.0 == c_item_n.0 {
+                                        for s in (p_item_n.1.max(1) + 1)..c_item_n.1 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                format!("{}의{s}", c_item_n.0),
+                                                String::new()
+                                            );
+                                        }
+                                    } else {
+                                        for mi in (p_item_n.0 + 1)..c_item_n.0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                mi.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                        if c_item_n.1 > 0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                c_item_n.0.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                    }
+                                } else if p_pn == &pn
+                                    && p_item == &item_s
+                                    && !p_mok.is_empty()
+                                    && !mok_s.is_empty()
+                                {
+                                    // 목 범위: 가나다 순서 중간 목 전개 (#127 N2).
+                                    for i in p_mok_n..(c_mok_n - 1) {
+                                        reg_date!(
+                                            code.clone(),
+                                            pn.clone(),
+                                            item_s.clone(),
+                                            GANADA[i as usize].to_string()
+                                        );
+                                    }
+                                } else if p_pn == &pn
+                                    && !p_item.is_empty()
+                                    && !item_s.is_empty()
+                                    && (!p_mok.is_empty() || !mok_s.is_empty())
+                                {
+                                    // 호를 건너는 목 범위: 중간 호 전체와 끝 호의
+                                    // 끝 목 앞 목을 전개한다. 시작 호의 시작 목
+                                    // 뒤 목 개수는 범위만으로 알 수 없는 잔여다.
+                                    if p_item_n.0 != c_item_n.0 {
+                                        let middles = (c_item_n.0 - p_item_n.0 - 1)
+                                            + if c_item_n.1 > 0 { 1 } else { 0 };
+                                        if middles + 2 > MAX_ADDENDUM_SUB_RANGE {
+                                            return Err(format!(
+                                                "부칙 호 범위 전개 상한 초과: {}{}부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                                artlabel(&code),
+                                                item_label(p_item_n),
+                                                item_label(c_item_n)
+                                            ));
+                                        }
+                                        for mi in (p_item_n.0 + 1)..c_item_n.0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                mi.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                        if c_item_n.1 > 0 {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                c_item_n.0.to_string(),
+                                                String::new()
+                                            );
+                                        }
+                                    }
+                                    expand_mok_prefix!();
+                                } else if !p_pn.is_empty() && !pn.is_empty() && p_pn != &pn {
+                                    // 항을 건너는 범위: 중간 항 전체와 끝 항의
+                                    // 끝 호·목 앞 단위를 전개한다. 시작 항의
+                                    // 시작 단위 뒤 개수는 알 수 없는 잔여다.
+                                    if c_pn_n - p_pn_n + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                        return Err(format!(
+                                            "부칙 항 범위 전개 상한 초과: {}제{p_pn_n}항부터 제{c_pn_n}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                            artlabel(&code)
+                                        ));
+                                    }
+                                    for mp in (p_pn_n + 1)..c_pn_n {
+                                        reg_date!(
+                                            code.clone(),
+                                            mp.to_string(),
+                                            String::new(),
+                                            String::new()
+                                        );
+                                    }
+                                    expand_item_prefix!();
+                                } else if p_art_level {
+                                    expand_para_prefix!();
+                                    expand_item_prefix!();
+                                } else if p_pn == &pn && p_item.is_empty() && !item_s.is_empty() {
+                                    expand_item_prefix!();
+                                } else if p_pn == &pn
+                                    && p_item == &item_s
+                                    && p_mok.is_empty()
+                                    && !mok_s.is_empty()
+                                {
+                                    expand_mok_prefix!();
+                                }
+                                // 그 외 같은 조 상승 범위는 끝점이 등록되며,
+                                // 중간 형제가 없거나 시작 쪽 이후 단위 개수를
+                                // 범위만으로 알 수 없는 경우다 (위 잔여 주석).
+                            } else {
+                                // 교차 조 하위 단위 범위 (#127 N2): 중간 조 전체와
+                                // 끝 조의 끝 단위 앞 항·호·목을 전개한다.
+                                expand_middle_arts!();
+                                expand_para_prefix!();
+                                expand_item_prefix!();
                             }
                         }
                     }
@@ -1536,16 +1788,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                     if seen_refs.insert(code.clone()) {
                         ad.refs.push((code.clone(), q));
                     }
-                    prev_unit = Some((
-                        am0.end(),
-                        code,
-                        cur_main,
-                        cur_branch,
-                        plain_art,
-                        pn,
-                        item_s,
-                        mok_s,
-                    ));
+                    prev_unit = Some((am0.end(), code, cur_main, cur_sub, pn, item_s, mok_s));
                 }
             }
             if let Some(&(_, last_other)) = heads.last() {
@@ -7136,6 +7379,170 @@ mod tests {
                 compact_law(law_in, "20260101", false).is_err(),
                 "역방향·가지조 상한 초과 범위는 명시 오류여야 함: {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn addendum_branch_endpoint_and_sub_ranges_expand_or_fail_closed() {
+        // #127 B1: 가지조 끝점 범위도 중간 plain 조가 결함으로 드러나야 한다.
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의2까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for art in ["2000", "3000", "4000", "5000", "5002"] {
+            assert!(
+                keys.iter().any(|k| k == &format!("addendumDangling:{art}")),
+                "가지조 끝점 범위 중간 조 {art} 결함이 있어야 함: {keys:?}"
+            );
+        }
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조의2부터 제5조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for art in ["2002", "3000", "4000", "5000"] {
+            assert!(
+                keys.iter().any(|k| k == &format!("addendumDangling:{art}")),
+                "가지조 시작 범위 중간 조 {art} 결함이 있어야 함: {keys:?}"
+            );
+        }
+
+        // 같은 본조 가지 범위 중간 가지조 전개, 없는 제N조의1은 합성하지 않는다.
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제5조의2부터 제5조의5까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for art in ["5002", "5003", "5004", "5005"] {
+            assert!(
+                keys.iter().any(|k| k == &format!("addendumDangling:{art}")),
+                "같은 본조 가지 범위 중간 {art} 결함이 있어야 함: {keys:?}"
+            );
+        }
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제2조의2까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        assert!(
+            !keys.iter().any(|k| k == "addendumDangling:2001"),
+            "관행상 없는 제2조의1을 합성하면 안 됨: {keys:?}"
+        );
+
+        // 대조군 (INV-10): 범위 안 조문이 본문에 다 있으면 결함이 없다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE127",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의2까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "articles": [
+                { "code": 2000, "text": "제2조(가) 가." },
+                { "code": 3000, "text": "제3조(나) 나." },
+                { "code": 4000, "text": "제4조(다) 다." },
+                { "code": 5000, "text": "제5조(라) 라." },
+                { "code": 5002, "text": "제5조의2(마) 마." }
+            ],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        assert!(
+            ck.addendum_faults()
+                .iter()
+                .all(|f| f.get("kind").and_then(|v| v.as_str()) != Some("addendumDangling")),
+            "본문에 있는 가지조 끝점 범위 조문은 결함이 아니어야 함"
+        );
+
+        // #127 N2: 가지호 시작·목 범위·교차 조 항 범위의 중간 시행일 전개.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE127B",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": concat!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+                "다만, 제2조제1항제1호의2부터 제10호까지의 개정규정은 2026년 7월 1일부터 시행하고, ",
+                "제3조제1항제1호가목부터 다목까지의 개정규정은 2026년 8월 1일부터 시행하며, ",
+                "제4조제1항부터 제7조제2항까지의 개정규정은 2026년 9월 1일부터 시행한다."
+            ),
+            "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let add = law.add.expect("addendum parsed");
+        for item in ["2", "5", "9"] {
+            assert!(
+                add.dates.contains_key(&(
+                    Code::S(2000),
+                    "1".into(),
+                    item.into(),
+                    String::new()
+                )),
+                "가지호 시작 범위 중간 제{item}호 시행일이 전개되어야 함"
+            );
+        }
+        assert!(
+            !add.dates
+                .contains_key(&(Code::S(2000), "1".into(), "1".into(), String::new())),
+            "제1호의2 앞의 제1호는 범위에 없어야 함"
+        );
+        assert!(
+            add.dates.contains_key(&(
+                Code::S(3000),
+                "1".into(),
+                "1".into(),
+                "나".into()
+            )),
+            "목 범위 중간 나목 시행일이 전개되어야 함"
+        );
+        for art in [5000, 6000] {
+            assert!(
+                add.dates
+                    .contains_key(&(Code::S(art), String::new(), String::new(), String::new())),
+                "교차 조 항 범위 중간 조 {art} 시행일이 전개되어야 함"
+            );
+            assert!(
+                add.refs.iter().any(|(c, _)| *c == Code::S(art)),
+                "교차 조 항 범위 중간 조 {art}가 refs에 있어야 함"
+            );
+        }
+        assert!(
+            add.dates
+                .contains_key(&(Code::S(7000), "1".into(), String::new(), String::new())),
+            "교차 조 항 범위 끝 조 제1항 시행일이 전개되어야 함"
+        );
+
+        // #127 N1/N3: 역방향 범위와 끝점 포함 상한 초과는 명시 오류다.
+        let err_of = |addendum: &str| -> bool {
+            let law_in: LawIn = serde_json::from_value(serde_json::json!({
+                "id": "ADDRANGE127C",
+                "name": "범위시험법",
+                "effective": "20260101",
+                "addendum_date": "20260101",
+                "addendum": addendum,
+                "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+            }))
+            .unwrap();
+            compact_law(law_in, "20260101", false).is_err()
+        };
+        for bad in [
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제100조부터 제2조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제5조의2부터 제2조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제10항부터 제1항까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항제10호부터 제2호까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항제1호다목부터 가목까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            // 끝점 포함 10001개·1001개는 상한 초과다.
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제10002조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항부터 제1001항까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항제1호부터 제1001호까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        ] {
+            assert!(err_of(bad), "명시 오류여야 함: {bad}");
+        }
+        // 대조군: 끝점 포함 상한과 정확히 같으면 허용된다.
+        for good in [
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제10001조까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항부터 제1000항까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항제1호부터 제1000호까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        ] {
+            assert!(!err_of(good), "상한 이내 범위는 허용되어야 함: {good}");
         }
     }
 
