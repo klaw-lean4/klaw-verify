@@ -1215,11 +1215,13 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
         }
     }
     for a in &l.articles {
-        if truthy(&a.deleted) {
+        // 호 목록 표도 단위 스캔과 같은 현행 범위다: 시행 전·no_sem·만료·보조 문서
+        // (`own_name` 삼단비교 포함, #20) 호 표가 문서 이름 기준 세율표로 나가지 않게 한다.
+        if !l.art_live(a) {
             continue;
         }
         for p in &a.paras {
-            if truthy(&p.deleted) || p.items.len() < 2 {
+            if !l.para_live(a, p) || p.items.len() < 2 {
                 continue;
             }
             let Some((rows, failed, step)) = read_items(&p.items)? else { continue };
@@ -1438,6 +1440,27 @@ mod tests {
             formula_text: String::new(),
             rate: None,
         }
+    }
+
+    /// #20: 삼단비교(`own_name`) 호 목록 표는 문서 이름 기준 세율표로 스캔하지 않는다.
+    #[test]
+    fn issue_20_own_name_items_table_is_not_scanned() {
+        let mk = |extra: serde_json::Value| -> Law {
+            let mut v = serde_json::json!({
+                "id": "THD1", "name": "시험법 삼단비교", "kind": "법률",
+                "articles": [{"code": 1000, "text": "제1조 세율", "paras": [{"no": 1, "text": "세율은 다음 각 호와 같다", "items": [
+                    {"no": 1000, "text": "1. 과세표준이 1,000만원 이하인 경우: 100분의 10", "subs": []},
+                    {"no": 2000, "text": "2. 과세표준이 1,000만원 초과인 경우: 100분의 20", "subs": []}
+                ]}]}]
+            });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).expect("law")
+        };
+        let thd = mk(serde_json::json!({"doc": "thdCmp_deleg", "own_name": "시험법"}));
+        assert!(scan_law(&thd).unwrap().is_empty(), "삼단비교 호 표는 스캔하지 않는다");
+        // 양성 대조: 같은 본문의 현행 법령은 호 표가 잡힌다.
+        let live = mk(serde_json::json!({}));
+        assert!(!scan_law(&live).unwrap().is_empty());
     }
 
     #[test]

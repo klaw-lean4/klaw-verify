@@ -259,24 +259,26 @@ pub fn extract_numbers(art: i64, para: i64, item: i64, mok: i64, text: &str, wit
 }
 
 pub fn law_numbers(law: &Law, with_ckey: bool) -> Result<Vec<Num>, ValueError> {
+    // 단위 스캔과 같은 현행 범위만 센다: 삭제뿐 아니라 시행 전·no_sem·만료·보조 문서
+    // (`own_name` 삼단비교 포함, #20) 숫자가 문서 이름 기준 행으로 나가지 않게 한다.
     let mut out = Vec::new();
     for a in &law.articles {
-        if truthy(&a.deleted) {
+        if !law.art_live(a) {
             continue;
         }
         out.extend(extract_numbers(a.code, 0, 0, 0, &a.text, with_ckey)?);
         for p in &a.paras {
-            if truthy(&p.deleted) {
+            if !law.para_live(a, p) {
                 continue;
             }
             out.extend(extract_numbers(a.code, p.no, 0, 0, &p.text, with_ckey)?);
             for it in &p.items {
-                if truthy(&it.deleted) {
+                if !law.item_live(a, p, it) {
                     continue;
                 }
                 out.extend(extract_numbers(a.code, p.no, it.no, 0, &it.text, with_ckey)?);
                 for sb in &it.subs {
-                    if truthy(&sb.deleted) {
+                    if !law.sub_live(a, p, it, sb) {
                         continue;
                     }
                     out.extend(extract_numbers(a.code, p.no, it.no, sb.no, &sb.text, with_ckey)?);
@@ -761,6 +763,25 @@ pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #20: 삼단비교(`own_name`) 숫자는 문서 이름 기준 number_roles 로 나가지 않는다.
+    #[test]
+    fn issue_20_own_name_law_numbers_are_empty() {
+        let law: Law = serde_json::from_value(serde_json::json!({
+            "id": "THD1", "name": "시험법 삼단비교", "kind": "법률",
+            "doc": "thdCmp_deleg", "own_name": "시험법",
+            "articles": [{"code": 1000, "text": "제1조 과태료 100만원", "own_name": "시험법 시행령",
+                "paras": [{"no": 1, "text": "500만원 이하", "items": []}]}]
+        })).expect("law");
+        assert!(law_numbers(&law, false).unwrap().is_empty());
+        // 양성 대조: 같은 본문의 현행 법령은 숫자가 잡힌다.
+        let law: Law = serde_json::from_value(serde_json::json!({
+            "id": "L1", "name": "시험법", "kind": "법률",
+            "articles": [{"code": 1000, "text": "제1조 과태료 100만원",
+                "paras": [{"no": 1, "text": "500만원 이하", "items": []}]}]
+        })).expect("law");
+        assert!(!law_numbers(&law, false).unwrap().is_empty());
+    }
 
     #[test]
     fn citation_item_uses_scaled_code_and_preserves_branch() {
