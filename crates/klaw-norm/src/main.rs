@@ -34,7 +34,29 @@ fn die(msg: &str) -> ! {
     std::process::exit(2);
 }
 
-/// 샤드 파일 목록. 읽기 오류·비UTF-8 이름·빈 접미사·일반 파일이 아닌 항목·같은 파일 중복을 드러낸다 (#758).
+/// 정규 샤드 이름(`{prefix}-NN.jsonl`, NN=00..63)인지 본다. 생산자(`klaw-sem`)가 만드는 유일한 모양이다.
+fn is_regular_shard_name(name: &str, prefix: &str) -> bool {
+    let Some(suffix) = name
+        .strip_prefix(&format!("{prefix}-"))
+        .and_then(|r| r.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    suffix.len() == 2
+        && suffix.bytes().all(|c| c.is_ascii_digit())
+        && suffix.parse::<usize>().is_ok_and(|n| n < 64)
+}
+
+/// 샤드로 보이는 이름인지 본다. 숨김 이름·대문자 접두사/확장자도 샤드 시도로 보고 침묵 제외하지 않는다.
+fn looks_like_shard_name(name: &str, prefix: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_prefix('.').unwrap_or(&lower);
+    base.starts_with(&format!("{prefix}-")) && base.ends_with(".jsonl")
+}
+
+/// 샤드 파일 목록. 정규 이름 밖의 샤드형 파일은 읽지도 버리지도 않고 오류로 드러낸다 (#856).
+/// 비정규 이름(`norm-1`·`norm-001`·`norm-64`·`norm-backup`)을 함께 읽으면 같은 줄이 이중 계수되고,
+/// 대문자 확장자·숨김 이름은 침묵 소실되기 때문이다. 읽기 오류·비UTF-8 이름·일반 파일이 아닌 항목도 드러낸다 (#758).
 fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let rd = fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -43,18 +65,25 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
         let name = e.file_name();
         let Some(n) = name.to_str() else {
             // 접두사·확장자가 맞는 비UTF-8 이름은 침묵 제외하지 않는다
-            let bytes = name.as_encoded_bytes();
-            if bytes.starts_with(format!("{prefix}-").as_bytes()) && bytes.ends_with(b".jsonl") {
+            let bytes: Vec<u8> = name
+                .as_encoded_bytes()
+                .iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            let base: &[u8] = bytes.strip_prefix(b".").unwrap_or(&bytes);
+            if base.starts_with(format!("{prefix}-").as_bytes()) && base.ends_with(b".jsonl") {
                 panic!("샤드 파일 이름이 UTF-8 이 아니다: {}", e.path().display());
             }
             continue;
         };
-        if n.starts_with('.') || !n.starts_with(&format!("{prefix}-")) || !n.ends_with(".jsonl") {
+        if !looks_like_shard_name(n, prefix) {
             continue;
         }
-        let suffix = &n[prefix.len() + 1..n.len() - ".jsonl".len()];
-        if suffix.is_empty() {
-            panic!("샤드 파일 접미사가 비어 있다: {}", e.path().display());
+        if !is_regular_shard_name(n, prefix) {
+            panic!(
+                "비정규 샤드 파일 이름이다 (정규 이름 {prefix}-NN.jsonl, NN=00..63 만 허용): {}",
+                e.path().display()
+            );
         }
         let md =
             fs::metadata(e.path()).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
@@ -65,6 +94,182 @@ fn shard_files(dir: &Path, prefix: &str) -> Vec<PathBuf> {
     }
     v.sort();
     v
+}
+
+/// 생산자 매니페스트(`shards/_manifest.jsonl`)가 있으면 발견된 샤드 집합·건수·해시와 정확히 대조한다 (#856).
+/// 매니페스트가 없으면 `false`를 돌려준다(수동 견본·`klaw-rec` 단독 산출물처럼 매니페스트 없는 입력).
+/// 단, 샤드가 하나도 없는데 매니페스트도 없으면 호출자가 공허 통과(INV-03)로 거부한다.
+/// 종류가 통째로 빠지거나 파일이 추가·절단·교체된 입력은 여기서 오류로 드러난다.
+fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
+    let manifest = dir.join("_manifest.jsonl");
+    let md = match fs::metadata(&manifest) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => panic!("{}: {e}", manifest.display()),
+    };
+    if !md.is_file() {
+        panic!("샤드 매니페스트가 일반 파일이 아니다: {}", manifest.display());
+    }
+    let text = fs::read_to_string(&manifest)
+        .unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+    let mut entries: Vec<(String, String, u64, u64)> = Vec::new();
+    let mut meta: Option<serde_json::Value> = None;
+    for (i, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            panic!("샤드 매니페스트 {}행이 비어 있다: {}", i + 1, manifest.display());
+        }
+        let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("샤드 매니페스트 {}행 JSON 오류 ({e}): {}", i + 1, manifest.display())
+        });
+        if v.get("_merkle_root").is_some() {
+            if meta.is_some() {
+                panic!("샤드 매니페스트 머클 메타가 중복됐다: {}", manifest.display());
+            }
+            meta = Some(v);
+            continue;
+        }
+        if meta.is_some() {
+            panic!("샤드 매니페스트 머클 메타 뒤에 항목이 있다: {}", manifest.display());
+        }
+        let get_str = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_else(|| {
+                    panic!("샤드 매니페스트 {}행 {k} 가 문자열이 아니다: {}", i + 1, manifest.display())
+                })
+                .to_string()
+        };
+        let get_u64 = |k: &str| {
+            v.get(k).and_then(|x| x.as_u64()).unwrap_or_else(|| {
+                panic!("샤드 매니페스트 {}행 {k} 가 음이 아닌 정수가 아니다: {}", i + 1, manifest.display())
+            })
+        };
+        entries.push((
+            get_str("shard_file"),
+            get_str("sha256"),
+            get_u64("rows"),
+            get_u64("byte_len"),
+        ));
+    }
+    let meta = meta.unwrap_or_else(|| {
+        panic!("샤드 매니페스트에 머클 메타가 없다: {}", manifest.display())
+    });
+    // 항목은 shard_file 오름차순·중복 없음·정규 이름이어야 한다 (생산자 계약).
+    for w in entries.windows(2) {
+        if w[0].0 >= w[1].0 {
+            panic!(
+                "샤드 매니페스트 항목이 오름차순이 아니거나 중복됐다: {} >= {}",
+                w[0].0, w[1].0
+            );
+        }
+    }
+    for (name, sha, _, _) in &entries {
+        if !["norm", "qty", "def", "dl"]
+            .iter()
+            .any(|pre| is_regular_shard_name(name, pre))
+        {
+            panic!("샤드 매니페스트에 비정규 샤드 이름이 있다: {name}");
+        }
+        if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+            panic!("샤드 매니페스트 sha256 모양이 잘못됐다: {name}");
+        }
+    }
+    let meta_u64 = |k: &str| {
+        meta.get(k).and_then(|x| x.as_u64()).unwrap_or_else(|| {
+            panic!("샤드 매니페스트 메타 {k} 가 음이 아닌 정수가 아니다: {}", manifest.display())
+        })
+    };
+    let total_rows: u64 = entries.iter().map(|e| e.2).sum();
+    let total_bytes: u64 = entries.iter().map(|e| e.3).sum();
+    if meta_u64("count") != entries.len() as u64
+        || meta_u64("total_rows") != total_rows
+        || meta_u64("total_bytes") != total_bytes
+    {
+        panic!(
+            "샤드 매니페스트 메타 건수·합계가 항목과 어긋난다: {}",
+            manifest.display()
+        );
+    }
+    // 머클 루트 재계산 (생산자 `klaw-sem` manifest 와 같은 도메인 분리 해시).
+    let root = {
+        let mut h = Sha256::new();
+        h.update(b"klaw-shards-manifest-v1\n");
+        for (name, sha, rows, byte_len) in &entries {
+            h.update(name.as_bytes());
+            h.update(b"\t");
+            h.update(sha.as_bytes());
+            h.update(b"\t");
+            h.update(rows.to_string().as_bytes());
+            h.update(b"\t");
+            h.update(byte_len.to_string().as_bytes());
+            h.update(b"\n");
+        }
+        let d = h.finalize();
+        let mut s = String::with_capacity(64);
+        for b in d {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    if meta.get("_merkle_root").and_then(|x| x.as_str()) != Some(root.as_str()) {
+        panic!("샤드 매니페스트 머클 루트가 항목과 어긋난다: {}", manifest.display());
+    }
+    // 발견 집합과 정확히 같아야 한다. 빠진 종류·추가 파일이 침묵으로 통과하지 않는다.
+    let mut found: Vec<String> = discovered
+        .iter()
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    let listed: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
+    if found != listed {
+        panic!(
+            "샤드 집합이 매니페스트와 어긋난다 (매니페스트 {listed:?}, 실제 {found:?}): {}",
+            dir.display()
+        );
+    }
+    // 파일별 해시·줄 수·크기 대조. 병렬로 읽고 이름순 첫 오류를 결정적으로 보고한다.
+    let errors: Vec<Option<String>> = entries
+        .par_iter()
+        .map(|(name, sha, rows, byte_len)| {
+            let path = dir.join(name);
+            let mut file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) => return Some(format!("{}: {e}", path.display())),
+            };
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let (mut nbytes, mut nrows) = (0u64, 0u64);
+            loop {
+                match std::io::Read::read(&mut file, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        nbytes += n as u64;
+                        nrows += buf[..n].iter().filter(|&&c| c == b'\n').count() as u64;
+                    }
+                    Err(e) => return Some(format!("{}: {e}", path.display())),
+                }
+            }
+            let d = hasher.finalize();
+            let mut got = String::with_capacity(64);
+            for b in d {
+                use std::fmt::Write as _;
+                let _ = write!(&mut got, "{b:02x}");
+            }
+            if got != *sha || nrows != *rows || nbytes != *byte_len {
+                return Some(format!(
+                    "샤드 내용이 매니페스트와 어긋난다 (sha256 {got} 대 {sha}, rows {nrows} 대 {rows}, byte_len {nbytes} 대 {byte_len}): {}",
+                    path.display()
+                ));
+            }
+            None
+        })
+        .collect();
+    if let Some(Some(msg)) = errors.into_iter().find(|e| e.is_some()) {
+        panic!("{msg}");
+    }
+    true
 }
 
 fn bw(p: &Path) -> BufWriter<File> {
@@ -686,13 +891,26 @@ pub fn run_checks_dir(
     // 빈 출력 폴더를 남기지 않는다. 잠금 뒤 본 열거에서 다시 확정한다 (#886).
     {
         let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        let mut discovered: Vec<PathBuf> = Vec::new();
         for pre in ["norm", "qty", "def", "dl"] {
             for p in shard_files(sd, pre) {
                 let md = fs::metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
                 if !seen.insert((md.dev(), md.ino())) {
                     panic!("같은 샤드 파일이 두 이름으로 들어왔다: {}", p.display());
                 }
+                discovered.push(p);
             }
+        }
+        // 생산자 매니페스트가 있으면 샤드 집합·내용을 정확히 대조한다. 샤드가 하나도
+        // 없는데 매니페스트(0건 기록)도 없으면 잘못 가리킨 빈 디렉터리를 0건 성공으로
+        // 통과시키지 않는다 (INV-03, #856). 레코드 0건인 정상 견본은 생산자가
+        // count=0 매니페스트를 남기므로 그대로 통과한다.
+        let has_manifest = validate_shard_manifest(sd, &discovered);
+        if discovered.is_empty() && !has_manifest {
+            panic!(
+                "샤드가 하나도 없고 생산자 매니페스트(_manifest.jsonl)도 없다 — 빈 디렉터리를 0건 성공으로 처리하지 않는다: {}",
+                sd.display()
+            );
         }
     }
     fs::create_dir_all(od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
@@ -706,10 +924,10 @@ pub fn run_checks_dir(
     let _run_lock = lock_dir(&od);
     // 작업 목록을 확정한다. 생산자는 레코드가 있는 종류만 샤드 파일을 만들므로
     // 종류 부재는 그 종류 레코드 0건인 정상 경로다(견본처럼 dl 이 없는 경우).
-    // 네 종류가 모두 없는 입력도 레코드 0건인 견본(kind:id 충돌 견본)이 실제로 있어
-    // 빈 산출물로 통과시킨다. 대신 부재 종류를 통계 missing_shard_kinds 에 남기고
-    // 경고를 찍어, 잘못 가리킨 빈 디렉터리와 침묵으로 구분한다. 샤드 디렉터리 자체가
-    // 없으면 위 canonicalize 에서 이미 실패한다.
+    // 네 종류가 모두 없는 입력은 생산자 매니페스트(count=0)가 있을 때만 레코드 0건인
+    // 정상 견본으로 통과시킨다. 매니페스트 없는 빈 디렉터리는 위 사전 검사에서 이미
+    // 거부했다 (#856). 부재 종류는 통계 missing_shard_kinds 에 남기고 경고를 찍는다.
+    // 샤드 디렉터리 자체가 없으면 위 canonicalize 에서 이미 실패한다.
     let mut tasks: Vec<(T, PathBuf)> = Vec::new();
     let mut seen_files: HashSet<(u64, u64)> = HashSet::new();
     let mut missing_kinds: Vec<&str> = Vec::new();
@@ -1753,10 +1971,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// #856: 비정규 접미사 샤드는 경고 후 폴백으로 읽지 않고 거부한다.
+    /// 정규 샤드와 함께 읽으면 같은 줄이 이중 계수되기 때문이다 (INV-02/03).
     #[test]
-    fn nonstandard_shard_suffix_emits_warning_disables_bucket_cache_and_preserves_zero_diff() {
+    #[should_panic(expected = "비정규 샤드 파일 이름")]
+    fn nonstandard_shard_suffix_is_rejected() {
         let root = std::env::temp_dir().join(format!(
-            "klaw_norm_nonstd_nb4_{}_{}",
+            "klaw_norm_nonstd_856_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1764,63 +1985,10 @@ mod tests {
                 .as_nanos()
         ));
         let shards_dir = root.join("shards");
-        let cache_dir = root.join("cache");
         fs::create_dir_all(&shards_dir).unwrap();
-        let row_a = norm_row("000101", "비표준법", 1000, "장관", "승인", "OBL", 1);
-        let row_b = norm_row("000101", "비표준법", 2000, "장관", "승인", "PROH", 2);
-        fs::write(shards_dir.join("norm-custom.jsonl"), format!("{row_a}{row_b}")).unwrap();
-
-        let out_cached = root.join("out_cached");
-        let out_cold = root.join("out_cold");
-        let (hits, misses) =
-            run_checks_dir(&shards_dir, &out_cached, 2, true, Some(&cache_dir));
-        assert_eq!((hits, misses), (0, 1), "non-standard shard fallback returns (0, task_count)");
-        let pack_count = fs::read_dir(cache_dir.join("norm"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
-            .count();
-        assert_eq!(pack_count, 0, "bucket packs must not be written on non-standard shard fallback");
-
-        run_checks_dir(&shards_dir, &out_cold, 2, true, None);
-        for fname in ["conflicts.jsonl", "conflict_groups.jsonl", "check_stats.json"] {
-            assert_eq!(
-                fs::read(out_cold.join(fname)).unwrap(),
-                fs::read(out_cached.join(fname)).unwrap(),
-                "non-standard shard fallback 0-Diff mismatch on {fname}"
-            );
-        }
-
-        // CLI 서브프로세스로 stderr 경고 출력 검증 (`INV-09` / `nb-4`)
-        if let Ok(exe) = std::env::current_exe() {
-            let bin_cand = exe
-                .parent()
-                .and_then(Path::parent)
-                .map(|d| d.join("klaw-norm"));
-            if let Some(bin_path) = bin_cand.filter(|p| p.is_file()) {
-                let out_cli = root.join("out_cli");
-                let r = std::process::Command::new(bin_path)
-                    .args([
-                        "check",
-                        "--shards",
-                        shards_dir.to_str().unwrap(),
-                        "--out",
-                        out_cli.to_str().unwrap(),
-                        "--cache-dir",
-                        cache_dir.to_str().unwrap(),
-                    ])
-                    .output()
-                    .unwrap();
-                assert!(r.status.success());
-                let err_txt = String::from_utf8_lossy(&r.stderr);
-                assert!(
-                    err_txt.contains("비표준 접미사 샤드") && err_txt.contains("64-버킷 캐시를 비활성화"),
-                    "expected fallback warning on stderr, got: {err_txt}"
-                );
-            }
-        }
-
-        let _ = fs::remove_dir_all(&root);
+        let row = norm_row("000101", "비표준법", 1000, "장관", "승인", "OBL", 1);
+        fs::write(shards_dir.join("norm-custom.jsonl"), row).unwrap();
+        run_checks_dir(&shards_dir, &root.join("out"), 2, true, None);
     }
 
     #[test]

@@ -932,19 +932,20 @@ fn opt_sig_text(sig: &str) -> String {
 }
 
 /// 샤드 디렉터리에서 지난 실행의 샤드 파일을 지운다(확장자 대소문자 무시, #760).
+/// 샤드 종류 접두사(`norm-`·`qty-`·`def-`·`dl-`)를 가진 파일만 지우고, 무관한
+/// `*.jsonl` 은 건드리지 않는다 (#856). 항목 읽기 오류는 건너뛰지 않고 전파한다.
+/// 지우지 못한 낡은 샤드가 남으면 소비자(`klaw-norm`)가 정규 이름·매니페스트 대조로 드러낸다.
 #[allow(dead_code)]
 fn cleanup_shards(dir: &Path) -> Result<usize, String> {
     let mut n = 0;
-    for e in std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-    {
-        let is_jsonl = e
-            .path()
-            .extension()
-            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl"))
-            .unwrap_or(false);
-        if is_jsonl {
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        let is_shard = ["norm-", "qty-", "def-", "dl-"]
+            .iter()
+            .any(|pre| name.starts_with(pre))
+            && name.ends_with(".jsonl");
+        if is_shard {
             let p = e.path();
             std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             n += 1;

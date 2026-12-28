@@ -63,8 +63,20 @@ fn empty_shards_and_missing_kinds_are_zero_records() {
     let shards = root.join("shards");
     fs::create_dir_all(&shards).unwrap();
     let out = root.join("out");
-    // 네 종류가 모두 없어도 레코드 0건인 견본(kind:id 충돌)이 있어 빈 산출물로
-    // 통과하되, 부재 종류를 통계에 남기고 경고를 찍어 침묵 성공과 구분한다.
+    // #856: 매니페스트 없는 빈 디렉터리는 잘못 가리킨 입력과 구분할 수 없어
+    // 0건 성공으로 통과시키지 않는다 (INV-03).
+    let r = run(&shards, &out, &[]);
+    assert!(
+        !r.status.success(),
+        "매니페스트 없는 빈 샤드 디렉터리는 성공하면 안 된다"
+    );
+    // 레코드 0건인 정상 견본은 생산자가 count=0 매니페스트를 남긴다. 그 경우만
+    // 빈 산출물로 통과하되, 부재 종류를 통계에 남기고 경고를 찍는다.
+    fs::write(
+        shards.join("_manifest.jsonl"),
+        "{\"_merkle_root\":\"22eb294f7de5ee12e6b32e21a3a962b11d0797c7b818bd996686e813820c9cd1\",\"count\":0,\"total_rows\":0,\"total_bytes\":0}\n",
+    )
+    .unwrap();
     let r = run(&shards, &out, &[]);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(
@@ -93,7 +105,8 @@ fn empty_shards_and_missing_kinds_are_zero_records() {
     let r = run(&root.join("no-such-shards"), &root.join("out2"), &[]);
     assert!(!r.status.success(), "없는 샤드 디렉터리는 성공하면 안 된다");
     // 생산자는 레코드가 있는 종류만 파일을 만든다. dl 등이 없는 견본 입력은 정상 경로이며
-    // 부재 종류는 통계에 남는다.
+    // 부재 종류는 통계에 남는다. (매니페스트 없는 수동 견본 경로)
+    fs::remove_file(shards.join("_manifest.jsonl")).unwrap();
     fs::write(shards.join("norm-00.jsonl"), "").unwrap();
     let r = run(&shards, &out, &[]);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
