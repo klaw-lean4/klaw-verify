@@ -301,6 +301,33 @@ fn issue_19_signature_boundaries_do_not_collide() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #19 (PR #114 nb-2): 깨진 심볼릭 링크는 부재로 접지 않고 오류로 막는다.
+#[cfg(unix)]
+#[test]
+fn issue_19_broken_symlink_is_not_absence() {
+    let d = tmp_dir("sig19_broken");
+    let knp = d.join("knp.json");
+    let sig_of = |extra: &[&str]| {
+        let mut a = vec!["--laws", "a", "--out", "o", "--version", "v"];
+        a.extend_from_slice(extra);
+        let o = opts(&args(&a), run_spec()).unwrap();
+        rec_opt_sig(&o, "v")
+    };
+    // 양성: 없는 --knp 파일은 부재 서명을 낸다
+    assert!(sig_of(&["--knp", &knp.to_string_lossy()]).is_ok());
+    // 음성: 깨진 링크는 오류다
+    std::os::unix::fs::symlink(d.join("없는대상"), &knp).unwrap();
+    assert!(sig_of(&["--knp", &knp.to_string_lossy()]).is_err(), "깨진 --knp 링크가 부재로 접힘");
+    // _ksem_fast.c 깨진 링크도 오류다 (부재는 정상)
+    let ksem = d.join("ksem");
+    std::fs::create_dir_all(&ksem).unwrap();
+    std::fs::write(ksem.join("ksem.py"), "x").unwrap();
+    assert!(klaw_sem::version_from_dir(&ksem).is_ok());
+    std::os::unix::fs::symlink(d.join("없는대상"), ksem.join("_ksem_fast.c")).unwrap();
+    assert!(klaw_sem::version_from_dir(&ksem).is_err(), "깨진 _ksem_fast.c 링크가 부재로 접힘");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #19: 디렉터리 해시는 심볼릭 링크 별칭을 먼저 만난 쪽 경로로 기록해
 /// `read_dir` 순서에 따라 같은 내용의 서명이 달라질 수 있었다. 별칭 이름은
 /// 남기되(모델 파일 이름은 의미가 있다) 순서에는 의존하지 않아야 한다.
@@ -341,6 +368,11 @@ fn issue_19_dir_signature_is_alias_order_independent() {
     let s3 = sig_of();
     std::fs::create_dir_all(model.join("empty")).unwrap();
     assert_ne!(s3, sig_of(), "빈 하위 디렉터리 유무가 서명에 반영되지 않음");
+    // 조상 별칭(self -> 루트)과 빈 디렉터리(self/)는 다른 상태다 (PR #114 nb-1)
+    let with_alias = sig_of();
+    std::fs::remove_file(model.join("self")).unwrap();
+    std::fs::create_dir_all(model.join("self")).unwrap();
+    assert_ne!(with_alias, sig_of(), "조상 별칭과 빈 디렉터리가 같은 서명");
     let _ = std::fs::remove_dir_all(&d);
 }
 
