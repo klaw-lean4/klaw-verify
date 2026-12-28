@@ -382,11 +382,21 @@ fn issue_760_shard_cleanup_is_case_insensitive() {
     let d = tmp_dir("shards");
     std::fs::write(d.join("norm-01.jsonl"), "x\n").unwrap();
     std::fs::write(d.join("norm-02.JSONL"), "y\n").unwrap();
+    std::fs::write(d.join(".norm-03.jsonl"), "h\n").unwrap();
+    std::fs::write(d.join("..qty-00.jsonl"), "h\n").unwrap();
     std::fs::write(d.join("keep.txt"), "z\n").unwrap();
+    // 무관한 *.jsonl 은 샤드가 아니므로 보존한다. 접두사 필터를 확장자만으로
+    // 되돌리면(뮤턴트 M6) 이 단언이 실패해야 한다.
+    std::fs::write(d.join("keep.jsonl"), "z\n").unwrap();
+    std::fs::write(d.join(".keep.jsonl"), "z\n").unwrap();
     cleanup_shards(&d).unwrap();
     assert!(!d.join("norm-01.jsonl").exists());
     assert!(!d.join("norm-02.JSONL").exists(), "대문자 확장자 잔류물이 남음");
+    assert!(!d.join(".norm-03.jsonl").exists(), "숨김 샤드 잔류물이 남음");
+    assert!(!d.join("..qty-00.jsonl").exists(), "다중 점 숨김 샤드 잔류물이 남음");
     assert!(d.join("keep.txt").exists());
+    assert!(d.join("keep.jsonl").exists(), "무관한 jsonl 이 지워짐");
+    assert!(d.join(".keep.jsonl").exists(), "무관한 숨김 jsonl 이 지워짐");
     let _ = std::fs::remove_dir_all(&d);
 }
 

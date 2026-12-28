@@ -345,7 +345,7 @@ pub fn build_shards_manifest_from_dir(
             .to_str()
             .ok_or_else(|| format!("비UTF-8 샤드 항목 거부: {}", e.path().display()))?
             .to_string();
-        if is_meta_jsonl(&name) || name.starts_with('.') {
+        if is_meta_jsonl(&name) {
             continue;
         }
         let is_jsonl = Path::new(&name)
@@ -354,6 +354,24 @@ pub fn build_shards_manifest_from_dir(
             .is_some_and(|x| x.eq_ignore_ascii_case("jsonl"));
         if !is_jsonl {
             continue;
+        }
+        // 정규 샤드 이름(`{norm,qty,def,dl}-NN.jsonl`, NN=00..63) 밖의 jsonl 은
+        // 매니페스트에 실어 정당화하지 않는다. 숨김 이름·대문자 확장자·비정규 접미사는
+        // 소비자(`klaw-norm`)와 같은 계약으로 오류로 드러낸다 (#856).
+        let regular = ["norm", "qty", "def", "dl"].iter().any(|pre| {
+            name.strip_prefix(&format!("{pre}-"))
+                .and_then(|r| r.strip_suffix(".jsonl"))
+                .is_some_and(|sfx| {
+                    sfx.len() == 2
+                        && sfx.bytes().all(|c| c.is_ascii_digit())
+                        && sfx.parse::<usize>().is_ok_and(|n| n < 64)
+                })
+        });
+        if !regular {
+            return Err(format!(
+                "비정규 샤드 파일 이름은 매니페스트에 실을 수 없습니다 (INV-02/03): {}",
+                e.path().display()
+            ));
         }
         let ft = e
             .file_type()
@@ -487,6 +505,35 @@ mod tests {
         assert_eq!(root1, root2);
         assert_eq!(entries1, entries2);
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// INV-10 음성 대조: 비정규 jsonl 이름은 매니페스트에 실어 정당화하지 않는다.
+    /// `!regular` 검사를 끄면(뮤턴트 M5) 이 시험이 실패해야 한다.
+    #[test]
+    fn shards_manifest_rejects_nonregular_jsonl_names() {
+        for bad in [
+            "norm-backup.jsonl",
+            "norm-1.jsonl",
+            "norm-64.jsonl",
+            ".norm-00.jsonl",
+            "..norm-00.jsonl",
+            "NORM-00.JSONL",
+            "keep.jsonl",
+        ] {
+            let d = tmp_dir("nonregular");
+            fs::write(d.join("norm-00.jsonl"), "{\"a\":1}\n").unwrap();
+            fs::write(d.join(bad), "{\"a\":1}\n").unwrap();
+            let err = build_shards_manifest_from_dir(&d)
+                .expect_err(&format!("{bad} 가 매니페스트에 실렸다"));
+            assert!(err.contains("비정규 샤드"), "{bad}: {err}");
+            let _ = fs::remove_dir_all(&d);
+        }
+        // 양성 대조: 정규 이름만 있으면 매니페스트를 만든다.
+        let d = tmp_dir("regular_only");
+        fs::write(d.join("norm-00.jsonl"), "{\"a\":1}\n").unwrap();
+        let (_, entries) = build_shards_manifest_from_dir(&d).unwrap();
+        assert_eq!(entries.len(), 1);
         let _ = fs::remove_dir_all(&d);
     }
 
