@@ -3045,6 +3045,28 @@ mod tests {
             assert!(r.is_err(), "위임 원자 {bad:?} 를 받아들였다");
         }
     }
+    #[test]
+    fn norm_new_rejects_non_string_doc_obj_raw_and_non_array_deleg_23() {
+        // INV-10 음성: doc·obj_raw 비문자열과 deleg 비배열/비문자열 원소도
+        // 없음·빈 목록으로 접지 않고 드러낸다 (#23 적대 리뷰 nb-1·nb-2)
+        for (key, bad) in [
+            ("doc", serde_json::json!(0)),
+            ("doc", serde_json::json!(false)),
+            ("doc", serde_json::json!([])),
+            ("obj_raw", serde_json::json!(0)),
+            ("obj_raw", serde_json::json!(false)),
+            ("obj_raw", serde_json::json!({})),
+            ("deleg", Value::Null),
+            ("deleg", serde_json::json!("위임:부령")),
+            ("deleg", serde_json::json!([null])),
+            ("deleg", serde_json::json!([1])),
+        ] {
+            let mut v = norm_record();
+            v[key] = bad.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Norm::new(v)));
+            assert!(r.is_err(), "{key} 값 {bad} 를 받아들였다");
+        }
+    }
 }
 
 #[cfg(test)]
