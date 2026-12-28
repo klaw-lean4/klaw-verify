@@ -1554,7 +1554,8 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
     let mut w = W { c, m: memo };
     let l = w.law(li);
     let mut out = Vec::new();
-    if l.context {
+    if l.context || l.out_of_sem_scope() {
+        // 보조 문서(`own_name` 삼단비교 포함, #20)의 별표까지 문서 이름으로 스캔하지 않는다.
         return out;
     }
     let lv = c.levels[li];

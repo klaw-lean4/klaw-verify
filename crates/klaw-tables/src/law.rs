@@ -114,6 +114,20 @@ fn de_old_version<'de, D: Deserializer<'de>>(d: D) -> Result<Flag, D::Error> {
     strict_flag(d, "old_version")
 }
 
+/// 기준 법령 이름(`own_name`, #20). 삼단비교·연계조문은 조마다, 별표·신구법은 문서 단위로
+/// 기준 법령이 따로 있어 문서 이름이 본문의 법령이 아니다. 없거나 null 이면 `None`,
+/// 문자열이 아닌 형은 손상 입력이라 오류로 낸다(조용히 버리면 문서 이름으로 스캔된다).
+fn de_own_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        other => Err(D::Error::custom(format!(
+            "own_name 은 문자열이어야 한다: {other}"
+        ))),
+    }
+}
+
 /// 생산자(`klaw-xml`)가 실은 법령 위계 `level` (#20). 결정례 9·별표 강제 위계처럼
 /// 종류·이름 재계산으로는 복원할 수 없는 값이 있어, 있으면 그대로 쓴다.
 /// 없거나 null 이면 `None`(소비자가 생산자 계산과 같은 폴백으로 다시 계산한다).
@@ -306,6 +320,9 @@ pub struct Article {
     /// 별표·관계 문서·영문법령 조의 자리 표지. 본문 자리가 제목·영문이라 단위 스캔 대상이 아니다 (#841).
     #[serde(default, deserialize_with = "de_no_sem")]
     pub no_sem: Flag,
+    /// 이 조의 기준 법령 이름(삼단비교·연계조문, #20). 있으면 문서 이름 기준 스캔 대상이 아니다.
+    #[serde(default, deserialize_with = "de_own_name")]
+    pub own_name: Option<String>,
     pub paras: Vec<Para>,
 }
 
@@ -356,6 +373,10 @@ pub struct Law {
     /// 생산자 위계 `level` (#20). 없으면 소비자가 생산자 계산 폴백으로 구한다.
     #[serde(default, deserialize_with = "de_level")]
     pub level: Option<i64>,
+    /// 문서의 기준 법령 이름(별표·신구법·삼단비교 등, #20). 결정례는 빈 문자열이다.
+    /// 있으면 문서 이름이 본문의 법령이 아니므로 현행 본문 스캔에서 뺀다.
+    #[serde(default, deserialize_with = "de_own_name")]
+    pub own_name: Option<String>,
     pub articles: Vec<Article>,
 }
 
@@ -436,8 +457,10 @@ impl Law {
     }
 
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌 법령인가 (#841).
+    /// `own_name` 이 있으면 기준 법령이 따로 있는 보조 문서라 문서 이름으로 스캔하지 않는다 (#20).
     pub fn out_of_sem_scope(&self) -> bool {
-        truthy(&self.old_version)
+        self.own_name.is_some()
+            || truthy(&self.old_version)
             || (!self.doc.is_empty()
                 && (self.doc == "eflaw_history" || !matches!(klaw_xml::kdocs::category_of(&self.doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
     }
@@ -456,9 +479,11 @@ impl Law {
         covered
     }
 
-    /// 조 본문이 단위 스캔 대상인가: 삭제·시행 전(`future`)·`no_sem`·보조 문서·만료 조가 아니다.
+    /// 조 본문이 단위 스캔 대상인가: 삭제·시행 전(`future`)·`no_sem`·보조 문서·만료 조가 아니고,
+    /// 조 기준 법령(`own_name`, 삼단비교)이 따로 있지 않다 (#20).
     pub fn art_live(&self, a: &Article) -> bool {
         !self.out_of_sem_scope()
+            && a.own_name.is_none()
             && !truthy(&a.deleted)
             && !truthy(&a.future)
             && !truthy(&a.no_sem)
@@ -564,6 +589,8 @@ struct ArticleHead {
     _effective: serde::de::IgnoredAny,
     #[serde(default, deserialize_with = "de_future", rename = "future")]
     _future: Flag,
+    #[serde(default, deserialize_with = "de_own_name", rename = "own_name")]
+    _own_name: Option<String>,
     #[serde(rename = "paras")]
     _paras: Vec<ParaHead>,
 }
@@ -642,6 +669,9 @@ pub struct LawHead {
     /// 생산자 위계 `level` (#20). 골격 빠른 경로에서도 잃지 않는다.
     #[serde(default, deserialize_with = "de_level")]
     pub level: Option<i64>,
+    /// 기준 법령 이름(#20). 골격 빠른 경로에서도 잃지 않는다.
+    #[serde(default, deserialize_with = "de_own_name")]
+    pub own_name: Option<String>,
     /// `compact` 빠른 경로에서도 `articles`·`annexes` 누락·비배열·원소 스키마 위반을 놓치지 않는다 (#765).
     #[serde(rename = "articles", deserialize_with = "de_articles")]
     _articles: (),
@@ -901,6 +931,7 @@ impl Law {
                     old_version: h.old_version,
                     expired: Vec::new(),
                     level: h.level,
+                    own_name: h.own_name,
                     articles: Vec::new(),
                 };
                 l.check()?;
@@ -1241,7 +1272,7 @@ pub fn read_laws_compact(laws_path: &str) -> Result<(Vec<Law>, InputStats), Stri
 
 /// 이 단계가 읽는 키. 한 글자 차이(자리바꿈 포함)로 다른 키가 오면 오타로 보고 경고한다 (#765).
 /// `no`·`id` 처럼 두 글자 키는 다른 낱말과 너무 가까와 뺐다.
-const READ_KEYS: [&str; 22] = [
+const READ_KEYS: [&str; 23] = [
     "name",
     "kind",
     "file",
@@ -1261,6 +1292,7 @@ const READ_KEYS: [&str; 22] = [
     "no_sem",
     "old_version",
     "level",
+    "own_name",
     "paras",
     "items",
     "subs",
@@ -1728,6 +1760,32 @@ mod tests {
         let mut l = base_law_json();
         l["doc"] = json!("eflaw_upcoming");
         assert!(!units(&law_from(l)).is_empty(), "시행예정 법령(현행 국가법령)은 스캔한다");
+    }
+
+    /// #20: 삼단비교처럼 기준 법령이 조마다 다른 문서(`own_name`)는 문서 이름 기준으로
+    /// 표 스캔하지 않는다. `doc` 가 빠져도 `own_name` 자체가 보조 문서 표지다.
+    #[test]
+    fn issue_20_own_name_articles_produce_no_units() {
+        let mut l = base_law_json();
+        l["name"] = json!("시험법 삼단비교");
+        l["own_name"] = json!("시험법");
+        l["articles"][0]["own_name"] = json!("시험법");
+        l["articles"][3]["own_name"] = json!("시험법 시행령");
+        assert!(units(&law_from(l)).is_empty(), "own_name 조는 문서 이름으로 스캔하지 않는다");
+        // 조 수준 own_name 만 있어도 그 조는 빠지고, 없는 조는 남는다.
+        let mut l = base_law_json();
+        l["articles"][0]["own_name"] = json!("시험법 시행령");
+        let got: Vec<i64> = units(&law_from(l)).into_iter().map(|(a, _, _, _)| a).collect();
+        assert!(!got.contains(&1000) && got.contains(&4000), "{got:?}");
+        // 양성 대조: own_name 이 없거나 null 이면 현행 법령으로 스캔한다.
+        let mut l = base_law_json();
+        l["own_name"] = json!(null);
+        l["articles"][0]["own_name"] = json!(null);
+        assert!(!units(&law_from(l)).is_empty());
+        // 모양 오류는 조용히 버리지 않는다.
+        let mut l = base_law_json();
+        l["articles"][0]["own_name"] = json!(123);
+        assert!(serde_json::from_value::<Law>(l).is_err());
     }
 
     /// #20: 생산자 level 은 그대로 읽고, 모양·범위 오류는 읽기에서 오류로 낸다.

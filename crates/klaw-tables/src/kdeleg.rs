@@ -1324,6 +1324,7 @@ mod tests {
             effective: Value::Null,
             future: Flag(false),
             no_sem: Flag(false),
+            own_name: None,
             paras: vec![Para {
                 no: 1,
                 text: "다음 각 호의 기준은 대통령령으로 정한다.".into(),

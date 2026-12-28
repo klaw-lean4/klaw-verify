@@ -41,6 +41,8 @@ pub struct Article {
     pub future: bool,
     /// 별표·관계 문서·영문법령 조의 자리 표지. 본문 자리가 제목·영문이라 단위 스캔에서 뺀다 (#841).
     pub no_sem: bool,
+    /// 이 조의 기준 법령 이름(삼단비교·연계조문, #20). 있으면 문서 이름 기준 스캔 대상이 아니다.
+    pub own_name: Option<String>,
     pub paras: Vec<Para>,
     /// skeleton 이 남긴 과태료 조 본문: (all, [(항, 본문)])
     pub fine_text: Option<(String, Vec<(i64, String)>)>,
@@ -110,9 +112,21 @@ fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
     out
 }
 
+/// 기준 법령 이름(`own_name`, #20). 없거나 null 이면 `None`, 문자열이 아닌 형은
+/// 손상 입력이라 멈춘다(조용히 버리면 문서 이름으로 스캔된다).
+fn own_name_of(v: Option<&Value>, what: &str) -> Option<String> {
+    match v {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => panic!("{what} own_name 이 문자열이 아니다: {other}"),
+    }
+}
+
 /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
-fn out_of_sem_scope(doc: &str, old_version: bool) -> bool {
-    old_version
+/// `own_name` 이 있으면 기준 법령이 따로 있는 보조 문서라 문서 이름으로 스캔하지 않는다 (#20).
+fn out_of_sem_scope(doc: &str, old_version: bool, own_name: &Option<String>) -> bool {
+    own_name.is_some()
+        || old_version
         || (!doc.is_empty()
             && (doc == "eflaw_history"
                 || !matches!(klaw_xml::kdocs::category_of(doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
@@ -152,6 +166,9 @@ pub struct Law {
     /// 생산자(`klaw-xml`) 위계 `level` (#20). 결정례 9·별표 강제 위계처럼
     /// 재계산으로 복원할 수 없는 값이 있어, 있으면 그대로 쓴다. 없으면 폴백 계산.
     pub level: Option<i64>,
+    /// 문서의 기준 법령 이름(별표·신구법·삼단비교 등, #20). 결정례는 빈 문자열이다.
+    /// 있으면 문서 이름이 본문의 법령이 아니므로 현행 본문 스캔에서 뺀다.
+    pub own_name: Option<String>,
     pub articles: Vec<Article>,
     pub annexes: Vec<Annex>,
     /// sorted({a["code"] for a in articles if not a["deleted"]})
@@ -328,7 +345,7 @@ impl Law {
 
     /// 보조 문서·연혁 문서처럼 현행 국가법령 본문이 아닌가 (#841).
     pub fn out_of_sem_scope(&self) -> bool {
-        out_of_sem_scope(&self.doc, self.old_version)
+        out_of_sem_scope(&self.doc, self.old_version, &self.own_name)
     }
 
     /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때) (#840).
@@ -337,7 +354,13 @@ impl Law {
     }
 
     pub fn art_live(&self, a: &Article) -> bool {
-        !self.out_of_sem_scope() && !a.deleted && !a.future && !a.no_sem && !self.expired_at(a.code, 0, 0)
+        // 조 기준 법령(`own_name`, 삼단비교)이 따로 있으면 문서 이름으로 스캔하지 않는다 (#20).
+        !self.out_of_sem_scope()
+            && a.own_name.is_none()
+            && !a.deleted
+            && !a.future
+            && !a.no_sem
+            && !self.expired_at(a.code, 0, 0)
     }
 
     pub fn para_live(&self, a: &Article, p: &Para) -> bool {
@@ -390,8 +413,10 @@ impl Law {
             let deleted = truthy(a.get("deleted"));
             let future = truthy(a.get("future"));
             let no_sem = truthy(a.get("no_sem"));
-            // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다. #840: 시행 전(future)·no_sem 조도 현행 범위가 아니다.
-            if !deleted && !future && !no_sem {
+            let own_name = own_name_of(a.get("own_name"), "조");
+            // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다. #840: 시행 전(future)·no_sem 조도,
+            // #20: 기준 법령이 따로 있는 own_name(삼단비교) 조도 현행 범위가 아니다.
+            if !deleted && !future && !no_sem && own_name.is_none() {
                 codes_sorted.push(code);
             }
             let raw_paras = arr(a.get("paras"), "조 paras");
@@ -498,6 +523,7 @@ impl Law {
                         deleted,
                         future,
                         no_sem,
+                        own_name: own_name.clone(),
                         paras: Vec::new(),
                         fine_text,
                         deleted_paras,
@@ -583,6 +609,7 @@ impl Law {
                 deleted,
                 future,
                 no_sem,
+                own_name,
                 paras,
                 fine_text,
                 deleted_paras,
@@ -644,7 +671,8 @@ impl Law {
         };
         // codes_sorted 도 units 와 같은 현행 범위다: 보조/연혁 문서와 조 전체가 만료된 코드는
         // 범위 전개(kfine)에 현행처럼 다시 들어오지 않게 뺀다 (#20 리뷰).
-        if out_of_sem_scope(&doc, old_version) {
+        let own_name = own_name_of(v.get("own_name"), "법령");
+        if out_of_sem_scope(&doc, old_version, &own_name) {
             codes_sorted.clear();
         } else {
             codes_sorted.retain(|code| !expired_at_rows(&expired, *code, 0, 0));
@@ -666,6 +694,7 @@ impl Law {
             prom_date: edition_of(v.get("prom_date"), "법령 prom_date"),
             expired,
             level,
+            own_name,
             articles,
             annexes,
             codes_sorted,
@@ -940,6 +969,35 @@ mod level_tests {
         assert!(Law::from_value(&v).codes_sorted.is_empty(), "범위 전개 코드도 비운다");
         let l = Law::from_value(&unit_json());
         assert!(!units(&l).is_empty());
+    }
+
+    /// #20: 삼단비교처럼 기준 법령이 조마다 다른 문서(`own_name`)는 문서 이름 기준으로
+    /// 금액 스캔하지 않는다. `doc` 가 빠져도 `own_name` 자체가 보조 문서 표지다.
+    #[test]
+    fn issue_20_own_name_excludes_units_and_codes() {
+        let mut v = unit_json();
+        v["name"] = serde_json::json!("시험법 삼단비교");
+        v["own_name"] = serde_json::json!("시험법");
+        v["articles"][0]["own_name"] = serde_json::json!("시험법");
+        v["articles"][3]["own_name"] = serde_json::json!("시험법 시행령");
+        let l = Law::from_value(&v);
+        assert!(units(&l).is_empty(), "own_name 조는 문서 이름으로 스캔하지 않는다");
+        assert!(l.codes_sorted.is_empty(), "범위 전개 코드도 비운다");
+        // 조 수준 own_name 만 있어도 그 조 코드·단위는 빠진다.
+        let mut v = unit_json();
+        v["articles"][0]["own_name"] = serde_json::json!("시험법 시행령");
+        let l = Law::from_value(&v);
+        assert!(!l.codes_sorted.contains(&1000) && l.codes_sorted.contains(&4000), "{:?}", l.codes_sorted);
+        assert!(units(&l).iter().all(|(a, _, _, _)| *a != 1000));
+        // 양성 대조: own_name 이 없거나 null 이면 현행 법령으로 스캔한다.
+        let mut v = unit_json();
+        v["own_name"] = serde_json::Value::Null;
+        v["articles"][0]["own_name"] = serde_json::Value::Null;
+        assert!(!units(&Law::from_value(&v)).is_empty());
+        // 모양 오류는 조용히 버리지 않는다.
+        let mut v = unit_json();
+        v["articles"][0]["own_name"] = serde_json::json!(123);
+        assert!(std::panic::catch_unwind(|| Law::from_value(&v)).is_err());
     }
 
     /// #2: RecordId 참조는 정체성 칸에만 결합한다. 양성: 같은 정체성·다른 본문/별표/만료·다른 입력 키 순서는
