@@ -1433,16 +1433,65 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
         assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
     }
 
-    // [NB-B 음성 대조] 띄어 쓴 `-상`(`의 목적 상`) 및 `에`/`와`/`을`로 시작하는 일반 명사(`에너지`·`와해`·`을종`)는
-    // 조사가 아니므로 목적 인용으로 오판하지 않고 모법으로 채택한다.
-    for non_purpose_tail in [
-        "의 목적 상 필요한 사항을 규정한다.",
-        "의 목적 에너지 전환에 필요한 사항을 규정한다.",
-        "의 목적 와해 방지에 필요한 사항을 규정한다.",
-        "의 목적 을종 시험에 필요한 사항을 규정한다.",
+    // [NB-B & #171 BLK-1 양성 대조] 붙여 쓴 단일·괄호·구두점 경계 목적·취지 조사(`을`·`를`·`에`·`와`)는
+    // 목적 전용 인용으로 제외되어 뒤따르는 위임 모법(`국가공무원법`)을 정상 선택한다.
+    for attached_purpose_tail in [
+        "의 목적을 달성하기 위하여",
+        "의 취지를 살려",
+        "의 목적에 따라",
+        "의 취지와 부합하도록",
+        "의 목적(달성)을 위하여",
+        "의 목적을, ",
     ] {
-        let txt = format!("이 영은 「지방공무원법」{non_purpose_tail}");
-        let law = mk(json!([art(1000, &txt), later()]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "지방공무원법", "{txt}");
+        let with_deleg = format!(
+            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){attached_purpose_tail} 「국가공무원법」에서 위임된 사항을 규정한다."
+        );
+        let law = mk(json!([art(1000, &with_deleg), later()]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{with_deleg}");
+        let only_purpose = format!(
+            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){attached_purpose_tail} 필요한 사항을 규정한다."
+        );
+        let sole = mk(json!([art(1000, &only_purpose)]));
+        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
+    }
+
+    // [NB-B & #171 BLK-1 음성 대조] 띄어 쓴 `-상`(`의 목적 상`)과 띄어 쓰거나 붙여 쓴
+    // `에`/`와`/`을`/`를` 접두 일반 명사(`에너지`·`와해`·`을종`·`를종`)는 조사가 아니므로
+    // 목적 인용으로 오판하지 않고, 경쟁 법령군(`국가공무원법`)이 뒤따르더라도 선행 모법(`지방공무원법`)을 유지한다.
+    for non_purpose_tail in [
+        "의 목적 상 필요한 사항",
+        "의 목적 에너지 전환에 관한 사항",
+        "의 목적 와해 방지에 관한 사항",
+        "의 목적 을종 시험에 관한 사항",
+        "의 취지 를종 시험에 관한 사항",
+        "의 목적에너지 전환에 관한 사항",
+        "의 목적와해 방지에 관한 사항",
+        "의 목적을종 시험에 관한 사항",
+        "의 취지를종 시험에 관한 사항",
+        "의 목적(달성)을종 시험에 관한 사항",
+    ] {
+        let sole_txt = format!("이 영은 「지방공무원법」{non_purpose_tail}을 규정한다.");
+        let paired_art1 = format!(
+            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){non_purpose_tail}과 「국가공무원법」에서 위임된 사항을 규정한다."
+        );
+        let paired_inline = mk(json!([art(1000, &paired_art1), later()]));
+        assert_eq!(
+            law_ctx(&paired_inline, None, None).unwrap().fam,
+            "지방공무원법",
+            "경쟁 법령군 인라인 대조: {paired_art1}"
+        );
+
+        let paired_later = mk(json!([
+            art(1000, &sole_txt),
+            art(5000, "「국가공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        ]));
+        assert_eq!(
+            law_ctx(&paired_later, None, None).unwrap().fam,
+            "지방공무원법",
+            "경쟁 법령군 후행 조 대조: {sole_txt}"
+        );
+
+        let sole_law = mk(json!([art(1000, &sole_txt), later()]));
+        assert_eq!(law_ctx(&sole_law, None, None).unwrap().fam, "지방공무원법", "{sole_txt}");
     }
 }
