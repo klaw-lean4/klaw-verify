@@ -547,7 +547,7 @@ mod tests {
 
     /// #19: 명시된 가지 0·0번 조·가지 넘침이 코드 접힘으로 다른 단위 후보가 되면 안 된다.
     /// 음성: `제0조`·`제2조의0`·`제2조의1000`·`제0호의2`·`제1호의0`·`제1호의1000`은 out_of_scope.
-    /// 양성: `제2조의2`·`제2조의999`·`제2조제1항제1호의2`·`제2조제1항제1호의999`는 그대로 후보가 된다 (INV-10).
+    /// 양성: `제2조의1`·`제2조의2`·`제2조의999`·`제2조제1항제1호의1`·`제2조제1항제1호의2`·`제2조제1항제1호의999`는 그대로 후보가 된다 (INV-10).
     #[test]
     fn issue_19_zero_or_overflowing_branch_is_not_folded() {
         let d = dir("zero_branch");
@@ -556,9 +556,11 @@ mod tests {
             json!({"art": 0, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "영조."}),
             json!({"art": 2000, "para": 1, "item": 2, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조."}),
             json!({"art": 2000, "para": 1, "item": 1000, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호."}),
+            json!({"art": 2000, "para": 1, "item": 1001, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호의일."}),
             json!({"art": 2000, "para": 1, "item": 1002, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호의이."}),
             json!({"art": 2000, "para": 1, "item": 1999, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호의구백구십구."}),
             json!({"art": 2000, "para": 1, "item": 2000, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 이호."}),
+            json!({"art": 2001, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조의일."}),
             json!({"art": 2002, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조의이."}),
             json!({"art": 2999, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조의구백구십구."}),
             json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "삼조."}),
@@ -566,8 +568,8 @@ mod tests {
         for (i, lab) in [
             "제0조", "제2조의0", "제2조의1000",
             "제2조제1항제0호의2", "제2조제1항제1호의0", "제2조제1항제1호의1000",
-            "제2조의2", "제2조의999",
-            "제2조제1항제1호의2", "제2조제1항제1호의999",
+            "제2조의1", "제2조의2", "제2조의999",
+            "제2조제1항제1호의1", "제2조제1항제1호의2", "제2조제1항제1호의999",
         ].iter().enumerate() {
             rows.push(json!({
                 "art": 10000 + (i as i64) * 1000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
@@ -579,9 +581,11 @@ mod tests {
         std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
         assert_eq!(count(&st, "out_of_scope"), 6, "0·넘침 가지가 접혀 통과함: {out:?} {:?}", st.m);
-        assert_eq!(out.len(), 4, "정상 가지 인용 4건만 후보여야 함: {out:?}");
+        assert_eq!(out.len(), 6, "정상 가지 인용 6건만 후보여야 함: {out:?}");
+        assert!(out.iter().any(|o| o["target_art"] == json!(2001) && o.get("target_item").is_none()), "{out:?}");
         assert!(out.iter().any(|o| o["target_art"] == json!(2002) && o.get("target_item").is_none()), "{out:?}");
         assert!(out.iter().any(|o| o["target_art"] == json!(2999) && o.get("target_item").is_none()), "{out:?}");
+        assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1001)), "{out:?}");
         assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1002)), "{out:?}");
         assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1999)), "{out:?}");
         let _ = std::fs::remove_dir_all(&d);
