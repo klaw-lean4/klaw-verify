@@ -685,6 +685,69 @@ fn volatile_law_is_not_written_to_rec_cache_or_index() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #19 후속(M9): 조 단위 `future` 없이 항·호·목 중 하나만 `future`인 법령도
+/// volatile로 판정되어 레코드 캐시·색인에 쓰이지 않아야 하고, 거짓 표기(`"false"` 등)만
+/// 있는 현행 법령은 정상 기록되어야 한다.
+#[test]
+fn subunit_future_law_is_not_written_to_rec_cache_or_index() {
+    let d = tmp("rec_index_subunit_volatile");
+    let mut l_para = law("L_PARA");
+    l_para["articles"][0]["paras"][0]["future"] = json!(true);
+
+    let mut l_item = law("L_ITEM");
+    l_item["articles"][0]["paras"][0]["items"] = json!([
+        {"no": 1, "future": true, "text": "1. 미래 호", "subs": []}
+    ]);
+
+    let mut l_sub = law("L_SUB");
+    l_sub["articles"][0]["paras"][0]["items"] = json!([
+        {"no": 1, "text": "1. 현행 호", "subs": [
+            {"no": 1, "future": "true", "text": "가. 미래 목"}
+        ]}
+    ]);
+
+    let mut l_cur = law("L_CUR");
+    l_cur["articles"][0]["future"] = json!("false");
+    l_cur["articles"][0]["paras"][0]["future"] = json!("0");
+    l_cur["articles"][0]["paras"][0]["items"] = json!([
+        {"no": 1, "future": "no", "text": "1. 현행 호", "subs": [
+            {"no": 1, "future": "false", "text": "가. 현행 목"}
+        ]}
+    ]);
+
+    for l in [&l_para, &l_item, &l_sub, &l_cur] {
+        write_sem_for(&d, l, "v1");
+    }
+    let laws = write_laws(&d, &[l_para, l_item, l_sub, l_cur]);
+    let rec_dir = d.join("sem").join("_rec");
+    let rec_ver_json = r#"["V1","REC1",true]"#;
+    let o = run(
+        &d,
+        &laws,
+        &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    for vid in ["L_PARA", "L_ITEM", "L_SUB"] {
+        assert!(
+            !rec_dir.join(format!("{vid}.pkl")).exists(),
+            "하위 단위 future 법령({vid})은 레코드 캐시를 쓰지 않아야 함"
+        );
+    }
+    assert!(
+        rec_dir.join("L_CUR.pkl").exists(),
+        "거짓 표기만 있는 현행 법령(L_CUR)은 레코드 캐시가 기록되어야 함"
+    );
+    let ver = klaw_rec::recpkl::ver_of(rec_ver_json).unwrap();
+    let idx = klaw_rec::recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver)
+        .expect("index written for L_CUR");
+    for vid in ["L_PARA", "L_ITEM", "L_SUB"] {
+        assert!(!idx.map.contains_key(vid), "{vid} must not be in _rec_index.pkl");
+    }
+    assert!(idx.map.contains_key("L_CUR"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #22: sem 캐시의 rows·ast 가 어긋나면 단독 경로는 부분 결과를 내지 않고 법령 오류로 끝난다.
 #[test]
 fn stale_sem_meta_rows_or_ast_is_an_error() {
