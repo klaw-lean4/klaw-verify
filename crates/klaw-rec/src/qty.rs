@@ -308,11 +308,21 @@ fn parse_krw_amount(raw: &str) -> Option<BigInt> {
 
 pub fn normalize_compound_units(text: &str) -> String {
     let r = rx();
+    // 잘못된 숫자 꼬리 뒤의 복합 수량은 접지 않는다. 접으면 `1,2시간 30분`이
+    // `1,150분`이라는 바른 쉼표 묶음으로 합성된다 (#23). klaw-norm과 같은 경계다.
     let t = r.comp_ym.sub_with(text, |m| {
-        format!("{}개월", py_int(m.get(1).unwrap().as_str()) * 12 + py_int(m.get(2).unwrap().as_str()))
+        if malformed_number_tail(text, m.get(0).unwrap().start()) {
+            m.get(0).unwrap().as_str().to_string()
+        } else {
+            format!("{}개월", py_int(m.get(1).unwrap().as_str()) * 12 + py_int(m.get(2).unwrap().as_str()))
+        }
     });
     let t = r.comp_hm.sub_with(&t, |m| {
-        format!("{}분", py_int(m.get(1).unwrap().as_str()) * 60 + py_int(m.get(2).unwrap().as_str()))
+        if malformed_number_tail(&t, m.get(0).unwrap().start()) {
+            m.get(0).unwrap().as_str().to_string()
+        } else {
+            format!("{}분", py_int(m.get(1).unwrap().as_str()) * 60 + py_int(m.get(2).unwrap().as_str()))
+        }
     });
     // `제1조 1억 5,000만원`처럼 앞에 `제`가 붙은 조 번호의 `조`는 화폐 단위로 합산하지 않는다.
     let mut out = String::with_capacity(t.len());
@@ -337,7 +347,10 @@ pub fn normalize_compound_units(text: &str) -> String {
         };
         match replaced {
             Some(rep) => out.push_str(&rep),
-            None => out.push_str(m0.as_str()),
+            // 파싱 실패한 복합 금액을 원문으로 남기면 하위 구간만 부분 매칭돼
+            // 잘못된 정확값이 된다 (`1,23억 5,000만원` -> 5,000만원). 쉼표 꼬리
+            // 표지를 내어 won 구간 전체를 버리게 한다 (#23).
+            None => out.push_str(",0원"),
         }
         last = m0.end();
     }
@@ -375,6 +388,22 @@ fn malformed_number_tail(text: &str, start: usize) -> bool {
 }
 
 /// `quantities_ex(text)` → (남긴 구간, 버린 구간 수)
+/// 관계어 바로 뒤에 붙은 한글이 조사·어미이면 수량 문맥이 이어지고, 명사 어간이
+/// 붙으면 (`1-2일이내신고`) 수량이 아니라 복합 낱말의 일부다 (#23).
+fn rel_boundary_ok(text: &str, end: usize) -> bool {
+    let rest = &text[end..];
+    let Some(c) = rest.chars().next() else { return true };
+    if !('\u{ac00}'..='\u{d7a3}').contains(&c) {
+        return true;
+    }
+    const TAILS: &[&str] = &[
+        "하여", "하고", "하면", "해서", "해야", "으로", "든지", "라도", "조차", "마저", "밖에",
+        "처럼", "보다", "지만", "하", "해", "되", "된", "인", "에", "로", "시", "의", "를", "을",
+        "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면",
+    ];
+    TAILS.iter().any(|s| rest.starts_with(s))
+}
+
 pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
     let r = rx();
     let mut out: IndexMap<&'static str, Iv> = IndexMap::new();
@@ -387,10 +416,26 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
         let m0 = m.get(0).unwrap();
         let u_match = m.get(2).unwrap();
         let u = norm(u_match.as_str());
-        // 관계어(이내·초과 등)가 붙으면 수량 문맥이 확정되므로 경계 검사를 건너뛴다
-        // (`30일을초과하여`의 `을초과`는 단위 뒤 접미 목록에 없다). klaw-norm과 같은 경계다.
-        if m.get(3).is_none() && !unit_boundary_ok(&t, u_match.end(), &u) {
+        // 맨 `월`은 관계어가 붙어도 달력의 달이다 (`3월부터`를 기간으로 읽지 않는다).
+        if u == "월" {
             continue;
+        }
+        match m.get(3) {
+            // 관계어 없이 붙은 낱말은 단위 경계로 거른다 (`3원칙`·`2일전망`).
+            None => {
+                if !unit_boundary_ok(&t, u_match.end(), &u) {
+                    continue;
+                }
+            }
+            // 관계어가 단위에 붙어 있으면 관계어 뒤 경계를 본다 (`30일을초과하여`는
+            // 살리고 `1-2일이내신고`는 복합 낱말로 거른다). 띄어 쓴 관계어는 확정이다.
+            // klaw-norm과 같은 경계다.
+            Some(rel) if rel.start() == u_match.end() => {
+                if !rel_boundary_ok(&t, m0.end()) {
+                    continue;
+                }
+            }
+            Some(_) => {}
         }
         if malformed_number_tail(&t, m0.start()) {
             // 잘못된 표기의 참값을 모르므로 같은 종류의 다른 구간까지 버린다.
@@ -451,9 +496,12 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
         // 분자 뒤에 쉼표·소수점 꼬리가 붙으면 (`100분의 1,23`) 잘린 값으로 접지 않는다.
         let tail = &t[m.get(2).unwrap().end()..];
         let mut tail_chars = tail.chars();
-        if matches!(tail_chars.next(), Some(',' | '.'))
-            && tail_chars.next().is_some_and(|c| c.is_ascii_digit())
-        {
+        let malformed_tail = match tail_chars.next() {
+            Some(',' | '.') => tail_chars.next().is_some_and(|c| c.is_ascii_digit()),
+            Some(c) => c.is_ascii_digit(),
+            None => false,
+        };
+        if malformed_tail {
             exact.insert("ratio", vec![Q::zero(), Q::one()]);
             continue;
         }
@@ -577,6 +625,38 @@ mod tests {
         }
         // 양성 대조: 바른 쉼표 묶음 복합 금액은 남는다.
         let (qs, _) = quantities_ex("1억 5,000만원").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+    }
+
+    #[test]
+    fn adversarial_review_round2_blk_cases_23() {
+        // R2 BLK-1: 맨 월은 관계어가 붙어도 달력의 달이라 기간이 되지 않는다.
+        for txt in ["3월부터 시행한다", "3월부터 6월까지", "5월까지 제출하여야 한다", "6월 전까지"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("3개월 이내, 1-2월부터 시행").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        assert_eq!(qs[0].1.hi, Some(Q::from_integer(BigInt::from(3))));
+        let (qs, _) = quantities_ex("3개월 이내, 3월부터 6월까지").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        assert_eq!(qs[0].1.lo, Q::zero());
+        let (qs, _) = quantities_ex("5일 이내, 1-2일이내신고").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        // 양성: 붙여 쓴 관계어·범위는 남는다 (NB-1 대조 고정).
+        let (qs, _) = quantities_ex("30일을초과하여").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        assert_eq!(qs[0].1.lo, Q::from_integer(BigInt::from(30)));
+        let (qs, _) = quantities_ex("15일부터25일까지").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        // R2 BLK-2: 다중 구간 복합 수량의 잘못된 앞 구간이 하위 구간만 남기지 않는다.
+        for txt in ["1,23억 5,000만원", "1,23조 5,000억원", "1,2시간 30분", "1,10년 6개월", "100분의 12,3456"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("1시간 30분").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        let (qs, _) = quantities_ex("1년 6개월").expect("quantities_ex");
         assert_eq!(qs.len(), 1);
     }
 }
