@@ -122,6 +122,116 @@ fn issue_816_ord_deleg_errors_not_truncated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #19: `err` 와 법령이 함께 있는 감싸기 줄은 오류를 버리고 법령을 채택했다.
+/// 부분 실패한 법령이 정상으로 굳지 않게 오류 줄로 세고, 전건이면 실패한다.
+/// 반대로 생산자의 성공 표기(`err: null` 등 거짓 값)는 법령을 그대로 채택한다.
+#[test]
+fn issue_19_wrapper_err_with_law_is_not_discarded() {
+    let d = tmp_dir("err_law");
+    let p = d.join("laws.jsonl");
+    let law = json!({"id": "000002", "name": "시험법", "kind": "법률", "articles": []});
+    // 양성(오류 집계): 문자열 err + 법령 동시 존재, 비문자 truthy err 도 마찬가지.
+    for err in [
+        json!("부분 실패"),
+        json!(true),
+        json!(1),
+        json!(["x"]),
+        json!({"code": 1}),
+        json!("false"),
+    ] {
+        let body = format!(
+            "{}\n{}\n",
+            json!({"file": "a.xml", "law": law, "err": err}),
+            json!({"file": "b.xml", "law": {"id": "000003", "name": "정상법", "kind": "법률", "articles": []}, "err": null})
+        );
+        std::fs::write(&p, body).unwrap();
+        let mut ids: Vec<String> = vec![];
+        let scan = for_each_law(&p.to_string_lossy(), |l| {
+            ids.push(klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)));
+            true
+        })
+        .unwrap();
+        assert_eq!(scan.errs, 1, "err={err} 줄은 오류로 세야 함: {scan:?}");
+        assert_eq!(ids, vec!["000003"], "err={err} 법령을 채택하면 안 됨: {ids:?}");
+    }
+    // 전건 err+법령이면 빈 산출물로 성공하면 안 된다.
+    std::fs::write(
+        &p,
+        format!("{}\n", json!({"file": "a.xml", "law": law, "err": "부분 실패"})),
+    )
+    .unwrap();
+    let e = for_each_law(&p.to_string_lossy(), |_| true).unwrap_err();
+    assert!(e.contains("부분 실패"), "첫 오류 사유를 남겨야 함: {e}");
+    // 음성(정상 채택): 거짓 err 표기는 오류가 아니다.
+    for err in [
+        json!(null),
+        json!(""),
+        json!("   "),
+        json!(false),
+        json!(0),
+        json!([]),
+        json!({}),
+    ] {
+        std::fs::write(
+            &p,
+            format!("{}\n", json!({"file": "a.xml", "law": law, "err": err})),
+        )
+        .unwrap();
+        let mut ids: Vec<String> = vec![];
+        let scan = for_each_law(&p.to_string_lossy(), |l| {
+            ids.push(klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)));
+            true
+        })
+        .unwrap();
+        assert_eq!(scan.errs, 0, "err={err} 는 오류가 아님: {scan:?}");
+        assert_eq!(ids, vec!["000002"], "err={err} 법령을 채택해야 함: {ids:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #19: refs 비객체 줄과 `src` 없는 객체는 `(None, None)` 간선으로 침묵 변환됐다.
+#[test]
+fn issue_19_ref_pairs_reject_non_object_and_missing_src() {
+    let d = tmp_dir("refs_shape");
+    let p = d.join("refs.jsonl");
+    for line in [
+        "123",
+        "\"x\"",
+        "[1]",
+        "true",
+        "null",
+        "{}",
+        "{\"dst\":\"000002\"}",
+        "{\"src\":null,\"dst\":\"000002\"}",
+        "{\"src\":\"  \",\"dst\":\"000002\"}",
+    ] {
+        std::fs::write(&p, format!("{line}\n")).unwrap();
+        assert!(
+            ref_pairs(&p.to_string_lossy()).is_err(),
+            "모양 깨진 refs 줄은 오류여야 함: {line}"
+        );
+    }
+    // 음성: 정상 쌍과 `dst: null` 빈 인용은 그대로 허용한다.
+    std::fs::write(
+        &p,
+        format!(
+            "{}\n{}\n",
+            json!({"src": "000001", "dst": "000002"}),
+            json!({"src": "000003", "dst": null})
+        ),
+    )
+    .unwrap();
+    let pairs = ref_pairs(&p.to_string_lossy()).unwrap();
+    assert_eq!(
+        pairs,
+        vec![
+            (Some("000001".to_string()), Some("000002".to_string())),
+            (Some("000003".to_string()), None)
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #760: refs 의 비문자 `src`/`dst` 는 `None` 으로 침묵 변환돼 간선이 사라졌다.
 #[test]
 fn issue_760_ref_pairs_reject_non_string_endpoints() {
