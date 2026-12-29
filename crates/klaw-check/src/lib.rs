@@ -2898,7 +2898,10 @@ impl Checker {
         Ok(Some(f))
     }
 
-    /// 비법령 문서(`doc`)의 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
+    /// 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
+    /// 비법령 문서(`doc`)의 종류별 사유에 더해, 생산자가 현행 조로 단정할 수 없다고
+    /// 표시한 `doubt` 는 일반 법령 인용에서도 효력이 있다 (#24). 출처 종류만으로
+    /// 표시를 버리면 단정할 수 없는 인용이 A등급 결함으로 굳는다.
     fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> R<Option<String>> {
         let same_law = opt_flag(r, "same_law")?;
         let bare = opt_flag(r, "bare")?;
@@ -2912,7 +2915,8 @@ impl Checker {
         };
         let src = &self.laws[si];
         let Some(k) = src.doc.as_deref() else {
-            return Ok(None);
+            // 일반 법령: 종류별 사유는 없지만 `doubt` 표시 자체는 그대로 인정한다.
+            return Ok(doubt.filter(|d| !d.is_empty()).map(str::to_string));
         };
         let dst = &self.laws[di];
         if klaw_xml::kdocs::is_case_kind(k) {
@@ -9281,6 +9285,91 @@ mod tests {
         let res = checker.check_ref(r_amb.as_object_mut().unwrap(), false).unwrap();
         assert!(res.ok);
         assert_eq!(r_amb["status_note"], "ok_ambig");
+    }
+
+    /// verify#24: 일반 법령(doc 없음) 인용의 `doubt` 도 결함 단정을 막는다 (INV-05·INV-10).
+    /// 생산자가 현행 조로 단정할 수 없다고 표시한 인용이 출처 종류만으로 A등급이 되면 안 된다.
+    #[test]
+    fn issue_24_doubt_on_general_law_is_unverifiable_not_a_fault() {
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![Art {
+                deleted: false,
+                aeff: String::new(),
+                paras: vec![],
+                amend: String::new(),
+                body: String::new(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let checker = Checker::new(
+            vec![Law {
+                id: "L1".into(),
+                name: "시험법".into(),
+                context: false,
+                leff: String::new(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts,
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: None,
+                doc_date: String::new(),
+                reg_date: String::new(),
+                old_version: false,
+                eff_digits: "20250101".into(),
+                kind: String::new(),
+                mst: String::new(),
+                effective_raw: String::new(),
+                doc_date_raw: String::new(),
+                prom_date: String::new(),
+            }],
+            "20260101".into(),
+        );
+        let base = |dst_art: i64| {
+            serde_json::json!({
+                "src": "L1", "src_name": "시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+                "dst": "L1", "dst_art": dst_art, "dst_para": 0, "dst_item": 0,
+                "quote": "제9조"
+            })
+        };
+        // 양성 대조: 없는 조 + doubt(oldVersion)면 A등급 결함이 아니라 검증 불가다.
+        let mut r_doubt = base(9000);
+        r_doubt["doubt"] = serde_json::json!("oldVersion");
+        let res = checker
+            .check_ref(r_doubt.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert!(!res.ok && res.fault.is_none(), "doubt ref faulted: {r_doubt}");
+        assert_eq!(r_doubt["status"], "unverifiable");
+        assert_eq!(r_doubt["status_note"], "oldVersion");
+        // 음성 대조 1: doubt 없는 같은 인용은 그대로 A등급 danglingArticle 결함이다.
+        let mut r_plain = base(9000);
+        let res = checker
+            .check_ref(r_plain.as_object_mut().unwrap(), false)
+            .unwrap();
+        let f = res.fault.expect("plain dangling ref must fault");
+        assert_eq!(f["grade"], "A");
+        assert_eq!(f["kind"], "danglingArticle");
+        assert_eq!(r_plain["status"], "fault");
+        // 음성 대조 2: 빈 doubt 는 표시가 아니므로 결함을 가리지 않는다.
+        let mut r_empty = base(9000);
+        r_empty["doubt"] = serde_json::json!("");
+        let res = checker
+            .check_ref(r_empty.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(res.fault.expect("empty doubt must fault")["grade"], "A");
+        assert_eq!(r_empty["status"], "fault");
+        // 양성 대조 2: 해소되는 인용은 doubt 가 있어도 ok 다 (doubt 는 단정만 막는다).
+        let mut r_ok = base(1000);
+        r_ok["doubt"] = serde_json::json!("oldVersion");
+        let res = checker.check_ref(r_ok.as_object_mut().unwrap(), false).unwrap();
+        assert!(res.ok && res.fault.is_none());
+        assert_eq!(r_ok["status"], "ok");
     }
 
     /// #839·#841: 문언 신호는 삭제된 호·목과 no_sem 조, 옛 판본·보조 문서를 세지 않는다.
