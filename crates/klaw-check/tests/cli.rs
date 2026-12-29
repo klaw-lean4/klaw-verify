@@ -451,6 +451,98 @@ fn detc_directory_of_fieldless_xml_is_an_error() {
     assert!(st.contains("\"detc_unreadable\": 2"), "{st}");
 }
 
+#[test]
+fn prec_and_expc_directories_of_zero_seen_xml_are_errors() {
+    // #24 (#164 후속): --prec 와 --expc 도 디렉터리별 읽은 건수가 0건이면
+    // --detc 와 같이 종료 코드 2 로 멈춰 공허 통과를 막는다(INV-03).
+    // 1. --prec 음성: 판결 내용 없는 XML 만 있으면 오류다.
+    let c_prec = Case::new("prec_fieldless");
+    let pdir = c_prec.mkdir("p");
+    let pd = Path::new(&pdir);
+    std::fs::write(pd.join("wrong.xml"), "<root><bar>본문</bar></root>").unwrap();
+    std::fs::write(
+        pd.join("case_only.xml"),
+        "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>",
+    )
+    .unwrap();
+    let mut pargs = with_stats(c_prec.base(), &c_prec);
+    arg(&mut pargs, "--prec", &pdir);
+    let o = c_prec.run(&pargs);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("--prec: 읽은 대법원판례가 0건"),
+        "{}",
+        stderr(&o)
+    );
+
+    // --prec 대조 양성: 판결 내용 섹션이 있는 판례가 하나라도 있으면 성공한다.
+    std::fs::write(
+        pd.join("ok.xml"),
+        "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>",
+    )
+    .unwrap();
+    let o = c_prec.run(&pargs);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let pst = stats(&c_prec);
+    assert!(pst.contains("\"prec_seen\": 1"), "{pst}");
+    assert!(pst.contains("\"prec_unreadable\": 2"), "{pst}");
+
+    // 서로소 디렉터리를 함께 줘도 빈 두 번째 디렉터리가 첫 디렉터리의 seen 에 가려지지 않는다.
+    let pempty = c_prec.mkdir("p_empty");
+    let mut pargs_multi = with_stats(c_prec.base(), &c_prec);
+    arg(&mut pargs_multi, "--prec", &format!("{pdir},{pempty}"));
+    let o_multi = c_prec.run(&pargs_multi);
+    assert_eq!(code(&o_multi), 2, "{}", stderr(&o_multi));
+    assert!(
+        stderr(&o_multi).contains("--prec: 읽은 대법원판례가 0건"),
+        "{}",
+        stderr(&o_multi)
+    );
+
+    // 2. --expc 음성: 회답·이유 없는 XML 만 있으면 오류다.
+    let c_expc = Case::new("expc_fieldless");
+    let edir = c_expc.mkdir("e");
+    let ed = Path::new(&edir);
+    std::fs::write(ed.join("wrong.xml"), "<root><bar>본문</bar></root>").unwrap();
+    std::fs::write(
+        ed.join("jirui_only.xml"),
+        "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있음</질의요지></ExpcService>",
+    )
+    .unwrap();
+    let mut eargs = with_stats(c_expc.base(), &c_expc);
+    arg(&mut eargs, "--expc", &edir);
+    let o = c_expc.run(&eargs);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("--expc: 읽은 유권해석이 0건"),
+        "{}",
+        stderr(&o)
+    );
+
+    // --expc 대조 양성: 회답이 있는 유권해석이 하나라도 있으면 성공한다.
+    std::fs::write(
+        ed.join("ok.xml"),
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>",
+    )
+    .unwrap();
+    let o = c_expc.run(&eargs);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let est = stats(&c_expc);
+    assert!(est.contains("\"expc_seen\": 1"), "{est}");
+    assert!(est.contains("\"expc_unreadable\": 2"), "{est}");
+
+    let eempty = c_expc.mkdir("e_empty");
+    let mut eargs_multi = with_stats(c_expc.base(), &c_expc);
+    arg(&mut eargs_multi, "--expc", &format!("{edir},{eempty}"));
+    let o_multi = c_expc.run(&eargs_multi);
+    assert_eq!(code(&o_multi), 2, "{}", stderr(&o_multi));
+    assert!(
+        stderr(&o_multi).contains("--expc: 읽은 유권해석이 0건"),
+        "{}",
+        stderr(&o_multi)
+    );
+}
+
 // ------------------------------------------------------------ 3. 인자 경계
 
 #[test]

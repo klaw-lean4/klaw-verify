@@ -2422,6 +2422,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut prec_skip_samples: Vec<String> = Vec::new();
     let prec_cache = bucket_dir.as_ref().map(|b| b.join("prec"));
     for d in &prec_dirs {
+        let (prec_seen0, prec_unreadable0, prec_skipped0) =
+            (prec_seen, prec_unreadable, prec_skipped);
         let ds = d
             .to_str()
             .ok_or_else(|| format!("--prec 경로가 UTF-8 이 아니다: {}", d.display()))?;
@@ -2531,6 +2533,19 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 }
             }
         }
+        // --prec 를 명시했는데 이 디렉터리에서 읽은 판례가 0건이면 판례 대조가
+        // 수행되지 않은 채 성공으로 끝난다. 빈 디렉터리·.xml 아닌 파일만·전건
+        // 읽기 실패(판결 내용 섹션 없음 포함)를 모두 명시 오류로 멈추고, 서로소
+        // 디렉터리를 함께 줘도 다른 디렉터리의 prec_seen 합산에 가려지지 않게
+        // 디렉터리별로 본다(INV-03, #24). 일부만 못 읽은 경우는 아래 경고로 남긴다.
+        if prec_seen == prec_seen0 {
+            return Err(format!(
+                "--prec: 읽은 대법원판례가 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 판례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
+                prec_unreadable - prec_unreadable0,
+                prec_skipped - prec_skipped0,
+                d.display()
+            ));
+        }
     }
     if prec_unreadable > 0 || prec_skipped > 0 {
         eprintln!(
@@ -2549,6 +2564,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut expc_emitted_keys: HashSet<ExpcEmittedKey> = HashSet::new();
     let expc_cache = bucket_dir.as_ref().map(|b| b.join("expc"));
     for d in &expc_dirs {
+        let (expc_seen0, expc_unreadable0, expc_skipped0) =
+            (expc_seen, expc_unreadable, expc_skipped);
         let ds = d
             .to_str()
             .ok_or_else(|| format!("--expc 경로가 UTF-8 이 아니다: {}", d.display()))?;
@@ -2708,6 +2725,19 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     nfaults += 1;
                 }
             }
+        }
+        // --expc 를 명시했는데 이 디렉터리에서 읽은 유권해석이 0건이면 유권해석
+        // 대조가 수행되지 않은 채 성공으로 끝난다. 빈 디렉터리·.xml 아닌 파일만·
+        // 전건 읽기 실패(회답·이유 없음 포함)를 모두 명시 오류로 멈추고, 서로소
+        // 디렉터리를 함께 줘도 다른 디렉터리의 expc_seen 합산에 가려지지 않게
+        // 디렉터리별로 본다(INV-03, #24). 일부만 못 읽은 경우는 아래 경고로 남긴다.
+        if expc_seen == expc_seen0 {
+            return Err(format!(
+                "--expc: 읽은 유권해석이 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 유권해석이 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
+                expc_unreadable - expc_unreadable0,
+                expc_skipped - expc_skipped0,
+                d.display()
+            ));
         }
     }
     if expc_unreadable > 0 || expc_skipped > 0 {
@@ -4896,6 +4926,162 @@ mod tests {
         let (d, a) = mk("multi_detc_second_empty", vec![detc_ok2, detc_empty2]);
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--detc") && e.contains("0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inv03_explicit_prec_and_expc_zero_seen_per_directory_are_errors_24() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_prec_expc_zero24_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+        fs::write(
+            &laws_p,
+            "{\"id\":\"000100\",\"name\":\"기본법\",\"effective\":\"20240101\",\"base_date\":\"20240101\",\"articles\":[{\"code\":1000,\"deleted\":false,\"text\":\"제1조 본문이다.\",\"paras\":[]}],\"annexes\":[],\"addendum\":\"\",\"addendum_date\":\"\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &refs_p,
+            "{\"src\":\"000100\",\"src_name\":\"기본법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"기본법 제1조\",\"dst\":\"000100\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &deleg_p,
+            "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n",
+        )
+        .unwrap();
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk = |tag: &str, prec: Vec<PathBuf>, expc: Vec<PathBuf>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("faults.jsonl"), "sentinel\n").unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: Vec::new(),
+                prec,
+                expc,
+                snapshot: String::new(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: None,
+                ok_out: None,
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: None,
+                jobs: 1,
+            };
+            (d, a)
+        };
+
+        // 1. --prec 음성: 빈 디렉터리·비XML 파일만·판결 내용 없는 XML 만·2개 중 한쪽 0건 모두 오류다.
+        let prec_empty = root.join("prec_empty");
+        fs::create_dir_all(&prec_empty).unwrap();
+        let (d, a) = mk("p_empty", vec![prec_empty], Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--prec") && e.contains("읽은 대법원판례가 0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        let prec_txt = root.join("prec_txt");
+        fs::create_dir_all(&prec_txt).unwrap();
+        fs::write(prec_txt.join("note.txt"), "x").unwrap();
+        let (_, a) = mk("p_txt", vec![prec_txt], Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--prec") && e.contains("건너뜀 1건"), "{e}");
+
+        let prec_fieldless = root.join("prec_fieldless");
+        fs::create_dir_all(&prec_fieldless).unwrap();
+        fs::write(
+            prec_fieldless.join("case_only.xml"),
+            "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>",
+        )
+        .unwrap();
+        let (_, a) = mk("p_fieldless", vec![prec_fieldless], Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--prec") && e.contains("읽지 못함 1건"), "{e}");
+
+        // --prec 대조 양성: 판결 내용 섹션이 있는 판례 1건이면 성공한다.
+        let prec_ok = root.join("prec_ok");
+        fs::create_dir_all(&prec_ok).unwrap();
+        fs::write(
+            prec_ok.join("p1.xml"),
+            "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>",
+        )
+        .unwrap();
+        let (d, a) = mk("p_ok", vec![prec_ok.clone()], Vec::new());
+        run_check(&a).unwrap();
+        let st = fs::read_to_string(d.join("stats.json")).unwrap();
+        assert!(st.contains("\"prec_seen\": 1"), "{st}");
+
+        // 서로소 디렉터리 2개 중 한쪽만 0건이어도 다른 쪽 seen 합산에 가려지지 않는다.
+        let prec_empty2 = root.join("prec_empty2");
+        fs::create_dir_all(&prec_empty2).unwrap();
+        let (d, a) = mk("p_multi_bad", vec![prec_ok, prec_empty2], Vec::new());
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--prec") && e.contains("읽은 대법원판례가 0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        // 2. --expc 음성: 빈 디렉터리·비XML 파일만·회답·이유 없는 XML 만·2개 중 한쪽 0건 모두 오류다.
+        let expc_empty = root.join("expc_empty");
+        fs::create_dir_all(&expc_empty).unwrap();
+        let (d, a) = mk("e_empty", Vec::new(), vec![expc_empty]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--expc") && e.contains("읽은 유권해석이 0건"), "{e}");
+        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+
+        let expc_txt = root.join("expc_txt");
+        fs::create_dir_all(&expc_txt).unwrap();
+        fs::write(expc_txt.join("note.txt"), "x").unwrap();
+        let (_, a) = mk("e_txt", Vec::new(), vec![expc_txt]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--expc") && e.contains("건너뜀 1건"), "{e}");
+
+        let expc_fieldless = root.join("expc_fieldless");
+        fs::create_dir_all(&expc_fieldless).unwrap();
+        fs::write(
+            expc_fieldless.join("jirui_only.xml"),
+            "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있고 회답·이유가 없다.</질의요지></ExpcService>",
+        )
+        .unwrap();
+        let (_, a) = mk("e_fieldless", Vec::new(), vec![expc_fieldless]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--expc") && e.contains("읽지 못함 1건"), "{e}");
+
+        // --expc 대조 양성: 회답이 있는 유권해석 1건이면 성공한다.
+        let expc_ok = root.join("expc_ok");
+        fs::create_dir_all(&expc_ok).unwrap();
+        fs::write(
+            expc_ok.join("e1.xml"),
+            "<ExpcService><안건번호>24-0002</안건번호><회답>해당 규정에 어긋나지 아니한다.</회답></ExpcService>",
+        )
+        .unwrap();
+        let (d, a) = mk("e_ok", Vec::new(), vec![expc_ok.clone()]);
+        run_check(&a).unwrap();
+        let st = fs::read_to_string(d.join("stats.json")).unwrap();
+        assert!(st.contains("\"expc_seen\": 1"), "{st}");
+
+        let expc_empty2 = root.join("expc_empty2");
+        fs::create_dir_all(&expc_empty2).unwrap();
+        let (d, a) = mk("e_multi_bad", Vec::new(), vec![expc_ok, expc_empty2]);
+        let e = run_check(&a).unwrap_err();
+        assert!(e.contains("--expc") && e.contains("읽은 유권해석이 0건"), "{e}");
         assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
 
         let _ = fs::remove_dir_all(&root);
