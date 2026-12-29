@@ -59,6 +59,7 @@ struct Q {
     level: i128,
     art_num: i128,
     para_num: i128,
+    item_num: i128,
     conds: String,
     modal: Option<String>,
     subj: String,
@@ -78,7 +79,9 @@ struct Q {
 impl Q {
     fn new(v: Value) -> Q {
         let r = rx();
-        let _ = item_of(&v);
+        // 호(item)도 위치의 일부다. 검증만 하고 버리면 같은 항의 다른 호끼리
+        // 수량 충돌이 같은 위치 건너뜀에 묻힌다 (#23).
+        let item_num = item_of(&v);
         Q {
             full: dumps(&v),
             fam: s(&v, "fam").to_string(),
@@ -98,6 +101,7 @@ impl Q {
                 assert!(p >= 0, "para 가 음수다: {p}");
                 p
             },
+            item_num,
             conds: dumps_get(&v, "conds", "[]"),
             modal: match field(&v, "mod") {
                 Value::Null => None,
@@ -170,6 +174,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 q.law.clone(),
                 q.art_num.to_string(),
                 q.para_num.to_string(),
+                q.item_num.to_string(),
                 q.conds.clone(),
                 q.qqual.clone(),
                 q.modal.clone().unwrap_or_default(),
@@ -198,7 +203,12 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 if a.ext && b.ext {
                     continue;
                 }
-                if a.law == b.law && a.art_num == b.art_num && a.para_num == b.para_num {
+                // 같은 법령·조·항이라도 호가 다르면 별도 규범 단위라 건너뛰지 않는다 (#23).
+                if a.law == b.law
+                    && a.art_num == b.art_num
+                    && a.para_num == b.para_num
+                    && a.item_num == b.item_num
+                {
                     continue;
                 }
                 // M1 (verify#3, verify#102): fam 격리 해제로 모인 서로 다른 기관의
@@ -1039,6 +1049,61 @@ mod tests {
             run("qty-neg3.jsonl", &[row("임기시험법", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
             0
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qty_conflict_between_items_of_same_para_is_not_skipped_23() {
+        // INV-10 (#23): 같은 법령·조·항이라도 호가 다르면 별도 규범 단위다.
+        // 호를 읽지 않고 건너뛰면 호끼리의 수량 충돌이 침묵으로 빠진다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_qty_item_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |item: i64, years: i64| {
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000001",
+                "level": 1,
+                "art": 5000,
+                "para": 1,
+                "item": item,
+                "lo": [years, 1],
+                "hi": [years, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기를 정한다."
+            })
+        };
+        let run = |name: &str, rows: &[Value]| -> u64 {
+            let p = dir.join(name);
+            std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let mut buf = Vec::new();
+            check_qty_shard(&p.to_string_lossy(), &mut buf)
+        };
+        // 양성: 제1호 2년 vs 제2호 3년 — 같은 항의 다른 호끼리 분리 구간 충돌
+        assert_eq!(run("qty-item-pos.jsonl", &[row(1000, 2), row(2000, 3)]), 1);
+        // 음성 1: 같은 호 안의 두 레코드는 같은 위치라 건너뛴다 (기존 동작 유지)
+        assert_eq!(run("qty-item-neg1.jsonl", &[row(1000, 2), row(1000, 3)]), 0);
+        // 음성 2: 다른 호라도 구간이 같으면 충돌이 아니다
+        assert_eq!(run("qty-item-neg2.jsonl", &[row(1000, 2), row(2000, 2)]), 0);
+        // 음성 3: 호 없는(0) 레코드끼리는 같은 위치로 건너뛴다
+        assert_eq!(run("qty-item-neg3.jsonl", &[row(0, 2), row(0, 3)]), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
