@@ -4359,9 +4359,16 @@ fn detc_targets(
             sents.push((clause.to_string(), i > 0));
         }
     }
+    // 상속은 같은 문장 앞 절이 법령 문맥을 세웠을 때만 한다. 새 문장 첫 절이
+    // 맨몸이라 문맥을 못 세웠는데 둘째 절이 이전 문장 법령을 물려받으면,
+    // 단일 절 새 문장의 맨몸 조와 귀속이 달라진다.
+    let mut sent_law_established = false;
     for (sent, continuation) in &sents {
         let sent = sent.as_str();
         let continuation = *continuation;
+        if !continuation {
+            sent_law_established = false;
+        }
         if strip(sent).is_empty() {
             continue;
         }
@@ -4378,7 +4385,7 @@ fn detc_targets(
             ""
         };
         // 잠정 적용 문구는 위헌 절 자기 것일 수 있어, 시한과 함께 실렸거나
-        // 합헌·무판정 절에 실렸을 때만 앞선 불합치로 이어 준다.
+        // 합헌·한정합헌·무판정 절에 실렸을 때만 앞선 불합치로 이어 준다.
         let carry_interim =
             dl.is_some() || matches!(ruling, None | Some("합헌") | Some("한정합헌"));
         if ruling != Some("헌법불합치") {
@@ -4436,7 +4443,7 @@ fn detc_targets(
                     _ => break,
                 }
             }
-            let (mut cur, mut cur_old) = if continuation {
+            let (mut cur, mut cur_old) = if continuation && sent_law_established {
                 match last_law {
                     Some((li, old)) => (Some(li), old),
                     None => (None, false),
@@ -4549,11 +4556,13 @@ fn detc_targets(
                         cur = Some(li);
                         cur_old = old || detc_old_rx().is_match(between);
                         last_law = Some((li, cur_old));
+                        sent_law_established = true;
                     } else if let Some((lli, lold)) = last_law {
                         let pre_lo = am_s_c.saturating_sub(24);
                         if detc_same_law_before(&ms[mb[pre_lo]..mb[am_s_c]]) {
                             cur = Some(lli);
                             cur_old = lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
+                            sent_law_established = true;
                         }
                     }
                     let Some(li) = cur else {
@@ -4645,6 +4654,12 @@ fn detc_targets(
                 if let Some(li) = li_opt {
                     let between = &sent[sb[name_end_c]..sb[am_s_c]];
                     last_law = Some((li, old || detc_old_rx().is_match(between)));
+                    sent_law_established = true;
+                } else if last_law.is_some() {
+                    let pre_lo = am_s_c.saturating_sub(24);
+                    if detc_same_law_before(&ms[mb[pre_lo]..mb[am_s_c]]) {
+                        sent_law_established = true;
+                    }
                 }
             }
         }
@@ -7489,6 +7504,40 @@ mod tests {
             "시험법 제1조는 일정하게 해석하는 한 헌법에 위반된다 하더라도 같은 법 제2조는 헌법에 위반되지 아니한다.",
         )
         .is_empty());
+        // 상속은 같은 문장 앞 절이 문맥을 세웠을 때만 한다. 새 문장 첫 절이
+        // 맨몸이면 둘째 절이 이전 문장 법령을 물려받지 않는다.
+        let f = run(
+            "s.xml",
+            "시험법 제1조는 헌법에 위반된다. 제2조는 헌법에 위반되지 아니한다 하더라도 제3조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제1조"), "{:?}", msgs(&f));
+        let f = run(
+            "t.xml",
+            "시험법 제1조는 헌법에 위반된다. 같은 법 제2조는 헌법에 위반되지 아니한다 하더라도 제3조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        // 잠정 적용 문구는 한정위헌·위헌선언불가 절에서 앞선 불합치로 전이하지
+        // 않고, 합헌 절에서는 전이한다.
+        let base = "시험법 제1조는 헌법에 합치되지 아니한다. 2025년 12월 31일까지 개선입법을 하여야 한다. ";
+        let f = run(
+            "u.xml",
+            &format!("{base}같은 법 제2조는 일정하게 해석하는 한 헌법에 위반되나 계속 적용된다."),
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert_eq!(f[0]["interim"], "", "{f:?}");
+        let f = run(
+            "v.xml",
+            &format!("{base}같은 법 제2조는 헌법에 위반된다고 선언할 수 없으나 계속 적용된다."),
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert_eq!(f[0]["interim"], "", "{f:?}");
+        let f = run(
+            "w.xml",
+            &format!("{base}같은 법 제2조는 헌법에 위반되지 아니하나 계속 적용된다."),
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert_eq!(f[0]["interim"], "계속적용", "{f:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
