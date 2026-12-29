@@ -6663,7 +6663,7 @@ mod tests {
         }
         // #139 NB-2 음성 대조: 위임 행에 명시된 손상 kind 는 조기 반환으로 미검증
         // 통과하지 않고 명시 오류다.
-        for kind in [Value::from(0), Value::from(999), s("corrupt"), Value::Bool(true)] {
+        for kind in [Value::from(0), Value::from(3), Value::from(999), s("corrupt"), Value::Bool(true)] {
             let row = obj(vec![("to", s("대통령령")), ("kind", kind.clone())]);
             assert!(
                 ck.annex_fault(&row).is_err(),
@@ -6686,8 +6686,8 @@ mod tests {
                 .is_some_and(|m| m.contains("별지 제1호서식")),
             "{f_form:?}"
         );
-        // #24 음성 대조: kind 0·999 는 별지로 접히지 않고 명시 오류다.
-        for kind in [0, 999] {
+        // #24 음성 대조: kind 0·3·999 는 별지로 접히지 않고 명시 오류다.
+        for kind in [0, 3, 999] {
             let mut bad = mk_ref("ORD_SURE");
             bad.insert("kind".into(), Value::from(kind));
             bad.insert("annex".into(), Value::from(1000));
@@ -6764,6 +6764,7 @@ mod tests {
         // #139 NB-3 음성 대조: 목록 쪽 손상 kind 는 인용 쪽과 대칭으로 명시 오류다.
         for kind in [
             Value::from(0),
+            Value::from(3),
             Value::from(999),
             s("corrupt"),
             Value::Bool(true),
