@@ -69,7 +69,7 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     let rep = d.join("report.json");
     let audit = out.join("junyong_audit.jsonl");
 
-    // 1. 양성 대조(정상 실행): 유효한 법령으로 segpack 산출물을 먼저 만들고, 잔류 audit 은 치환 0건이므로 제거된다.
+    // 1. 비-segpack(`--rec-ver` 미지정) 양성 대조: 정상 실행 산출물을 만들고 잔류 audit(치환 0건)을 제거한다.
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(&audit, "{\"stale_audit\":1}\n").unwrap();
     let ok_law = json!({
@@ -96,7 +96,7 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     assert!(pen.exists() && stats.exists() && rep.exists());
     assert!(!audit.exists(), "치환 0건 정상 실행에서 옛 junyong_audit.jsonl 은 제거되어야 함");
 
-    // 2. 음성 대조 A(segpack 기존 캐시가 있는 상태의 laws 오류 실행): 잔류 audit·penalty·penalty-stats 모두 제거.
+    // 2. 비-segpack 음성 대조 A(기존 sem 산출물이 있는 상태의 laws 오류 실행): 잔류 audit·penalty·penalty-stats 모두 제거.
     std::fs::write(&audit, "{\"stale_audit_after_warm\":1}\n").unwrap();
     let bad_law = json!({
         "id": "BAD147",
@@ -190,8 +190,104 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     );
     assert!(!rep_fail.exists(), "penalty 삭제 실패 시 report 를 쓰지 않아야 함");
 
+    // 5. segpack(`--rec-ver` 지정, `use_segpack == true`) 분기 양성·오류 정리·삭제 실패 대조 (#157 nb / M4 고정).
+    let rec_ver_str = "[\"vtest\",\"rhash\",false]";
+    let ds = tmp_dir("stale_audit_segpack_e2e");
+    let laws_s = ds.join("laws.jsonl");
+    let out_s = ds.join("out");
+    let pen_s = ds.join("penalty.jsonl");
+    let stats_s = ds.join("penalty-stats.json");
+    let rep_s = ds.join("report.json");
+    let audit_s = out_s.join("junyong_audit.jsonl");
+    std::fs::create_dir_all(&out_s).unwrap();
+    std::fs::write(&audit_s, "{\"stale_seg_init\":1}\n").unwrap();
+    std::fs::write(&laws_s, format!("{ok_law}\n")).unwrap();
+
+    // 5a. segpack 정상 실행(양성 대조): segpack 캐시와 penalty·penalty-stats·report 생성 + 잔류 audit 제거.
+    let seg_ok = Command::new(bin)
+        .args([
+            "run", "--laws", &laws_s.to_string_lossy(),
+            "--out", &out_s.to_string_lossy(),
+            "--version", "vtest",
+            "--rec-ver", rec_ver_str,
+            "--penalty", &pen_s.to_string_lossy(),
+            "--penalty-stats", &stats_s.to_string_lossy(),
+            "--report", &rep_s.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(seg_ok.status.success(), "segpack 정상 실행 실패: {}", String::from_utf8_lossy(&seg_ok.stderr));
+    assert!(pen_s.exists() && stats_s.exists() && rep_s.exists());
+    assert!(!audit_s.exists(), "segpack 치환 0건 정상 실행에서 잔류 audit 제거");
+
+    // 5b. segpack 캐시가 존재하는 상태에서 laws 오류 실행: main.rs segpack 오류 블록에서 audit·penalty·penalty-stats 모두 제거 + rc=1.
+    std::fs::write(&audit_s, "{\"stale_seg_warm\":1}\n").unwrap();
+    std::fs::write(&laws_s, format!("{bad_law}\n")).unwrap();
+    let seg_err = Command::new(bin)
+        .args([
+            "run", "--laws", &laws_s.to_string_lossy(),
+            "--out", &out_s.to_string_lossy(),
+            "--version", "vtest",
+            "--rec-ver", rec_ver_str,
+            "--penalty", &pen_s.to_string_lossy(),
+            "--penalty-stats", &stats_s.to_string_lossy(),
+            "--report", &rep_s.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(seg_err.status.code(), Some(1));
+    assert!(audit_s.symlink_metadata().is_err(), "segpack laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함");
+    assert!(!pen_s.exists() && !stats_s.exists(), "segpack laws 오류 시 penalty·penalty-stats 잔류물이 제거되어야 함");
+
+    // 5c. segpack 분기 삭제 실패 fail-closed: audit 또는 penalty 삭제 실패 시 report 를 쓰지 않고 실패 경로를 stderr 에 남기며 즉시 중단.
+    let rep_seg_fail = ds.join("report_seg_should_not_exist.json");
+    std::fs::create_dir_all(&audit_s).unwrap();
+    let seg_fail_audit = Command::new(bin)
+        .args([
+            "run", "--laws", &laws_s.to_string_lossy(),
+            "--out", &out_s.to_string_lossy(),
+            "--version", "vtest",
+            "--rec-ver", rec_ver_str,
+            "--report", &rep_seg_fail.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!seg_fail_audit.status.success());
+    let seg_stderr_a = String::from_utf8_lossy(&seg_fail_audit.stderr);
+    assert!(
+        seg_stderr_a.contains("junyong_audit.jsonl"),
+        "segpack audit 삭제 실패 경로가 stderr 에 드러나야 함: {seg_stderr_a}"
+    );
+    assert!(!rep_seg_fail.exists(), "segpack audit 삭제 실패 시 report 를 쓰지 않아야 함");
+    std::fs::remove_dir_all(&audit_s).unwrap();
+
+    std::fs::create_dir_all(&pen_s).unwrap();
+    let seg_fail_pen = Command::new(bin)
+        .args([
+            "run", "--laws", &laws_s.to_string_lossy(),
+            "--out", &out_s.to_string_lossy(),
+            "--version", "vtest",
+            "--rec-ver", rec_ver_str,
+            "--penalty", &pen_s.to_string_lossy(),
+            "--report", &rep_seg_fail.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!seg_fail_pen.status.success());
+    let seg_stderr_p = String::from_utf8_lossy(&seg_fail_pen.stderr);
+    assert!(
+        seg_stderr_p.contains("penalty.jsonl"),
+        "segpack penalty 삭제 실패 경로가 stderr 에 드러나야 함: {seg_stderr_p}"
+    );
+    assert!(!rep_seg_fail.exists(), "segpack penalty 삭제 실패 시 report 를 쓰지 않아야 함");
+
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
+    let _ = std::fs::remove_dir_all(&ds);
 }
 
 #[test]
