@@ -81,7 +81,12 @@ re_static!(
     r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]"
 );
 re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
-re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)");
+// 개선입법 시한 표기는 점 표기만이 아니라 년월일·ISO 표기로도 쓰인다 (#24).
+// 년월일 시한을 못 읽으면 시한이 지나도 헌법불합치 결함이 침묵으로 사라진다.
+re_static!(
+    detc_deadline,
+    r"(?:(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?|(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일|(\d{4})-(\d{1,2})-(\d{1,2}))\s*(?:을|를)?\s*(?:시한으로|까지)"
+);
 re_static!(pub(crate) detc_art_rx, r"제(\d+)조(?:의(\d+))?");
 re_static!(detc_phrase_rx, r#"[‘“"']([^’”"'\n]{2,200})[’”"']"#);
 re_static!(pub(crate) detc_old_rx, r"^\s*\([^()]*전의\s*것");
@@ -4245,6 +4250,34 @@ pub(crate) fn detc_elem_text(el: roxmltree::Node) -> String {
     out
 }
 
+/// 주문 문장에서 개선입법 시한 날짜(`YYYYMMDD`)를 읽는다 (#24).
+/// 달력에 없는 날짜는 시한으로 쓰지 않고, 뒤에 유효한 시한이 이어지면 그쪽을 쓴다.
+/// 무효 날짜를 문자열 비교에 넣으면 없는 시한이 경과한 것처럼 결함이 나거나,
+/// 반대로 경과 판정을 막아 헌법불합치 대상이 침묵으로 사라진다.
+fn detc_deadline_of(sent: &str) -> Option<String> {
+    for d in detc_deadline().captures_iter(sent) {
+        // 다섯 자리 이상 숫자의 뒷부분을 연도로 읽지 않는다 (`12026년` 등).
+        let start = d.get(0).map_or(0, |m| m.start());
+        if sent[..start].chars().next_back().is_some_and(is_decimal) {
+            continue;
+        }
+        let (y, m, day) = if let (Some(y), Some(m), Some(day)) = (d.get(1), d.get(2), d.get(3)) {
+            (y, m, day)
+        } else if let (Some(y), Some(m), Some(day)) = (d.get(4), d.get(5), d.get(6)) {
+            (y, m, day)
+        } else if let (Some(y), Some(m), Some(day)) = (d.get(7), d.get(8), d.get(9)) {
+            (y, m, day)
+        } else {
+            continue;
+        };
+        let ymd = (small_int(y.as_str()), small_int(m.as_str()), small_int(day.as_str()));
+        if p_valid(ymd) {
+            return Some(format!("{:04}{:02}{:02}", ymd.0, ymd.1, ymd.2));
+        }
+    }
+    None
+}
+
 fn detc_targets(
     jumun: &str,
     ck: &Checker,
@@ -4261,9 +4294,7 @@ fn detc_targets(
             .iter()
             .find(|(_, rx)| rx.is_match(sent).unwrap_or(false))
             .map(|(k, _)| *k);
-        let dl = detc_deadline()
-            .captures(sent)
-            .map(|d| format!("{}{:02}{:02}", &d[1], small_int(&d[2]), small_int(&d[3])));
+        let dl = detc_deadline_of(sent);
         let interim = if detc_interim_stop().is_match(sent) {
             "적용중지"
         } else if detc_interim_cont().is_match(sent) {
@@ -6970,6 +7001,82 @@ mod tests {
             "다른 법률의 개정(「타법」 제10조)은 자법 부칙 시행일 표에 혼입되면 안 됨: {:?}",
             add.dates
         );
+    }
+
+    /// #24: 헌법불합치 개선입법 시한은 점 표기만이 아니라 년월일·ISO 표기로도
+    /// 쓰인다. 년월일 시한을 못 읽으면 시한 경과 뒤에도 결함이 침묵으로 사라지고,
+    /// 달력에 없는 시한 날짜는 경과 판정에 그대로 들어가면 안 된다.
+    #[test]
+    fn issue_24_detc_deadline_korean_iso_forms_and_invalid_date() {
+        // 양성: 표기 형식과 무관하게 같은 시한 날짜로 읽는다
+        for (sent, want) in [
+            ("2026. 12. 31.까지 개선입법을 하여야 한다", "20261231"),
+            ("2026.12.31까지 개선입법을 하여야 한다", "20261231"),
+            ("2026년 12월 31일까지 개선입법을 하여야 한다", "20261231"),
+            (
+                "2026년 12월 31일을 시한으로 개선입법을 하여야 한다",
+                "20261231",
+            ),
+            ("2026-12-31까지 개선입법을 하여야 한다", "20261231"),
+            ("2024년 2월 29일까지 개선입법을 하여야 한다", "20240229"),
+            ("2026 년 12 월 31 일까지 개선입법을 하여야 한다", "20261231"),
+            (
+                "２０２６년 １２월 ３１일까지 개선입법을 하여야 한다",
+                "20261231",
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), Some(want), "{sent}");
+        }
+        // 음성: 달력에 없는 날짜·시한 표지가 없는 날짜는 시한이 아니다
+        for sent in [
+            "2026. 13. 40.까지 개선입법을 하여야 한다",
+            "2023년 2월 29일까지 개선입법을 하여야 한다",
+            "2026년 12월 31일에 선고한다",
+            "2026. 12. 31. 선고한다",
+            "12026년 12월 31일까지 개선입법을 하여야 한다",
+        ] {
+            assert_eq!(detc_deadline_of(sent), None, "{sent}");
+        }
+        // 무효 시한 뒤에 유효한 시한이 이어지면 유효한 쪽을 쓴다
+        assert_eq!(
+            detc_deadline_of(
+                "2026. 13. 40.까지가 아니라 2027년 1월 31일까지 개선입법을 하여야 한다"
+            )
+            .as_deref(),
+            Some("20270131")
+        );
+
+        // 종단 대조: 년월일 시한이 지난 헌법불합치는 결함으로 나오고,
+        // 아직 지나지 않았거나 달력에 없는 시한은 결함이 되지 않는다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24", "name": "시한시험법", "effective": "20200101",
+            "articles": [{"code": 2000, "text": "제2조(시험) 시험을 한다.",
+                "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]}]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let dir = std::env::temp_dir().join(format!("klaw_detc_24_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |name: &str, deadline_sent: &str| {
+            let path = dir.join(name);
+            let xml = format!(
+                "<DetcService><사건번호>2024헌바24</사건번호><종국일자>20240601</종국일자>\
+                 <주문><p>시한시험법 제2조는 헌법에 합치되지 아니한다. {deadline_sent}</p></주문></DetcService>"
+            );
+            std::fs::write(&path, xml).unwrap();
+            detc_file(&ck, path.to_str().unwrap(), "20260101")
+                .unwrap()
+                .faults
+        };
+        let past = run("past.xml", "2025년 12월 31일까지 개선입법을 하여야 한다.");
+        assert_eq!(past.len(), 1, "{past:?}");
+        assert_eq!(past[0]["deadline"], "20251231");
+        assert_eq!(past[0]["ruling"], "헌법불합치");
+        assert!(run("future.xml", "2027년 12월 31일까지 개선입법을 하여야 한다.").is_empty());
+        assert!(run("invalid.xml", "2025. 13. 40.까지 개선입법을 하여야 한다.").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
