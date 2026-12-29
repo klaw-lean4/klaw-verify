@@ -4,8 +4,9 @@
 //!                [--junyong JUNYONG.jsonl [--junyong-cache DIR]] [--knp KNP.jsonl] [--json orjson|std] [--jobs N] [--window N]
 //!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json]
-//!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg-only] [--ord-deleg FILE]
+//!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg FILE]
 //!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]]
+//!   klaw-sem run --laws LAWS.jsonl --out OUT --ord-deleg-only (다른 run 옵션과 함께 쓸 수 없음)
 //!   klaw-sem ord-deleg --laws LAWS.jsonl --out OUT
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
@@ -173,8 +174,26 @@ fn opts(args: &[String], spec: &[(&str, bool)]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// `run` 의 배타 옵션: `--version`/`--ksem-dir`, `--chains`/`--refs` (#760).
+/// `run` 의 배타 옵션: `--ord-deleg-only` 단독 추출, `--version`/`--ksem-dir`,
+/// `--chains`/`--refs` (#760·#19). 단독 추출은 `--laws`·`--out` 만 받는다. 함께 준
+/// 다른 run 옵션을 침묵으로 무시하면 전체 실행인 줄 아는 호출자가 낡은 sem 산출물을
+/// 그대로 소비하므로, 무시될 옵션을 옵션표 순서로 밝혀 거부한다(INV-05·INV-06).
 fn validate_run(o: &Opts) -> Result<(), String> {
+    if o.contains_key("ord-deleg-only") {
+        let extra: Vec<String> = RUN_OPTS
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(*name, "laws" | "out" | "ord-deleg-only") && o.contains_key(*name)
+            })
+            .map(|(name, _)| format!("--{name}"))
+            .collect();
+        if !extra.is_empty() {
+            return Err(format!(
+                "--ord-deleg-only 와 함께 쓸 수 없는 옵션: {}",
+                extra.join(", ")
+            ));
+        }
+    }
     if o.contains_key("version") && o.contains_key("ksem-dir") {
         return Err("--version 과 --ksem-dir 은 함께 쓸 수 없습니다".into());
     }
@@ -1556,6 +1575,9 @@ fn absorb_stats_blob_into_totals(
 fn cmd_run(o: Opts) {
     let laws_path = o.get("laws").unwrap_or_else(|| die("--laws")).clone();
     let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
+    // 단독 추출 선행 반환보다 먼저 검증한다. 순서가 바뀌면 함께 준 run 옵션이
+    // 침묵으로 무시된 채 조례 위임만 쓰고 성공 종료한다 (#19).
+    validate_run(&o).unwrap_or_else(|e| die(&e));
     if o.contains_key("ord-deleg-only") {
         let (_, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
         if !ord_errs.is_empty() {
@@ -1563,7 +1585,6 @@ fn cmd_run(o: Opts) {
         }
         return;
     }
-    validate_run(&o).unwrap_or_else(|e| die(&e));
     let version = match (o.get("version"), o.get("ksem-dir")) {
         (Some(v), _) => v.clone(),
         (None, Some(d)) => klaw_sem::version_from_dir(Path::new(d))
