@@ -1252,3 +1252,98 @@ fn issue125_gemini_nb1_sang_boundary_and_nb2_long_law_alias_contrast() {
     ]));
     assert_eq!(law_ctx(&scoped_long, None, None).unwrap().fam, "시험보수규정");
 }
+
+
+#[test]
+fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
+    let mk = |articles: serde_json::Value| {
+        json!({
+            "id": "099812",
+            "name": "시험보수규정",
+            "kind": "대통령령",
+            "articles": articles,
+        })
+    };
+    let art = |code: i64, text: &str| json!({"code": code, "deleted": false, "text": text, "paras": []});
+    let later = || art(3000, "제3조 보수는 법 제6조에 따라 지급한다.");
+
+    // [NB-A 양성 대조] 따옴표 없는 3~4음절 이상 법령 접미사 약칭(`(이하 공무원법이라 한다)` 등) 수집.
+    for decl in [
+        "「국가공무원법」(이하 공무원법이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 기본법률이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 특별법이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 시행규칙이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 보수규정이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 자치조례라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」(이하 이 법에서 공무원법이라 한다) 제6조에 따라 수당을 지급한다.",
+        "「국가공무원법」((이하 공무원법이라 한다)) 제6조에 따라 수당을 지급한다.",
+    ] {
+        let law = mk(json!([
+            art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+            art(2000, decl),
+            later()
+        ]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{decl}");
+    }
+
+    // [NB-A 음성 대조] 따옴표 없는 비법령 4음절 이상 약칭·무받침 `이` 어미 명사(`입법추이`)·
+    // 따옴표 안 실제 `이` 어미(`"공무원법이"`)·`이 조에서` 한정 무따옴표 약칭은 배제한다.
+    for non_law_decl in [
+        "「지방공무원법」(이하 징계혐의자라 한다)에게 통지한다.",
+        "「지방공무원법」(이하 관계행정기관이라 한다)과 협의한다.",
+        "「지방공무원법」(이하 산정방법이라 한다)에 따른다.",
+        "「지방공무원법」(이하 시정명령이라 한다)을 내린다.",
+        "「지방공무원법」(이하 기준연령이라 한다)에 도달한 사람에게 지급한다.",
+        "「지방공무원법」(이하 입법추이라 한다)를 분석한다.",
+        "「지방공무원법」(이하 \"공무원법이\"라 한다)를 참조한다.",
+    ] {
+        let sole = mk(json!([
+            art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+            art(2000, non_law_decl)
+        ]));
+        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{non_law_decl}");
+        let paired = mk(json!([
+            art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
+            art(2000, non_law_decl),
+            art(5000, "「국가공무원법」(이하 공무원법이라 한다) 제5조를 준용한다.")
+        ]));
+        assert_eq!(law_ctx(&paired, None, None).unwrap().fam, "국가공무원법", "{non_law_decl}");
+    }
+    let scoped_unquoted = mk(json!([
+        art(1000, "이 영은 「국가공무원법」(이하 이 조에서 공무원법이라 한다)에서 위임된 사항을 규정한다.")
+    ]));
+    assert_eq!(law_ctx(&scoped_unquoted, None, None).unwrap().fam, "시험보수규정");
+
+    // [NB-B 양성 대조] 띄어 쓴 목적·취지 조사(`의 목적 을 달성…`·`의 취지 에 따라…`)는 목적 전용 인용으로 제외한다.
+    for tail in [
+        "의 목적 을 달성하기 위하여",
+        "의 취지 를 살려",
+        "의 취지 에 따라",
+        "의 목적 에도 불구하고",
+        "의 취지 와 부합하도록",
+    ] {
+        let with_deleg = format!(
+            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 「국가공무원법」에서 위임된 사항을 규정한다."
+        );
+        let law = mk(json!([art(1000, &with_deleg), later()]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{with_deleg}");
+        let only_purpose = format!(
+            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다."
+        );
+        let sole = mk(json!([art(1000, &only_purpose)]));
+        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
+    }
+
+    // [NB-B 음성 대조] 띄어 쓴 `-상`(`의 목적 상`) 및 `에`/`와`/`을`로 시작하는 일반 명사(`에너지`·`와해`·`을종`)는
+    // 조사가 아니므로 목적 인용으로 오판하지 않고 모법으로 채택한다.
+    for non_purpose_tail in [
+        "의 목적 상 필요한 사항을 규정한다.",
+        "의 목적 에너지 전환에 필요한 사항을 규정한다.",
+        "의 목적 와해 방지에 필요한 사항을 규정한다.",
+        "의 목적 을종 시험에 필요한 사항을 규정한다.",
+    ] {
+        let txt = format!("이 영은 「지방공무원법」{non_purpose_tail}");
+        let law = mk(json!([art(1000, &txt), later()]));
+        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "지방공무원법", "{txt}");
+    }
+}
