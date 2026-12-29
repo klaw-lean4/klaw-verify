@@ -257,7 +257,7 @@ fn parse_small_krw(t: &str) -> Option<BigRational> {
 /// 복합 금액 정규화가 쉼표를 지우기 전에 검사해야 `1,23만원`이 123만원으로 접히지 않는다 (#23).
 fn comma_grouping_ok(raw: &str) -> bool {
     let mut run = String::new();
-    let mut check = |run: &str| -> bool {
+    let check = |run: &str| -> bool {
         if !run.contains(',') {
             return true;
         }
