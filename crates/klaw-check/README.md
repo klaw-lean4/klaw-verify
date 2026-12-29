@@ -68,7 +68,8 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   겹쳐 이름 조회를 나중 법령이 차지한 이름 수입니다(#24). 문맥 전용 뼈대와 실법령의 동명은 실법령이 이기는
   의도된 겹침이라 세지 않습니다. 이름이 겹치면 표준 오류에도 경고를 남깁니다.
   `detc_seen` 이 `detc_check` 의 두 번째 반환값이고, `detc_unreadable`(읽지 못한 파일)·`detc_skipped`(숨김·대문자 확장자 등)은
-  침묵으로 사라지지 않도록 따로 셉니다 (#766).
+  침묵으로 사라지지 않도록 따로 셉니다 (#766). 주문·전문이 하나도 없는 결정례 XML 과 판결 내용 섹션(주문·판결요지·판시사항·전문·판례내용)이
+  하나도 없는 판례 XML 은 읽은 것으로 세지 않고 `detc_unreadable`·`prec_unreadable` 로 셉니다(#24, INV-03).
 
 ### 경계 규칙 (#766)
 

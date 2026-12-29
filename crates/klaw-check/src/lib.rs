@@ -4783,6 +4783,51 @@ pub fn detc_bytes_tracked(
     Ok((out, acc_cell.into_inner().finish()))
 }
 
+/// 결정례·판례 XML 에서 원하는 필드만 모아 이름별로 이어 붙인다.
+///
+/// 이름공간이 붙은 필드는 읽지 않는다. 같은 이름 필드가 중첩되면 바깥 텍스트가
+/// 안쪽을 이미 포함하므로 안쪽을 다시 붙이지 않는다(본문 중복, #24).
+/// 형제로 반복되는 같은 이름 필드는 차례대로 이어 붙인다.
+fn collect_want_fields<'a>(
+    root: roxmltree::Node,
+    want: &[&'a str],
+) -> HashMap<&'a str, String> {
+    let mut fields: HashMap<&str, String> = HashMap::new();
+    for el in root.descendants().filter(|n| n.is_element()) {
+        let tn = el.tag_name();
+        if tn.namespace().is_some() {
+            continue;
+        }
+        let Some(k) = want.iter().find(|w| **w == tn.name()) else {
+            continue;
+        };
+        let mut anc = el.parent();
+        let mut nested_same = false;
+        while let Some(a) = anc {
+            if a.is_element()
+                && a.tag_name().namespace().is_none()
+                && a.tag_name().name() == tn.name()
+            {
+                nested_same = true;
+                break;
+            }
+            anc = a.parent();
+        }
+        if nested_same {
+            continue;
+        }
+        // `<br/>` 등 자식 태그가 끼어 있어도 전체 후손 텍스트를 수집한다 (#554).
+        let raw_t = detc_elem_text(el);
+        let t = strip(&raw_t);
+        if !t.is_empty() {
+            let e = fields.entry(k).or_default();
+            e.push_str(t);
+            e.push('\n');
+        }
+    }
+    fields
+}
+
 fn detc_bytes_inner(
     ck: &Checker,
     f: &str,
@@ -4816,25 +4861,18 @@ fn detc_bytes_inner(
             })
         }
     };
-    let mut fields: HashMap<&str, String> = HashMap::new();
-    for el in doc.root_element().descendants().filter(|n| n.is_element()) {
-        let tn = el.tag_name();
-        if tn.namespace().is_some() {
-            continue;
-        }
-        let Some(k) = WANT.iter().find(|w| **w == tn.name()) else {
-            continue;
-        };
-        // `<br/>` 등 자식 태그가 끼어 있어도 전체 후손 텍스트를 수집한다 (#554).
-        let raw_t = detc_elem_text(el);
-        let t = strip(&raw_t);
-        if !t.is_empty() {
-            let e = fields.entry(k).or_default();
-            e.push_str(t);
-            e.push('\n');
-        }
-    }
+    let fields = collect_want_fields(doc.root_element(), WANT);
     let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
+    if strip(fget("주문")).is_empty() && strip(fget("전문")).is_empty() {
+        // 주문·전문이 하나도 없으면 대조할 결정 내용이 없다. 엉뚱한 루트나
+        // 이름공간 필드만 있는 파일을 `seen` 으로 세면 헌재 대조가 수행된
+        // 것처럼 공허 통과한다 (INV-03, #24). unreadable 로 계상한다.
+        return Ok(DetcFileOut {
+            seen: false,
+            skip: Some("주문·전문 없음".into()),
+            faults: vec![],
+        });
+    }
     let jumun = detc_jumun_str(&fields);
     if jumun.is_empty() {
         return Ok(DetcFileOut {
@@ -6310,29 +6348,27 @@ fn prec_bytes_inner(
             })
         }
     };
-    let mut fields: HashMap<&str, String> = HashMap::new();
-    for el in doc.root_element().descendants().filter(|n| n.is_element()) {
-        let tn = el.tag_name();
-        if tn.namespace().is_some() {
-            continue;
-        }
-        let Some(k) = WANT.iter().find(|w| **w == tn.name()) else {
-            continue;
-        };
-        let raw_t = detc_elem_text(el);
-        let t = strip(&raw_t);
-        if !t.is_empty() {
-            let e = fields.entry(k).or_default();
-            e.push_str(t);
-            e.push('\n');
-        }
-    }
+    let fields = collect_want_fields(doc.root_element(), WANT);
     let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
     let court = strip(fget("법원명"));
     if !court.is_empty() && !court.contains("대법원") {
         return Ok(PrecFileOut {
             seen: true,
             skip: None,
+            faults: vec![],
+        });
+    }
+
+    if ["주문", "판결요지", "판시사항", "전문", "판례내용"]
+        .iter()
+        .all(|k| strip(fget(k)).is_empty())
+    {
+        // 판결 내용 섹션이 하나도 없으면 대조할 것이 없다. 엉뚱한 루트나
+        // 사건번호만 있는 파일을 `seen` 으로 세면 판례 대조가 수행된 것처럼
+        // 공허 통과한다 (INV-03, #24). unreadable 로 계상한다.
+        return Ok(PrecFileOut {
+            seen: false,
+            skip: Some("주문·판결요지·판시사항·전문·판례내용 없음".into()),
             faults: vec![],
         });
     }
@@ -7369,6 +7405,89 @@ mod tests {
         assert!(run("future.xml", "2027년 12월 31일까지 개선입법을 하여야 한다.").is_empty());
         assert!(run("invalid.xml", "2025. 13. 40.까지 개선입법을 하여야 한다.").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_24_detc_prec_without_content_fields_are_not_seen() {
+        // INV-03: 주문·전문(detc)이나 판결 내용 섹션(prec)이 하나도 없는 XML 은
+        // 파싱만 됐다고 `seen` 으로 세지 않는다. 엉뚱한 루트·이름공간 필드만 있는
+        // 파일이 디렉터리를 채우면 헌재/판례 대조가 수행된 것처럼 공허 통과한다 (#24).
+        let ck = Checker::new(vec![], "20260101".into());
+        for (name, xml) in [
+            ("wrong_root.xml", "<root><bar>본문</bar></root>"),
+            (
+                "namespaced.xml",
+                "<x:DetcService xmlns:x=\"urn:t\"><x:주문>시험법 제2조는 헌법에 위반된다.</x:주문></x:DetcService>",
+            ),
+            (
+                "case_only.xml",
+                "<DetcService><사건번호>2024헌바1</사건번호><종국일자>20250115</종국일자></DetcService>",
+            ),
+            (
+                "empty_fields.xml",
+                "<DetcService><주문>  </주문><전문></전문></DetcService>",
+            ),
+        ] {
+            let (o, _) = detc_bytes_tracked(&ck, name, xml.as_bytes(), "20260101").unwrap();
+            assert!(!o.seen && o.faults.is_empty(), "{name}: seen={}", o.seen);
+            assert!(
+                o.skip.as_deref().unwrap_or("").contains("주문·전문 없음"),
+                "{name}: skip={:?}",
+                o.skip
+            );
+        }
+        // 대조 양성: 주문이 있거나 전문만 있어도 읽은 것으로 센다.
+        for (name, xml) in [
+            (
+                "jumun.xml",
+                "<DetcService><사건번호>2024헌바2</사건번호><주문>시험법 제2조는 헌법에 위반되지 아니한다.</주문></DetcService>",
+            ),
+            (
+                "full_only.xml",
+                "<DetcService><사건번호>2024헌바3</사건번호><전문>이유를 적는다.</전문></DetcService>",
+            ),
+        ] {
+            let (o, _) = detc_bytes_tracked(&ck, name, xml.as_bytes(), "20260101").unwrap();
+            assert!(o.seen && o.skip.is_none() && o.faults.is_empty(), "{name}");
+        }
+        // prec 도 같은 규칙: 내용 섹션이 전부 비면 seen 이 아니다.
+        for (name, xml) in [
+            ("prec_wrong.xml", "<root><bar>본문</bar></root>"),
+            (
+                "prec_case_only.xml",
+                "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>",
+            ),
+        ] {
+            let (o, _) = prec_bytes_tracked(&ck, name, xml.as_bytes()).unwrap();
+            assert!(!o.seen && o.faults.is_empty(), "{name}: seen={}", o.seen);
+            assert!(o.skip.is_some(), "{name}: skip={:?}", o.skip);
+        }
+        // 대조 양성: 판결요지가 있거나, 하급심이라 법원명만으로 걸러지는 파일은 seen 이다.
+        for (name, xml) in [
+            (
+                "prec_yoji.xml",
+                "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>",
+            ),
+            (
+                "prec_lower.xml",
+                "<PrecService><사건번호>2024나3</사건번호><법원명>서울고등법원</법원명></PrecService>",
+            ),
+        ] {
+            let (o, _) = prec_bytes_tracked(&ck, name, xml.as_bytes()).unwrap();
+            assert!(o.seen && o.skip.is_none() && o.faults.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn issue_24_nested_same_name_field_is_not_duplicated() {
+        // 같은 이름 필드가 중첩되면 바깥 텍스트가 안쪽을 이미 포함하므로
+        // 안쪽을 다시 이어 붙이면 본문이 중복된다 (#24). 형제 반복은 그대로 합친다.
+        let doc = roxmltree::Document::parse(
+            "<DetcService><주문>가<주문>나</주문>다</주문><주문>라</주문></DetcService>",
+        )
+        .unwrap();
+        let fields = collect_want_fields(doc.root_element(), &["주문"]);
+        assert_eq!(fields.get("주문").map(|s| s.as_str()), Some("가나다\n라\n"));
     }
 
     #[test]
