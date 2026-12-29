@@ -4350,13 +4350,18 @@ fn detc_targets(
     let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
     let mut last_hbh: Option<usize> = None;
     let mut last_law: Option<(usize, bool)> = None;
-    let sents: Vec<String> = detc_split_sents(jumun)
-        .into_iter()
-        .flat_map(detc_clause_split)
-        .map(str::to_string)
-        .collect();
-    for sent in &sents {
+    // 이어진 절(같은 문장의 둘째 절부터)은 앞 절 법령 문맥을 물려받는다.
+    // 절을 나누기 전에는 한 문장 안에서 법령 귀속이 뒤 조까지 유지됐으므로,
+    // `같은 법` 표지 없는 맨몸 `제N조`도 앞 절 법령으로 귀속해야 한다.
+    let mut sents: Vec<(String, bool)> = Vec::new();
+    for sent in detc_split_sents(jumun) {
+        for (i, clause) in detc_clause_split(sent).into_iter().enumerate() {
+            sents.push((clause.to_string(), i > 0));
+        }
+    }
+    for (sent, continuation) in &sents {
         let sent = sent.as_str();
+        let continuation = *continuation;
         if strip(sent).is_empty() {
             continue;
         }
@@ -4374,7 +4379,8 @@ fn detc_targets(
         };
         // 잠정 적용 문구는 위헌 절 자기 것일 수 있어, 시한과 함께 실렸거나
         // 합헌·무판정 절에 실렸을 때만 앞선 불합치로 이어 준다.
-        let carry_interim = dl.is_some() || ruling != Some("위헌");
+        let carry_interim =
+            dl.is_some() || matches!(ruling, None | Some("합헌") | Some("한정합헌"));
         if ruling != Some("헌법불합치") {
             if let Some(idx_h) = last_hbh {
                 if dl.is_some() || (carry_interim && !interim.is_empty()) {
@@ -4430,8 +4436,14 @@ fn detc_targets(
                     _ => break,
                 }
             }
-            let mut cur: Option<usize> = None;
-            let mut cur_old = false;
+            let (mut cur, mut cur_old) = if continuation {
+                match last_law {
+                    Some((li, old)) => (Some(li), old),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
             let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
             let mut pos_c = 0usize;
             let mut open_qual = false;
@@ -7435,6 +7447,48 @@ mod tests {
                 && x["interim"] == "계속적용"),
             "{f:?}"
         );
+        // `같은 법` 표지 없는 맨몸 조도 같은 문장 앞 절 법령으로 귀속된다.
+        // 이슈 예시 그대로의 문형과 위헌→위헌 회귀를 고정한다.
+        let f = run(
+            "m.xml",
+            "시험법 제1조는 헌법에 위반되지 아니한다 하더라도 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        let f = run(
+            "n.xml",
+            "시험법 제1조는 헌법에 위반된다 하더라도 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        let f = run(
+            "o.xml",
+            "시험법 제1조는 헌법에 위반되지 아니하나 제2조는 헌법에 위반되나 제3조는 헌법에 위반되지 아니한다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        // 쉼표 없는 시한 문구는 문장 분리로 처리되지 않아 시한 이어주기가 필요하다.
+        let f = run(
+            "p.xml",
+            "시험법 제1조는 헌법에 합치되지 아니한다. 2025년 12월 31일까지 개선입법을 하여야 하고 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        assert!(
+            f.iter()
+                .any(|x| x["ruling"] == "헌법불합치" && x["deadline"] == "20251231"),
+            "{f:?}"
+        );
+        // 한정위헌 대조: 뒤 위헌 절만 결함이 되고 합헌 절과는 섞이지 않는다.
+        let f = run(
+            "q.xml",
+            "시험법 제1조는 일정하게 해석하는 한 헌법에 위반된다 하더라도 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        assert!(run(
+            "r.xml",
+            "시험법 제1조는 일정하게 해석하는 한 헌법에 위반된다 하더라도 같은 법 제2조는 헌법에 위반되지 아니한다.",
+        )
+        .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
