@@ -461,10 +461,11 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     // 닫힌 균형 괄호 블록 안에서 시작하는 약칭 선언 (#125 BLK-1: 정규식이 블록
     // 스캐너와 같은 문법으로만 매칭하도록 `「법」` 인용과 분리한다).
     let alias_block_rx = ALIAS_BLOCK_RX.get_or_init(|| {
-        // `이 법에서`(법령 전체 약칭)와 `"모법"`·`"영"` 같은 다른 약칭어도 받는다
-        // (#125 합당 nb-2: `이 법에서`·`"모법"` 미수집). 한정 표기는 종전대로
-        // 조·항·호·목·장·절·관·편만 인정한다.
-        fancy_regex::Regex::new(r#"(?s)^\s*[\(（\[［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침|법)?에서(?:는)?)?\s*["“'‘「『]?[가-힣]{1,3}["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+        // `이 법에서`(법령 전체 약칭)와 `"모법"`·`"영"` 같은 1~3음절 약칭뿐 아니라
+        // 법령 접미사(`법`·`법률`·`령`·`규칙`·`규정`·`조례` 등)로 끝나는 4음절 이상
+        // 축약 약칭(`"공무원법"`·`"기본법률"`·`"개인정보 보호법"`)도 받는다 (#125 NB-2).
+        // 한정 표기는 종전대로 조·항·호·목·장·절·관·편만 인정한다.
+        fancy_regex::Regex::new(r#"(?s)^\s*[\(（\[［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침|법)?에서(?:는)?)?\s*(?:["“'‘「『]([가-힣]{1,30}(?:\s+[가-힣]{1,30}){0,6})["”'’」』]|["“'‘「『]?([가-힣]{1,30})["”'’」』]?)(?:이)?라\s*(?:한다|함)"#).unwrap()
     });
     // 약칭 후보는 첫 적중으로 확정하지 않는다 (#22): 조·항·호 한정 약칭은
     // 법령 전체 모법 선언이 아니고, 서로 다른 법의 법령 전체 약칭이 여럿이면
@@ -538,28 +539,60 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         }
         s
     }
+    // 약칭어 허용 판정 (#125 NB-2): 1~3음절(`"법"`·`"영"`·`"모법"`·`"조례"`)은 그대로
+    // 인정하고, 4음절 이상은 법령·자치법규·행정규칙 접미사로 끝나는 축약 약칭만
+    // 인정해 `"징계혐의자"`·`"산정방법"`·`"시정명령"` 같은 비법령 약칭을 배제한다.
+    fn valid_alias_term(term: &str) -> bool {
+        let compact: String = term.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let syllables = compact.chars().count();
+        if syllables == 0 {
+            return false;
+        }
+        if syllables <= 3 {
+            return true;
+        }
+        const LAW_SUFFIXES: [&str; 11] = [
+            "법률", "법", "령", "규칙", "규정", "조례", "고시", "훈령", "예규", "지침", "세칙",
+        ];
+        const NON_LAW_SUFFIXES: [&str; 7] = [
+            "방법", "기법", "요법", "명령", "연령", "발령", "수령",
+        ];
+        LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
+            && !NON_LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
+    }
+    fn match_alias_prefix<'a>(
+        cand: &'a str,
+        alias_block_rx: &fancy_regex::Regex,
+    ) -> Option<(bool, usize)> {
+        let ac = alias_block_rx.captures(cand).ok()??;
+        let m = ac.get(0)?;
+        if m.start() != 0 {
+            return None;
+        }
+        let term = ac.get(2).or_else(|| ac.get(3))?.as_str();
+        if !valid_alias_term(term) {
+            return None;
+        }
+        let scope_words = [
+            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서", "이절에서", "이관에서",
+            "이편에서",
+        ];
+        let compact: String = cand.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let scoped = matches!(
+            ac.get(1).map(|g| g.as_str()),
+            Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")
+        ) || scope_words.iter().any(|w| compact.contains(w));
+        Some((scoped, m.end()))
+    }
     // 약칭 선언의 한정 여부를 판정한다: 조·항·호 등에 한정한 선언이면 true.
     // `이하 이 조에서 "법"이라 한다`처럼 한정 표기가 있거나, 이중 괄호로 감싼
     // 선언도 바깥 괄호를 벗겨 판정한다 (#125 nb-1).
     // 반환: (한정 여부, 선언 끝(`한다|함`) 뒤 블록 안 꼬리).
     fn alias_decl_in<'a>(s: &'a str, alias_block_rx: &fancy_regex::Regex) -> Option<(bool, &'a str)> {
-        let scope_words = [
-            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서", "이절에서", "이관에서",
-            "이편에서",
-        ];
         let mut cur = s;
         for _ in 0..4 {
-            if let Ok(Some(ac)) = alias_block_rx.captures(cur) {
-                if let Some(m) = ac.get(0) {
-                    if m.start() == 0 {
-                        let compact: String = cur.chars().filter(|ch| !ch.is_whitespace()).collect();
-                        let scoped = matches!(
-                            ac.get(1).map(|m| m.as_str()),
-                            Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")
-                        ) || scope_words.iter().any(|w| compact.contains(w));
-                        return Some((scoped, &cur[m.end()..]));
-                    }
-                }
+            if let Some((scoped, end)) = match_alias_prefix(cur, alias_block_rx) {
+                return Some((scoped, &cur[end..]));
             }
             let next = peel_one_wrapping_paren(cur);
             if next.len() == cur.len() {
@@ -590,23 +623,8 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         let mut peeled = 0usize;
         loop {
             let cand = &t[peeled..];
-            if let Ok(Some(ac)) = alias_block_rx.captures(cand) {
-                if let Some(m) = ac.get(0) {
-                    if m.start() == 0 {
-                        let compact: String =
-                            cand.chars().filter(|ch| !ch.is_whitespace()).collect();
-                        let scoped = matches!(
-                            ac.get(1).map(|g| g.as_str()),
-                            Some("조" | "항" | "호" | "목" | "장" | "절" | "관" | "편")
-                        ) || [
-                            "이조에서", "이항에서", "이호에서", "이목에서", "이장에서", "이절에서",
-                            "이관에서", "이편에서",
-                        ]
-                        .iter()
-                        .any(|w| compact.contains(w));
-                        return Some((scoped, &t[peeled + m.end()..]));
-                    }
-                }
+            if let Some((scoped, end)) = match_alias_prefix(cand, alias_block_rx) {
+                return Some((scoped, &t[peeled + end..]));
             }
             let first_len = cand.chars().next()?.len_utf8();
             let after_first = cand[first_len..].trim_start();
@@ -660,34 +678,49 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     // 않는다 — `제5조의 목적을`·`관계 법령의 목적을`의 `목적을`이 어절 경계라서
     // 걸리는 과잉 제외를 막는다 (#125 blk-1).
     fn purpose_phrase_at(rest: &str, allow_bare: bool) -> bool {
-        let tail: String = rest
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .take(10)
-            .collect();
-        let (has_ui, s) = match tail.strip_prefix("의") {
-            Some(r) => (true, r),
-            None => (false, tail.as_str()),
+        let s0 = rest.trim_start();
+        let (has_ui, kw_src) = match s0.strip_prefix("의") {
+            Some(r) => (true, r.trim_start()),
+            None => (false, s0),
         };
         if !has_ui && !allow_bare {
             return false;
         }
-        let follows = |t: &str| -> bool {
-            let t = ["(달성)", "（달성）"]
+        fn is_eojeol_end(s: &str) -> bool {
+            s.chars().next().is_none_or(|c| !c.is_alphanumeric())
+        }
+        fn is_post_sang_boundary(s: &str) -> bool {
+            is_eojeol_end(s)
+                || ["으로는", "으로도", "으로", "에서", "에는", "에도", "의", "은", "는", "도", "에"]
+                    .iter()
+                    .any(|p| s.strip_prefix(p).is_some_and(is_eojeol_end))
+        }
+        let follows = |after_kw: &str| -> bool {
+            let raw = ["(달성)", "（달성）"]
                 .iter()
-                .find_map(|p| t.strip_prefix(p))
-                .unwrap_or(t);
-            (has_ui && t.is_empty())
-                || t.starts_with(['을', '를', '에', '와'])
-                || [
-                    "달성", "부합", "구현", "실현", "과취지", "및취지", "와목적", "과목적",
-                    "및목적", "하에", "아래", "범위", "대로", "상",
-                ]
-                .iter()
-                .any(|p| t.starts_with(p))
+                .find_map(|p| after_kw.trim_start().strip_prefix(p))
+                .unwrap_or(after_kw);
+            if has_ui && raw.trim_start().is_empty() {
+                return true;
+            }
+            if raw.starts_with(['을', '를', '에', '와']) {
+                return true;
+            }
+            // 접미사 `-상`(`목적상`·`취지상`)은 붙여쓰기 + 어절·조사 경계일 때만 인정해
+            // `의 목적 상실`·`의 목적 상충`·`의 목적상실` 오탐을 막는다 (#125 NB-1).
+            if raw.strip_prefix('상').is_some_and(is_post_sang_boundary) {
+                return true;
+            }
+            let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).take(10).collect();
+            [
+                "달성", "부합", "구현", "실현", "과취지", "및취지", "와목적", "과목적",
+                "및목적", "하에", "아래", "범위", "대로",
+            ]
+            .iter()
+            .any(|p| compact.starts_with(p))
         };
-        let mokjeok = s.strip_prefix("목적").is_some_and(|t| follows(t) || t.starts_with("달성"));
-        let chwiji = s.strip_prefix("취지").is_some_and(follows);
+        let mokjeok = kw_src.strip_prefix("목적").is_some_and(follows);
+        let chwiji = kw_src.strip_prefix("취지").is_some_and(follows);
         mokjeok || chwiji
     }
     // 창(window) 안에서 인용에 **직접 붙은** 목적 구절을 찾는다 (#125 blk-1).
