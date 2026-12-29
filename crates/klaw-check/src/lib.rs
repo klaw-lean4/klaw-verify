@@ -105,6 +105,11 @@ re_static!(detc_interim_cont, r"계속\s*적용");
 re_static!(detc_dismiss_rx, r"(?:각하|기각)(?:한다|하며|하고|하되|하나|하지만)");
 re_static!(case_no_rx, r"\d{2,4}헌[가-힣]{1,2}\d+");
 re_static!(item_prefix_rx, r"^\s*\d+(?:의\d+)?\.\s*");
+// 주문 항 표지: 숫자(`1.`)만이 아니라 목(`가.`)·괄호 숫자(`(1)`) 항도 별도 주문 항이다 (#160 NB-1).
+re_static!(
+    detc_disposition_item_rx,
+    r"^\s*(?:\d+(?:의\d+)?\.|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.|\(\d+(?:의\d+)?\))\s*"
+);
 re_static!(
     mok_prefix_rx,
     r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*"
@@ -4324,15 +4329,19 @@ fn is_detc_hangul(c: char) -> bool {
 }
 
 /// `까지`·`시한으로` 뒤에 관형격·격조사(`까지의`, `까지에`, `까지인`, `까지가` 등)가 붙은
-/// 기간 수식어를 배제하고, 공백·문장부호 경계 또는 보조사 `는`·`도`·`만` 뒤 경계만 시한으로 인정한다 (#140 NB-2).
+/// 기간 수식어를 배제하고, 공백·문장부호 경계 또는 보조사·계사 결합
+/// (`까지는`·`까지도`·`까지만`·`까지라도`·`까지이다`·`시한으로는`) 뒤 경계만 시한으로 인정한다
+/// (#140 NB-2, #160 NB-3).
 fn detc_deadline_after_ok(matched: &str, after: &str) -> bool {
-    if matched.ends_with("시한으로") {
-        return !after.chars().next().is_some_and(is_detc_hangul);
-    }
     if !after.chars().next().is_some_and(is_detc_hangul) {
         return true;
     }
-    for aux in ["는", "도", "만"] {
+    let auxes: &[&str] = if matched.ends_with("시한으로") {
+        &["는", "도", "만"]
+    } else {
+        &["라도", "입니다", "이다", "이며", "이고", "는", "도", "만", "로"]
+    };
+    for aux in auxes {
         if let Some(rest) = after.strip_prefix(aux) {
             return !rest.chars().next().is_some_and(is_detc_hangul);
         }
@@ -4340,21 +4349,79 @@ fn detc_deadline_after_ok(matched: &str, after: &str) -> bool {
     false
 }
 
-/// 시한 매치 직후(다음 날짜 매치 전, 24자 이내)에 개선입법·개정·잠정적용·효력상실 서술이 이어지는지 본다 (#140 NB-1).
+/// 시한 매치 직후(다음 날짜 매치 전, 48자 이내)에 개선입법·개정·잠정적용·효력
+/// 유지/상실의 **지시형** 서술이 이어지는지 본다 (#140 NB-1, #160 BLK-1·BLK-2, NB-4).
+/// 과거·연혁 서술(`개정된`·`계속 적용되던`·`효력을 유지하는 범위` 등)은 명시적
+/// 시한 동작이 아니므로 키워드 뒤 어미로 배제한다.
 fn detc_has_deadline_action(after: &str) -> bool {
     let cut = detc_deadline().find(after).map_or(after.len(), |m| m.start());
-    let win: String = after[..cut].chars().take(24).collect();
+    let win: String = after[..cut].chars().take(48).collect();
+    // (키워드, 그 뒤에 오면 연혁·과거 서술로 보는 어미)
+    const ACTIONS: &[(&str, &[&str])] = &[
+        ("개선입법", &["이 완료", "이 이루어진", "된", "하였던"]),
+        ("개정", &["된", "되어", "하였", "한 바", "전"]),
+        ("계속 적용", &["되던", "되는", "되어", "된", "하던", "하는 것", " 중"]),
+        ("계속적용", &["되던", "되는", "되어", "된", "하던", "하는 것", " 중"]),
+        ("잠정 적용", &["되던", "되는", "되어", "된", "하던", "하는 것", " 중"]),
+        ("잠정적용", &["되던", "되는", "되어", "된", "하던", "하는 것", " 중"]),
+        ("적용을 중지", &["된", "되었", "한", "하였"]),
+        ("적용중지", &["된", "되었", "한", "하였"]),
+        ("효력을 상실", &["한", "하였", "된"]),
+        ("효력 상실", &["한", "하였", "된"]),
+        ("효력을 유지", &["하던", "하는", "한", "하였"]),
+        ("효력 유지", &["하던", "하는", "한", "하였"]),
+        // `가진다`는 `가·진·다`라 `가지`가 접두사가 아니다.
+        ("효력을 가진", &[" 것", "던"]),
+        ("효력을 가지", &["는", "던"]),
+        ("효력을 갖", &["던"]),
+    ];
+    ACTIONS.iter().any(|(kw, past)| {
+        win.match_indices(kw).any(|(i, _)| {
+            let suffix = &win[i + kw.len()..];
+            // `유지한다`·`개정된다`처럼 `한`·`된` 뒤에 `다`가 붙으면 과거형이 아니라 지시형이다.
+            !past.iter().any(|p| {
+                suffix.starts_with(p)
+                    && !((p.ends_with('한') || p.ends_with('된'))
+                        && suffix[p.len()..].starts_with('다'))
+            })
+        })
+    })
+}
+
+/// 날짜 직후 서술 자체가 연혁·과거 적용기간(`…까지 개정된`·`…까지 적용되는 것`·
+/// `…까지 행하여진 처분`)인지 본다. 이런 날짜는 뒤에 지시형 서술이 있어도
+/// 개선입법 시한이 아니다 (#160 BLK-1, NB-4).
+fn detc_is_history_deadline(after: &str) -> bool {
+    let mut rest = after.trim_start();
+    for aux in ["라도", "입니다", "이다", "이며", "이고", "는", "도", "만", "로"] {
+        if let Some(r) = rest.strip_prefix(aux) {
+            rest = r.trim_start();
+            break;
+        }
+    }
     [
-        "개선입법",
-        "개정",
-        "계속 적용",
-        "계속적용",
-        "적용을 중지",
-        "적용중지",
-        "효력을 상실",
+        "개정된",
+        "개정되어",
+        "계속 적용되",
+        "계속적용되",
+        "잠정 적용되",
+        "잠정적용되",
+        "적용되던",
+        "적용되는",
+        "적용되어",
+        "시행되던",
+        "시행되는",
+        "행하여진",
+        "행해진",
+        "이루어진",
+        "효력을 유지하던",
+        "효력을 유지하는",
+        "된 것",
+        "되던",
+        "되는 것",
     ]
     .iter()
-    .any(|kw| win.contains(kw))
+    .any(|m| rest.starts_with(m))
 }
 
 /// `2020년 1월 1일부터 2021년 12월 31일까지`·`2020. 1. 1.부터 2021. 12. 31.까지`처럼
@@ -4373,13 +4440,15 @@ fn detc_is_date_range_end(before: &str) -> bool {
     false
 }
 
-/// 주문 문장에서 개선입법 시한 날짜(`YYYYMMDD`)를 읽는다 (#24, #140 NB-1·NB-2).
-/// 괄호 연혁·따옴표 인용(`detc_mask`), 관형격 `까지의`·`까지에` 구문, 선행 적용기간(`…부터 …까지`)을
-/// 시한에서 제외하고 명시적 시한 문맥(`시한으로`·`개선입법`·`계속 적용` 등)을 우선 채택한다.
+/// 주문 문장에서 개선입법 시한 날짜(`YYYYMMDD`)를 읽는다 (#24, #140 NB-1·NB-2, #160).
+/// 괄호 연혁·따옴표 인용(`detc_mask`), 관형격 `까지의`·`까지에` 구문, 선행 적용기간
+/// (`…부터 …까지`), 연혁 서술(`…까지 개정된`·`…까지 적용되는 것`)을 시한에서 제외한다.
+/// 후보 순위는 `시한으로`(3) > `까지`+지시형 동작(2) > 일반 `까지`(1)이며,
+/// 같은 순위에서는 먼저 나온 날짜를 쓴다. 연혁 날짜가 뒤의 실제 시한을 가로채지 않는다.
 fn detc_deadline_of(sent: &str) -> Option<String> {
     let sb = char_bytes(sent);
     let (ms, _) = detc_mask(sent, &sb);
-    let mut first_plain: Option<String> = None;
+    let mut best: Option<(u8, String)> = None;
     for d in detc_deadline().captures_iter(&ms) {
         let Some(m0) = d.get(0) else {
             continue;
@@ -4407,19 +4476,24 @@ fn detc_deadline_of(sent: &str) -> Option<String> {
         if !detc_deadline_after_ok(matched, after) {
             continue;
         }
-        let is_explicit = matched.ends_with("시한으로") || detc_has_deadline_action(after);
-        if !is_explicit && detc_is_date_range_end(&ms[..start]) {
+        if detc_is_history_deadline(after) {
             continue;
         }
-        let formatted = format!("{:04}{:02}{:02}", ymd.0, ymd.1, ymd.2);
-        if is_explicit {
-            return Some(formatted);
+        let tier: u8 = if matched.ends_with("시한으로") {
+            3
+        } else if detc_has_deadline_action(after) {
+            2
+        } else {
+            1
+        };
+        if tier == 1 && detc_is_date_range_end(&ms[..start]) {
+            continue;
         }
-        if first_plain.is_none() {
-            first_plain = Some(formatted);
+        if best.as_ref().is_none_or(|(t, _)| tier > *t) {
+            best = Some((tier, format!("{:04}{:02}{:02}", ymd.0, ymd.1, ymd.2)));
         }
     }
-    first_plain
+    best.map(|(_, d)| d)
 }
 
 fn detc_targets(
@@ -4456,9 +4530,9 @@ fn detc_targets(
             .iter()
             .find(|(_, rx)| rx.is_match(sent).unwrap_or(false))
             .map(|(k, _)| *k);
-        // 새 주문 항 번호(`1.`·`2.`)가 시작되거나 비선고 각하·기각 주문 문장이 오면
-        // 앞선 헌법불합치에 대한 시한·잠정적용 폴백 연결을 끊는다 (#140 NB-1).
-        if (!continuation && item_prefix_rx().is_match(sent))
+        // 새 주문 항(`1.`·`가.`·`(1)` 등)이 시작되거나 비선고 각하·기각 주문 문장이 오면
+        // 앞선 헌법불합치에 대한 시한·잠정적용 폴백 연결을 끊는다 (#140 NB-1, #160 NB-1).
+        if (!continuation && detc_disposition_item_rx().is_match(sent))
             || (ruling.is_none() && detc_dismiss_rx().is_match(sent))
         {
             last_hbh = None;
@@ -7454,6 +7528,169 @@ mod tests {
         assert_eq!(p3_ok.len(), 1);
         assert_eq!(p3_ok[0]["deadline"], "20251231");
         assert_eq!(p3_ok[0]["interim"], "계속적용");
+
+        // #160 BLK-1: 개정·계속 적용의 과거·연혁 서술(`개정된`·`적용되던`)은 명시적
+        // 시한 동작이 아니며, 뒤의 `시한으로` 시한이 앞선 연혁 날짜보다 우선한다.
+        for (sent, want) in [
+            (
+                "2021년 12월 31일까지 개정된 시한시험법 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일을 시한으로 계속 적용한다",
+                Some("20270630"),
+            ),
+            (
+                "2020년 1월 1일부터 2021년 12월 31일까지 계속 적용되던 시한시험법 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일을 시한으로 계속 적용한다",
+                Some("20270630"),
+            ),
+            ("2021년 12월 31일까지 개정된 시한시험법 제2조", None),
+            (
+                "2020년 1월 1일부터 2021년 12월 31일까지 계속 적용되던 시한시험법 제2조",
+                None,
+            ),
+            // 양성 대조: 지시형 개정·계속 적용은 여전히 명시적 시한이다.
+            (
+                "2027년 6월 30일까지 개정하여야 한다",
+                Some("20270630"),
+            ),
+            (
+                "2027년 6월 30일까지 계속 적용한다",
+                Some("20270630"),
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "BLK-1: {sent}");
+        }
+        assert!(
+            run_jumun(
+                "history_then_future.xml",
+                "<p>2021년 12월 31일까지 개정된 시한시험법 제2조는 헌법에 합치되지 아니한다. 위 법률조항은 2027년 6월 30일을 시한으로 계속 적용한다.</p>"
+            )
+            .is_empty(),
+            "연혁 날짜(20211231)가 미래 시한(20270630)을 가로채면 안 된다"
+        );
+        let hist_expired = run_jumun(
+            "history_then_past.xml",
+            "<p>2021년 12월 31일까지 개정된 시한시험법 제2조는 헌법에 합치되지 아니하나 2025년 6월 30일을 시한으로 계속 적용한다.</p>",
+        );
+        assert_eq!(hist_expired.len(), 1, "{hist_expired:?}");
+        assert_eq!(hist_expired[0]["deadline"], "20250630");
+
+        // #160 BLK-2: 잠정 효력 유지(`효력을 유지`·`효력을 가진다`·`잠정 적용`) 종료일은
+        // `선고일부터`·날짜 범위 시작이 있어도 시한이다.
+        for (sent, want) in [
+            (
+                "위 법률조항은 선고일부터 2027년 12월 31일까지 효력을 유지한다",
+                Some("20271231"),
+            ),
+            (
+                "2024년 1월 1일부터 2027년 12월 31일까지 효력을 가진다",
+                Some("20271231"),
+            ),
+            (
+                "위 법률조항은 선고일부터 2027년 12월 31일까지 잠정 적용한다",
+                Some("20271231"),
+            ),
+            // 음성 대조: 효력 서술 없는 선행 적용기간 종료일은 여전히 시한이 아니다.
+            (
+                "2020년 1월 1일부터 2021년 12월 31일까지 과세기간에 적용되는 시한시험법 제2조",
+                None,
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "BLK-2: {sent}");
+        }
+        let interim_expired = run_jumun(
+            "interim_validity_expired.xml",
+            "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 위 법률조항은 선고일부터 2025년 12월 31일까지 효력을 유지한다.</p>",
+        );
+        assert_eq!(interim_expired.len(), 1, "{interim_expired:?}");
+        assert_eq!(interim_expired[0]["deadline"], "20251231");
+        assert!(
+            run_jumun(
+                "interim_validity_future.xml",
+                "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 위 법률조항은 선고일부터 2027년 12월 31일까지 효력을 유지한다.</p>"
+            )
+            .is_empty(),
+            "미래 잠정 효력 종료일은 결함이 아니다"
+        );
+
+        // #160 NB-1: `가.`/`나.`·`(1)`/`(2)` 주문 항도 숫자 항처럼 시한 폴백 연결을 끊는다.
+        assert!(
+            run_jumun(
+                "mok_item_contamination.xml",
+                "<p>가. 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>나. 시한시험법 제2조는 2025년 12월 31일까지 적용되는 범위에서 헌법에 위반되지 아니한다.</p>"
+            )
+            .is_empty(),
+            "나항 합헌 주문의 날짜가 가항 무기한 헌법불합치 시한으로 귀속되면 안 된다"
+        );
+        assert!(
+            run_jumun(
+                "paren_item_contamination.xml",
+                "<p>(1) 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>(2) 청구인이 2025년 12월 31일까지 제기한 심판청구를 각하한다.</p>"
+            )
+            .is_empty(),
+            "(2)항 각하 주문의 날짜가 (1)항 무기한 헌법불합치 시한으로 귀속되면 안 된다"
+        );
+
+        // #160 NB-2: 괄호 연혁 마스킹을 단위 수준에서 고정한다(`detc_mask` 우회 시 실패).
+        assert_eq!(
+            detc_deadline_of(
+                "구 시한시험법(2021년 12월 31일까지 적용되는 것) 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일을 시한으로 계속 적용한다"
+            )
+            .as_deref(),
+            Some("20270630")
+        );
+        assert_eq!(
+            detc_deadline_of("구 시한시험법(2021년 12월 31일까지 적용되는 것) 제2조"),
+            None
+        );
+        // 괄호 안 명시 시한은 연혁 가드가 아니라 마스킹으로만 걸러진다:
+        // 마스킹을 우회하면 괄호 안 `시한으로`(순위 3)가 바깥 시한을 이긴다.
+        assert_eq!(
+            detc_deadline_of(
+                "시한시험법(2025년 6월 30일을 시한으로 개선입법을 하여야 하는 것) 제2조는 헌법에 합치되지 아니하나 2027년 12월 31일까지 계속 적용한다"
+            )
+            .as_deref(),
+            Some("20271231")
+        );
+        assert_eq!(
+            detc_deadline_of(
+                "구 시한시험법(2025년 6월 30일을 시한으로 개선입법을 하여야 하는 것) 제2조"
+            ),
+            None
+        );
+
+        // #160 NB-3: 계사·양보 보조사 결합(`까지이다`·`까지라도`·`시한으로는`)도 시한이다.
+        for (sent, want) in [
+            (
+                "개선입법 시한은 2027년 12월 31일까지이다",
+                Some("20271231"),
+            ),
+            (
+                "2027년 12월 31일까지라도 개선입법을 하여야 한다",
+                Some("20271231"),
+            ),
+            (
+                "2027년 12월 31일을 시한으로는 계속 적용한다",
+                Some("20271231"),
+            ),
+            // 음성 대조: 관형격 결합은 여전히 시한이 아니다.
+            ("2027년 12월 31일까지인 사업연도", None),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "NB-3: {sent}");
+        }
+
+        // #160 NB-4: 동작 서술이 먼 실제 시한과, 사이에 말이 낀 적용기간 연혁도 가로채지 않는다.
+        assert_eq!(
+            detc_deadline_of(
+                "2021년 12월 31일까지 행하여진 처분에 관한 시한시험법 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일까지 국회는 관련 법률의 정비를 위하여 필요한 조치를 취하여 개선입법을 하여야 한다"
+            )
+            .as_deref(),
+            Some("20270630")
+        );
+        assert_eq!(
+            detc_deadline_of(
+                "2020년 1월 1일부터 시행되어 2021년 12월 31일까지 적용되는 시한시험법 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일을 시한으로 계속 적용한다"
+            )
+            .as_deref(),
+            Some("20270630")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
