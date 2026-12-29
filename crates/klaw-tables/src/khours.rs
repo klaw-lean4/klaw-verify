@@ -944,7 +944,7 @@ struct DateSkips {
     expiry_dates: usize,
     /// 부칙공포일이 8자리인데 없는 날짜.
     promulgation_dates: usize,
-    /// `<개정 ...>` 표지에서 읽은 없는 개정일.
+    /// 만료 후보 `(조, 항)` 단위의 `<개정 ...>` 표지에서 읽은 없는 개정일 (단위당 1회 집계).
     amendment_dates: usize,
 }
 
@@ -1099,24 +1099,26 @@ fn reamended_after_counted(text: &str, prom: &str, skips: &mut DateSkips) -> boo
     if !valid_ymd8(prom) {
         return false;
     }
+    let mut hit = false;
     for m in r_amend_date().captures_iter(text) {
         for d in r_ymd_dot().captures_iter(&m[1]) {
             let y = &d[1];
             let mo: u32 = d[2].parse().unwrap_or(0);
             let dd: u32 = d[3].parse().unwrap_or(0);
             // 없는 개정일(예: 2026. 13. 1.)이 공포일 뒤로 읽혀 만료를
-            // 침묵으로 지우면 안 된다 (lean4#929).
+            // 침묵으로 지우면 안 된다 (lean4#929). 같은 표지 안의 유효 날짜
+            // 순서에 따라 건너뜀 횟수가 달라지지 않도록 끝까지 훑는다 (verify#135 nb-2).
             if !valid_date(y.parse().unwrap_or(0), mo as i64, dd as i64) {
                 skips.amendment_dates += 1;
                 continue;
             }
             let ds = format!("{y}{mo:02}{dd:02}");
             if ds.as_str() > prom {
-                return true;
+                hit = true;
             }
         }
     }
-    false
+    hit
 }
 
 // ---------------------------------------------------------------- 스캔 · 체계 · 합성 · 분류
@@ -1307,6 +1309,10 @@ fn scan(
         let (exp, law_skips) = expiries(l, paths);
         skips.merge(&law_skips);
         let lk = l.id_str();
+        let valid_base = valid_ymd8(date);
+        // 한 `(조, 항)` 에서 본문 상한·단서 연장 등 여러 규칙이 뽑혀도 같은 문단의
+        // `<개정 ...>` 표지는 단위당 한 번만 판정·집계한다 (verify#135 nb-2).
+        let mut reamended_cache: HashMap<(i64, i64), bool> = HashMap::new();
         for (art, para, item, k, r) in mine {
             let ex = if r.kind == "excl" {
                 None
@@ -1314,11 +1320,17 @@ fn scan(
                 exp.get(&(art, para)).or_else(|| exp.get(&(art, 0)))
             };
             let expired = if let Some((edate, prom)) = ex {
-                if !date.is_empty()
-                    && edate.as_str() < date
-                    && !reamended_after_counted(&para_text(l, art, para), prom, &mut skips)
-                {
-                    Some(edate.clone())
+                // 기준일 자체가 없는 달력 날짜면 kdeleg::after_date 와 대칭으로
+                // 만료 비교를 하지 않는다 (verify#135 nb-3).
+                if valid_base && edate.as_str() < date {
+                    let reamended = *reamended_cache.entry((art, para)).or_insert_with(|| {
+                        reamended_after_counted(&para_text(l, art, para), prom, &mut skips)
+                    });
+                    if !reamended {
+                        Some(edate.clone())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2220,7 +2232,14 @@ mod tests {
         assert_eq!(skips.amendment_dates, 2, "2월 30일 개정일 1건 추가");
         assert!(super::reamended_after_counted("본문 <개정 2028. 2. 29.>", "20260101", &mut skips));
         assert_eq!(skips.amendment_dates, 2, "윤년 유효 개정일은 건너뜀으로 세지 않는다");
-        assert_eq!(skips.total(), 2);
+        // 같은 표지 안에서 유효 개정일이 앞에 와도 뒤의 없는 개정일 건너뜀이 누락되지 않는다 (verify#135 nb-2).
+        assert!(super::reamended_after_counted(
+            "본문 <개정 2026. 6. 1., 2026. 13. 1.>",
+            "20260101",
+            &mut skips
+        ));
+        assert_eq!(skips.amendment_dates, 3, "앞선 유효 날짜 뒤의 13월 개정일도 1건 센다");
+        assert_eq!(skips.total(), 3);
     }
 
     #[test]
@@ -2330,6 +2349,67 @@ mod tests {
         assert!(
             !r_good.contains("없는 날짜 건너뜀"),
             "건너뛴 날짜가 없으면 기존 요약 그대로여야 한다: {r_good}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_counts_skipped_amendment_dates_once_per_unit_and_guards_invalid_base_date() {
+        // verify#135 nb-1·nb-2·nb-3:
+        // (1) scan->run 종단에서 없는 개정일(<개정 2026. 13. 1.>)이 요약 줄에 집계된다 (M_e 고정).
+        // (2) 한 조·항에서 본문 상한(R-cap)과 단서 연장(R-ext-self) 2개 규칙이 함께 추출돼도
+        //     같은 문단의 없는 개정일은 중복 없이 1건만 집계된다.
+        // (3) 라이브러리 진입점(run/scan)에 없는 기준일(20261301)을 넘기면 만료 비교를 하지 않는다.
+        let dir = std::env::temp_dir().join(format!("klaw_khours_nb135_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("law.xml");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<법령>\n  <기본정보><법령ID>100002</법령ID><법령명_한글>근로연장기한법</법령명_한글><법종구분>법률</법종구분><시행일자>20200101</시행일자></기본정보>\n  <부칙><부칙단위><부칙공포일>20200101</부칙공포일><부칙내용>제3조의 개정규정은 2025년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙>\n</법령>";
+        fs::write(&xml_path, xml).unwrap();
+        let make_multi_rule_law = |amend_tag: &str| {
+            crate::law::law_of(
+                &format!(
+                    r#"{{"id":"100002","name":"근로연장기한법","kind":"법률","file":"{}","context":false,"articles":[{{"code":3000,"text":"제3조(연장) 근로시간은 1주 40시간을 초과할 수 없다. 다만, 당사자 간에 합의하면 1주 12시간을 한도로 근로시간을 연장할 수 있다. {amend_tag}","paras":[]}}]}}"#,
+                    xml_path.to_string_lossy()
+                ),
+                false,
+            )
+        };
+        let files = vec![xml_path.to_string_lossy().into_owned()];
+
+        // 음성 1 (NB-1b·NB-2): 2개 규칙을 가진 단일 조문에 없는 개정일 1개 -> 만료 2건 유지 + 개정일 1건(중복 집계 없음).
+        let law_bad_amend = make_multi_rule_law("<개정 2026. 13. 1.>");
+        let r_bad_amend = run(std::slice::from_ref(&law_bad_amend), &out, true, "20261229", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            r_bad_amend.contains("부칙 효력 기한 지남 2"),
+            "없는 개정일은 만료를 지우면 안 된다: {r_bad_amend}"
+        );
+        assert!(
+            r_bad_amend.contains("없는 날짜 건너뜀: 만료일 0, 공포일 0, 개정일 1"),
+            "단일 조·항의 2규칙에서도 없는 개정일은 1건만 집계되어야 한다: {r_bad_amend}"
+        );
+
+        // 양성 대조: 유효한 재개정일(<개정 2026. 6. 1.>)이면 두 규칙 모두 만료가 해제되고 건너뜀 표시가 없다.
+        let law_good_amend = make_multi_rule_law("<개정 2026. 6. 1.>");
+        let r_good_amend = run(&[law_good_amend], &out, true, "20261229", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            r_good_amend.contains("부칙 효력 기한 지남 0") && !r_good_amend.contains("없는 날짜 건너뜀"),
+            "유효한 재개정일은 만료를 해제하고 건너뜀 노트가 없어야 한다: {r_good_amend}"
+        );
+
+        // 음성 2 (NB-3): 기준일 자체가 없는 날짜(20261301)면 만료 비교를 하지 않는다 (kdeleg 와 대칭).
+        let r_bad_base = run(&[law_bad_amend], &out, true, "20261301", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            r_bad_base.contains("부칙 효력 기한 지남 0") && !r_bad_base.contains("없는 날짜 건너뜀"),
+            "없는 기준일(20261301)에서는 만료 비교·개정일 스캔을 하지 않아야 한다: {r_bad_base}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
