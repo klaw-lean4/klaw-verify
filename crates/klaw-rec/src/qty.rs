@@ -407,7 +407,7 @@ fn rel_boundary_ok(text: &str, end: usize) -> bool {
         "처럼", "보다", "지만", "하", "해", "되", "된", "인", "에", "로", "시", "의", "를", "을",
         "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면", "부터",
         "까지", "일", "임", "라고", "라면", "라서", "니까", "므로", "는데", "면서", "도록", "거나",
-        "자", "든", "게", "듯", "바", "수",
+        "자", "든", "게", "듯", "바", "수", "여", "였", "라", "란", "입", "죠", "네",
     ];
     TAILS.iter().any(|s| rest.starts_with(s))
 }
@@ -679,6 +679,16 @@ mod tests {
             assert!(!qs.is_empty(), "{txt}: {qs:?}");
         }
         let (qs, _) = quantities_ex("5일 이내, 1-2일 이내신고").expect("quantities_ex");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+    }
+
+    #[test]
+    fn adversarial_review_round4_blk_cases_23() {
+        for txt in ["3개월이내여야 한다", "30일이내라는 조건", "30일이내라야 유효하다", "3개월이내란 뜻", "3개월이내였다", "30일이내였고", "3개월이내입니다", "10만원이상여야"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(!qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("5일 이내, 1-2일이내신고").expect("quantities_ex");
         assert_eq!(qs.len(), 1, "{qs:?}");
     }
 }
