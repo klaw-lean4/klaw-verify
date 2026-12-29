@@ -994,3 +994,81 @@ fn issue_19_context_false_spellings_are_not_context() {
     assert!(!is_ctx(&json!({})));
     assert!(!is_ctx(&json!({"context": false})));
 }
+
+/// #19 후속: GPU 프리웜 수집(`collect_cleaned_units_for_gpu`)은 미래 항·호·목과
+/// 그 하위 단위를 제외하고 현행 형제(`future: "false"` 포함)만 모아야 한다.
+#[test]
+fn issue_19_gpu_prewarm_skips_future_subunits_and_keeps_current_siblings() {
+    let mut law = json!({
+        "id": "G19",
+        "articles": [{
+            "code": 1000,
+            "text": "제1조(목적) 시장은 기본계획을 수립하여야 한다.",
+            "paras": [
+                {
+                    "no": 1,
+                    "text": "시장은 정기계획을 수립하여야 한다.",
+                    "items": [
+                        {"no": 1, "text": "1. 현행 일호 점검", "subs": []},
+                        {
+                            "no": 2,
+                            "future": true,
+                            "text": "2. 미래 이호 점검",
+                            "subs": [{"no": 1, "text": "가. 미래 호의 현행 목 점검"}]
+                        },
+                        {
+                            "no": 3,
+                            "text": "3. 현행 삼호 점검",
+                            "subs": [
+                                {"no": 1, "future": "true", "text": "가. 미래 일목 점검"},
+                                {"no": 2, "future": "false", "text": "나. 현행 이목 점검"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "no": 2,
+                    "future": true,
+                    "text": "시장은 미래항 계획을 수립하여야 한다.",
+                    "items": [{"no": 1, "text": "1. 미래 항의 호 점검", "subs": []}]
+                },
+                {
+                    "no": 3,
+                    "future": "false",
+                    "text": "시장은 시행중 계획을 수립하여야 한다.",
+                    "items": []
+                }
+            ]
+        }]
+    });
+    let mut texts = Vec::new();
+    let mut items = Vec::new();
+    collect_cleaned_units_for_gpu(&law, &mut texts, &mut items);
+
+    assert_eq!(
+        texts,
+        vec![
+            ksem_front::clean("제1조(목적) 시장은 기본계획을 수립하여야 한다.", true),
+            ksem_front::clean("시장은 정기계획을 수립하여야 한다.", false),
+            ksem_front::clean("시장은 시행중 계획을 수립하여야 한다.", false),
+        ]
+    );
+    assert_eq!(
+        items,
+        vec![
+            ksem_front::clean("1. 현행 일호 점검", false),
+            ksem_front::clean("3. 현행 삼호 점검", false),
+            ksem_front::clean("나. 현행 이목 점검", false),
+        ]
+    );
+
+    // 양성 대조: 세 미래 단위의 future를 거짓으로 전환하면 모두 프리웜에 수집된다.
+    law["articles"][0]["paras"][0]["items"][1]["future"] = json!(false);
+    law["articles"][0]["paras"][0]["items"][2]["subs"][0]["future"] = json!(false);
+    law["articles"][0]["paras"][1]["future"] = json!(false);
+    let mut all_texts = Vec::new();
+    let mut all_items = Vec::new();
+    collect_cleaned_units_for_gpu(&law, &mut all_texts, &mut all_items);
+    assert_eq!(all_texts.len(), 4);
+    assert_eq!(all_items.len(), 7);
+}

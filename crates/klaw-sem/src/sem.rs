@@ -5120,6 +5120,129 @@ mod tests {
     }
 
     #[test]
+    fn issue_19_item_only_and_sub_only_future_set_volatile_and_arts_meta_fut() {
+        // #19 후속(M6): 항·호·목 중 한 수준에만 future가 있을 때도 각각 독립으로
+        // volatile 및 조문 색인(arts_meta[..][4])의 fut 플래그가 켜져야 한다.
+        let law_para_only = json!({
+            "id": "F19P", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "future": true, "text": "시장은 계획을 수립하여야 한다.", "items": []}
+            ]}]
+        });
+        let law_item_only = json!({
+            "id": "F19I", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "시장은 계획을 수립하여야 한다.", "items": [
+                    {"no": 1, "future": true, "text": "1. 미래 호", "subs": []}
+                ]}
+            ]}]
+        });
+        let law_sub_only = json!({
+            "id": "F19M", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "시장은 계획을 수립하여야 한다.", "items": [
+                    {"no": 1, "text": "1. 현행 호", "subs": [
+                        {"no": 1, "future": "true", "text": "가. 미래 목"}
+                    ]}
+                ]}
+            ]}]
+        });
+        for (label, l) in [
+            ("para-only", &law_para_only),
+            ("item-only", &law_item_only),
+            ("sub-only", &law_sub_only),
+        ] {
+            assert!(volatile(l), "{label} future 법령은 volatile이어야 함");
+            let (_, arts_meta, _, _) = sem_law_incremental(l, None).unwrap();
+            assert_eq!(arts_meta[0][4], json!(true), "{label} arts_meta fut 표지 누락");
+        }
+
+        // 거짓 표기("false"·"0"·"no")만 있는 법령은 volatile도 arts_meta fut도 거짓이어야 한다.
+        let law_false = json!({
+            "id": "F19N", "sha256": "x",
+            "articles": [{"code": 1000, "future": "false", "text": "", "paras": [
+                {"no": 1, "future": "0", "text": "시장은 계획을 수립하여야 한다.", "items": [
+                    {"no": 1, "future": "no", "text": "1. 현행 호", "subs": [
+                        {"no": 1, "future": "false", "text": "가. 현행 목"}
+                    ]}
+                ]}
+            ]}]
+        });
+        assert!(!volatile(&law_false));
+        let (rows_false, meta_false, _, _) = sem_law_incremental(&law_false, None).unwrap();
+        assert!(!rows_false.is_empty());
+        assert_eq!(meta_false[0][4], json!(false));
+    }
+
+    #[test]
+    fn issue_19_delta_filter_ignores_future_subunits_and_matches_when_current() {
+        // #19 후속(M8): ΔR 토큰이 미래 항·호·목(및 미래 호의 현행 목)에만 있으면
+        // 재분석 대상이 아니어야 하고, future를 거짓으로 바꾸면 즉시 적중해야 한다.
+        let old_snap = ksem_front::RuleTableSnapshot::from_json_pair(
+            None,
+            Some(r#"{"version":1,"nouns":[],"substitutions":[]}"#),
+        )
+        .unwrap();
+        let new_snap = ksem_front::RuleTableSnapshot::from_json_pair(
+            None,
+            Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#),
+        )
+        .unwrap();
+        let flt = ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap);
+        assert!(!flt.is_empty());
+
+        // 1) 미래 항
+        let mut art_para = json!({
+            "code": 1000, "text": "시장은 기본계획을 수립하여야 한다.", "paras": [
+                {"no": 1, "future": true, "text": "시장은 특례점검을 실시하여야 한다.", "items": []}
+            ]
+        });
+        assert!(!article_may_be_affected_by_delta(&art_para, &flt));
+        art_para["paras"][0]["future"] = json!("false");
+        assert!(article_may_be_affected_by_delta(&art_para, &flt));
+
+        // 2) 미래 호
+        let mut art_item = json!({
+            "code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "다음 각 호를 따른다.", "items": [
+                    {"no": 1, "future": true, "text": "1. 특례점검의 절차", "subs": []}
+                ]}
+            ]
+        });
+        assert!(!article_may_be_affected_by_delta(&art_item, &flt));
+        art_item["paras"][0]["items"][0]["future"] = json!(false);
+        assert!(article_may_be_affected_by_delta(&art_item, &flt));
+
+        // 3) 미래 호 아래의 현행 목
+        let mut art_fut_item_sub = json!({
+            "code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "다음 각 호를 따른다.", "items": [
+                    {"no": 1, "future": true, "text": "1. 점검 사항", "subs": [
+                        {"no": 1, "future": false, "text": "가. 특례점검 세부 기준"}
+                    ]}
+                ]}
+            ]
+        });
+        assert!(!article_may_be_affected_by_delta(&art_fut_item_sub, &flt));
+        art_fut_item_sub["paras"][0]["items"][0]["future"] = json!(false);
+        assert!(article_may_be_affected_by_delta(&art_fut_item_sub, &flt));
+
+        // 4) 현행 호 아래의 미래 목
+        let mut art_sub = json!({
+            "code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "다음 각 호를 따른다.", "items": [
+                    {"no": 1, "text": "1. 점검 사항", "subs": [
+                        {"no": 1, "future": "true", "text": "가. 특례점검 세부 기준"}
+                    ]}
+                ]}
+            ]
+        });
+        assert!(!article_may_be_affected_by_delta(&art_sub, &flt));
+        art_sub["paras"][0]["items"][0]["subs"][0]["future"] = json!("0");
+        assert!(article_may_be_affected_by_delta(&art_sub, &flt));
+    }
+
+    #[test]
     fn inv10_two_axis_rules_ver_change_reuses_only_class_a_articles() {
         let dir = tmp_dir("inv10_two_axis_pos");
         let path = dir.join("sem").join("L1.jsonl");

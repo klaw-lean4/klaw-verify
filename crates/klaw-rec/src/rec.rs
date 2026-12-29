@@ -2380,6 +2380,47 @@ mod tests {
     }
 
     #[test]
+    fn issue_19_ord_deleg_retains_article_false_future_spellings() {
+        // #19 후속(M7): 조 단위 `future: "false"`·`"0"`·`"no"`가 truthy 오판으로
+        // 현행 조 전체를 버리지 않고, `future: "true"` 조만 제외해야 한다.
+        let law = json!({
+            "id": "L19AF", "name": "시험법", "kind": "법률",
+            "articles": [
+                {
+                    "code": 1000,
+                    "future": "false",
+                    "text": "기준은 조례로 정한다.",
+                    "paras": [
+                        {"no": 1, "text": "절차는 조례로 정한다.", "items": []}
+                    ]
+                },
+                {
+                    "code": 2000,
+                    "future": "0",
+                    "text": "",
+                    "paras": [
+                        {"no": 1, "text": "방법은 조례로 정한다.", "items": []}
+                    ]
+                },
+                {
+                    "code": 3000,
+                    "future": "true",
+                    "text": "미래 기준은 조례로 정한다.",
+                    "paras": [
+                        {"no": 1, "text": "미래 절차는 조례로 정한다.", "items": []}
+                    ]
+                }
+            ]
+        });
+        let coords: Vec<(i64, i64)> = extract_ord_deleg_law(&law)
+            .unwrap()
+            .into_iter()
+            .map(|(_, a, p, _)| (a, p))
+            .collect();
+        assert_eq!(coords, vec![(1000, 0), (1000, 1), (2000, 1)]);
+    }
+
+    #[test]
     fn deleg_atoms_detect_any_noun_after_delegation_verb() {
         for (a, want) in [
             ("대통령령으로 정하는 사항", vec!["위임:대통령령"]),
