@@ -184,7 +184,7 @@ pub struct ExpRow {
     pub passed: bool,
 }
 
-fn valid_date(y: i64, m: i64, d: i64) -> bool {
+pub(crate) fn valid_date(y: i64, m: i64, d: i64) -> bool {
     if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
         return false;
     }
@@ -195,6 +195,17 @@ fn valid_date(y: i64, m: i64, d: i64) -> bool {
         _ => if leap { 29 } else { 28 },
     };
     d <= dim
+}
+
+/// `YYYYMMDD` 8자리 문자열이 실제 달력 날짜인지 검사한다 (lean4#929).
+/// 문자열 사전순 비교만으로는 `20261301` 같은 없는 날짜가 미래/만료로 굳는다.
+pub(crate) fn valid_ymd8(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 8 || !b.iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| s[r].parse::<i64>().unwrap_or(0);
+    valid_date(num(0..4), num(4..6), num(6..8))
 }
 
 fn parse_expired_value(v: &Value) -> Result<Vec<ExpRow>, String> {

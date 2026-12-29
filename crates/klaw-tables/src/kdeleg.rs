@@ -5,7 +5,7 @@
 //! 표준 출력에 `{"mods": [...], "line": "..."}` JSON 한 줄을 낸다.
 
 use crate::json::J;
-use crate::law::{truthy, units, Article, Law};
+use crate::law::{truthy, units, valid_ymd8, Article, Law};
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::is_space;
 use crate::re::rx;
@@ -247,10 +247,13 @@ fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
 }
 
 fn after_date(v: &Value, date: &str) -> bool {
-    if date.is_empty() { return false; }
+    if !valid_ymd8(date) { return false; }
     let Some(s) = v.as_str() else { return false };
     let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-    digits.len() == 8 && digits.as_str() > date
+    // 없는 날짜(예: 20261301)를 미래 시행으로 읽으면 skew 가 서서
+    // noDeleg A등급이 M 으로 강등된다 (lean4#929). 달력 검사를 통과한
+    // 날짜만 기준일과 비교한다.
+    valid_ymd8(&digits) && digits.as_str() > date
 }
 
 fn is_blocked_before(c: char) -> bool {
@@ -1246,6 +1249,23 @@ pub fn main(args: &[String]) {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    #[test]
+    fn after_date_rejects_nonexistent_calendar_dates() {
+        // lean4#929: 없는 날짜가 문자열 비교로 미래 시행(skew)이 되면
+        // noDeleg A등급이 M 으로 강등된다.
+        let v = |s: &str| Value::String(s.to_string());
+        assert!(after_date(&v("20270101"), "20261229"), "유효한 미래 날짜는 skew");
+        assert!(after_date(&v("2027-01-01"), "20261229"), "구분자 있는 유효 날짜도 skew");
+        assert!(!after_date(&v("20261229"), "20261229"), "기준일 당일은 skew 아님");
+        assert!(!after_date(&v("20260101"), "20261229"), "과거 날짜는 skew 아님");
+        for bad in ["20261301", "20260230", "20270229", "99999999", "00000000", "20260010", "20260100"] {
+            assert!(!after_date(&v(bad), "20261229"), "없는 날짜 {bad} 는 skew 가 아니다");
+        }
+        assert!(after_date(&v("20280229"), "20261229"), "윤년 2월 29일은 유효한 미래 날짜");
+        assert!(!after_date(&v("20270101"), "20261301"), "기준일 자체가 없는 날짜면 비교하지 않는다");
+        assert!(!after_date(&v("20270101"), ""), "기준일 없음은 skew 아님");
+    }
     use std::time::Instant;
 
     /// 조문 범위 `ranges` 개를 `및` 으로 이은 체인과 조문 `51*ranges+1` 개짜리 부모 법령을 만든다.
