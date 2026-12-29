@@ -558,6 +558,8 @@ fn run_pipeline_snapshot_opts(
             counters.sem_law_hits += 1;
         }
         let st = w.st.as_ref().ok_or_else(|| "missing sem state".to_string())?;
+        // st.expired 와 w.expired 는 같은 수의 두 사본이라 어긋나면 오류다 (#19).
+        klaw_sem::total::check_st_expired(st, &w.expired.map(|(_, n)| n))?;
         total.absorb(st)?;
         for (nm, nx) in w.expired {
             if nx > 0 {

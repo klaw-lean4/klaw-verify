@@ -64,6 +64,69 @@ pub fn key_str(v: &Value) -> String {
 
 const CKEYS: [&str; 8] = ["unit", "level", "mod", "rule", "fail", "tail", "at", "tags"];
 
+/// 생산자(`klaw_rec::stats`)가 내는 `st` 칸 전부. 여기 없는 칸은 absorb 가
+/// 침묵으로 버리지 않고 오류로 낸다: 새 지표가 실려도 coverage 에서 조용히
+/// 사라지던 문제 (#19). `expired` 는 별도 채널(`WorkOut.expired`·segpack
+/// `expired_counts`)로 세므로 absorb 가 더하지 않지만, 모양 검증과 별도
+/// 채널과의 대조(`check_st_expired`)는 한다.
+const ST_KEYS: [&str; 16] = [
+    "unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "ambiguous", "trunc",
+    "unused_defs", "use_before_def", "qty_drop", "local_reserve", "expired", "examples",
+];
+
+/// `st.expired`·`WorkOut.expired`·segpack `expired_counts` 의 공통 순서.
+pub const EXP_KEYS: [&str; 5] = ["norm", "qty", "def", "deadline", "typing"];
+
+/// `st.expired`(`[[이름, 수], …]`, 0인 칸은 생산자가 생략)를 순서 고정 배열로 읽는다.
+/// 칸이 없으면 `None`(옛 모양 st: 별도 채널 값만으로 센다). 모양이 깨졌거나
+/// 모르는 이름·중복 이름·음수면 오류다.
+pub fn st_expired_counts(st: &Value) -> R<Option<[i64; 5]>> {
+    let Some(v) = st.get("expired") else { return Ok(None) };
+    let pairs = v.as_array().ok_or_else(|| format!("st.expired 는 목록이어야 합니다: {v}"))?;
+    let mut out = [0i64; 5];
+    let mut seen = [false; 5];
+    for p in pairs {
+        let a = p.as_array().ok_or_else(|| format!("st.expired 쌍이 목록이 아닙니다: {p}"))?;
+        if a.len() != 2 {
+            return Err(format!("st.expired 쌍은 원소 2개여야 합니다: {p}"));
+        }
+        let name = a[0].as_str().ok_or_else(|| format!("st.expired 이름이 문자열이 아닙니다: {p}"))?;
+        let i = EXP_KEYS.iter().position(|k| *k == name)
+            .ok_or_else(|| format!("st.expired 에 모르는 이름이 있습니다: {name}"))?;
+        if seen[i] {
+            return Err(format!("st.expired 이름이 중복됩니다: {name}"));
+        }
+        seen[i] = true;
+        let n = a[1].as_i64().ok_or_else(|| format!("st.expired.{name} 는 정수여야 합니다: {p}"))?;
+        if n < 0 {
+            return Err(format!("st.expired.{name} 는 음수일 수 없습니다: {p}"));
+        }
+        out[i] = n;
+    }
+    Ok(Some(out))
+}
+
+/// 별도 채널로 셀 만료 집계(`expected`)가 `st.expired` 와 어긋나면 오류다.
+/// 같은 수를 두 곳에서 세는 구조라, 한쪽만 바뀌거나 캐시가 섞이면 침묵으로
+/// 갈라진다 (#19). `st.expired` 가 없는 옛 모양은 대조를 건너뛰되,
+/// 별도 채널의 음수는 어느 경우든 오류다.
+pub fn check_st_expired(st: &Value, expected: &[i64; 5]) -> R<()> {
+    for (k, &n) in EXP_KEYS.iter().zip(expected.iter()) {
+        if n < 0 {
+            return Err(format!("expired 집계 {k} 가 음수입니다: {n}"));
+        }
+    }
+    if let Some(got) = st_expired_counts(st)? {
+        if got != *expected {
+            return Err(format!(
+                "st.expired {got:?} 가 별도 만료 집계 {expected:?} 와 어긋납니다 (순서: {})",
+                EXP_KEYS.join(",")
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 pub struct Total {
     pub c: [Counter; 8],
@@ -90,6 +153,17 @@ impl Total {
     }
 
     fn absorb_inner(&mut self, st: &Value) -> R<()> {
+        let obj = st.as_object().ok_or_else(|| format!("st 는 객체여야 합니다: {st}"))?;
+        // 모르는 칸을 침묵으로 버리면 새 지표가 coverage 에서 조용히 사라진다 (#19).
+        let mut unknown: Vec<&str> = obj.keys().map(String::as_str)
+            .filter(|k| !ST_KEYS.contains(k)).collect();
+        if !unknown.is_empty() {
+            unknown.sort_unstable();
+            return Err(format!("st 에 모르는 칸이 있습니다: {}", unknown.join(",")));
+        }
+        // expired 는 별도 채널로 세므로 여기서 더하지 않는다(이중 계수 방지).
+        // 모양만 검증하고, 별도 채널과의 대조는 호출부가 check_st_expired 로 한다.
+        st_expired_counts(st)?;
         for (i, k) in CKEYS.iter().enumerate() {
             self.c[i].update(st.get(*k).ok_or("st key")?)?;
         }
@@ -442,6 +516,74 @@ mod tests {
         bad_tag.c[1].update(&json!([[["law", "OK"], 1]])).unwrap();
         let e = coverage(&bad_tag, &IndexMap::new(), "v", false).unwrap_err();
         assert_eq!(e, "level key: ok/fail");
+    }
+
+    /// #19: absorb 는 모르는 통계 키를 침묵으로 버렸다. 새 지표가 st 에 실려도
+    /// coverage 에 나타나지 않고 경고도 없었다.
+    #[test]
+    fn issue_19_absorb_rejects_unknown_stat_keys() {
+        let mut t = Total::default();
+        let base = json!({
+            "unit": [], "level": [], "mod": [], "rule": [], "fail": [], "tail": [], "at": [], "tags": [],
+            "ambiguous": 1, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0,
+            "local_reserve": {}, "examples": {}
+        });
+        t.absorb(&base).unwrap();
+        let mut bad = base.clone();
+        bad["new_metric"] = json!(3);
+        let e = t.absorb(&bad).unwrap_err();
+        assert!(e.contains("new_metric"), "오류는 모르는 키를 밝혀야 함: {e}");
+        assert_eq!(t.ambiguous, 1, "오류 시 부분 반영되면 안 됨");
+        // 모르는 칸이 여럿이면 정렬해 전부 밝힌다(결정론).
+        let mut bad2 = base.clone();
+        bad2["zeta"] = json!(1);
+        bad2["alpha"] = json!(2);
+        let e = t.absorb(&bad2).unwrap_err();
+        assert!(e.contains("alpha,zeta"), "모르는 칸은 정렬해 밝혀야 함: {e}");
+        // 객체 아닌 st 는 칸 없음으로 접지 않는다.
+        assert!(t.absorb(&json!([1, 2])).is_err(), "목록 st 는 오류여야 함");
+        assert!(t.absorb(&Value::Null).is_err(), "null st 는 오류여야 함");
+    }
+
+    /// #19: `st.expired` 는 별도 채널로 세므로 absorb 가 더하면 이중 계수다.
+    /// 모양 검증과 별도 채널 대조만 하고, 어긋나면 오류로 낸다.
+    #[test]
+    fn issue_19_absorb_validates_expired_without_double_counting() {
+        let mut t = Total::default();
+        let base = json!({
+            "unit": [], "level": [], "mod": [], "rule": [], "fail": [], "tail": [], "at": [], "tags": [],
+            "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0,
+            "local_reserve": {}, "examples": {},
+            "expired": [["norm", 2], ["typing", 1]]
+        });
+        // Positive: 모양이 맞으면 통과하고, expired 는 absorb 가 세지 않는다.
+        t.absorb(&base).unwrap();
+        assert!(t.expired.is_empty(), "absorb 가 expired 를 더하면 이중 계수: {:?}", t.expired);
+        assert_eq!(st_expired_counts(&base).unwrap(), Some([2, 0, 0, 0, 1]));
+        assert!(check_st_expired(&base, &[2, 0, 0, 0, 1]).is_ok());
+        // Negative: 별도 채널과 어긋나면 오류다.
+        assert!(check_st_expired(&base, &[2, 0, 0, 0, 0]).is_err(), "어긋난 만료 집계는 오류여야 함");
+        assert!(check_st_expired(&base, &[-1, 0, 0, 0, 1]).is_err(), "음수 별도 집계는 오류여야 함");
+        // Negative: 모양 오류는 absorb 에서도 오류다.
+        for bad_exp in [
+            json!([["bogus", 1]]),
+            json!([["norm", 1], ["norm", 2]]),
+            json!([["norm", -1]]),
+            json!([["norm", "1"]]),
+            json!([["norm"]]),
+            json!([[1, 1]]),
+            json!({"norm": 1}),
+        ] {
+            let mut bad = base.clone();
+            bad["expired"] = bad_exp.clone();
+            assert!(t.absorb(&bad).is_err(), "깨진 expired {bad_exp} 는 오류여야 함");
+        }
+        // expired 칸이 없는 옛 모양 st 는 대조를 건너뛴다(별도 채널만으로 센다).
+        let mut old = base.clone();
+        old.as_object_mut().unwrap().remove("expired");
+        assert_eq!(st_expired_counts(&old).unwrap(), None);
+        assert!(check_st_expired(&old, &[3, 0, 0, 0, 0]).is_ok());
+        assert!(check_st_expired(&old, &[-3, 0, 0, 0, 0]).is_err(), "옛 모양이어도 음수 별도 집계는 오류여야 함");
     }
 
     #[test]
