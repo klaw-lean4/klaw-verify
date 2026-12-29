@@ -263,7 +263,11 @@ pub struct SPara<'a> {
     pub no: Code,
     pub deleted: bool,
     pub text: &'a str,
-    pub items: Vec<(Code, String)>,
+    /// (호 번호, 본문, 삭제 여부). 삭제된 호는 본문을 비워 넘긴다: 본문은
+    /// 문언 신호 대상이 아니지만(#839) 번호는 자리 표지라 itemJump 판정에서
+    /// 그 자리를 차지해야 한다(#20). 번호까지 빼면 삭제가 있는 항마다
+    /// 건너뜀으로 오탐된다. 삭제된 항 번호를 paraJump 에 포함하는 것과 같다.
+    pub items: Vec<(Code, String, bool)>,
 }
 
 /// `add_signals` 내용 객체가 종류 계약과 맞는지 검증한다 (#24).
@@ -343,7 +347,10 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                 continue;
             }
             unit(&mut out, &a.code, &p.no, &Code::ZERO, p.text)?;
-            for (ino, t) in &p.items {
+            for (ino, t, deleted) in &p.items {
+                if *deleted {
+                    continue;
+                }
                 unit(&mut out, &a.code, &p.no, ino, t)?;
             }
         }
@@ -408,6 +415,7 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
         if a.deleted || a.no_sem || seen[&a.code] > 1 {
             continue;
         }
+        // 삭제된 항 번호도 자리 표지라 포함한다(#20): ①·②삭제·③은 건너뜀이 아니다.
         let mut nos: Vec<Code> = a.paras.iter().filter(|p| p.no.nz()).map(|p| p.no.clone()).collect();
         if !nos.is_empty() && nos[0] == Code::S(2) && a.text.contains('①') {
             nos.insert(0, Code::S(1));
@@ -427,13 +435,22 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
             out.push(o);
         }
         for p in &a.paras {
-            if p.items.is_empty() || p.items.iter().any(|(n, _)| !n.nz()) {
+            // 삭제된 항 안의 호 번호 빈자리는 세지 않는다(#20): 항 자체가
+            // 자리 표지라 그 아래 호 배열은 현행 번호열이 아니다.
+            // 살아 있는 호에 번호 없는(0) 호가 섞이면 종전대로 판정을 건너뛰고,
+            // 삭제된 호의 0 번호는 자리 표지가 아니라 그냥 뺀다.
+            if p.deleted
+                || p.items.is_empty()
+                || p.items.iter().any(|(n, _, deleted)| !deleted && !n.nz())
+            {
                 continue;
             }
+            // 삭제된 호 번호도 자리 표지라 포함한다(#20).
             let bases: Vec<Code> = p
                 .items
                 .iter()
-                .filter_map(|(n, _)| {
+                .filter(|(n, _, _)| n.nz())
+                .filter_map(|(n, _, _)| {
                     let (q, r) = n.divmod1000();
                     (r == 0).then(|| Code::from_dec(&q))
                 })
@@ -469,7 +486,7 @@ mod tests {
             code: Code::S(1000), deleted: false, no_sem, text: "",
             paras: vec![
                 SPara { no: Code::S(1), deleted: false, text: "", items: vec![
-                    (Code::S(1000), String::new()), (Code::S(3000), String::new())
+                    (Code::S(1000), String::new(), false), (Code::S(3000), String::new(), false)
                 ] },
                 SPara { no: Code::S(3), deleted: false, text: "", items: vec![] },
             ],
@@ -480,6 +497,42 @@ mod tests {
         assert!(kinds(false).contains(&"itemJump".into()));
         assert!(!kinds(true).contains(&"paraJump".into()));
         assert!(!kinds(true).contains(&"itemJump".into()));
+    }
+    /// #20: 삭제된 항·호 번호는 자리 표지라 건너뜀 판정에서 자리를 차지하고,
+    /// 삭제된 호 본문과 삭제된 항 안의 호 빈자리는 세지 않는다.
+    #[test]
+    fn issue_20_deleted_numbers_occupy_jump_slots() {
+        let item = |no: i64, deleted: bool| {
+            (Code::S(no), "2023년 2월 29일 또는 또는".to_string(), deleted)
+        };
+        let art = |last_para: i64, last_item: i64| SArt {
+            code: Code::S(1000), deleted: false, no_sem: false, text: "",
+            paras: vec![
+                SPara { no: Code::S(1), deleted: false, text: "", items: vec![
+                    (Code::S(1000), String::new(), false),
+                    item(2000, true),
+                    (Code::S(last_item), String::new(), false),
+                ] },
+                // 삭제된 항 안의 호 빈자리(1·3)는 세지 않는다
+                SPara { no: Code::S(2), deleted: true, text: "", items: vec![
+                    (Code::S(1000), String::new(), false),
+                    (Code::S(3000), String::new(), false),
+                ] },
+                SPara { no: Code::S(last_para), deleted: false, text: "", items: vec![] },
+            ],
+        };
+        let kinds = |a: &SArt| signal_faults("L", "시험법", std::slice::from_ref(a), &Value::Null).unwrap()
+            .into_iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // 음성: ①·②삭제·③, 제1호·제2호삭제·제3호는 건너뜀이 아니고 삭제 호 본문 신호도 없다
+        assert!(kinds(&art(3, 3000)).is_empty(), "{:?}", kinds(&art(3, 3000)));
+        // 양성 대조: 삭제 자리 뒤가 실제로 비면(④·제4호) 둘 다 낸다
+        let ks = kinds(&art(4, 4000));
+        assert!(ks.contains(&"paraJump".into()), "{ks:?}");
+        assert!(ks.contains(&"itemJump".into()), "{ks:?}");
+        // 삭제된 호 번호가 0이면 자리 표지가 아니라 빼고, 살아 있는 빈자리는 그대로 센다
+        let mut a = art(3, 3000);
+        a.paras[0].items[1] = item(0, true);
+        assert!(kinds(&a).contains(&"itemJump".into()), "{:?}", kinds(&a));
     }
     #[test]
     fn basic() {

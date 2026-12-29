@@ -1905,7 +1905,11 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                 let mut items = Vec::with_capacity(p.items.len());
                 for it in &p.items {
                     // 삭제된 호·목 본문은 문언 신호 대상이 아니다 (#839).
+                    // 다만 호 번호는 자리 표지라 itemJump 판정에 남긴다 (#20):
+                    // 본문만 비우고 번호·삭제 여부를 함께 넘긴다. 삭제된 항
+                    // 번호와 같이, 번호 형식이 깨졌으면 명시 오류다.
                     if flag(&it.deleted, "호의 deleted")? {
+                        items.push((Code::from_value(&it.no)?, String::new(), true));
                         continue;
                     }
                     let mut t = text_of(&it.text)?.to_string();
@@ -1922,7 +1926,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                         }
                         t.push_str(text_of(&sb.text)?);
                     }
-                    items.push((Code::from_value(&it.no)?, t));
+                    items.push((Code::from_value(&it.no)?, t, false));
                 }
                 paras.push(signals::SPara {
                     no: Code::from_value(&p.no)?,
@@ -9001,6 +9005,33 @@ mod tests {
         )
         .unwrap();
         assert!(!lv.signals.is_empty());
+    }
+
+    /// #20: 삭제된 항·호 번호는 자리 표지라 번호 건너뜀(paraJump·itemJump) 판정에서
+    /// 그 자리를 차지한다. 삭제 본문 자체는 문언 신호 대상이 아니지만(#839),
+    /// 번호까지 빼면 삭제가 있는 모든 조·항이 건너뜀으로 오탐된다.
+    /// 삭제된 항 안의 호 번호 빈자리는 세지 않는다.
+    #[test]
+    fn issue_20_deleted_numbers_occupy_jump_slots() {
+        let mk = |last_para: i64, last_item: i64| {
+            let j = format!(
+                r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{{"no":1,"text":"① 다음 각 호와 같다.","items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":2000,"text":"2. 삭제 <2024. 6. 1.> 2023년 2월 29일 또는 또는","deleted":true,"subs":[]}},{{"no":{last_item},"text":"셋째","subs":[]}}]}},{{"no":2,"text":"② 삭제 <2024. 6. 1.>","deleted":true,"items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":3000,"text":"3. 셋째","subs":[]}}]}},{{"no":{last_para},"text":"마지막 항이다.","items":[]}}]}}]}}"#,
+            );
+            compact_law(serde_json::from_str::<LawIn>(&j).unwrap(), "20260101", false).unwrap()
+        };
+        let kinds = |l: &Law| -> Vec<String> {
+            l.signals
+                .iter()
+                .filter_map(|s| s.get("kind").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        };
+        // 음성: ①·②삭제·③, 제1호·제2호삭제·제3호는 건너뜀이 아니고 삭제 본문 신호도 없다
+        let ok = mk(3, 3000);
+        assert!(ok.signals.is_empty(), "삭제 번호 자리에서 오탐: {:?}", ok.signals);
+        // 양성 대조: 삭제 자리 뒤 번호가 실제로 비면(④·제4호) 건너뜀을 낸다
+        let ks = kinds(&mk(4, 4000));
+        assert!(ks.iter().any(|k| k == "paraJump"), "{ks:?}");
+        assert!(ks.iter().any(|k| k == "itemJump"), "{ks:?}");
     }
 
     /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.
