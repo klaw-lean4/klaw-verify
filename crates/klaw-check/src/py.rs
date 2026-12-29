@@ -12,7 +12,7 @@ pub use klaw_xml::py::{decimal_class, decimal_value, is_decimal, is_space, norm,
 // ------------------------------------------------------------ 정수
 
 /// 파이썬 int. 조문·항·호 번호는 원문 자릿수만큼 커질 수 있으므로 i64 를 넘으면 10진 문자열로 든다.
-/// 늘 정규형(i64 에 들면 S, 앞자리 0 없음)이라 같음·해시가 파이썬 int 의 같음과 같다.
+/// 생성자는 정규형(i64 에 들면 S, 앞자리 0 없음)을 만들며, 비정규 B 도 정규화해 순서·같음·해시·부호가 파이썬 int 와 같다.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Code {
     S(i64),
@@ -97,9 +97,9 @@ impl Ord for Code {
 impl Code {
     pub const ZERO: Code = Code::S(0);
 
-    /// 파이썬 참거짓 (0 이면 거짓)
+    /// 파이썬 참거짓 (0 이면 거짓; 비정규 `B("0")`·`B("-0")` 도 정규화 `Ord`/`Eq` 와 일치)
     pub fn nz(&self) -> bool {
-        !matches!(self, Code::S(0))
+        self.cmp(&Code::ZERO) != std::cmp::Ordering::Equal
     }
 
     /// 10진 문자열에서 정규형 Code 를 만든다 (i64::MIN 까지 S 로 유지).
@@ -154,12 +154,9 @@ impl Code {
         }
     }
 
-    /// 0 보다 작은가 (큰 수는 음수 표시가 붙은 것만)
+    /// 0 보다 작은가 (비정규 `B("-0")` 등은 0 이므로 거짓)
     pub fn is_negative(&self) -> bool {
-        match self {
-            Code::S(v) => *v < 0,
-            Code::B(s) => s.starts_with('-'),
-        }
+        self.cmp(&Code::ZERO) == std::cmp::Ordering::Less
     }
 
     pub fn to_value(&self) -> Value {
@@ -463,6 +460,59 @@ mod tests {
         assert_eq!(h(&Code::B("5".into())), h(&Code::S(5)));
         assert_eq!(Code::B("-0".into()), Code::S(0));
         assert_eq!(h(&Code::B("-0".into())), h(&Code::S(0)));
+        // 앞자리 0 정규화 대조 (#170 NB-1): 단일·다중 앞자리 0 양·음수 동등·해시·순서 및 불일치 음성 대조
+        assert_eq!(Code::B("05".into()), Code::S(5));
+        assert_eq!(h(&Code::B("05".into())), h(&Code::S(5)));
+        assert_ne!(Code::B("05".into()), Code::S(6));
+        assert_ne!(Code::B("-05".into()), Code::S(5));
+        assert_eq!(Code::B("-005".into()), Code::S(-5));
+        assert_eq!(h(&Code::B("-005".into())), h(&Code::S(-5)));
+        assert_eq!(Code::B("00123".into()), Code::S(123));
+        assert_eq!(h(&Code::B("00123".into())), h(&Code::S(123)));
+        assert!(Code::B("99".into()) < Code::B("00123".into()));
+        assert!(Code::B("00123".into()) < Code::B("200".into()));
+        assert_eq!(Code::B("-00".into()), Code::S(0));
+        assert_eq!(h(&Code::B("-00".into())), h(&Code::S(0)));
+        assert_eq!(
+            Code::B("0009223372036854775808".into()),
+            Code::from_dec("9223372036854775808")
+        );
+        assert_eq!(
+            h(&Code::B("0009223372036854775808".into())),
+            h(&Code::from_dec("9223372036854775808"))
+        );
+        // nz() / is_negative() 정규화 의미 통일 대조 (#170 NB-2): cmp(&Code::ZERO) 기준
+        for z in [
+            Code::ZERO,
+            Code::B("0".into()),
+            Code::B("00".into()),
+            Code::B("-0".into()),
+            Code::B("-00".into()),
+            Code::B("".into()),
+            Code::B("-".into()),
+        ] {
+            assert_eq!(z, Code::ZERO);
+            assert!(!z.nz(), "zero form must be falsy: {z:?}");
+            assert!(!z.is_negative(), "zero form must not be negative: {z:?}");
+        }
+        for pos in [
+            Code::S(1),
+            Code::S(i64::MAX),
+            Code::B("05".into()),
+            Code::from_dec("9223372036854775808"),
+        ] {
+            assert!(pos.nz(), "positive must be truthy: {pos:?}");
+            assert!(!pos.is_negative(), "positive must not be negative: {pos:?}");
+        }
+        for neg in [
+            Code::S(-1),
+            Code::S(i64::MIN),
+            Code::B("-05".into()),
+            Code::from_dec("-9223372036854775809"),
+        ] {
+            assert!(neg.nz(), "negative must be truthy: {neg:?}");
+            assert!(neg.is_negative(), "negative must be negative: {neg:?}");
+        }
     }
     #[test]
     fn code_div() {
