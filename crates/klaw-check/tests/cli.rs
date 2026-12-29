@@ -638,6 +638,51 @@ fn duplicate_law_id_is_reported() {
 }
 
 #[test]
+fn duplicate_law_name_is_reported() {
+    // #24: 같은 정규화 이름의 서로 다른 법령이 둘이면 이름 조회는 나중 것이
+    // 차지하는데, 그 충돌이 어디에도 남지 않아 위임·대안 해소가 침묵으로
+    // 나중 법령으로 갔다. 중복 ID 와 같이 경고와 통계에 남겨야 한다.
+    let c = Case::new("dup_law_name");
+    let law2 = LAW.replace("\"id\":\"L1\"", "\"id\":\"L2\"");
+    let laws = c.write("l.jsonl", &format!("{LAW}{law2}"));
+    let empty = c.write("empty.jsonl", "");
+    let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
+    let mut args = with_stats(vec!["--laws".to_string(), laws], &c);
+    arg(&mut args, "--refs", &refs_neutral);
+    arg(&mut args, "--deleg", &deleg_neutral);
+    arg(&mut args, "--junyong-idx", &empty);
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stats(&c).contains("\"laws_duplicate_names\": 1"),
+        "{}",
+        stats(&c)
+    );
+    assert!(stderr(&o).contains("이름이 중복"), "{}", stderr(&o));
+    // 음성 대조: 이름이 하나뿐이면 중복 이름은 0건이고 경고도 없다.
+    let c2 = Case::new("dup_law_name_none");
+    let laws2 = c2.write("l.jsonl", LAW);
+    let empty2 = c2.write("empty.jsonl", "");
+    let refs2 = c2.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg2 = c2.write("deleg_neutral.jsonl", DELEG);
+    let mut args2 = with_stats(vec!["--laws".to_string(), laws2], &c2);
+    arg(&mut args2, "--refs", &refs2);
+    arg(&mut args2, "--deleg", &deleg2);
+    arg(&mut args2, "--junyong-idx", &empty2);
+    arg(&mut args2, "--faults-out", &c2.s("faults.jsonl"));
+    let o2 = c2.run(&args2);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    assert!(
+        stats(&c2).contains("\"laws_duplicate_names\": 0"),
+        "{}",
+        stats(&c2)
+    );
+    assert!(!stderr(&o2).contains("이름이 중복"), "{}", stderr(&o2));
+}
+
+#[test]
 fn duplicate_ref_key_is_an_error() {
     let c = Case::new("dup_ref_key");
     let laws = c.write("laws.jsonl", LAW);

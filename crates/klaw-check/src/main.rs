@@ -1720,6 +1720,14 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             sample.join(", ")
         );
     }
+    if !ck.dup_names.is_empty() {
+        let sample: Vec<&str> = ck.dup_names.iter().take(5).map(|s| s.as_str()).collect();
+        eprintln!(
+            "klaw-check: 경고: 법령 이름이 중복됐다 {}건(예: {}) — 이름 조회는 나중 법령이 차지한다",
+            ck.dup_names.len(),
+            sample.join(", ")
+        );
+    }
     let nlaws = ck.laws.len();
     let mut fo = Sink::create(&a.faults_out, "--faults-out")?;
     let mut nfaults = 0usize;
@@ -2716,8 +2724,9 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         "{{\"rows\": {deleg_rows}, \"decree\": {deleg_decree}, \"received\": {deleg_received}, \"unreceived\": {deleg_unreceived}, \"no_child\": {deleg_no_child}, \"child_context\": {deleg_child_ctx}, \"other\": {deleg_other}}}"
     );
     let stats = format!(
-        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"prec_seen\": {prec_seen}, \"prec_faults\": {nprec}, \"prec_unreadable\": {prec_unreadable}, \"prec_skipped\": {prec_skipped}, \"expc_seen\": {expc_seen}, \"expc_faults\": {nexpc}, \"expc_unreadable\": {expc_unreadable}, \"expc_skipped\": {expc_skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"prec_dup_dirs\": {prec_dup_dirs}, \"expc_dup_dirs\": {expc_dup_dirs}, \"laws_duplicate_ids\": {}, \"deleg\": {deleg_stats}}}\n",
-        ck.dup_ids.len()
+        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"prec_seen\": {prec_seen}, \"prec_faults\": {nprec}, \"prec_unreadable\": {prec_unreadable}, \"prec_skipped\": {prec_skipped}, \"expc_seen\": {expc_seen}, \"expc_faults\": {nexpc}, \"expc_unreadable\": {expc_unreadable}, \"expc_skipped\": {expc_skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"prec_dup_dirs\": {prec_dup_dirs}, \"expc_dup_dirs\": {expc_dup_dirs}, \"laws_duplicate_ids\": {}, \"laws_duplicate_names\": {}, \"deleg\": {deleg_stats}}}\n",
+        ck.dup_ids.len(),
+        ck.dup_names.len()
     );
     // 산출물은 모두 성공한 뒤에야 제자리로 옮긴다 (실패하면 이전 산출물이 그대로 남는다).
     // 통계 임시 파일도 확정 전에 만들어, 통계 자리를 쓸 수 없으면 아무것도 옮기지 않는다.
