@@ -942,7 +942,9 @@ fn resolve_xml_bytes(law: &Law, paths: &HashMap<String, Vec<String>>) -> Option<
 struct DateSkips {
     /// 부칙 효력 기한으로 읽었지만 없는 날짜인 만료일.
     expiry_dates: usize,
-    /// 부칙공포일이 8자리인데 없는 날짜.
+    /// 근로시간 규칙 스캔 대상 법령의 `<부칙공포일>` 중 8자리인데 달력에 없는 날짜 수.
+    /// `<부칙단위>` 안의 만료 문구(`r_expiry`) 유무와 무관하게 부칙단위마다 집계하며,
+    /// 근로시간 규칙이 없어 `expiries`를 호출하지 않는 법령은 세지 않는다 (#141 NB-1).
     promulgation_dates: usize,
     /// 만료 후보 `(조, 항)` 단위의 `<개정 ...>` 표지에서 읽은 없는 개정일 (단위당 1회 집계).
     amendment_dates: usize,
@@ -999,7 +1001,8 @@ fn expiries(
                     in_buchik -= 1;
                     if in_buchik == 0 {
                         let prom_d: String = prom.chars().filter(|c| c.is_ascii_digit()).collect();
-                        // 없는 공포일은 재개정 비교 기준으로 쓰지 않는다 (lean4#929).
+                        // 없는 공포일은 재개정 비교 기준으로 쓰지 않으며, 스캔된 법령의 부칙단위마다
+                        // 만료 문구 유무와 무관하게 8자리 무효 공포일을 집계한다 (lean4#929, #141 NB-1).
                         if prom_d.len() == 8 && !valid_ymd8(&prom_d) {
                             skips.promulgation_dates += 1;
                         }
@@ -2349,6 +2352,46 @@ mod tests {
         assert!(
             !r_good.contains("없는 날짜 건너뜀"),
             "건너뛴 날짜가 없으면 기존 요약 그대로여야 한다: {r_good}"
+        );
+
+        // #141 NB-1 범위 고정: 만료 문구(r_expiry)가 없는 부칙이라도 스캔된 근로시간 법령의
+        // 8자리 무효 <부칙공포일>은 공포일 1로 집계되고, 근로시간 규칙이 없는 법령이나 비8자리 공포일은 집계되지 않는다.
+        let make_no_expiry_law = |prom: &str, body_text: &str| {
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<법령>\n  <기본정보><법령ID>100009</법령ID><법령명_한글>부칙공포일범위법</법령명_한글><법종구분>법률</법종구분><시행일자>20200101</시행일자></기본정보>\n  <조문><조문단위><조문번호>2</조문번호><조문내용>{body_text}</조문내용></조문단위></조문>\n  <부칙><부칙단위><부칙공포일>{prom}</부칙공포일><부칙내용>이 부칙은 공포한 날부터 시행한다.</부칙내용></부칙단위></부칙>\n</법령>"
+            );
+            fs::write(&xml_path, xml).unwrap();
+            crate::law::law_of(
+                &format!(
+                    r#"{{"id":"100009","name":"부칙공포일범위법","kind":"법률","file":"{}","context":false,"articles":[{{"code":2000,"text":"{}","paras":[]}}]}}"#,
+                    xml_path.to_string_lossy(),
+                    body_text
+                ),
+                false,
+            )
+        };
+        let work_body = "제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.";
+        let non_work_body = "제2조(목적) 이 법은 행정 절차를 정함을 목적으로 한다.";
+        let r_no_exp_bad = run(&[make_no_expiry_law("20261301", work_body)], &out, true, "20261229", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            r_no_exp_bad.contains("없는 날짜 건너뜀: 만료일 0, 공포일 1, 개정일 0"),
+            "만료 문구 없는 부칙의 8자리 무효 공포일도 문서화된 범위대로 공포일 1로 집계되어야 한다: {r_no_exp_bad}"
+        );
+        let r_non_work = run(&[make_no_expiry_law("20261301", non_work_body)], &out, true, "20261229", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            !r_non_work.contains("없는 날짜 건너뜀"),
+            "근로시간 규칙이 없는 법령은 expiries 호출 전 제외되어 집계되지 않아야 한다: {r_non_work}"
+        );
+        let r_non8 = run(&[make_no_expiry_law("2026.13.1", work_body)], &out, true, "20261229", &files)
+            .unwrap()
+            .dumps();
+        assert!(
+            !r_non8.contains("없는 날짜 건너뜀"),
+            "8자리가 아닌 공포일 문자열은 무효 8자리 날짜로 세지 않는다: {r_non8}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
