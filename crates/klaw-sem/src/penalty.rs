@@ -165,9 +165,16 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         if full.is_empty() || (!has_art && !has_para && !has_item && !has_mok) {
             return None;
         }
+        // 명시된 0·가지 넘침은 코드 접힘으로 다른 단위를 가리키면 안 된다 (#19):
+        // `제0조`·`제2조의0`·`제2조의1000`(=`제3조`)은 잘못된 인용이다.
+        let mut unit_invalid = false;
         if has_art {
             let n = py_int_small(m.get(1).unwrap().as_str());
-            let b = m.get(2).map(|g| py_int_small(g.as_str())).unwrap_or(Some(0));
+            let branch = m.get(2).map(|g| py_int_small(g.as_str()));
+            if n == Some(0) || matches!(branch, Some(Some(b)) if b == 0 || b >= 1000) {
+                unit_invalid = true;
+            }
+            let b = branch.unwrap_or(Some(0));
             let ta = match (n, b) {
                 (Some(n), Some(b)) => n.checked_mul(1000).and_then(|v| v.checked_add(b)),
                 _ => None,
@@ -200,7 +207,12 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         };
         let ti = if has_item {
             let n = py_int_small(m.get(4).unwrap().as_str());
-            let b = m.get(5).map(|g| py_int_small(g.as_str())).unwrap_or(Some(0));
+            let branch = m.get(5).map(|g| py_int_small(g.as_str()));
+            // `제0호의2`·`제1호의0`·`제1호의1000`(=`제2호`)도 같은 접힘이다 (#19).
+            if n == Some(0) || matches!(branch, Some(Some(b)) if b == 0 || b >= 1000) {
+                unit_invalid = true;
+            }
+            let b = branch.unwrap_or(Some(0));
             let i = match (n, b) {
                 (Some(n), Some(b)) => n.checked_mul(1000).and_then(|v| v.checked_add(b)),
                 _ => None,
@@ -218,8 +230,8 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
             Some(0)
         };
         let ta = cur_art.unwrap();
-        // `제2조제0항`·`제1호의0` 처럼 적힌 0 은 "전체" 와일드카드가 아니라 잘못된 인용이다 (#760)
-        if (has_para && tp == Some(0)) || (has_item && ti == Some(0)) || (has_mok && tm == Some(0)) {
+        // `제2조제0항`·`제1호의0` 처럼 적힌 0 은 "전체" 와일드카드가 아니라 잘못된 인용이다 (#760, #19)
+        if unit_invalid || (has_para && tp == Some(0)) || (has_item && ti == Some(0)) || (has_mok && tm == Some(0)) {
             return None;
         }
         let cur = (ta, tp, ti, tm);
@@ -530,6 +542,43 @@ mod tests {
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
         assert!(out.is_empty(), "`제0항` 이 전체 대상으로 넓어짐: {out:?}");
         assert_eq!(count(&st, "out_of_scope"), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #19: 명시된 가지 0·0번 조·가지 넘침이 코드 접힘으로 다른 단위 후보가 되면 안 된다.
+    /// 음성: `제0조`·`제2조의0`·`제2조의1000`·`제0호의2`·`제1호의0`·`제1호의1000`은 out_of_scope.
+    /// 양성: `제2조의2`·`제2조제1항제1호의2`는 그대로 후보가 된다 (INV-10).
+    #[test]
+    fn issue_19_zero_or_overflowing_branch_is_not_folded() {
+        let d = dir("zero_branch");
+        let p = d.join("000001.jsonl");
+        let mut rows = vec![
+            json!({"art": 0, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "영조."}),
+            json!({"art": 2000, "para": 1, "item": 2, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조."}),
+            json!({"art": 2000, "para": 1, "item": 1000, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호."}),
+            json!({"art": 2000, "para": 1, "item": 1002, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 일호의이."}),
+            json!({"art": 2000, "para": 1, "item": 2000, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조 이호."}),
+            json!({"art": 2002, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "이조의이."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "삼조."}),
+        ];
+        for (i, lab) in [
+            "제0조", "제2조의0", "제2조의1000",
+            "제2조제1항제0호의2", "제2조제1항제1호의0", "제2조제1항제1호의1000",
+            "제2조의2", "제2조제1항제1호의2",
+        ].iter().enumerate() {
+            rows.push(json!({
+                "art": 10000 + (i as i64) * 1000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": [lab],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+                "text": format!("{lab}을 위반한 자는 과태료에 처한다.")
+            }));
+        }
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert_eq!(count(&st, "out_of_scope"), 6, "0·넘침 가지가 접혀 통과함: {out:?} {:?}", st.m);
+        assert_eq!(out.len(), 2, "정상 가지 인용 2건만 후보여야 함: {out:?}");
+        assert!(out.iter().any(|o| o["target_art"] == json!(2002)), "{out:?}");
+        assert!(out.iter().any(|o| o["target_item"] == json!(1002)), "{out:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
