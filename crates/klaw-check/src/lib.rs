@@ -1096,13 +1096,13 @@ fn last_amend_date(a: &ArtIn) -> R<String> {
     let mut best = String::new();
     for t in parts {
         for m in amend_mark().captures_iter(t) {
-            for d in ymd_rx().captures_iter(m.get(1).unwrap().as_str()) {
-                let s = format!(
-                    "{:04}{:02}{:02}",
-                    small_int(&d[1]),
-                    small_int(&d[2]),
-                    small_int(&d[3])
-                );
+            // 개정일도 `ymd()` 와 같은 달력 검증·양끝 글루 가드를 거친다 (#24).
+            // `<개정 2026. 13. 40.>`·`<개정 12026. 1. 1.>` 같은 값은 개정일이 아니다.
+            for (_, (y, mo, d)) in dotted_ymd_cands(m.get(1).unwrap().as_str()) {
+                if !p_valid((y, mo, d)) {
+                    continue;
+                }
+                let s = format!("{y:04}{mo:02}{d:02}");
                 if s > best {
                     best = s;
                 }
@@ -3711,20 +3711,7 @@ pub fn ymd(s: &str) -> String {
             i += 1;
         }
     }
-    for d in ymd_rx().captures_iter(s) {
-        let m = d.get(0).unwrap();
-        // 다섯 자리 이상 숫자의 뒷부분을 연도로, 세 자리 이상 숫자의 앞부분을
-        // 일로 읽지 않는다 (`12026. 1. 1.`·`2026. 1. 123`).
-        if s[..m.start()].chars().next_back().is_some_and(is_decimal)
-            || s[m.end()..].chars().next().is_some_and(is_decimal)
-        {
-            continue;
-        }
-        cands.push((
-            m.start(),
-            (small_int(&d[1]), small_int(&d[2]), small_int(&d[3])),
-        ));
-    }
+    cands.extend(dotted_ymd_cands(s));
     cands.sort_by_key(|(pos, _)| *pos);
     for (_, (y, m, d)) in cands {
         if p_valid((y, m, d)) {
@@ -3732,6 +3719,27 @@ pub fn ymd(s: &str) -> String {
         }
     }
     String::new()
+}
+
+/// 점표기 날짜(`YYYY. M. D.`) 후보를 자리 순서대로 모은다. 양끝이 십진 숫자인
+/// 조각은 버린다 — 다섯 자리 이상 숫자의 뒷부분을 연도로, 세 자리 이상 숫자의
+/// 앞부분을 일로 읽지 않는다 (`12026. 1. 1.`·`2026. 1. 123`). 전각 등 유니코드
+/// 십진 숫자는 `ymd_rx` 의 십진 글자 클래스로 읽고 `small_int` 가 ASCII 로 굳힌다.
+fn dotted_ymd_cands(s: &str) -> Vec<(usize, (i64, i64, i64))> {
+    let mut out = Vec::new();
+    for d in ymd_rx().captures_iter(s) {
+        let m = d.get(0).unwrap();
+        if s[..m.start()].chars().next_back().is_some_and(is_decimal)
+            || s[m.end()..].chars().next().is_some_and(is_decimal)
+        {
+            continue;
+        }
+        out.push((
+            m.start(),
+            (small_int(&d[1]), small_int(&d[2]), small_int(&d[3])),
+        ));
+    }
+    out
 }
 
 /// `sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))` — 숨은 파일·폴더(점으로 시작)는 glob 처럼 건너뛴다.
@@ -6655,6 +6663,51 @@ mod tests {
         assert_eq!(ymd("사건 12345678"), "");
         assert_eq!(ymd("12026. 1. 1."), "");
         assert_eq!(ymd("2026. 1. 123"), "");
+    }
+
+    /// #24: 정확히 8자리인 십진 런만 날짜 후보이고(9자리 런의 앞 8자리가 유효
+    /// 날짜여도 버린다), 서로 다른 형식의 유효 후보가 둘 이상이면 앞 위치가 이긴다.
+    #[test]
+    fn issue_24_ymd_run_length_boundary_and_candidate_position_order() {
+        // 양성 대조: 정확히 8자리인 런과 혼합 형식의 앞 위치 후보를 읽는다
+        assert_eq!(ymd("20240229"), "20240229");
+        assert_eq!(ymd("2026. 5. 1 20240101"), "20260501");
+        assert_eq!(ymd("20240101 2026. 5. 1"), "20240101");
+        // 음성: 9자리 런은 앞 8자리가 유효 날짜여도 날짜가 아니다
+        assert_eq!(ymd("202402291"), "");
+        assert_eq!(ymd("120240101"), "");
+    }
+
+    /// #24: 개정일 수집기(`last_amend_date`)도 `ymd()` 와 같은 달력 검증·양끝
+    /// 글루 가드를 거치며, 전각 숫자 정규화는 그대로 유지한다.
+    #[test]
+    fn issue_24_last_amend_date_validates_calendar_and_rejects_glued_digits() {
+        let amend = |text: &str| -> String {
+            let art: ArtIn = serde_json::from_value(serde_json::json!({
+                "code": 1000,
+                "text": text
+            }))
+            .unwrap();
+            last_amend_date(&art).unwrap()
+        };
+        // 양성: 윤년·전각 숫자·무효 후보 뒤의 유효 개정일은 읽는다
+        assert_eq!(amend("제1조 <개정 2024. 2. 29.>"), "20240229");
+        assert_eq!(amend("제1조 <개정 ２０２６. ２. １.>"), "20260201");
+        assert_eq!(amend("제1조 <개정 2026. 13. 40., 2026. 6. 1.>"), "20260601");
+        assert_eq!(
+            amend("제1조 <개정 12026. 1. 1.> <개정 2025. 3. 1.>"),
+            "20250301"
+        );
+        // 양성 대조: 여러 유효 개정일 가운데 가장 늦은 날짜를 고른다
+        assert_eq!(
+            amend("제1조 <개정 2020. 1. 1.> <개정 2021. 5. 5.>"),
+            "20210505"
+        );
+        // 음성: 없는 달력 날짜·앞자리 글루·뒷자리 글루는 개정일로 쓰지 않는다
+        assert_eq!(amend("제1조 <개정 2026. 13. 40.>"), "");
+        assert_eq!(amend("제1조 <개정 2026. 2. 29.>"), "");
+        assert_eq!(amend("제1조 <개정 12026. 1. 1.>"), "");
+        assert_eq!(amend("제1조 <개정 2026. 1. 123.>"), "");
     }
 
     /// #24: 주문의 거대 항 번호가 작은 정수 변환에서 넘쳐 패닉하거나
