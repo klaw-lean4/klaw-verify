@@ -257,7 +257,8 @@ fn after_date(v: &Value, date: &str) -> bool {
 }
 
 /// 시행일 문자열이 달력에 없는 8자리 `YYYYMMDD` 인지 (lean4#929 nb-2).
-/// 빈 값·비문자열·8자리 숫자가 아닌 값은 없는 날짜로 세지 않는다.
+/// 빈 값·비문자열·8자리 숫자가 아닌 값(예: 7자리 `"2026.13.1"`)은 없는 날짜로 세지 않으며,
+/// `why["invalidEffectiveDate"]` 집계 단위는 조문이 아니라 방출 레코드당 최대 1회다 (#141 NB-2).
 fn nonexistent_ymd(v: &Value) -> bool {
     let Some(s) = v.as_str() else { return false };
     let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -978,7 +979,8 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         None
                     };
                     let mut skew = after_date(&parent.effective, date);
-                    // 달력에 없는 시행일을 건너뛴 사실을 why 에 센다 (lean4#929 nb-2).
+                    // 달력에 없는 시행일을 건너뛴 사실을 방출 레코드당 1회(`bad_effective` 불리언 합집합) why 에 센다
+                    // (한 레코드에서 부모·피인용 조문이 모두 무효여도 1회, 두 레코드가 같은 무효 조문을 인용하면 2회 — lean4#929 nb-2, #141 NB-2).
                     let mut bad_effective = nonexistent_ymd(&parent.effective);
                     for a_ref in &live_arts {
                         skew = skew || after_date(&a_ref.effective, date) || truthy(&a_ref.future);
@@ -1350,6 +1352,37 @@ mod tests {
         let (recs_art_ok, why_art_ok) = scan(&[p_art_ok, d_art_ok], "20261229");
         assert!(recs_art_ok[0].skew, "유효한 미래 조문 시행일은 skew");
         assert_eq!(why_art_ok.get("invalidEffectiveDate"), None, "{why_art_ok:?}");
+
+        // #141 NB-2 단위 고정: 한 방출 레코드 안에서 부모 법령과 피인용 조문 시행일이 모두 무효여도 레코드당 1회만 집계된다.
+        let p_both_bad = crate::law::law_of(
+            r#"{"id":"P","name":"시험위임법","kind":"법률","context":false,"effective":"20261301","articles":[{"code":2000,"effective":"20260230","text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}]}"#,
+            false,
+        );
+        let d_two_recs = crate::law::law_of(
+            r#"{"id":"D","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 갑이다.","paras":[]},{"code":3000,"text":"제3조(보충) 법 제2조에 따른 “대통령령으로 정하는 기준”의 세부 절차는 을이다.","paras":[]}]}"#,
+            false,
+        );
+        let (_, d_one_rec) = art_pair("20270101");
+        let (recs_both, why_both) = scan(&[p_both_bad.clone(), d_one_rec], "20261229");
+        assert_eq!(recs_both.len(), 1);
+        assert_eq!(
+            why_both.get("invalidEffectiveDate"),
+            Some(&1),
+            "부모와 피인용 조문이 모두 무효여도 단일 방출 레코드에서는 1회만 집계되어야 한다: {why_both:?}"
+        );
+        // 같은 무효 조문을 서로 다른 두 레코드가 각각 인용하면 방출 레코드 수대로 2회 집계된다.
+        let (recs_two, why_two) = scan(&[p_both_bad, d_two_recs], "20261229");
+        assert_eq!(recs_two.len(), 2);
+        assert_eq!(
+            why_two.get("invalidEffectiveDate"),
+            Some(&2),
+            "두 방출 레코드가 무효 시행일 조문을 인용하면 레코드당 1회씩 2로 집계되어야 한다: {why_two:?}"
+        );
+        // 7자리 구분자 문자열("2026.13.1")은 미집계, 8자리("2026.13.01")는 집계된다.
+        let (p_7digit, d_7digit) = pair("2026.13.1");
+        assert_eq!(scan(&[p_7digit, d_7digit], "20261229").1.get("invalidEffectiveDate"), None);
+        let (p_8digit, d_8digit) = pair("2026.13.01");
+        assert_eq!(scan(&[p_8digit, d_8digit], "20261229").1.get("invalidEffectiveDate"), Some(&1));
     }
     use std::time::Instant;
 
