@@ -56,6 +56,144 @@ fn issue_760_stale_penalty_outputs_removed_when_step_skipped() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #19·#147: 법령 오류 경로(초기 실행 및 segpack 재실행 양쪽)에서 낡은 `junyong_audit.jsonl`·
+/// `penalty`·`penalty-stats` 산출물을 모두 제거하고, 삭제 실패 시 보고서를 쓰지 않고 즉시 비정상 종료한다.
+#[test]
+fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("stale_audit_e2e");
+    let laws = d.join("laws.jsonl");
+    let out = d.join("out");
+    let pen = d.join("penalty.jsonl");
+    let stats = d.join("penalty-stats.json");
+    let rep = d.join("report.json");
+    let audit = out.join("junyong_audit.jsonl");
+
+    // 1. 양성 대조(정상 실행): 유효한 법령으로 segpack 산출물을 먼저 만들고, 잔류 audit 은 치환 0건이므로 제거된다.
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(&audit, "{\"stale_audit\":1}\n").unwrap();
+    let ok_law = json!({
+        "id": "000001",
+        "name": "정상법",
+        "kind": "법률",
+        "sha256": "abcd",
+        "articles": [{"code": 1000, "text": "제1조(목적) 목적을 정한다.", "paras": []}]
+    });
+    std::fs::write(&laws, format!("{ok_law}\n")).unwrap();
+    let ok_out = Command::new(bin)
+        .args([
+            "run", "--laws", &laws.to_string_lossy(),
+            "--out", &out.to_string_lossy(),
+            "--version", "vtest",
+            "--penalty", &pen.to_string_lossy(),
+            "--penalty-stats", &stats.to_string_lossy(),
+            "--report", &rep.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success(), "정상 실행 실패: {}", String::from_utf8_lossy(&ok_out.stderr));
+    assert!(pen.exists() && stats.exists() && rep.exists());
+    assert!(!audit.exists(), "치환 0건 정상 실행에서 옛 junyong_audit.jsonl 은 제거되어야 함");
+
+    // 2. 음성 대조 A(segpack 기존 캐시가 있는 상태의 laws 오류 실행): 잔류 audit·penalty·penalty-stats 모두 제거.
+    std::fs::write(&audit, "{\"stale_audit_after_warm\":1}\n").unwrap();
+    let bad_law = json!({
+        "id": "BAD147",
+        "name": "실패법",
+        "kind": "법률",
+        "articles": "not_a_list"
+    });
+    std::fs::write(&laws, format!("{bad_law}\n")).unwrap();
+    let err_out = Command::new(bin)
+        .args([
+            "run", "--laws", &laws.to_string_lossy(),
+            "--out", &out.to_string_lossy(),
+            "--version", "vtest",
+            "--penalty", &pen.to_string_lossy(),
+            "--penalty-stats", &stats.to_string_lossy(),
+            "--report", &rep.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(1));
+    assert!(audit.symlink_metadata().is_err(), "laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함");
+    assert!(!pen.exists() && !stats.exists(), "laws 오류 시 penalty 잔류물이 제거되어야 함");
+
+    // 3. 음성 대조 B(초기 빈 out 상태 + 끊어진 심링크 audit 잔류물): 깨진 링크까지 제거.
+    let d2 = tmp_dir("stale_audit_fresh");
+    let out2 = d2.join("out");
+    std::fs::create_dir_all(&out2).unwrap();
+    let audit2 = out2.join("junyong_audit.jsonl");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(out2.join("missing_target"), &audit2).unwrap();
+    #[cfg(not(unix))]
+    std::fs::write(&audit2, "stale\n").unwrap();
+    let pen2 = d2.join("penalty.jsonl");
+    std::fs::write(&pen2, "stale\n").unwrap();
+    let st2 = Command::new(bin)
+        .args([
+            "run", "--laws", &laws.to_string_lossy(),
+            "--out", &out2.to_string_lossy(),
+            "--version", "vtest",
+            "--penalty", &pen2.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(st2.code(), Some(1));
+    assert!(audit2.symlink_metadata().is_err(), "끊어진 심링크 junyong_audit.jsonl 도 제거되어야 함");
+    assert!(!pen2.exists());
+
+    // 4. 음성 대조 C(삭제 실패 전파): junyong_audit.jsonl 이 디렉터리라 삭제에 실패하면
+    // 오류를 삼키고 report.json 까지 진행하지 않고 실패 경로를 밝히며 즉시 비정상 종료한다.
+    let rep_fail = d2.join("report_should_not_exist.json");
+    std::fs::create_dir_all(&audit2).unwrap();
+    let fail_audit = Command::new(bin)
+        .args([
+            "run", "--laws", &laws.to_string_lossy(),
+            "--out", &out2.to_string_lossy(),
+            "--version", "vtest",
+            "--report", &rep_fail.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_audit.status.success());
+    let stderr_audit = String::from_utf8_lossy(&fail_audit.stderr);
+    assert!(
+        stderr_audit.contains("junyong_audit.jsonl"),
+        "audit 삭제 실패 경로가 stderr 에 드러나야 함: {stderr_audit}"
+    );
+    assert!(!rep_fail.exists(), "audit 삭제 실패 시 die 로 즉시 중단해 report 를 쓰지 않아야 함");
+    std::fs::remove_dir_all(&audit2).unwrap();
+
+    // penalty 삭제 실패도 동일하게 즉시 중단하고 경로를 밝혀야 한다.
+    std::fs::create_dir_all(&pen2).unwrap();
+    let fail_pen = Command::new(bin)
+        .args([
+            "run", "--laws", &laws.to_string_lossy(),
+            "--out", &out2.to_string_lossy(),
+            "--version", "vtest",
+            "--penalty", &pen2.to_string_lossy(),
+            "--report", &rep_fail.to_string_lossy(),
+            "--jobs", "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_pen.status.success());
+    let stderr_pen = String::from_utf8_lossy(&fail_pen.stderr);
+    assert!(
+        stderr_pen.contains("penalty.jsonl"),
+        "penalty 삭제 실패 경로가 stderr 에 드러나야 함: {stderr_pen}"
+    );
+    assert!(!rep_fail.exists(), "penalty 삭제 실패 시 report 를 쓰지 않아야 함");
+
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&d2);
+}
+
 #[test]
 fn test_cli_run_exits_nonzero_on_law_error() {
     let bin = env!("CARGO_BIN_EXE_klaw-sem");
