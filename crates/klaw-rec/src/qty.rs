@@ -325,6 +325,20 @@ fn norm_rel(rel: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// 수량 숫자 바로 앞 글자가 숫자·쉼표·소수점·부호이면 온전한 수량이 아니라
+/// 잘못된 숫자 표기의 꼬리다 (`-5일`의 `5일`, `1,23원`의 `23원`, `1.2.3원`의 `2.3원`).
+/// 꼬리만 읽으면 부호가 사라지고 금액이 바뀌어 침묵으로 접힌다 (#23).
+fn malformed_number_tail(text: &str, start: usize) -> bool {
+    text[..start].chars().next_back().is_some_and(|c| {
+        c.is_numeric()
+            || matches!(
+                c,
+                ',' | '.' | '-' | '_' | '~' | '\u{2212}' | '\u{ff0d}' | '\u{2013}' | '\u{2014}'
+                    | '\u{223c}' | '\u{ff5e}' | '\u{ff0c}' | '\u{ff0e}'
+            )
+    })
+}
+
 /// `quantities_ex(text)` → (남긴 구간, 버린 구간 수)
 pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
     let r = rx();
@@ -341,8 +355,21 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
         if !unit_boundary_ok(&t, u_match.end(), &u) {
             continue;
         }
-        if u == "인" && t[u_match.end()..].trim_start_matches(klaw_xml::py::is_space).starts_with('당') {
+        if malformed_number_tail(&t, m0.start()) {
+            // 잘못된 표기의 참값을 모르므로 같은 종류의 다른 구간까지 버린다.
+            // 꼬리만 건너뛰면 `5일-10일`에서 앞의 `5일` 정확값만 남아 구간이 좁아진다.
+            if let Some((kind, _)) = unit(&u) {
+                exact.insert(kind, vec![Q::zero(), Q::one()]);
+            }
             continue;
+        }
+        // `인당`·`명당`은 인원 정확값이 아니라 비율 분모다. `당첨`의 `당`은 제외한다 (#23).
+        // klaw-norm qty 와 같은 경계여야 생산자·소비자 판정이 갈리지 않는다.
+        if matches!(u.as_str(), "인" | "명") {
+            let rest = t[u_match.end()..].trim_start_matches(klaw_xml::py::is_space);
+            if rest.starts_with('당') && !rest.starts_with("당첨") {
+                continue;
+            }
         }
         if period_after(&t, m0.end()) || period_before(&t, m0.start()) {
             continue;
@@ -380,6 +407,10 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
         put(&mut out, kind, Iv { lo, hi, lo_o, hi_o });
     }
     for m in r.ratio2.captures_all(&t) {
+        if malformed_number_tail(&t, m.get(0).unwrap().start()) {
+            exact.insert("ratio", vec![Q::zero(), Q::one()]);
+            continue;
+        }
         let den = py_int(m.get(1).unwrap().as_str());
         let num = py_int(m.get(2).unwrap().as_str());
         let rel = norm_rel(m.get(3).map(|x| x.as_str()));
@@ -445,5 +476,27 @@ mod tests {
         );
         assert!(!won[0].1.lo_o);
         assert!(!won[0].1.hi_o);
+    }
+
+    #[test]
+    fn malformed_number_boundaries_do_not_fold_into_valid_quantities_23() {
+        // 음성: 부호·잘못된 쉼표/소수점 표기의 꼬리만 읽어 유효 수량으로 접지 않는다 (#23).
+        // klaw-norm qty 와 같은 경계여야 생산자·소비자 판정이 갈리지 않는다.
+        for txt in ["-5일", "−5일", "1,23원", "12,3456원", "1.2.3원", ".5일", "3-5일", "5일-10일", "5일~10일", "-3분의 2"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        // `명당`·`인당`은 인원 정확값이 아니라 비율 분모다. 금액 수량은 남는다.
+        for txt in ["5명당 10만원", "1인당 10만원"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+        }
+        // 양성: 바른 표기와 `당첨`의 `당`은 수량으로 남는다.
+        for (txt, kind) in [("5일", "day"), ("1,234원", "won"), ("5명", "person"), ("5명 당첨된다", "person")] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(qs.len(), 1, "{txt}");
+            assert_eq!(qs[0].0, kind, "{txt}");
+        }
     }
 }
