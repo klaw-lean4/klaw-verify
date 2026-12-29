@@ -2517,9 +2517,9 @@ pub struct Checker {
     pub dup_ids: Vec<String>,
     /// 같은 정규화 이름으로 서로 다른 법령이 온 이름 (#24: 이름 조회는 나중
     /// 것이 차지하므로, 충돌을 기록하지 않으면 위임·대안·헌재 대상 해소가
-    /// 침묵으로 나중 법령으로 간다). 문맥 전용 뼈대와 실법령의 동명은 실법령이
-    /// 이기는 의도된 겹침이라 세지 않고, 같은 성격(둘 다 실법령 또는 둘 다
-    /// 문맥 전용)끼리 겹쳐 나중 것이 이기는 경우만 센다.
+    /// 침묵으로 나중 법령으로 간다). 집합 기준으로 실법령이 둘이거나 실법령
+    /// 없이 문맥 전용만 둘인 이름만 세고, 문맥 전용 뼈대와 실법령의 동명은
+    /// 실법령이 이기는 의도된 겹침이라 세지 않는다.
     pub dup_names: Vec<String>,
 }
 
@@ -2696,17 +2696,28 @@ impl Checker {
                 deduped.push(l);
             }
         }
+        // 동명 충돌은 집합 기준으로 센다 (#24): 실법령이 둘이면 나중 실법령이,
+        // 실법령 없이 문맥 전용만 둘이면 나중 문맥 전용이 이름 조회를 차지한다.
+        // 현재 보유자와 비교하면 문맥 전용 둘 뒤에 실법령이 오는 순서에서만
+        // 세어 같은 집합이라도 입력 순서에 따라 통계가 뒤집힌다 (INV-06).
+        // deduped 는 ID 가 유일하므로 이는 서로 다른 법령의 동명 충돌이다.
+        let mut name_counts: IndexMap<String, (usize, usize)> = IndexMap::new();
+        for l in &deduped {
+            let e = name_counts.entry(norm(&l.name)).or_default();
+            if l.context {
+                e.1 += 1;
+            } else {
+                e.0 += 1;
+            }
+        }
+        let dup_names: Vec<String> = name_counts
+            .into_iter()
+            .filter(|(_, (real, ctx))| *real >= 2 || (*real == 0 && *ctx >= 2))
+            .map(|(k, _)| k)
+            .collect();
         let mut byname: HashMap<String, usize> = HashMap::new();
-        let mut dup_names: Vec<String> = Vec::new();
         for (i, l) in deduped.iter().enumerate() {
             let k = norm(&l.name);
-            // 같은 성격끼리 겹치면 나중 것이 이름 조회를 차지한다 (#24).
-            // deduped 는 ID 가 유일하므로 이는 서로 다른 법령의 동명 충돌이다.
-            if let Some(&prev) = byname.get(&k) {
-                if deduped[prev].context == l.context && !dup_names.iter().any(|d| d == &k) {
-                    dup_names.push(k.clone());
-                }
-            }
             let keep_existing = byname
                 .get(&k)
                 .is_some_and(|&prev| !deduped[prev].context && l.context);
@@ -7156,6 +7167,30 @@ mod tests {
             vec![
                 mk_law("C1", "가시험법", true),
                 mk_law("L1", "가시험법", false),
+            ],
+        ] {
+            let ck = Checker::new(laws, String::new());
+            assert!(ck.dup_names.is_empty(), "{:?}", ck.dup_names);
+            assert_eq!(ck.laws[ck.byname[&norm("가시험법")]].id, "L1");
+        }
+        // 음성: 문맥 전용 둘 + 실법령 하나는 순서와 무관하게 세지 않는다.
+        // 승자는 셋 다 실법령이라 실법령 간 충돌이 없는데, 보유자 비교
+        // 방식은 문맥 전용 둘이 먼저 오는 순서에서만 1건으로 셌다 (INV-06).
+        for laws in [
+            vec![
+                mk_law("C1", "가시험법", true),
+                mk_law("C2", "가시험법", true),
+                mk_law("L1", "가시험법", false),
+            ],
+            vec![
+                mk_law("C1", "가시험법", true),
+                mk_law("L1", "가시험법", false),
+                mk_law("C2", "가시험법", true),
+            ],
+            vec![
+                mk_law("L1", "가시험법", false),
+                mk_law("C1", "가시험법", true),
+                mk_law("C2", "가시험법", true),
             ],
         ] {
             let ck = Checker::new(laws, String::new());

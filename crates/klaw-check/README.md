@@ -64,9 +64,9 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   `refs_ok`·`refs_ambig` 은 `status == "ok"` 인 인용과 그중 `status_note: "ok_ambig"` 인 인용 수이고, `refs_fault`·`refs_unverifiable`·
   `refs_external` 은 나머지 상태별 수입니다. `check_faults` 는 `--faults-out` 에 쓴 모든 결함 줄 수(헌재결정례 결함 포함)입니다.
   `deleg` 는 `{"rows","decree","received","unreceived","no_child","child_context","other"}` 로, 대통령령 위임의 수신·미수신·시행령 부재(문맥 전용 포함)·그 밖의 위임 행 수를 나눠 셉니다. 모두 행 수 기준이라 `decree == received + unreceived + no_child` 이고(`child_context` 는 `no_child` 의 부분집합), 중복 위임 행도 `unreceived` 에는 행 수대로 셉니다(결함만 한 건으로 접음). 같은 조·항의 중복 위임 행은 `delegationUnreceived` 결함 한 건으로 접고, 같은 위치·같은 별표를 가리키는 중복 별표 인용도 `danglingAnnex` 한 건으로 접습니다(#846).
-  `laws_duplicate_names` 는 같은 정규화 이름의 서로 다른 법령이 같은 성격(둘 다 실법령 또는 둘 다 문맥 전용)으로
-  겹쳐 이름 조회를 나중 법령이 차지한 이름 수입니다(#24). 문맥 전용 뼈대와 실법령의 동명은 실법령이 이기는
-  의도된 겹침이라 세지 않습니다. 이름이 겹치면 표준 오류에도 경고를 남깁니다.
+  `laws_duplicate_names` 는 같은 정규화 이름으로 실법령이 둘이거나 실법령 없이 문맥 전용만 둘이라 이름 조회를
+  나중 법령이 차지하는 이름 수입니다(#24, 입력 순서와 무관한 집합 기준). 문맥 전용 뼈대와 실법령의 동명은
+  실법령이 이기는 의도된 겹침이라 세지 않습니다. 이름이 겹치면 표준 오류에도 경고를 남깁니다.
   `detc_seen` 이 `detc_check` 의 두 번째 반환값이고, `detc_unreadable`(읽지 못한 파일)·`detc_skipped`(숨김·대문자 확장자 등)은
   침묵으로 사라지지 않도록 따로 셉니다 (#766).
 
