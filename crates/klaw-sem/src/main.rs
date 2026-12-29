@@ -286,7 +286,8 @@ enum LawLine {
 fn wrapper_err(v: &Value) -> Option<String> {
     match v.get("err") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => None,
-        Some(Value::String(s)) if s.trim().is_empty() => None,
+        // `klaw_rec::util::truthy` 와 일치하도록 빈 문자열(`""`)만 거짓으로 두고 공백 문자열(`"   "`)은 오류로 본다 (#143 NB-1).
+        Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Number(n)) if n.as_f64() == Some(0.0) => None,
         Some(Value::Array(a)) if a.is_empty() => None,
@@ -295,19 +296,33 @@ fn wrapper_err(v: &Value) -> Option<String> {
     }
 }
 
+fn ensure_law_object(path: &str, n: usize, law: Value) -> Result<LawLine, String> {
+    if !law.is_object() {
+        return Err(format!(
+            "laws {}:{}: 법령 줄이 JSON 객체가 아닙니다: {law}",
+            path,
+            n + 1
+        ));
+    }
+    Ok(LawLine::Law(law))
+}
+
 fn parse_law_line(path: &str, n: usize, l: &str) -> Result<LawLine, String> {
     if l.trim().is_empty() {
         return Ok(LawLine::Blank);
     }
     let v: Value =
         serde_json::from_str(l).map_err(|e| format!("law json ({path}:{}): {e}", n + 1))?;
-    if v.get("file").is_some() && v.get("law").is_some() {
+    if !v.is_object() {
+        return ensure_law_object(path, n, v);
+    }
+    if v.get("file").is_some() && (v.get("law").is_some() || v.get("err").is_some()) {
         let file = v
             .get("file")
             .and_then(|x| x.as_str())
             .unwrap_or("(file 없음)")
             .to_string();
-        // `err` 와 법령이 함께 있는 줄은 오류를 버리고 법령을 채택하지 않는다 (#19).
+        // `err` 가 있는 감싸기 줄(`law` 누락 포함)은 오류를 버리고 법령으로 채택하지 않는다 (#19, #143 NB-1).
         if let Some(err) = wrapper_err(&v) {
             return Ok(LawLine::ErrLine { file, err });
         }
@@ -316,10 +331,10 @@ fn parse_law_line(path: &str, n: usize, l: &str) -> Result<LawLine, String> {
                 file,
                 err: String::new(),
             }),
-            Some(x) => Ok(LawLine::Law(x.clone())),
+            Some(x) => ensure_law_object(path, n, x.clone()),
         }
     } else {
-        Ok(LawLine::Law(v))
+        ensure_law_object(path, n, v)
     }
 }
 
@@ -617,6 +632,11 @@ fn ref_pairs(path: &str) -> Result<Vec<(Option<String>, Option<String>)>, String
         let g = |k: &str| -> Result<Option<String>, String> {
             match v.get(k) {
                 None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if s.trim().is_empty() => Err(format!(
+                    "refs {}:{}: {k} 가 비어 있습니다 (빈 인용은 null)",
+                    path,
+                    n + 1
+                )),
                 Some(Value::String(s)) => Ok(Some(s.clone())),
                 Some(x) => Err(format!(
                     "refs {}:{}: {k} 가 문자열이 아닙니다: {x}",

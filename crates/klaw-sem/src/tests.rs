@@ -133,12 +133,14 @@ fn issue_19_wrapper_err_with_law_is_not_discarded() {
     // 양성(오류 집계): 문자열 err + 법령 동시 존재, 비문자 truthy err 도 마찬가지.
     for err in [
         json!("부분 실패"),
+        json!("   "),
         json!(true),
         json!(1),
         json!(["x"]),
         json!({"code": 1}),
         json!("false"),
     ] {
+        assert!(klaw_rec::util::truthy(Some(&err)), "truthy 정렬 확인: {err}");
         let body = format!(
             "{}\n{}\n",
             json!({"file": "a.xml", "law": law, "err": err}),
@@ -154,6 +156,43 @@ fn issue_19_wrapper_err_with_law_is_not_discarded() {
         assert_eq!(scan.errs, 1, "err={err} 줄은 오류로 세야 함: {scan:?}");
         assert_eq!(ids, vec!["000003"], "err={err} 법령을 채택하면 안 됨: {ids:?}");
     }
+    // `law` 키가 빠진 오류 감싸기 줄(`{"file":"a.xml","err":"..."}`)도 법령으로 오채택하지 않고 오류 줄로 센다 (#143 NB-1).
+    std::fs::write(
+        &p,
+        format!(
+            "{}\n{}\n",
+            json!({"file": "a.xml", "err": "키 누락 오류"}),
+            json!({"file": "b.xml", "law": {"id": "000003", "name": "정상법", "kind": "법률", "articles": []}, "err": null})
+        ),
+    )
+    .unwrap();
+    let mut ids_no_law: Vec<String> = vec![];
+    let scan_no_law = for_each_law(&p.to_string_lossy(), |l| {
+        ids_no_law.push(klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)));
+        true
+    })
+    .unwrap();
+    assert_eq!(scan_no_law.errs, 1);
+    assert_eq!(ids_no_law, vec!["000003"]);
+
+    // 비객체 법령 줄(맨몸 스칼라·배열 및 감싸기 안의 비객체 `law`)은 명시 오류로 거부한다 (#143 NB-1).
+    for bad_law_line in [
+        "123".to_string(),
+        "\"x\"".to_string(),
+        "[1]".to_string(),
+        "true".to_string(),
+        "null".to_string(),
+        json!({"file": "a.xml", "law": 123, "err": null}).to_string(),
+        json!({"file": "a.xml", "law": ["x"], "err": ""}).to_string(),
+    ] {
+        std::fs::write(&p, format!("{bad_law_line}\n")).unwrap();
+        let err = for_each_law(&p.to_string_lossy(), |_| true).unwrap_err();
+        assert!(
+            err.contains("법령 줄이 JSON 객체가 아닙니다"),
+            "비객체 법령 줄 오류 문구 확인 ({bad_law_line}): {err}"
+        );
+    }
+
     // 전건 err+법령이면 빈 산출물로 성공하면 안 된다.
     std::fs::write(
         &p,
@@ -162,16 +201,16 @@ fn issue_19_wrapper_err_with_law_is_not_discarded() {
     .unwrap();
     let e = for_each_law(&p.to_string_lossy(), |_| true).unwrap_err();
     assert!(e.contains("부분 실패"), "첫 오류 사유를 남겨야 함: {e}");
-    // 음성(정상 채택): 거짓 err 표기는 오류가 아니다.
+    // 음성(정상 채택): 거짓 err 표기(`klaw_rec::util::truthy` 와 동일)는 오류가 아니다.
     for err in [
         json!(null),
         json!(""),
-        json!("   "),
         json!(false),
         json!(0),
         json!([]),
         json!({}),
     ] {
+        assert!(!klaw_rec::util::truthy(Some(&err)), "truthy 거짓 정렬 확인: {err}");
         std::fs::write(
             &p,
             format!("{}\n", json!({"file": "a.xml", "law": law, "err": err})),
@@ -189,26 +228,43 @@ fn issue_19_wrapper_err_with_law_is_not_discarded() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// #19: refs 비객체 줄과 `src` 없는 객체는 `(None, None)` 간선으로 침묵 변환됐다.
+/// #19·#143: refs 비객체 줄, `src` 누락·공백 객체, 빈 문자열 `dst` 는 각 사유로 명시 거부한다.
 #[test]
 fn issue_19_ref_pairs_reject_non_object_and_missing_src() {
     let d = tmp_dir("refs_shape");
     let p = d.join("refs.jsonl");
-    for line in [
-        "123",
-        "\"x\"",
-        "[1]",
-        "true",
-        "null",
-        "{}",
-        "{\"dst\":\"000002\"}",
-        "{\"src\":null,\"dst\":\"000002\"}",
-        "{\"src\":\"  \",\"dst\":\"000002\"}",
-    ] {
+    // NB-3: 비객체 줄은 `src` 누락과 구별되는 전용 진단으로 거부됨을 고정해 `!v.is_object()` 제거 변이(M3)를 사멸시킨다.
+    for line in ["123", "\"x\"", "[1]", "true", "null"] {
         std::fs::write(&p, format!("{line}\n")).unwrap();
+        let err = ref_pairs(&p.to_string_lossy()).unwrap_err();
         assert!(
-            ref_pairs(&p.to_string_lossy()).is_err(),
-            "모양 깨진 refs 줄은 오류여야 함: {line}"
+            err.contains("줄이 JSON 객체가 아닙니다"),
+            "비객체 refs 줄 진단 불일치 ({line}): {err}"
+        );
+    }
+    for line in ["{}", "{\"dst\":\"000002\"}", "{\"src\":null,\"dst\":\"000002\"}"] {
+        std::fs::write(&p, format!("{line}\n")).unwrap();
+        let err = ref_pairs(&p.to_string_lossy()).unwrap_err();
+        assert!(
+            err.contains("src 가 없습니다"),
+            "src 누락 refs 줄 진단 불일치 ({line}): {err}"
+        );
+    }
+    for line in ["{\"src\":\"\",\"dst\":\"000002\"}", "{\"src\":\"  \",\"dst\":\"000002\"}"] {
+        std::fs::write(&p, format!("{line}\n")).unwrap();
+        let err = ref_pairs(&p.to_string_lossy()).unwrap_err();
+        assert!(
+            err.contains("src 가 비어 있습니다"),
+            "빈 src refs 줄 진단 불일치 ({line}): {err}"
+        );
+    }
+    // NB-2: 빈 문자열·공백 문자열 `dst` 가 `Some("   ")` 으로 `unknown_ref_laws` 를 오염시키지 않도록 거부한다 (`dst: null` 만 빈 인용).
+    for line in ["{\"src\":\"000001\",\"dst\":\"\"}", "{\"src\":\"000001\",\"dst\":\"   \"}"] {
+        std::fs::write(&p, format!("{line}\n")).unwrap();
+        let err = ref_pairs(&p.to_string_lossy()).unwrap_err();
+        assert!(
+            err.contains("dst 가 비어 있습니다"),
+            "빈 문자열 dst refs 줄 진단 불일치 ({line}): {err}"
         );
     }
     // 음성: 정상 쌍과 `dst: null` 빈 인용은 그대로 허용한다.
