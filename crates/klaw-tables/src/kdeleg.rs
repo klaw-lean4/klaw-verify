@@ -256,6 +256,14 @@ fn after_date(v: &Value, date: &str) -> bool {
     valid_ymd8(&digits) && digits.as_str() > date
 }
 
+/// 시행일 문자열이 달력에 없는 8자리 `YYYYMMDD` 인지 (lean4#929 nb-2).
+/// 빈 값·비문자열·8자리 숫자가 아닌 값은 없는 날짜로 세지 않는다.
+fn nonexistent_ymd(v: &Value) -> bool {
+    let Some(s) = v.as_str() else { return false };
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.len() == 8 && !valid_ymd8(&digits)
+}
+
 fn is_blocked_before(c: char) -> bool {
     ('\u{AC00}'..='\u{D7A3}').contains(&c) || c == '」'
 }
@@ -969,8 +977,16 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                     } else {
                         None
                     };
-                    let skew = after_date(&parent.effective, date)
-                        || live_arts.iter().any(|a_ref| after_date(&a_ref.effective, date) || truthy(&a_ref.future));
+                    let mut skew = after_date(&parent.effective, date);
+                    // 달력에 없는 시행일을 건너뛴 사실을 why 에 센다 (lean4#929 nb-2).
+                    let mut bad_effective = nonexistent_ymd(&parent.effective);
+                    for a_ref in &live_arts {
+                        skew = skew || after_date(&a_ref.effective, date) || truthy(&a_ref.future);
+                        bad_effective = bad_effective || nonexistent_ymd(&a_ref.effective);
+                    }
+                    if bad_effective && valid_ymd8(date) {
+                        *why.entry("invalidEffectiveDate").or_insert(0) += 1;
+                    }
                     let loc = if targets.len() == 1 {
                         format_single_loc(targets[0])
                     } else {
@@ -1265,6 +1281,47 @@ mod tests {
         assert!(after_date(&v("20280229"), "20261229"), "윤년 2월 29일은 유효한 미래 날짜");
         assert!(!after_date(&v("20270101"), "20261301"), "기준일 자체가 없는 날짜면 비교하지 않는다");
         assert!(!after_date(&v("20270101"), ""), "기준일 없음은 skew 아님");
+    }
+
+    #[test]
+    fn scan_counts_nonexistent_effective_dates_in_why() {
+        // lean4#929 nb-2: 달력에 없는 시행일을 건너뛴 사실을 why 카운터로 드러낸다.
+        let pair = |effective: &str| {
+            let parent = crate::law::law_of(
+                &format!(
+                    r#"{{"id":"P","name":"시험위임법","kind":"법률","context":false,"effective":"{effective}","articles":[{{"code":2000,"text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}}]}}"#
+                ),
+                false,
+            );
+            let dec = crate::law::law_of(
+                r#"{"id":"D","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 다음과 같다.","paras":[]}]}"#,
+                false,
+            );
+            (parent, dec)
+        };
+        // 음성: 없는 시행일 2026. 13. 1. 은 skew 가 아니고 카운터에 1 로 남는다.
+        let (parent, dec) = pair("20261301");
+        let (recs, why) = scan(&[parent, dec], "20261229");
+        assert_eq!(recs.len(), 1, "레코드 자체는 그대로 나와야 한다: {why:?}");
+        assert!(!recs[0].skew, "없는 시행일은 skew 가 아니다");
+        assert_eq!(
+            why.get("invalidEffectiveDate"),
+            Some(&1),
+            "없는 시행일을 건너뛴 레코드를 센다: {why:?}"
+        );
+        // 양성 대조: 유효한 미래 시행일은 skew 이고 건너뜀 카운터가 없다.
+        let (parent, dec) = pair("20270101");
+        let (recs_ok, why_ok) = scan(&[parent, dec], "20261229");
+        assert!(recs_ok[0].skew, "유효한 미래 시행일은 skew");
+        assert_eq!(why_ok.get("invalidEffectiveDate"), None, "건너뛴 날짜가 없으면 카운터가 없다: {why_ok:?}");
+        // 빈 시행일도 건너뜀으로 세지 않는다.
+        let (parent, dec) = pair("");
+        let (_recs_empty, why_empty) = scan(&[parent, dec], "20261229");
+        assert_eq!(why_empty.get("invalidEffectiveDate"), None, "{why_empty:?}");
+        // 기준일이 달력에 없으면 비교 자체가 없으므로 세지 않는다.
+        let (parent, dec) = pair("20261301");
+        let (_recs_baddate, why_baddate) = scan(&[parent, dec], "20261301");
+        assert_eq!(why_baddate.get("invalidEffectiveDate"), None, "{why_baddate:?}");
     }
     use std::time::Instant;
 

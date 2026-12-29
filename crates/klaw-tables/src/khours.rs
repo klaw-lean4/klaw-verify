@@ -936,10 +936,38 @@ fn resolve_xml_bytes(law: &Law, paths: &HashMap<String, Vec<String>>) -> Option<
     best.map(|(_, b)| b)
 }
 
-fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i64), (String, String)> {
+/// 달력에 없어 건너뛴 날짜의 종류별 횟수 (lean4#929 nb-2).
+/// 정상 날짜만 있으면 모든 값이 0 이고 요약 줄에는 아무것도 붙지 않는다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DateSkips {
+    /// 부칙 효력 기한으로 읽었지만 없는 날짜인 만료일.
+    expiry_dates: usize,
+    /// 부칙공포일이 8자리인데 없는 날짜.
+    promulgation_dates: usize,
+    /// `<개정 ...>` 표지에서 읽은 없는 개정일.
+    amendment_dates: usize,
+}
+
+impl DateSkips {
+    fn total(&self) -> usize {
+        self.expiry_dates + self.promulgation_dates + self.amendment_dates
+    }
+
+    fn merge(&mut self, other: &DateSkips) {
+        self.expiry_dates += other.expiry_dates;
+        self.promulgation_dates += other.promulgation_dates;
+        self.amendment_dates += other.amendment_dates;
+    }
+}
+
+fn expiries(
+    law: &Law,
+    paths: &HashMap<String, Vec<String>>,
+) -> (HashMap<(i64, i64), (String, String)>, DateSkips) {
     let mut out = HashMap::new();
+    let mut skips = DateSkips::default();
     let Some(bytes) = resolve_xml_bytes(law, paths) else {
-        return out;
+        return (out, skips);
     };
     let mut reader = Reader::from_reader(bytes.as_slice());
     reader.config_mut().trim_text(false);
@@ -972,6 +1000,9 @@ fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i6
                     if in_buchik == 0 {
                         let prom_d: String = prom.chars().filter(|c| c.is_ascii_digit()).collect();
                         // 없는 공포일은 재개정 비교 기준으로 쓰지 않는다 (lean4#929).
+                        if prom_d.len() == 8 && !valid_ymd8(&prom_d) {
+                            skips.promulgation_dates += 1;
+                        }
                         let prom_d = if valid_ymd8(&prom_d) { prom_d } else { String::new() };
                         let joined = texts.join(" ");
                         let txt = r_ws().replace_all(&joined, " ");
@@ -994,6 +1025,7 @@ fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i6
                             // 없는 날짜(예: 2026년 13월 1일)를 만료일로 굳히면
                             // 문자열 비교로 만료가 침묵 판정된다 (lean4#929).
                             if !valid_date(y.parse().unwrap_or(0), mo as i64, d as i64) {
+                                skips.expiry_dates += 1;
                                 continue;
                             }
                             let date = format!("{y}{mo:02}{d:02}");
@@ -1044,7 +1076,7 @@ fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i6
         }
         buf.clear();
     }
-    out
+    (out, skips)
 }
 
 fn para_text(law: &Law, code: i64, para: i64) -> String {
@@ -1064,6 +1096,11 @@ fn para_text(law: &Law, code: i64, para: i64) -> String {
 }
 
 fn reamended_after(text: &str, prom: &str) -> bool {
+    let mut skips = DateSkips::default();
+    reamended_after_counted(text, prom, &mut skips)
+}
+
+fn reamended_after_counted(text: &str, prom: &str, skips: &mut DateSkips) -> bool {
     if !valid_ymd8(prom) {
         return false;
     }
@@ -1075,6 +1112,7 @@ fn reamended_after(text: &str, prom: &str) -> bool {
             // 없는 개정일(예: 2026. 13. 1.)이 공포일 뒤로 읽혀 만료를
             // 침묵으로 지우면 안 된다 (lean4#929).
             if !valid_date(y.parse().unwrap_or(0), mo as i64, dd as i64) {
+                skips.amendment_dates += 1;
                 continue;
             }
             let ds = format!("{y}{mo:02}{dd:02}");
@@ -1227,10 +1265,15 @@ fn law_level(l: &Law) -> i64 {
     l.level.unwrap_or_else(|| level_of(&l.kind, &l.name))
 }
 
-fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<Rec>, usize, Vec<FailRec>) {
+fn scan(
+    laws: &[Law],
+    date: &str,
+    paths: &HashMap<String, Vec<String>>,
+) -> (Vec<Rec>, usize, Vec<FailRec>, DateSkips) {
     let mut recs = Vec::new();
     let mut units_n = 0usize;
     let mut fails = Vec::new();
+    let mut skips = DateSkips::default();
     for l in laws {
         if l.is_context() {
             continue;
@@ -1266,7 +1309,8 @@ fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<
         if !mine.iter().any(|(_, _, _, _, r)| r.kind != "excl") {
             continue;
         }
-        let exp = expiries(l, paths);
+        let (exp, law_skips) = expiries(l, paths);
+        skips.merge(&law_skips);
         let lk = l.id_str();
         for (art, para, item, k, r) in mine {
             let ex = if r.kind == "excl" {
@@ -1275,7 +1319,10 @@ fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<
                 exp.get(&(art, para)).or_else(|| exp.get(&(art, 0)))
             };
             let expired = if let Some((edate, prom)) = ex {
-                if !date.is_empty() && edate.as_str() < date && !reamended_after(&para_text(l, art, para), prom) {
+                if !date.is_empty()
+                    && edate.as_str() < date
+                    && !reamended_after_counted(&para_text(l, art, para), prom, &mut skips)
+                {
                     Some(edate.clone())
                 } else {
                     None
@@ -1301,7 +1348,7 @@ fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<
     for (i, r) in recs.iter_mut().enumerate() {
         r.id = i;
     }
-    (recs, units_n, fails)
+    (recs, units_n, fails, skips)
 }
 
 fn families(laws: &[Law], recs: &[Rec]) -> HashMap<String, String> {
@@ -2027,7 +2074,7 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]
             paths.entry(bn.to_string()).or_default().push(f.clone());
         }
     }
-    let (recs, units_n, fails) = scan(laws, date, &paths);
+    let (recs, units_n, fails, skips) = scan(laws, date, &paths);
     let levels: HashMap<String, i64> = laws.iter().map(|l| (l.id_str(), law_level(l))).collect();
     let fam = families(laws, &recs);
     let (allows, caps) = compose(&recs, &levels);
@@ -2065,8 +2112,18 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]
         *pair_counts.entry(p.verdict.clone()).or_insert(0) += 1;
     }
     let pairs_s: Vec<String> = pair_counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    // 달력에 없는 날짜를 건너뛴 사실을 요약에 드러낸다 (lean4#929 nb-2).
+    // 건너뛴 날짜가 없으면 기존 요약 줄과 바이트까지 같다.
+    let skip_note = if skips.total() > 0 {
+        format!(
+            " (없는 날짜 건너뜀: 만료일 {}, 공포일 {}, 개정일 {})",
+            skips.expiry_dates, skips.promulgation_dates, skips.amendment_dates
+        )
+    } else {
+        String::new()
+    };
     let line = format!(
-        "[4f hours] 근로시간 단위 {units_n}개 중 못 읽음 {}, 레코드 {} (부칙 효력 기한 지남 {expired_n}), 허용 {}, 짝 {}",
+        "[4f hours] 근로시간 단위 {units_n}개 중 못 읽음 {}, 레코드 {} (부칙 효력 기한 지남 {expired_n}), 허용 {}, 짝 {}{skip_note}",
         fails.len(),
         recs.len(),
         allows.len(),
@@ -2146,7 +2203,26 @@ mod tests {
         assert!(!super::reamended_after("본문 <개정 2027. 2. 29.>", "20260101"), "평년 2월 29일은 없는 날짜");
         assert!(super::reamended_after("본문 <개정 2028. 2. 29.>", "20260101"), "윤년 2월 29일은 유효");
         assert!(!super::reamended_after("본문 <개정 2026. 6. 1.>", "20261301"), "공포일이 없는 날짜면 비교 안 함");
+        // 2026. 6. 1. 은 가드 없이도 "20260601" > "20261301" = false 라 식별력이 없다.
+        // 공포일보다 뒤로 읽히는 유효한 개정일이어야 공포일 가드를 고정한다 (nb-1).
+        assert!(
+            !super::reamended_after("본문 <개정 2027. 1. 1.>", "20261301"),
+            "공포일이 없는 날짜면 더 뒤인 유효 개정일도 재개정으로 보지 않는다"
+        );
         assert!(!super::reamended_after("본문 <개정 2025. 12. 31.>", "20260101"), "공포일 이전 개정이 아님");
+    }
+
+    #[test]
+    fn reamended_after_counts_skipped_nonexistent_amendment_dates() {
+        // lean4#929 nb-2: 없는 개정일을 건너뛴 횟수를 센다. 유효한 날짜는 세지 않는다.
+        let mut skips = super::DateSkips::default();
+        assert!(!super::reamended_after_counted("본문 <개정 2026. 13. 1.>", "20260101", &mut skips));
+        assert_eq!(skips.amendment_dates, 1, "13월 개정일 1건");
+        assert!(!super::reamended_after_counted("본문 <개정 2026. 2. 30.>", "20260101", &mut skips));
+        assert_eq!(skips.amendment_dates, 2, "2월 30일 개정일 1건 추가");
+        assert!(super::reamended_after_counted("본문 <개정 2028. 2. 29.>", "20260101", &mut skips));
+        assert_eq!(skips.amendment_dates, 2, "윤년 유효 개정일은 건너뜀으로 세지 않는다");
+        assert_eq!(skips.total(), 2);
     }
 
     #[test]
@@ -2164,14 +2240,100 @@ mod tests {
             ),
             false,
         );
-        let out = super::expiries(&law, &std::collections::HashMap::new());
+        let (out, skips) = super::expiries(&law, &std::collections::HashMap::new());
         assert!(!out.contains_key(&(1000, 0)), "없는 만료일(13월)은 행이 없어야 한다: {out:?}");
         assert_eq!(
             out.get(&(2000, 0)).map(|(d, _)| d.as_str()),
             Some("20261231"),
             "유효한 만료일은 그대로 남아야 한다"
         );
+        assert_eq!(skips.expiry_dates, 1, "없는 만료일 1건을 건너뜀으로 센다");
+        assert_eq!(skips.promulgation_dates, 0, "유효 공포일 20260101 은 건너뜀으로 세지 않는다");
+        assert_eq!(skips.amendment_dates, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expiries_clears_nonexistent_promulgation_date_and_counts_it() {
+        // lean4#929 nb-1·nb-2: 없는 공포일(20261301)은 반환 prom 을 "" 로 비우고,
+        // 유효한 공포일은 그대로 남긴다. 건너뛴 공포일은 카운터로도 센다.
+        let dir = std::env::temp_dir().join(format!("klaw_khours_badprom_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("law.xml");
+        let write_xml = |prom: &str| {
+            let xml = format!(
+                "<법령><부칙><부칙단위><부칙공포일>{prom}</부칙공포일><부칙내용>제1조의 개정규정은 2026년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>"
+            );
+            std::fs::write(&path, xml).unwrap();
+            crate::law::law_of(
+                &format!(
+                    r#"{{"id":"EXP1","name":"시험법","kind":"법률","file":"{}","context":false,"articles":[]}}"#,
+                    path.to_string_lossy()
+                ),
+                false,
+            )
+        };
+        // 음성: 없는 공포일 2026. 13. 1. 은 비교 기준에서 제외한다.
+        let bad = write_xml("20261301");
+        let (out_bad, skips_bad) = super::expiries(&bad, &std::collections::HashMap::new());
+        assert_eq!(
+            out_bad.get(&(1000, 0)),
+            Some(&("20261231".to_string(), String::new())),
+            "없는 공포일은 빈 문자열로 비워야 한다: {out_bad:?}"
+        );
+        assert_eq!(skips_bad.promulgation_dates, 1, "없는 공포일 1건");
+        assert_eq!(skips_bad.expiry_dates, 0, "유효 만료일은 건너뜀으로 세지 않는다");
+        // 양성 대조: 유효한 공포일은 그대로 비교 기준으로 남는다.
+        let good = write_xml("20260101");
+        let (out_good, skips_good) = super::expiries(&good, &std::collections::HashMap::new());
+        assert_eq!(
+            out_good.get(&(1000, 0)),
+            Some(&("20261231".to_string(), "20260101".to_string())),
+            "유효 공포일은 그대로 남아야 한다: {out_good:?}"
+        );
+        assert_eq!(skips_good.total(), 0, "건너뛴 날짜가 없으면 카운터는 0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_summary_reports_skipped_nonexistent_dates_only_when_present() {
+        // lean4#929 nb-2: 건너뛴 달력 날짜가 있으면 요약 줄에 종류별 횟수가 붙고,
+        // 정상 날짜만 있으면 기존 요약 줄 그대로다.
+        let dir = std::env::temp_dir().join(format!("klaw_khours_skipnote_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("law.xml");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let make_law = |prom: &str, expiry: &str| {
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<법령>\n  <기본정보><법령ID>100001</법령ID><법령명_한글>근로기한법</법령명_한글><법종구분>법률</법종구분><시행일자>20200101</시행일자></기본정보>\n  <조문><조문단위><조문번호>2</조문번호><조문내용>제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.</조문내용></조문단위></조문>\n  <부칙><부칙단위><부칙공포일>{prom}</부칙공포일><부칙내용>제2조의 개정규정은 {expiry}까지 효력을 가진다.</부칙내용></부칙단위></부칙>\n</법령>"
+            );
+            fs::write(&xml_path, xml).unwrap();
+            crate::law::law_of(
+                &format!(
+                    r#"{{"id":"100001","name":"근로기한법","kind":"법률","file":"{}","context":false,"articles":[{{"code":2000,"text":"제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.","paras":[]}}]}}"#,
+                    xml_path.to_string_lossy()
+                ),
+                false,
+            )
+        };
+        let files = vec![xml_path.to_string_lossy().into_owned()];
+        // 음성: 없는 공포일(20261301) + 없는 만료일(2026년 13월 1일)
+        let bad = make_law("20261301", "2026년 13월 1일");
+        let r_bad = run(&[bad], &out, true, "20261229", &files).unwrap().dumps();
+        assert!(
+            r_bad.contains("없는 날짜 건너뜀: 만료일 1, 공포일 1, 개정일 0"),
+            "건너뛴 날짜 횟수가 요약 줄에 드러나야 한다: {r_bad}"
+        );
+        // 양성 대조: 유효한 공포일 + 유효한 만료일 -> 요약에 건너뜀 표시가 없다.
+        let good = make_law("20260101", "2026년 12월 31일");
+        let r_good = run(&[good], &out, true, "20261229", &files).unwrap().dumps();
+        assert!(
+            !r_good.contains("없는 날짜 건너뜀"),
+            "건너뛴 날짜가 없으면 기존 요약 그대로여야 한다: {r_good}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
