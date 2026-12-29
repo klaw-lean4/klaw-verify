@@ -8680,12 +8680,13 @@ mod tests {
     /// 삭제된 항 안의 호 번호 빈자리는 세지 않는다.
     #[test]
     fn issue_20_deleted_numbers_occupy_jump_slots() {
-        let mk = |last_para: i64, last_item: i64| {
+        let mk_del = |deleted_item: i64, last_para: i64, last_item: i64| {
             let j = format!(
-                r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{{"no":1,"text":"① 다음 각 호와 같다.","items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":2000,"text":"2. 삭제 <2024. 6. 1.> 2023년 2월 29일 또는 또는","deleted":true,"subs":[]}},{{"no":{last_item},"text":"셋째","subs":[]}}]}},{{"no":2,"text":"② 삭제 <2024. 6. 1.>","deleted":true,"items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":3000,"text":"3. 셋째","subs":[]}}]}},{{"no":{last_para},"text":"마지막 항이다.","items":[]}}]}}]}}"#,
+                r#"{{"id":"L20","name":"시험법","articles":[{{"code":1000,"text":"제1조(목적) 이 법은 시험을 목적으로 한다.","paras":[{{"no":1,"text":"① 다음 각 호와 같다.","items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":{deleted_item},"text":"2. 삭제 <2024. 6. 1.> 2023년 2월 29일 또는 또는","deleted":true,"subs":[]}},{{"no":{last_item},"text":"셋째","subs":[]}}]}},{{"no":2,"text":"② 삭제 <2024. 6. 1.>","deleted":true,"items":[{{"no":1000,"text":"1. 첫째","subs":[]}},{{"no":3000,"text":"3. 셋째","subs":[]}}]}},{{"no":{last_para},"text":"마지막 항이다.","items":[]}}]}}]}}"#,
             );
             compact_law(serde_json::from_str::<LawIn>(&j).unwrap(), "20260101", false).unwrap()
         };
+        let mk = |last_para: i64, last_item: i64| mk_del(2000, last_para, last_item);
         let kinds = |l: &Law| -> Vec<String> {
             l.signals
                 .iter()
@@ -8696,9 +8697,21 @@ mod tests {
         let ok = mk(3, 3000);
         assert!(ok.signals.is_empty(), "삭제 번호 자리에서 오탐: {:?}", ok.signals);
         // 양성 대조: 삭제 자리 뒤 번호가 실제로 비면(④·제4호) 건너뜀을 낸다
-        let ks = kinds(&mk(4, 4000));
+        let pos = mk(4, 4000);
+        let ks = kinds(&pos);
         assert!(ks.iter().any(|k| k == "paraJump"), "{ks:?}");
         assert!(ks.iter().any(|k| k == "itemJump"), "{ks:?}");
+        let jump: Vec<_> = pos.signals.iter().filter(|s| s["kind"] == "itemJump").collect();
+        assert_eq!(jump.len(), 1, "{:?}", pos.signals);
+        assert_eq!(jump[0]["numbers"], serde_json::json!([1, 2, 4]));
+        // 삭제된 호 번호가 0이면 자리 표지가 아니다: 1·0삭제·2는 건너뜀이
+        // 아니고, 1·0삭제·3은 numbers=[1,3]으로 센다 (deleted 전달 고정)
+        assert!(mk_del(0, 3, 2000).signals.is_empty());
+        let z = mk_del(0, 3, 3000);
+        let jump: Vec<_> = z.signals.iter().filter(|s| s["kind"] == "itemJump").collect();
+        assert_eq!(jump.len(), 1, "{:?}", z.signals);
+        assert_eq!(jump[0]["numbers"], serde_json::json!([1, 3]));
+        assert!(jump[0]["msg"].as_str().unwrap().contains("제1호 다음 제3호"), "{:?}", z.signals);
     }
 
     /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.

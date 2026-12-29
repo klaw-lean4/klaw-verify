@@ -529,10 +529,25 @@ mod tests {
         let ks = kinds(&art(4, 4000));
         assert!(ks.contains(&"paraJump".into()), "{ks:?}");
         assert!(ks.contains(&"itemJump".into()), "{ks:?}");
-        // 삭제된 호 번호가 0이면 자리 표지가 아니라 빼고, 살아 있는 빈자리는 그대로 센다
-        let mut a = art(3, 3000);
+        // 삭제된 호 번호가 0이면 자리 표지가 아니라 뺀다: 1·0삭제·2는
+        // 건너뜀이 아니고, 1·0삭제·3은 numbers=[1,3]으로 그대로 센다
+        let mut a = art(3, 2000);
         a.paras[0].items[1] = item(0, true);
-        assert!(kinds(&a).contains(&"itemJump".into()), "{:?}", kinds(&a));
+        assert!(kinds(&a).is_empty(), "{:?}", kinds(&a));
+        let mut b = art(3, 3000);
+        b.paras[0].items[1] = item(0, true);
+        let out = signal_faults("L", "시험법", std::slice::from_ref(&b), &Value::Null).unwrap();
+        let jump: Vec<_> = out.iter().filter(|s| s["kind"] == "itemJump").collect();
+        assert_eq!(jump.len(), 1, "{out:?}");
+        assert_eq!(jump[0]["numbers"], serde_json::json!([1, 3]));
+        assert!(jump[0]["msg"].as_str().unwrap().contains("제1호 다음 제3호"), "{out:?}");
+        // 삭제 호와 같은 번호의 살아 있는 호가 겹치면 중복 번호열로 센다
+        let mut c = art(3, 3000);
+        c.paras[0].items.insert(2, (Code::S(2000), String::new(), false));
+        let out = signal_faults("L", "시험법", std::slice::from_ref(&c), &Value::Null).unwrap();
+        let jump: Vec<_> = out.iter().filter(|s| s["kind"] == "itemJump").collect();
+        assert_eq!(jump.len(), 1, "{out:?}");
+        assert_eq!(jump[0]["numbers"], serde_json::json!([1, 2, 2, 3]));
     }
     #[test]
     fn basic() {
