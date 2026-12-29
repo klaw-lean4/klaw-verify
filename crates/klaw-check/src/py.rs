@@ -13,10 +13,85 @@ pub use klaw_xml::py::{decimal_class, decimal_value, is_decimal, is_space, norm,
 
 /// 파이썬 int. 조문·항·호 번호는 원문 자릿수만큼 커질 수 있으므로 i64 를 넘으면 10진 문자열로 든다.
 /// 늘 정규형(i64 에 들면 S, 앞자리 0 없음)이라 같음·해시가 파이썬 int 의 같음과 같다.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Code {
     S(i64),
     B(Box<str>),
+}
+
+// 순서·같음·해시는 파생 구현을 쓰지 않는다. 파생 Ord 는 변형 순서(S < B)와
+// B 문자열 사전순이라, 자릿수가 다른 큰 수(예: 2*10^19 와 10^20)나 음수 큰 수가
+// 숫자 순서와 어긋나 범위 전개(`lo < c < hi`)에서 중간 조가 탈락한다 (#24).
+// 정규형(부호, 앞자리 0 없는 자릿수)으로 숫자 비교를 직접 구현한다.
+impl Code {
+    fn normalized(&self) -> (bool, std::borrow::Cow<'_, str>) {
+        match self {
+            Code::S(v) => (
+                *v < 0,
+                std::borrow::Cow::Owned(v.unsigned_abs().to_string()),
+            ),
+            Code::B(s) => {
+                let (neg, rest) = match s.strip_prefix('-') {
+                    Some(r) => (true, r),
+                    None => (false, &**s),
+                };
+                let digits = rest.trim_start_matches('0');
+                if digits.is_empty() {
+                    (false, std::borrow::Cow::Borrowed("0"))
+                } else {
+                    (neg, std::borrow::Cow::Borrowed(digits))
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for Code {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Code {}
+impl std::hash::Hash for Code {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (neg, digits) = self.normalized();
+        (neg && digits != "0").hash(state);
+        digits.hash(state);
+    }
+}
+impl PartialOrd for Code {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Code {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let (an, ad) = self.normalized();
+        let (bn, bd) = other.normalized();
+        let sign = |neg: bool, d: &str| {
+            if d == "0" {
+                0
+            } else if neg {
+                -1
+            } else {
+                1
+            }
+        };
+        match sign(an, &ad).cmp(&sign(bn, &bd)) {
+            Ordering::Equal => {}
+            o => return o,
+        }
+        if ad == "0" {
+            return Ordering::Equal;
+        }
+        let mag = ad.len().cmp(&bd.len()).then_with(|| ad.cmp(&bd));
+        if an {
+            mag.reverse()
+        } else {
+            mag
+        }
+    }
 }
 
 impl Code {
@@ -355,6 +430,39 @@ mod tests {
         assert_eq!(py_repr("a'b\""), "'a\\'b\"'");
         assert_eq!(py_repr("x\u{3000}y\n"), "'x\\u3000y\\n'");
         assert_eq!(py_repr("가"), "'가'");
+    }
+    #[test]
+    fn code_bigint_numeric_order() {
+        // 양성 대조: 자릿수가 다른 큰 수도 숫자 순서 (범위 전개 중간 조 유지)
+        let lo = Code::from_dec("10000000000000000000"); // 10^19
+        let mid = Code::from_dec("20000000000000000000"); // 2*10^19
+        let hi = Code::from_dec("100000000000000000000"); // 10^20
+        assert!(lo < mid && mid < hi);
+        assert_eq!([&lo, &mid, &hi].iter().filter(|c| ***c > lo && ***c < hi).count(), 1);
+        let mut v = vec![hi.clone(), lo.clone(), mid.clone()];
+        v.sort();
+        assert_eq!(v, vec![lo, mid, hi]);
+        // 큰 수는 i64 경계 밖: 양수는 MAX 보다 크고 음수는 MIN 보다 작다
+        assert!(Code::from_dec("9223372036854775808") > Code::S(i64::MAX));
+        assert!(Code::from_dec("-9223372036854775809") < Code::S(i64::MIN));
+        // 음성 대조: 음수 큰 수는 절댓값이 클수록 작다 (사전순이면 반대)
+        assert!(Code::from_dec("-100000000000000000000") < Code::from_dec("-20000000000000000000"));
+        assert!(Code::from_dec("-20000000000000000000") < Code::from_dec("-10000000000000000000"));
+        // 같은 자릿수·작은 수는 기존 순서 유지
+        assert!(Code::S(2) < Code::S(10) && Code::S(-1) < Code::S(0));
+        assert!(Code::from_dec("10000000000000000001") > Code::from_dec("10000000000000000000"));
+        // 같음·해시 일관성: 비정규형 B 도 같은 숫자와 같고 해시가 같다
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let h = |c: &Code| {
+            let mut x = DefaultHasher::new();
+            c.hash(&mut x);
+            x.finish()
+        };
+        assert_eq!(Code::B("5".into()), Code::S(5));
+        assert_eq!(h(&Code::B("5".into())), h(&Code::S(5)));
+        assert_eq!(Code::B("-0".into()), Code::S(0));
+        assert_eq!(h(&Code::B("-0".into())), h(&Code::S(0)));
     }
     #[test]
     fn code_div() {
