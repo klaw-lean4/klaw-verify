@@ -286,6 +286,80 @@ fn fold_items_applies_cond_and_np_together() {
 }
 
 #[test]
+fn fold_items_over_former_cap_still_folds_every_item() {
+    // 음성(회귀): 호가 옛 상한 25개를 넘으면 침묵 무접힘이라
+    // 26개 이상인 항의 규범이 "다음 각 호" 원문 그대로 남았다 (#22 잔여).
+    for n in [25_i64, 26, 100] {
+        let law = base_law();
+        let mut rows = vec![row(
+            "para",
+            1000,
+            1,
+            0,
+            0,
+            "신청인은 다음 각 호의 경우 서류를 제출하여야 한다.",
+            json!({"mod": "OBL", "subj": "신청인", "act": "제출해야", "verb": "제출하", "obj": "서류",
+                   "args": [], "conds": ["다음 각 호의 경우"], "excs": []}),
+        )];
+        for i in 1..=n {
+            rows.push(row(
+                "item",
+                1000,
+                1,
+                i * 1000,
+                0,
+                &format!("경우{i}에 해당하는 경우"),
+                json!({"mod": "ITEM", "cond": format!("경우{i}에 해당하는 경우"), "np": ""}),
+            ));
+        }
+        let (_st, recs) = klaw_rec::process_rows(&law, &rows, None, None, None).unwrap();
+        let folded: Vec<&Value> = recs
+            .norms
+            .iter()
+            .filter(|x| x.get("folded") == Some(&json!(true)))
+            .collect();
+        assert_eq!(folded.len(), n as usize, "호 {n}개 전부 접혀야 한다");
+        assert!(
+            folded
+                .iter()
+                .all(|x| !x["conds"].to_string().contains("다음")),
+            "접힌 레코드에 다음 각 호가 남으면 안 된다"
+        );
+    }
+    // 양성 대조: "다음 각 호" 참조가 없는 항은 호가 많아도 접지 않는다.
+    let law = base_law();
+    let mut rows = vec![row(
+        "para",
+        1000,
+        1,
+        0,
+        0,
+        "신청인은 서류를 제출하여야 한다.",
+        json!({"mod": "OBL", "subj": "신청인", "act": "제출해야", "verb": "제출하", "obj": "서류",
+               "args": [], "conds": [], "excs": []}),
+    )];
+    for i in 1..=30_i64 {
+        rows.push(row(
+            "item",
+            1000,
+            1,
+            i * 1000,
+            0,
+            &format!("경우{i}에 해당하는 경우"),
+            json!({"mod": "ITEM", "cond": format!("경우{i}에 해당하는 경우"), "np": ""}),
+        ));
+    }
+    let (_st, recs) = klaw_rec::process_rows(&law, &rows, None, None, None).unwrap();
+    assert!(
+        recs.norms
+            .iter()
+            .all(|x| x.get("folded") != Some(&json!(true))),
+        "참조 없는 항을 접으면 안 된다: {:?}",
+        recs.norms
+    );
+}
+
+#[test]
 fn deadlines_dedupe_and_skip_zero_day() {
     let law = base_law();
     let text = "신청인은 신청일 10일 전까지 통보하여야 한다.";
