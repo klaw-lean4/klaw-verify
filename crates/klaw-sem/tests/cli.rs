@@ -394,6 +394,51 @@ fn issue_816_ord_deleg_standalone_exits_one_on_law_error() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// #19: `run --ord-deleg-only` 에 다른 run 옵션을 함께 주면 침묵으로 무시하고
+/// 조례 위임만 쓰고 성공 종료했다. 전체 실행인 줄 아는 호출자가 낡은 sem 산출물을
+/// 그대로 소비하게 되므로, 산출물을 쓰기 전에 종료 코드 2 로 거부해야 한다.
+#[test]
+fn issue_19_ord_deleg_only_with_run_options_is_rejected_without_output() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("ord_only_extra_opts");
+    let laws = d.join("laws.jsonl");
+    let good = json!({"id": "GOOD1", "name": "정상법", "kind": "법률",
+        "articles": [{"code": 100, "text": "필요한 사항은 조례로 정한다.", "paras": []}]});
+    std::fs::write(&laws, format!("{good}\n")).unwrap();
+
+    let out = d.join("rejected");
+    let rejected = Command::new(bin)
+        .args(["run", "--ord-deleg-only", "--laws"])
+        .arg(&laws)
+        .arg("--out")
+        .arg(&out)
+        .args(["--version", "vtest", "--refs", "missing-refs.jsonl", "--jobs", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2), "무시될 옵션이 있으면 사용법 오류여야 함");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(stderr.contains("--ord-deleg-only"), "오류가 단독 추출을 밝혀야 함: {stderr}");
+    assert!(stderr.contains("--version") && stderr.contains("--refs"), "무시될 옵션을 밝혀야 함: {stderr}");
+    assert!(
+        !out.join("ordinance_delegations.jsonl").exists(),
+        "거부된 실행은 산출물을 쓰면 안 됨"
+    );
+
+    // 양성 대조: laws/out 만의 단독 추출은 그대로 성공하고 행을 쓴다.
+    let ok_out = d.join("ok");
+    let ok = Command::new(bin)
+        .args(["run", "--ord-deleg-only", "--laws"])
+        .arg(&laws)
+        .arg("--out")
+        .arg(&ok_out)
+        .status()
+        .unwrap();
+    assert_eq!(ok.code(), Some(0));
+    let body = std::fs::read_to_string(ok_out.join("ordinance_delegations.jsonl")).unwrap();
+    assert!(body.contains("GOOD1"), "단독 추출 행을 써야 함: {body}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// #816: 조례 위임 추출만 실패하고 `sem::worker` 는 통과하는 법령(예: 삭제된 호 아래의 비목록 `subs`)이나
 /// `--context` 전용 상위 법령의 추출 실패도 옛 `sem`·`_rec` 캐시를 지우고 샤드·typing·통계 오염 없이
 /// 입력 법령 순서대로 `law_errors` 에 기록돼야 한다.

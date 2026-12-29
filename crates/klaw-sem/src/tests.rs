@@ -50,6 +50,47 @@ fn issue_760_exclusive_options_are_rejected() {
     assert!(validate_run(&ok).is_ok());
 }
 
+/// #19: `--ord-deleg-only` 선행 반환이 함께 준 run 옵션을 침묵으로 무시했다.
+/// 단독 추출은 `--laws`·`--out` 만 받고, 그 밖의 run 옵션은 전부 명시 오류여야 한다.
+#[test]
+fn issue_19_ord_deleg_only_rejects_other_run_options() {
+    let only = opts(&args(&["--laws", "a", "--out", "o", "--ord-deleg-only"]), run_spec()).unwrap();
+    assert!(validate_run(&only).is_ok(), "laws/out 만의 단독 추출은 허용해야 함");
+    // 같은 옵션들이 단독 추출 없이 오면 정상 run 조합이다(양성 대조).
+    let full = opts(
+        &args(&["--laws", "a", "--out", "o", "--version", "v", "--refs", "r", "--jobs", "1"]),
+        run_spec(),
+    )
+    .unwrap();
+    assert!(validate_run(&full).is_ok(), "ord-deleg-only 없는 run 조합은 허용해야 함");
+    for extra in [
+        "version", "ksem-dir", "refs", "chains", "junyong", "junyong-cache", "knp", "json",
+        "jobs", "window", "coverage", "typing", "report", "chains-out", "knp-collect",
+        "kiwi-model", "kiwi-lib", "knp-templates", "knp-keep", "penalty", "penalty-stats",
+        "ord-deleg", "rec-ver", "rec-todo", "rec-todo-out", "code-delta",
+    ] {
+        let flag = format!("--{extra}");
+        let o = opts(
+            &args(&["--laws", "a", "--out", "o", "--ord-deleg-only", &flag, "x"]),
+            run_spec(),
+        )
+        .unwrap();
+        let err = validate_run(&o).expect_err("단독 추출과 다른 run 옵션의 동시 지정은 오류여야 함");
+        assert!(err.contains(&flag), "오류가 무시될 옵션을 밝혀야 함: {err}");
+    }
+    // 여러 옵션이 함께 와도 오류 문구는 옵션표 순서로 결정적이어야 한다(INV-06).
+    let multi = opts(
+        &args(&["--laws", "a", "--out", "o", "--ord-deleg-only", "--refs", "r", "--version", "v"]),
+        run_spec(),
+    )
+    .unwrap();
+    let err = validate_run(&multi).unwrap_err();
+    assert!(
+        err.find("--version").unwrap() < err.find("--refs").unwrap(),
+        "옵션표 순서로 나열해야 함: {err}"
+    );
+}
+
 /// #760: `--window` 파싱 실패는 `unwrap` 패닉이고, 거대한 값은 선할당으로 이어졌다.
 #[test]
 fn issue_760_window_parse_and_capacity() {
