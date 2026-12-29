@@ -9200,25 +9200,24 @@ mod tests {
         }
     }
 
-    /// verify#24: 입력의 낡은 `status_note` 가 판정 결과에 남지 않는다 (INV-04·INV-10).
+    /// verify#24·#145: 입력의 낡은 `status_note`(문자열·비문자열 포함)가 모든 판정 경로에서
+    /// 제거되거나 이번 실행의 새 표지로 덮어쓰인다 (INV-04·INV-10).
     #[test]
     fn issue_24_stale_status_note_is_stripped_on_every_path() {
-        let mut arts = IndexMap::new();
-        arts.insert(
-            Code::S(1000),
-            vec![Art {
-                deleted: false,
-                aeff: String::new(),
-                paras: vec![],
-                amend: String::new(),
-                body: String::new(),
-                note_detc_cases: vec![],
-            }],
-        );
-        let checker = Checker::new(
-            vec![Law {
-                id: "L1".into(),
-                name: "시험법".into(),
+        let mk_art = || Art {
+            deleted: false,
+            aeff: String::new(),
+            paras: vec![],
+            amend: String::new(),
+            body: String::new(),
+            note_detc_cases: vec![],
+        };
+        let mk_law = |id: &str, name: &str, art_code: i64, doc: Option<&str>, reg_date: &str| {
+            let mut arts = IndexMap::new();
+            arts.insert(Code::S(art_code), vec![mk_art()]);
+            Law {
+                id: id.into(),
+                name: name.into(),
                 context: false,
                 leff: "20250101".into(),
                 have: HashSet::new(),
@@ -9230,57 +9229,94 @@ mod tests {
                 periods: vec![],
                 expiries: vec![],
                 base_date: String::new(),
-                doc: None,
+                doc: doc.map(str::to_string),
                 doc_date: String::new(),
-                reg_date: String::new(),
+                reg_date: reg_date.into(),
                 old_version: false,
-                eff_digits: "20250101".into(),
+                eff_digits: if doc.is_none() { "20250101".into() } else { String::new() },
                 kind: String::new(),
                 mst: String::new(),
                 effective_raw: String::new(),
                 doc_date_raw: String::new(),
                 prom_date: String::new(),
-            }],
+            }
+        };
+        let checker = Checker::new(
+            vec![
+                mk_law("L1", "시험법", 1000, None, ""),
+                mk_law("L2", "대안법", 2000, None, ""),
+                mk_law("CASE_REG", "회신례등록", 1000, Some("expc"), "20250601"),
+                mk_law("CASE_UNV", "회신례미상", 1000, Some("expc"), "20240101"),
+            ],
             "20260101".into(),
         );
-        let base = |dst: serde_json::Value, dst_art: i64| {
+        let mk_row = |src: &str, src_name: &str, dst: serde_json::Value, dst_art: i64, stale: &serde_json::Value| {
             serde_json::json!({
-                "src": "L1", "src_name": "시험법", "src_art": 1000, "src_para": 0, "src_item": 0,
+                "src": src, "src_name": src_name, "src_art": 1000, "src_para": 0, "src_item": 0,
                 "dst": dst, "dst_art": dst_art, "dst_para": 0, "dst_item": 0,
-                "quote": "제1조", "status_note": "ok_ambig"
+                "quote": "제1조", "status_note": stale
             })
         };
-        // 음성 대조 1: 깨끗이 해소되는 인용에 낡은 ok_ambig 가 남으면 안 된다.
-        let mut r_ok = base(serde_json::json!("L1"), 1000);
-        let res = checker.check_ref(r_ok.as_object_mut().unwrap(), false).unwrap();
-        assert!(res.ok && res.fault.is_none());
-        assert_eq!(r_ok["status"], "ok");
-        assert!(r_ok.get("status_note").is_none(), "stale note survived ok path: {r_ok}");
-        // 음성 대조 2: 결함 인용에도 낡은 ok_ambig 가 남으면 안 된다.
-        let mut r_fault = base(serde_json::json!("L1"), 9000);
-        let res = checker
-            .check_ref(r_fault.as_object_mut().unwrap(), false)
-            .unwrap();
-        assert!(!res.ok && res.fault.is_some());
-        assert_eq!(r_fault["status"], "fault");
-        assert!(
-            r_fault.get("status_note").is_none(),
-            "stale note survived fault path: {r_fault}"
-        );
-        // 음성 대조 3: 외부 인용(dst: null) 경로도 마찬가지다.
-        let mut r_ext = base(serde_json::Value::Null, 1000);
-        checker.check_ref(r_ext.as_object_mut().unwrap(), false).unwrap();
-        assert_eq!(r_ext["status"], "external");
-        assert!(
-            r_ext.get("status_note").is_none(),
-            "stale note survived external path: {r_ext}"
-        );
-        // 양성 대조: 실제 모호 표시(amb)가 있으면 ok_ambig 가 새로 쓰인다.
-        let mut r_amb = base(serde_json::json!("L1"), 1000);
-        r_amb["amb"] = serde_json::json!("paren_list");
-        let res = checker.check_ref(r_amb.as_object_mut().unwrap(), false).unwrap();
-        assert!(res.ok);
-        assert_eq!(r_amb["status_note"], "ok_ambig");
+
+        for stale in [
+            serde_json::json!("ok_ambig"),
+            serde_json::json!("regDate"),
+            serde_json::json!("versionUnknown"),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!(["stale"]),
+        ] {
+            // 음성 대조 1: 깨끗이 해소되는 인용(ok)에는 어떤 낡은 status_note 도 남지 않는다.
+            let mut r_ok = mk_row("L1", "시험법", serde_json::json!("L1"), 1000, &stale);
+            let res = checker.check_ref(r_ok.as_object_mut().unwrap(), false).unwrap();
+            assert!(res.ok && res.fault.is_none());
+            assert_eq!(r_ok["status"], "ok");
+            assert!(r_ok.get("status_note").is_none(), "stale={stale} survived ok path: {r_ok}");
+
+            // 음성 대조 2: 결함 인용(fault)에도 낡은 status_note 가 남지 않는다.
+            let mut r_fault = mk_row("L1", "시험법", serde_json::json!("L1"), 9000, &stale);
+            let res = checker.check_ref(r_fault.as_object_mut().unwrap(), false).unwrap();
+            assert!(!res.ok && res.fault.is_some());
+            assert_eq!(r_fault["status"], "fault");
+            assert!(r_fault.get("status_note").is_none(), "stale={stale} survived fault path: {r_fault}");
+
+            // 음성 대조 3: 외부 인용(dst: null)에도 낡은 status_note 가 남지 않는다.
+            let mut r_ext = mk_row("L1", "시험법", serde_json::Value::Null, 1000, &stale);
+            checker.check_ref(r_ext.as_object_mut().unwrap(), false).unwrap();
+            assert_eq!(r_ext["status"], "external");
+            assert!(r_ext.get("status_note").is_none(), "stale={stale} survived external path: {r_ext}");
+
+            // 양성 대조 1(amb): 실제 모호 표시가 있으면 낡은 값(예: "regDate"·123)을 지우고 ok_ambig 를 새로 쓴다.
+            let mut r_amb = mk_row("L1", "시험법", serde_json::json!("L1"), 1000, &stale);
+            r_amb["amb"] = serde_json::json!("paren_list");
+            let res = checker.check_ref(r_amb.as_object_mut().unwrap(), false).unwrap();
+            assert!(res.ok);
+            assert_eq!(r_amb["status"], "ok");
+            assert_eq!(r_amb["status_note"], "ok_ambig", "stale={stale}");
+
+            // 양성 대조 2(alt-switch): 대안 법령으로 전환되면 낡은 값(예: "regDate"·123)을 지우고 ok_ambig 를 새로 쓴다.
+            let mut r_alt = mk_row("L1", "시험법", serde_json::json!("L1"), 2000, &stale);
+            r_alt["alts"] = serde_json::json!(["대안법"]);
+            let res = checker.check_ref(r_alt.as_object_mut().unwrap(), false).unwrap();
+            assert!(res.ok);
+            assert_eq!(r_alt["status"], "ok");
+            assert_eq!(r_alt["dst"], "L2");
+            assert_eq!(r_alt["status_note"], "ok_ambig", "stale={stale}");
+
+            // 양성 대조 3(regDate): 회신일 미상·등록일시 신호 경로에서 낡은 값(예: "ok_ambig"·123)을 regDate 로 덮어쓴다.
+            let mut r_reg = mk_row("CASE_REG", "회신례등록", serde_json::json!("L1"), 9000, &stale);
+            let res = checker.check_ref(r_reg.as_object_mut().unwrap(), false).unwrap();
+            assert!(!res.ok && res.fault.is_some());
+            assert_eq!(r_reg["status"], "fault");
+            assert_eq!(r_reg["status_note"], "regDate", "stale={stale}");
+
+            // 양성 대조 4(unverifiable): 검증 불가 경로에서 낡은 값(예: "ok_ambig"·"regDate"·123)을 사유(versionUnknown)로 덮어쓴다.
+            let mut r_unv = mk_row("CASE_UNV", "회신례미상", serde_json::json!("L1"), 9000, &stale);
+            let res = checker.check_ref(r_unv.as_object_mut().unwrap(), false).unwrap();
+            assert!(!res.ok && res.fault.is_none());
+            assert_eq!(r_unv["status"], "unverifiable");
+            assert_eq!(r_unv["status_note"], "versionUnknown", "stale={stale}");
+        }
     }
 
     /// #839·#841: 문언 신호는 삭제된 호·목과 no_sem 조, 옛 판본·보조 문서를 세지 않는다.
