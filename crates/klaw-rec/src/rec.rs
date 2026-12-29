@@ -560,6 +560,9 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
             && !NON_LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
     }
+    fn has_jongseong(ch: char) -> bool {
+        ('\u{AC00}'..='\u{D7A3}').contains(&ch) && (ch as u32 - 0xAC00) % 28 != 0
+    }
     fn match_alias_prefix<'a>(
         cand: &'a str,
         alias_block_rx: &fancy_regex::Regex,
@@ -569,7 +572,23 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         if m.start() != 0 {
             return None;
         }
-        let term = ac.get(2).or_else(|| ac.get(3))?.as_str();
+        let term = if let Some(g2) = ac.get(2) {
+            g2.as_str()
+        } else {
+            let g3 = ac.get(3)?;
+            let raw_term = g3.as_str();
+            // 무따옴표 `(이하 공무원법이라 한다)`에서 탐욕 매칭(`[가-힣]{1,30}`)이 서술격 조사
+            // `이라`의 `이`까지 흡수한 경우, 직후가 닫는 따옴표 없이 `라`이고 앞 음절에 받침이
+            // 있으면 조사 `이`를 분리해 본래 약칭어로 접미사를 판정한다 (#144 NB-A).
+            if cand[g3.end()..].starts_with('라') {
+                match raw_term.strip_suffix('이') {
+                    Some(stem) if stem.chars().next_back().is_some_and(has_jongseong) => stem,
+                    _ => raw_term,
+                }
+            } else {
+                raw_term
+            }
+        };
         if !valid_alias_term(term) {
             return None;
         }
@@ -706,8 +725,17 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             if raw.starts_with(['을', '를', '에', '와']) {
                 return true;
             }
+            // 띄어 쓴 조사(`의 목적 을 달성…`·`의 취지 에 따라…`)는 어절 경계가 뒤따를 때만
+            // 인정해 `의 목적 에너지`·`의 목적 와해`·`의 목적 을종` 오탐을 막는다 (#144 NB-B).
+            let trimmed = raw.trim_start();
+            if ["을", "를", "에는", "에도", "에서", "에만", "에", "와는", "와도", "와"]
+                .iter()
+                .any(|p| trimmed.strip_prefix(p).is_some_and(is_eojeol_end))
+            {
+                return true;
+            }
             // 접미사 `-상`(`목적상`·`취지상`)은 붙여쓰기 + 어절·조사 경계일 때만 인정해
-            // `의 목적 상실`·`의 목적 상충`·`의 목적상실` 오탐을 막는다 (#125 NB-1).
+            // `의 목적 상실`·`의 목적 상충`·`의 목적상실`·`의 목적 상` 오탐을 막는다 (#125 NB-1).
             if raw.strip_prefix('상').is_some_and(is_post_sang_boundary) {
                 return true;
             }
