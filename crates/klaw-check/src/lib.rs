@@ -2515,6 +2515,12 @@ pub struct Checker {
     pub date: String,
     /// 같은 ID 로 두 번 온 법령 (#766: 침묵으로 하나로 접히지 않게 알린다)
     pub dup_ids: Vec<String>,
+    /// 같은 정규화 이름으로 서로 다른 법령이 온 이름 (#24: 이름 조회는 나중
+    /// 것이 차지하므로, 충돌을 기록하지 않으면 위임·대안·헌재 대상 해소가
+    /// 침묵으로 나중 법령으로 간다). 문맥 전용 뼈대와 실법령의 동명은 실법령이
+    /// 이기는 의도된 겹침이라 세지 않고, 같은 성격(둘 다 실법령 또는 둘 다
+    /// 문맥 전용)끼리 겹쳐 나중 것이 이기는 경우만 센다.
+    pub dup_names: Vec<String>,
 }
 
 /// 인용 하나의 대상 항·호·목
@@ -2691,8 +2697,16 @@ impl Checker {
             }
         }
         let mut byname: HashMap<String, usize> = HashMap::new();
+        let mut dup_names: Vec<String> = Vec::new();
         for (i, l) in deduped.iter().enumerate() {
             let k = norm(&l.name);
+            // 같은 성격끼리 겹치면 나중 것이 이름 조회를 차지한다 (#24).
+            // deduped 는 ID 가 유일하므로 이는 서로 다른 법령의 동명 충돌이다.
+            if let Some(&prev) = byname.get(&k) {
+                if deduped[prev].context == l.context && !dup_names.iter().any(|d| d == &k) {
+                    dup_names.push(k.clone());
+                }
+            }
             let keep_existing = byname
                 .get(&k)
                 .is_some_and(|&prev| !deduped[prev].context && l.context);
@@ -2710,6 +2724,7 @@ impl Checker {
             byname,
             date,
             dup_ids,
+            dup_names,
         }
     }
 
@@ -7078,6 +7093,85 @@ mod tests {
         // 대통령령 위임 행은 칸 누락이 여전히 명시 오류다.
         let bare = obj(vec![("to", s("대통령령"))]);
         assert!(ck.deleg_fault(&bare, |_, _, _| false).is_err());
+    }
+
+    #[test]
+    fn duplicate_law_names_are_recorded_only_for_same_contextness() {
+        // #24: 같은 정규화 이름의 서로 다른 법령이 같은 성격으로 겹치면
+        // 이름 조회는 나중 것이 차지한다. 그 충돌을 dup_names 에 남겨야
+        // 위임·대안 해소가 침묵으로 나중 법령으로 가지 않는다.
+        let mk_law = |id: &str, name: &str, context: bool| Law {
+            id: id.into(),
+            name: name.into(),
+            context,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            annex_known: true,
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+            kind: String::new(),
+            mst: String::new(),
+            effective_raw: String::new(),
+            doc_date_raw: String::new(),
+            prom_date: String::new(),
+        };
+        // 양성: 실법령끼리 동명(띄어쓰기만 다름)이면 한 번만 기록하고
+        // 이름 조회는 나중 법령을 가리킨다.
+        let ck = Checker::new(
+            vec![
+                mk_law("L1", "가시험법", false),
+                mk_law("L2", "가시험 법", false),
+                mk_law("L3", "가시험법", false),
+            ],
+            String::new(),
+        );
+        assert_eq!(ck.dup_names.len(), 1, "{:?}", ck.dup_names);
+        assert_eq!(ck.laws[ck.byname[&norm("가시험법")]].id, "L3");
+        // 양성: 문맥 전용끼리 동명도 나중 것이 이기므로 기록한다.
+        let ck = Checker::new(
+            vec![
+                mk_law("C1", "가시험법", true),
+                mk_law("C2", "가시험법", true),
+            ],
+            String::new(),
+        );
+        assert_eq!(ck.dup_names.len(), 1, "{:?}", ck.dup_names);
+        // 음성: 문맥 전용 뼈대와 실법령의 동명은 실법령이 이기는 의도된
+        // 겹침이라 순서와 무관하게 기록하지 않는다.
+        for laws in [
+            vec![
+                mk_law("L1", "가시험법", false),
+                mk_law("C1", "가시험법", true),
+            ],
+            vec![
+                mk_law("C1", "가시험법", true),
+                mk_law("L1", "가시험법", false),
+            ],
+        ] {
+            let ck = Checker::new(laws, String::new());
+            assert!(ck.dup_names.is_empty(), "{:?}", ck.dup_names);
+            assert_eq!(ck.laws[ck.byname[&norm("가시험법")]].id, "L1");
+        }
+        // 음성: 같은 ID 중복은 dup_ids 몫이고 이름 충돌로 세지 않는다.
+        let ck = Checker::new(
+            vec![
+                mk_law("L1", "가시험법", false),
+                mk_law("L1", "가시험법", false),
+            ],
+            String::new(),
+        );
+        assert_eq!(ck.dup_ids.len(), 1);
+        assert!(ck.dup_names.is_empty(), "{:?}", ck.dup_names);
     }
 
     #[test]
