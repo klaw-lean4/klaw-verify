@@ -88,19 +88,35 @@ fn issue_19_ord_deleg_only_rejects_other_run_options() {
             raw.push("x");
         }
         let o = opts(&args(&raw), run_spec()).unwrap();
-        let err = validate_run(&o).expect_err("단독 추출과 다른 run 옵션의 동시 지정은 오류여야 함");
-        assert!(err.contains(&flag), "오류가 무시될 옵션을 밝혀야 함: {err}");
+        let err = validate_run(&o)
+            .expect_err("단독 추출과 다른 run 옵션의 동시 지정은 오류여야 함");
+        assert_eq!(
+            err,
+            format!("--ord-deleg-only 와 함께 쓸 수 없는 옵션: {flag}"),
+            "단독 추출 배타 사유 접두와 실제 전달된 옵션만 정확히 밝혀야 함"
+        );
     }
-    // 여러 옵션이 함께 와도 오류 문구는 옵션표 순서로 결정적이어야 한다(INV-06).
+    // 여러 옵션이 함께 와도 오류 문구는 전달된 옵션만 옵션표 순서로 결정적이어야 한다(INV-06).
     let multi = opts(
-        &args(&["--laws", "a", "--out", "o", "--ord-deleg-only", "--refs", "r", "--version", "v"]),
+        &args(&[
+            "--laws",
+            "a",
+            "--out",
+            "o",
+            "--ord-deleg-only",
+            "--refs",
+            "r",
+            "--version",
+            "v",
+        ]),
         run_spec(),
     )
     .unwrap();
     let err = validate_run(&multi).unwrap_err();
-    assert!(
-        err.find("--version").unwrap() < err.find("--refs").unwrap(),
-        "옵션표 순서로 나열해야 함: {err}"
+    assert_eq!(
+        err,
+        "--ord-deleg-only 와 함께 쓸 수 없는 옵션: --version, --refs",
+        "전달된 옵션만 옵션표 순서로 정확히 나열해야 함"
     );
 }
 

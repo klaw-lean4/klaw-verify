@@ -417,15 +417,34 @@ fn issue_19_ord_deleg_only_with_run_options_is_rejected_without_output() {
         .unwrap();
     assert_eq!(rejected.status.code(), Some(2), "무시될 옵션이 있으면 사용법 오류여야 함");
     let stderr = String::from_utf8_lossy(&rejected.stderr);
-    assert!(stderr.contains("--ord-deleg-only"), "오류가 단독 추출을 밝혀야 함: {stderr}");
-    assert!(
-        stderr.contains("--version") && stderr.contains("--refs") && stderr.contains("--jobs"),
-        "무시될 옵션을 밝혀야 함: {stderr}"
+    assert_eq!(
+        stderr.trim(),
+        "klaw-sem: --ord-deleg-only 와 함께 쓸 수 없는 옵션: --version, --refs, --jobs",
+        "전달된 비허용 옵션만 옵션표 순서로 정확히 밝혀야 함: {stderr}"
     );
     assert!(
         !out.join("ordinance_delegations.jsonl").exists(),
         "거부된 실행은 산출물을 쓰면 안 됨"
     );
+
+    // 인자 순서를 뒤섞어도 동일한 옵션표 순서의 정확한 오류 문구를 내고 산출물을 쓰지 않아야 한다(INV-06).
+    let out_scrambled = d.join("rejected_scrambled");
+    let scrambled = Command::new(bin)
+        .args(["run", "--jobs", "4", "--refs", "missing-refs.jsonl"])
+        .arg("--laws")
+        .arg(&laws)
+        .arg("--ord-deleg-only")
+        .arg("--out")
+        .arg(&out_scrambled)
+        .args(["--version", "vtest"])
+        .output()
+        .unwrap();
+    assert_eq!(scrambled.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&scrambled.stderr).trim(),
+        "klaw-sem: --ord-deleg-only 와 함께 쓸 수 없는 옵션: --version, --refs, --jobs"
+    );
+    assert!(!out_scrambled.exists());
 
     // 양성 대조: laws/out 만의 단독 추출은 그대로 성공하고 행을 쓴다.
     let ok_out = d.join("ok");
