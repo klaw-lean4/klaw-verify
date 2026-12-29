@@ -1,7 +1,7 @@
 //! 근로시간 상한과 연장 허용 검사 (ksem/khours.py 포팅, #213).
 
 use crate::json::J;
-use crate::law::{units, Law};
+use crate::law::{units, valid_date, valid_ymd8, Law};
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::is_space;
 use crate::re::rx;
@@ -971,6 +971,8 @@ fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i6
                     in_buchik -= 1;
                     if in_buchik == 0 {
                         let prom_d: String = prom.chars().filter(|c| c.is_ascii_digit()).collect();
+                        // 없는 공포일은 재개정 비교 기준으로 쓰지 않는다 (lean4#929).
+                        let prom_d = if valid_ymd8(&prom_d) { prom_d } else { String::new() };
                         let joined = texts.join(" ");
                         let txt = r_ws().replace_all(&joined, " ");
                         for m in r_expiry().captures_iter(&txt) {
@@ -989,6 +991,11 @@ fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i6
                             let y = &m[2];
                             let mo: u32 = m[3].parse().unwrap_or(0);
                             let d: u32 = m[4].parse().unwrap_or(0);
+                            // 없는 날짜(예: 2026년 13월 1일)를 만료일로 굳히면
+                            // 문자열 비교로 만료가 침묵 판정된다 (lean4#929).
+                            if !valid_date(y.parse().unwrap_or(0), mo as i64, d as i64) {
+                                continue;
+                            }
                             let date = format!("{y}{mo:02}{d:02}");
                             let g1 = &m[1];
                             let mut cur_art: Option<i64> = None;
@@ -1057,7 +1064,7 @@ fn para_text(law: &Law, code: i64, para: i64) -> String {
 }
 
 fn reamended_after(text: &str, prom: &str) -> bool {
-    if prom.is_empty() {
+    if !valid_ymd8(prom) {
         return false;
     }
     for m in r_amend_date().captures_iter(text) {
@@ -1065,6 +1072,11 @@ fn reamended_after(text: &str, prom: &str) -> bool {
             let y = &d[1];
             let mo: u32 = d[2].parse().unwrap_or(0);
             let dd: u32 = d[3].parse().unwrap_or(0);
+            // 없는 개정일(예: 2026. 13. 1.)이 공포일 뒤로 읽혀 만료를
+            // 침묵으로 지우면 안 된다 (lean4#929).
+            if !valid_date(y.parse().unwrap_or(0), mo as i64, dd as i64) {
+                continue;
+            }
             let ds = format!("{y}{mo:02}{dd:02}");
             if ds.as_str() > prom {
                 return true;
@@ -2125,6 +2137,43 @@ pub fn main(args: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reamended_after_rejects_nonexistent_calendar_dates() {
+        // lean4#929: 없는 개정일이 만료를 침묵으로 지우면 안 된다.
+        assert!(super::reamended_after("본문 <개정 2026. 6. 1.>", "20260101"));
+        assert!(!super::reamended_after("본문 <개정 2026. 13. 1.>", "20260101"), "13월은 없는 날짜");
+        assert!(!super::reamended_after("본문 <개정 2026. 2. 30.>", "20260101"), "2월 30일은 없는 날짜");
+        assert!(!super::reamended_after("본문 <개정 2027. 2. 29.>", "20260101"), "평년 2월 29일은 없는 날짜");
+        assert!(super::reamended_after("본문 <개정 2028. 2. 29.>", "20260101"), "윤년 2월 29일은 유효");
+        assert!(!super::reamended_after("본문 <개정 2026. 6. 1.>", "20261301"), "공포일이 없는 날짜면 비교 안 함");
+        assert!(!super::reamended_after("본문 <개정 2025. 12. 31.>", "20260101"), "공포일 이전 개정이 아님");
+    }
+
+    #[test]
+    fn expiries_skip_nonexistent_expiry_dates() {
+        // lean4#929: 부칙 효력 기한이 없는 날짜면 만료 행을 만들지 않는다.
+        let dir = std::env::temp_dir().join(format!("klaw_khours_badexp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = "<법령><부칙><부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제1조의 개정규정은 2026년 13월 1일까지 효력을 가진다. 제2조의 개정규정은 2026년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙></법령>";
+        let path = dir.join("law.xml");
+        std::fs::write(&path, xml).unwrap();
+        let law = crate::law::law_of(
+            &format!(
+                r#"{{"id":"EXP1","name":"시험법","kind":"법률","file":"{}","context":false,"articles":[]}}"#,
+                path.to_string_lossy()
+            ),
+            false,
+        );
+        let out = super::expiries(&law, &std::collections::HashMap::new());
+        assert!(!out.contains_key(&(1000, 0)), "없는 만료일(13월)은 행이 없어야 한다: {out:?}");
+        assert_eq!(
+            out.get(&(2000, 0)).map(|(d, _)| d.as_str()),
+            Some("20261231"),
+            "유효한 만료일은 그대로 남아야 한다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn level_of_matches_producer_fallback() {
         // #20: 생산자(klaw-xml) 계산과 같은 폴백이어야 한다.
