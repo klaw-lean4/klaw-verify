@@ -960,17 +960,39 @@ fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
     )
 }
 
+/// 낡은 산출물 파일 하나를 지운다. 없는 파일은 정상(`Ok(false)`)이지만, 그 밖의
+/// 삭제 실패는 낡은 결과가 소비자 손에 남는 침묵 오류라 오류로 드러낸다 (#19).
+/// `exists()` 로 먼저 거르지 않는다: 끊어진 심볼릭 링크는 `exists()` 가 거짓이라
+/// 옛 잔류물이 그대로 남기 때문이다.
+fn remove_stale_file(path: &Path) -> Result<bool, String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "낡은 산출물 {} 을 지우지 못했습니다: {e}",
+            path.display()
+        )),
+    }
+}
+
 /// 이번에 만들지 않은 산출물의 옛 파일을 지운다(소비자가 낡은 결과를 읽지 않게, #760).
-fn clear_stale_outputs(o: &Opts, keys: &[&str]) -> usize {
+/// 삭제 실패를 삼키면 옛 penalty 산출물이 새 실행 결과처럼 읽히므로 오류를 전파한다 (#19).
+fn clear_stale_outputs(o: &Opts, keys: &[&str]) -> Result<usize, String> {
     let mut n = 0;
     for k in keys {
         if let Some(p) = o.get(*k) {
-            if std::fs::remove_file(p).is_ok() {
+            if remove_stale_file(Path::new(p))? {
                 n += 1;
             }
         }
     }
-    n
+    Ok(n)
+}
+
+/// 준용을 건너뛴 실행(간선 없음·법령 오류) 뒤 옛 감사 기록을 지운다 (#19).
+/// 지우지 못하면 소비자가 낡은 `junyong_audit.jsonl` 을 이번 실행 결과로 읽는다.
+fn clear_stale_audit(out: &Path) -> Result<bool, String> {
+    remove_stale_file(&out.join("junyong_audit.jsonl"))
 }
 
 /// 다음 실행에서 다시 분석할 법령 판정에 쓰는 옵션 서명 글
@@ -2209,9 +2231,8 @@ fn cmd_run(o: Opts) {
                     }
                 }
             } else {
-                let stale_audit = out.join("junyong_audit.jsonl");
-                if stale_audit.exists() {
-                    let _ = std::fs::remove_file(&stale_audit);
+                if let Err(e) = clear_stale_audit(&out) {
+                    die(&e);
                 }
             }
 
@@ -2931,9 +2952,8 @@ fn cmd_run(o: Opts) {
                     }
                 }
             } else {
-                let stale_audit = out.join("junyong_audit.jsonl");
-                if stale_audit.exists() {
-                    let _ = std::fs::remove_file(&stale_audit);
+                if let Err(e) = clear_stale_audit(&out) {
+                    die(&e);
                 }
             }
         }
@@ -2965,7 +2985,12 @@ fn cmd_run(o: Opts) {
             if let Some((tmp, _)) = &pen_tmp_opt {
                 let _ = std::fs::remove_file(tmp);
             }
-            clear_stale_outputs(&o, &["penalty", "penalty-stats"]);
+            if let Err(e) = clear_stale_outputs(&o, &["penalty", "penalty-stats"]) {
+                die(&e);
+            }
+            if let Err(e) = clear_stale_audit(&out) {
+                die(&e);
+            }
         }
 
         let ps = sem::phase_stats();
@@ -3320,9 +3345,8 @@ fn cmd_run(o: Opts) {
             rep.warn();
             n_moved = rep.moved;
         } else {
-            let stale_audit = out.join("junyong_audit.jsonl");
-            if stale_audit.exists() {
-                let _ = std::fs::remove_file(&stale_audit);
+            if let Err(e) = clear_stale_audit(&out) {
+                die(&e);
             }
         }
     }
@@ -3350,7 +3374,12 @@ fn cmd_run(o: Opts) {
         .unwrap_or_else(|e| die(&e));
         pen = json!({"rows": n, "stats": st});
     } else if !errors.is_empty() {
-        clear_stale_outputs(&o, &["penalty", "penalty-stats"]);
+        if let Err(e) = clear_stale_outputs(&o, &["penalty", "penalty-stats"]) {
+            die(&e);
+        }
+        if let Err(e) = clear_stale_audit(&out) {
+            die(&e);
+        }
     }
     let ps = sem::phase_stats();
     let report = json!({
