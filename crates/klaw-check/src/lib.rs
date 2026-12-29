@@ -1549,9 +1549,18 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                             macro_rules! expand_item_prefix {
                                 () => {{
                                     if !item_s.is_empty() {
-                                        let plain_before = c_item_n.0 - 1
-                                            + if c_item_n.1 > 0 { 1 } else { 0 };
-                                        if plain_before + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                        // 끝 호가 가지호면 본호와 본호 쪽 중간 가지
+                                        // (의2..의(b-1))까지 전개·계수한다 (#127 NB-1).
+                                        // i128 계산이라 i64::MAX 끝점에서도 넘침 없이
+                                        // 상한 초과 명시 오류가 된다 (#127 NB-2).
+                                        let branch_extra: i128 = if c_item_n.1 > 0 {
+                                            1 + (c_item_n.1 as i128 - 2).max(0)
+                                        } else {
+                                            0
+                                        };
+                                        let total: i128 =
+                                            c_item_n.0 as i128 - 1 + branch_extra + 1;
+                                        if total > MAX_ADDENDUM_SUB_RANGE as i128 {
                                             return Err(format!(
                                                 "부칙 호 범위 전개 상한 초과: {}제1호부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
                                                 artlabel(&code),
@@ -1573,6 +1582,14 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                                 c_item_n.0.to_string(),
                                                 String::new()
                                             );
+                                            for s in 2..c_item_n.1 {
+                                                reg_date!(
+                                                    code.clone(),
+                                                    pn.clone(),
+                                                    format!("{}의{s}", c_item_n.0),
+                                                    String::new()
+                                                );
+                                            }
                                         }
                                     }
                                     expand_mok_prefix!();
@@ -1583,14 +1600,21 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                             let c_art_level =
                                 pn.is_empty() && item_s.is_empty() && mok_s.is_empty();
                             // 중간 조 전개: 같은 본번호면 중간 가지조, 다르면 중간
-                            // plain 조와 (끝점이 가지조면) 끝 본번호 plain 조까지.
+                            // plain 조와 (끝점이 가지조면) 끝 본번호 plain 조와 그
+                            // 본호 쪽 중간 가지조(의2..의(cs-1))까지 (#127 NB-1).
+                            // 루프 좌표는 i128이라 i64::MAX 끝점에서도 넘치지
+                            // 않는다 (#127 NB-2).
                             macro_rules! expand_middle_arts {
                                 () => {{
                                     let middles: i128 = if pm == cm {
-                                        (cs - ps.max(1) - 1).max(0) as i128
+                                        (cs as i128 - ps.max(1) as i128 - 1).max(0)
                                     } else {
-                                        (cm - pm - 1) as i128
-                                            + if cs > 0 { 1 } else { 0 }
+                                        (cm as i128 - pm as i128 - 1)
+                                            + if cs > 0 {
+                                                1 + (cs as i128 - 2).max(0)
+                                            } else {
+                                                0
+                                            }
                                     };
                                     if middles + 2 > MAX_ADDENDUM_ART_RANGE as i128 {
                                         return Err(format!(
@@ -1600,15 +1624,18 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                         ));
                                     }
                                     if pm == cm {
-                                        for s in (ps.max(1) + 1)..cs {
+                                        for s in (ps.max(1) as i128 + 1)..(cs as i128) {
                                             reg_art!(cm, s);
                                         }
                                     } else {
-                                        for n in (pm + 1)..cm {
+                                        for n in (pm as i128 + 1)..(cm as i128) {
                                             reg_art!(n, 0);
                                         }
                                         if cs > 0 {
                                             reg_art!(cm, 0);
+                                            for s in 2..(cs as i128) {
+                                                reg_art!(cm, s);
+                                            }
                                         }
                                     }
                                 }};
@@ -1623,13 +1650,15 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     && p_mok.is_empty()
                                     && mok_s.is_empty()
                                 {
-                                    if c_pn_n - p_pn_n + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                    if c_pn_n as i128 - p_pn_n as i128 + 1
+                                        > MAX_ADDENDUM_SUB_RANGE as i128
+                                    {
                                         return Err(format!(
                                             "부칙 항 범위 전개 상한 초과: {}제{p_pn_n}항부터 제{c_pn_n}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
                                             artlabel(&code)
                                         ));
                                     }
-                                    for mp in (p_pn_n + 1)..c_pn_n {
+                                    for mp in (p_pn_n as i128 + 1)..(c_pn_n as i128) {
                                         reg_date!(
                                             code.clone(),
                                             mp.to_string(),
@@ -1643,12 +1672,19 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     && p_mok.is_empty()
                                     && mok_s.is_empty()
                                 {
-                                    // 가지호 끝점 포함 호 범위 (#127 N2).
+                                    // 가지호 끝점 포함 호 범위 (#127 N2, NB-1).
                                     let middles: i128 = if p_item_n.0 == c_item_n.0 {
-                                        (c_item_n.1 - p_item_n.1.max(1) - 1).max(0) as i128
+                                        (c_item_n.1 as i128
+                                            - p_item_n.1.max(1) as i128
+                                            - 1)
+                                            .max(0)
                                     } else {
-                                        (c_item_n.0 - p_item_n.0 - 1) as i128
-                                            + if c_item_n.1 > 0 { 1 } else { 0 }
+                                        (c_item_n.0 as i128 - p_item_n.0 as i128 - 1)
+                                            + if c_item_n.1 > 0 {
+                                                1 + (c_item_n.1 as i128 - 2).max(0)
+                                            } else {
+                                                0
+                                            }
                                     };
                                     if middles + 2 > MAX_ADDENDUM_SUB_RANGE as i128 {
                                         return Err(format!(
@@ -1659,7 +1695,9 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                         ));
                                     }
                                     if p_item_n.0 == c_item_n.0 {
-                                        for s in (p_item_n.1.max(1) + 1)..c_item_n.1 {
+                                        for s in (p_item_n.1.max(1) as i128 + 1)
+                                            ..(c_item_n.1 as i128)
+                                        {
                                             reg_date!(
                                                 code.clone(),
                                                 pn.clone(),
@@ -1683,6 +1721,14 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                                 c_item_n.0.to_string(),
                                                 String::new()
                                             );
+                                            for s in 2..c_item_n.1 {
+                                                reg_date!(
+                                                    code.clone(),
+                                                    pn.clone(),
+                                                    format!("{}의{s}", c_item_n.0),
+                                                    String::new()
+                                                );
+                                            }
                                         }
                                     }
                                 } else if p_pn == &pn
@@ -1708,9 +1754,14 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     // 끝 목 앞 목을 전개한다. 시작 호의 시작 목
                                     // 뒤 목 개수는 범위만으로 알 수 없는 잔여다.
                                     if p_item_n.0 != c_item_n.0 {
-                                        let middles = (c_item_n.0 - p_item_n.0 - 1)
-                                            + if c_item_n.1 > 0 { 1 } else { 0 };
-                                        if middles + 2 > MAX_ADDENDUM_SUB_RANGE {
+                                        let middles: i128 =
+                                            (c_item_n.0 as i128 - p_item_n.0 as i128 - 1)
+                                                + if c_item_n.1 > 0 {
+                                                    1 + (c_item_n.1 as i128 - 2).max(0)
+                                                } else {
+                                                    0
+                                                };
+                                        if middles + 2 > MAX_ADDENDUM_SUB_RANGE as i128 {
                                             return Err(format!(
                                                 "부칙 호 범위 전개 상한 초과: {}{}부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
                                                 artlabel(&code),
@@ -1733,6 +1784,38 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                                 c_item_n.0.to_string(),
                                                 String::new()
                                             );
+                                            for s in 2..c_item_n.1 {
+                                                reg_date!(
+                                                    code.clone(),
+                                                    pn.clone(),
+                                                    format!("{}의{s}", c_item_n.0),
+                                                    String::new()
+                                                );
+                                            }
+                                        }
+                                    } else if c_item_n.1 > 0 {
+                                        // 같은 본호 안 가지호 끝점의 중간 가지 (#127 NB-1).
+                                        let middles: i128 = (c_item_n.1 as i128
+                                            - p_item_n.1.max(1) as i128
+                                            - 1)
+                                            .max(0);
+                                        if middles + 2 > MAX_ADDENDUM_SUB_RANGE as i128 {
+                                            return Err(format!(
+                                                "부칙 호 범위 전개 상한 초과: {}{}부터 {}까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
+                                                artlabel(&code),
+                                                item_label(p_item_n),
+                                                item_label(c_item_n)
+                                            ));
+                                        }
+                                        for s in (p_item_n.1.max(1) as i128 + 1)
+                                            ..(c_item_n.1 as i128)
+                                        {
+                                            reg_date!(
+                                                code.clone(),
+                                                pn.clone(),
+                                                format!("{}의{s}", c_item_n.0),
+                                                String::new()
+                                            );
                                         }
                                     }
                                     expand_mok_prefix!();
@@ -1740,13 +1823,15 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                                     // 항을 건너는 범위: 중간 항 전체와 끝 항의
                                     // 끝 호·목 앞 단위를 전개한다. 시작 항의
                                     // 시작 단위 뒤 개수는 알 수 없는 잔여다.
-                                    if c_pn_n - p_pn_n + 1 > MAX_ADDENDUM_SUB_RANGE {
+                                    if c_pn_n as i128 - p_pn_n as i128 + 1
+                                        > MAX_ADDENDUM_SUB_RANGE as i128
+                                    {
                                         return Err(format!(
                                             "부칙 항 범위 전개 상한 초과: {}제{p_pn_n}항부터 제{c_pn_n}항까지 (상한 {MAX_ADDENDUM_SUB_RANGE}개)",
                                             artlabel(&code)
                                         ));
                                     }
-                                    for mp in (p_pn_n + 1)..c_pn_n {
+                                    for mp in (p_pn_n as i128 + 1)..(c_pn_n as i128) {
                                         reg_date!(
                                             code.clone(),
                                             mp.to_string(),
@@ -7543,6 +7628,254 @@ mod tests {
             "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조제1항제1호부터 제1000호까지의 개정규정은 2026년 7월 1일부터 시행한다.",
         ] {
             assert!(!err_of(good), "상한 이내 범위는 허용되어야 함: {good}");
+        }
+    }
+
+    #[test]
+    fn addendum_cross_branch_endpoint_and_max_boundary_followup() {
+        // #127 NB-1: 교차 본번호 끝점 가지조의 본호 쪽 중간 가지(의2..의(cs-1))도
+        // 결함 대상이다.
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의4까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for art in ["2000", "3000", "4000", "5000", "5002", "5003", "5004"] {
+            assert!(
+                keys.iter().any(|k| k == &format!("addendumDangling:{art}")),
+                "교차 본번호 가지조 끝점 범위 중간 {art} 결함이 있어야 함: {keys:?}"
+            );
+        }
+        assert!(
+            !keys.iter().any(|k| k == "addendumDangling:5001"),
+            "관행상 없는 제5조의1을 합성하면 안 됨: {keys:?}"
+        );
+        let keys = addendum_fault_keys(
+            "범위시험법",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조의2부터 제5조의3까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+        );
+        for art in ["2002", "3000", "4000", "5000", "5002", "5003"] {
+            assert!(
+                keys.iter().any(|k| k == &format!("addendumDangling:{art}")),
+                "가지조 시작·교차 끝점 범위 중간 {art} 결함이 있어야 함: {keys:?}"
+            );
+        }
+        // 대조군 (INV-10): 중간 가지까지 본문에 다 있으면 결함이 없다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE127D",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의4까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "articles": [
+                { "code": 2000, "text": "제2조(가) 가." },
+                { "code": 3000, "text": "제3조(나) 나." },
+                { "code": 4000, "text": "제4조(다) 다." },
+                { "code": 5000, "text": "제5조(라) 라." },
+                { "code": 5002, "text": "제5조의2(마) 마." },
+                { "code": 5003, "text": "제5조의3(바) 바." },
+                { "code": 5004, "text": "제5조의4(사) 사." }
+            ],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        assert!(
+            ck.addendum_faults()
+                .iter()
+                .all(|f| f.get("kind").and_then(|v| v.as_str()) != Some("addendumDangling")),
+            "본문에 있는 중간 가지조까지 범위 조문은 결함이 아니어야 함"
+        );
+        // 음성 대조: 중간 가지 하나(제5조의3)만 빠지면 그 하나만 결함이다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE127D2",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제2조부터 제5조의4까지의 개정규정은 2026년 7월 1일부터 시행한다.",
+            "articles": [
+                { "code": 2000, "text": "제2조(가) 가." },
+                { "code": 3000, "text": "제3조(나) 나." },
+                { "code": 4000, "text": "제4조(다) 다." },
+                { "code": 5000, "text": "제5조(라) 라." },
+                { "code": 5002, "text": "제5조의2(마) 마." },
+                { "code": 5004, "text": "제5조의4(사) 사." }
+            ],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let dangling: Vec<String> = ck
+            .addendum_faults()
+            .iter()
+            .filter(|f| f.get("kind").and_then(|v| v.as_str()) == Some("addendumDangling"))
+            .map(|f| {
+                f.get("dst_art")
+                    .or_else(|| f.get("art"))
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            dangling,
+            vec!["5003".to_string()],
+            "빠진 중간 가지 제5조의3 하나만 결함이어야 함"
+        );
+
+        // #127 NB-3: 하위 범위 전개 중간 시행일·중간 가지호 보간을 시험으로 고정한다.
+        // 호를 건너는 목, 같은 본조 가지호, 항을 건너는 호, 조→하위 단위 끝,
+        // 항→가지호 끝(expand_item_prefix), 호→끝 가지호, 항→끝 가지호가 대상이다.
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADDRANGE127E",
+            "name": "범위시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": concat!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+                "다만, 제2조제1항제1호가목부터 제3호다목까지의 개정규정은 2026년 7월 1일부터 시행하고, ",
+                "제3조제1항제1호의2부터 제5호의2까지의 개정규정은 2026년 8월 1일부터 시행하며, ",
+                "제4조제1항제2호부터 제3항제4호까지의 개정규정은 2026년 9월 1일부터 시행하고, ",
+                "제5조부터 제8조제2항제3호까지의 개정규정은 2026년 10월 1일부터 시행하며, ",
+                "제9조제1항부터 제9조제1항제5호의3까지의 개정규정은 2026년 11월 1일부터 시행하고, ",
+                "제10조제1항제1호부터 제10호의3까지의 개정규정은 2026년 12월 1일부터 시행하며, ",
+                "제11조제1항제1호의2부터 제1호의4다목까지의 개정규정은 2027년 1월 1일부터 시행하고, ",
+                "제12조제1항제1호가목부터 제3호의3다목까지의 개정규정은 2027년 2월 1일부터 시행하며, ",
+                "제13조제1항제1호의2가목부터 제1호의5나목까지의 개정규정은 2027년 3월 1일부터 시행한다."
+            ),
+            "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let add = law.add.expect("addendum parsed");
+        let has = |art: i64, pn: &str, item: &str, mok: &str| -> bool {
+            add.dates.contains_key(&(
+                Code::S(art),
+                pn.to_string(),
+                item.to_string(),
+                mok.to_string(),
+            ))
+        };
+        // 호를 건너는 목: 제2호 전체와 끝 호 제3호의 가·나목.
+        assert!(has(2000, "1", "2", ""), "호 건너는 목 중간 제2호 시행일 누락");
+        assert!(has(2000, "1", "3", "가"), "호 건너는 목 끝 호 가목 시행일 누락");
+        assert!(has(2000, "1", "3", "나"), "호 건너는 목 끝 호 나목 시행일 누락");
+        assert!(!has(2000, "1", "1", "나"), "잔여: 시작 호 시작 목 뒤는 전개하지 않음");
+        assert!(!has(2000, "1", "3", "라"), "끝 목 뒤 라목은 범위 밖");
+        // 같은 본조 가지호: 중간 제2·3·4호, 끝 본호 제5호.
+        for item in ["2", "3", "4", "5"] {
+            assert!(
+                has(3000, "1", item, ""),
+                "같은 본조 가지호 범위 중간 제{item}호 시행일 누락"
+            );
+        }
+        assert!(!has(3000, "1", "1", ""), "가지호 시작 앞 제1호는 범위 밖");
+        assert!(!has(3000, "1", "5의1", ""), "관행상 없는 제5호의1은 합성 금지");
+        // 항을 건너는 호: 중간 제2항 전체와 끝 항 제1–3호.
+        assert!(has(4000, "2", "", ""), "항 건너는 호 중간 제2항 시행일 누락");
+        assert!(has(4000, "3", "3", ""), "항 건너는 호 끝 항 제3호 시행일 누락");
+        assert!(!has(4000, "1", "1", ""), "잔여: 시작 항 시작 호 앞은 범위 밖");
+        // 조→하위 단위 끝: 중간 제6·7조, 끝 조 제1항과 제2항제1·2호.
+        for art in [6000, 7000] {
+            assert!(has(art, "", "", ""), "조→하위 범위 중간 조 {art} 시행일 누락");
+        }
+        assert!(has(8000, "1", "", ""), "조→하위 범위 끝 조 제1항 시행일 누락");
+        assert!(has(8000, "2", "2", ""), "조→하위 범위 끝 조 제2항제2호 시행일 누락");
+        assert!(!has(8000, "2", "4", ""), "끝 호 뒤 제4호는 범위 밖");
+        // 항→가지호 끝: 제1–4호, 제5호, 끝 가지 앞 제5호의2.
+        for item in ["1", "2", "3", "4", "5", "5의2"] {
+            assert!(
+                has(9000, "1", item, ""),
+                "항→가지호 범위 제{item}호 시행일 누락"
+            );
+        }
+        assert!(!has(9000, "1", "5의1", ""), "관행상 없는 제5호의1은 합성 금지");
+        // 호→끝 가지호(교차 호): 중간 제2–9호, 끝 본호 제10호, 끝 가지 앞 제10호의2.
+        for item in ["2", "9", "10", "10의2"] {
+            assert!(
+                has(10000, "1", item, ""),
+                "호→가지호 범위 제{item}호 시행일 누락"
+            );
+        }
+        assert!(!has(10000, "1", "10의1", ""), "관행상 없는 제10호의1은 합성 금지");
+        // 목 건너기 + 같은 본호 가지: 중간 제1호의3과 끝 가지호의 가·나목.
+        assert!(has(11000, "1", "1의3", ""), "같은 본호 가지 끝점의 중간 가지 시행일 누락");
+        assert!(has(11000, "1", "1의4", "가"), "끝 가지호 가목 시행일 누락");
+        assert!(has(11000, "1", "1의4", "나"), "끝 가지호 나목 시행일 누락");
+        assert!(!has(11000, "1", "1의1", ""), "관행상 없는 제1호의1은 합성 금지");
+        // 항→끝 가지호(목 포함): 중간 제2호, 끝 본호 제3호, 끝 가지호 제3호의2.
+        assert!(has(12000, "1", "2", ""), "목 건너기 중간 제2호 시행일 누락");
+        assert!(has(12000, "1", "3", ""), "목 건너기 끝 본호 제3호 시행일 누락");
+        assert!(has(12000, "1", "3의2", ""), "목 건너기 끝 가지 제3호의2 시행일 누락");
+        assert!(has(12000, "1", "3의3", "가"), "끝 가지호 가목 시행일 누락");
+        // 목 건너기 + 같은 본호 가지 끝점: 중간 제1호의3·의4와 끝 가지호의 가목.
+        assert!(has(13000, "1", "1의3", ""), "같은 본호 가지 끝점의 제1호의3 시행일 누락");
+        assert!(has(13000, "1", "1의4", ""), "같은 본호 가지 끝점의 제1호의4 시행일 누락");
+        assert!(has(13000, "1", "1의5", "가"), "끝 가지호 가목 시행일 누락");
+        assert!(!has(13000, "1", "1의1", ""), "관행상 없는 제1호의1은 합성 금지");
+        assert!(!has(13000, "1", "1의2", "나"), "잔여: 시작 호 시작 목 뒤는 전개하지 않음");
+
+        // #127 NB-2: 정확히 i64::MAX인 끝점에서도 넘침 패닉 없이 허용·명시 오류.
+        let max = "9223372036854775807";
+        let max_ok = |body: &str| -> bool {
+            let a = format!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, {body}의 개정규정은 2026년 7월 1일부터 시행한다."
+            );
+            let law_in: LawIn = serde_json::from_value(serde_json::json!({
+                "id": "ADDRANGE127MAX",
+                "name": "범위시험법",
+                "effective": "20260101",
+                "addendum_date": "20260101",
+                "addendum": a,
+                "articles": [{ "code": 1000, "text": "제1조(목적) 목적." }],
+            }))
+            .unwrap();
+            compact_law(law_in, "20260101", false).is_ok()
+        };
+        for body in [
+            format!("제2조의{max}부터 제2조의{max}까지"),
+            format!("제2조제{max}항부터 제2조제{max}항까지"),
+            format!("제2조제1항제1호의{max}부터 제2조제1항제1호의{max}까지"),
+            format!("제2조제9223372036854775806항부터 제2조제{max}항까지"),
+            format!("제2조의9223372036854775806부터 제2조의{max}까지"),
+            format!("제2조제1항제1호의{max}부터 제2조제1항제1호의{max}다목까지"),
+        ] {
+            assert!(
+                max_ok(&body),
+                "i64::MAX 같은 끝점 범위는 패닉 없이 허용되어야 함: {body}"
+            );
+        }
+        for body in [
+            format!("제2조부터 제2조제{max}호의2까지"),
+            format!("제2조부터 제5조제{max}호의2까지"),
+            format!("제2조부터 제5조의{max}까지"),
+            format!("제2조부터 제{max}조까지"),
+        ] {
+            assert!(
+                !max_ok(&body),
+                "i64::MAX 끝점 상한 초과는 패닉 없이 명시 오류여야 함: {body}"
+            );
+        }
+        // 가지호 끝점 포함 상한 경계: 아래 호 끝 가지가 상한 계산에 포함된다.
+        for (body, want_ok) in [
+            ("제2조제1항제1호부터 제999호의2까지", true),
+            ("제2조제1항제1호부터 제1000호의2까지", false),
+            ("제2조제1항제1호부터 제998호의3까지", true),
+            ("제2조제1항제1호부터 제999호의3까지", false),
+            ("제2조제1항제1호부터 제1000호의3까지", false),
+            ("제2조부터 제5조의9997까지", true),
+            ("제2조부터 제5조의9998까지", false),
+            ("제2조부터 제5조제1항제999호의2까지", true),
+            ("제2조부터 제5조제1항제1000호의2까지", false),
+            ("제2조부터 제5조제1항제998호의3까지", true),
+            ("제2조부터 제5조제1항제999호의3까지", false),
+            ("제2조부터 제5조제1항제1000호의3까지", false),
+            ("제2조제1항제1호가목부터 제1000호다목까지", true),
+            ("제2조제1항제1호가목부터 제1001호다목까지", false),
+            ("제2조제1항제1호가목부터 제998호의3다목까지", true),
+            ("제2조제1항제1호가목부터 제999호의3다목까지", false),
+            ("제2조제1항제1호의2가목부터 제1호의1001나목까지", true),
+            ("제2조제1항제1호의2가목부터 제1호의1002나목까지", false),
+        ] {
+            assert_eq!(max_ok(body), want_ok, "가지호 끝점 상한 경계: {body}");
         }
     }
 
