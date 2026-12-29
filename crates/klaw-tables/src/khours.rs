@@ -1095,11 +1095,6 @@ fn para_text(law: &Law, code: i64, para: i64) -> String {
     String::new()
 }
 
-fn reamended_after(text: &str, prom: &str) -> bool {
-    let mut skips = DateSkips::default();
-    reamended_after_counted(text, prom, &mut skips)
-}
-
 fn reamended_after_counted(text: &str, prom: &str, skips: &mut DateSkips) -> bool {
     if !valid_ymd8(prom) {
         return false;
@@ -2197,19 +2192,22 @@ mod tests {
     #[test]
     fn reamended_after_rejects_nonexistent_calendar_dates() {
         // lean4#929: 없는 개정일이 만료를 침묵으로 지우면 안 된다.
-        assert!(super::reamended_after("본문 <개정 2026. 6. 1.>", "20260101"));
-        assert!(!super::reamended_after("본문 <개정 2026. 13. 1.>", "20260101"), "13월은 없는 날짜");
-        assert!(!super::reamended_after("본문 <개정 2026. 2. 30.>", "20260101"), "2월 30일은 없는 날짜");
-        assert!(!super::reamended_after("본문 <개정 2027. 2. 29.>", "20260101"), "평년 2월 29일은 없는 날짜");
-        assert!(super::reamended_after("본문 <개정 2028. 2. 29.>", "20260101"), "윤년 2월 29일은 유효");
-        assert!(!super::reamended_after("본문 <개정 2026. 6. 1.>", "20261301"), "공포일이 없는 날짜면 비교 안 함");
+        let reamended_after = |text: &str, prom: &str| {
+            super::reamended_after_counted(text, prom, &mut super::DateSkips::default())
+        };
+        assert!(reamended_after("본문 <개정 2026. 6. 1.>", "20260101"));
+        assert!(!reamended_after("본문 <개정 2026. 13. 1.>", "20260101"), "13월은 없는 날짜");
+        assert!(!reamended_after("본문 <개정 2026. 2. 30.>", "20260101"), "2월 30일은 없는 날짜");
+        assert!(!reamended_after("본문 <개정 2027. 2. 29.>", "20260101"), "평년 2월 29일은 없는 날짜");
+        assert!(reamended_after("본문 <개정 2028. 2. 29.>", "20260101"), "윤년 2월 29일은 유효");
+        assert!(!reamended_after("본문 <개정 2026. 6. 1.>", "20261301"), "공포일이 없는 날짜면 비교 안 함");
         // 2026. 6. 1. 은 가드 없이도 "20260601" > "20261301" = false 라 식별력이 없다.
         // 공포일보다 뒤로 읽히는 유효한 개정일이어야 공포일 가드를 고정한다 (nb-1).
         assert!(
-            !super::reamended_after("본문 <개정 2027. 1. 1.>", "20261301"),
+            !reamended_after("본문 <개정 2027. 1. 1.>", "20261301"),
             "공포일이 없는 날짜면 더 뒤인 유효 개정일도 재개정으로 보지 않는다"
         );
-        assert!(!super::reamended_after("본문 <개정 2025. 12. 31.>", "20260101"), "공포일 이전 개정이 아님");
+        assert!(!reamended_after("본문 <개정 2025. 12. 31.>", "20260101"), "공포일 이전 개정이 아님");
     }
 
     #[test]
