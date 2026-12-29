@@ -549,11 +549,62 @@ fn issue_760_clear_stale_outputs_removes_only_given_paths() {
         run_spec(),
     )
     .unwrap();
-    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]), 2);
+    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]).unwrap(), 2);
     assert!(!pen.exists());
     assert!(!stats.exists());
     assert!(keep.exists(), "이번 단계가 만든 산출물은 건드리면 안 됨");
-    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]), 0, "없는 파일은 세지 않음");
+    assert_eq!(clear_stale_outputs(&o, &["penalty", "penalty-stats"]).unwrap(), 0, "없는 파일은 세지 않음");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #19: 낡은 penalty 산출물을 지우지 못하면 침묵으로 넘기지 않고 오류여야 한다.
+/// (디렉터리가 그 자리에 있으면 `remove_file` 이 실패하고 옛 산출물이 남는다.)
+#[test]
+fn issue_19_clear_stale_outputs_failure_is_not_silent() {
+    let d = tmp_dir("stale_fail");
+    let pen = d.join("penalty.jsonl");
+    std::fs::create_dir_all(&pen).unwrap();
+    let o = opts(
+        &args(&[
+            "--laws",
+            "a",
+            "--out",
+            "o",
+            "--version",
+            "v",
+            "--penalty",
+            &pen.to_string_lossy(),
+        ]),
+        run_spec(),
+    )
+    .unwrap();
+    let err = clear_stale_outputs(&o, &["penalty"]).unwrap_err();
+    assert!(err.contains("penalty.jsonl"), "실패한 경로를 밝혀야 함: {err}");
+    assert!(pen.is_dir(), "지우지 못한 잔류물은 그대로 드러나야 함");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #19: 준용을 건너뛴 실행 뒤 옛 감사 기록을 지우되, 없는 파일은 정상이고
+/// 지우지 못하면 오류이며, 끊어진 심볼릭 링크 잔류물도 지워야 한다.
+#[test]
+fn issue_19_clear_stale_audit_boundaries() {
+    let d = tmp_dir("stale_audit");
+    assert_eq!(clear_stale_audit(&d).unwrap(), false, "없는 감사 파일은 정상");
+    let audit = d.join("junyong_audit.jsonl");
+    std::fs::write(&audit, "{}\n").unwrap();
+    assert_eq!(clear_stale_audit(&d).unwrap(), true);
+    assert!(!audit.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(d.join("gone.jsonl"), &audit).unwrap();
+        assert!(!audit.exists(), "끊어진 링크는 exists() 가 거짓");
+        assert_eq!(clear_stale_audit(&d).unwrap(), true, "끊어진 링크 잔류물도 지워야 함");
+        assert!(audit.symlink_metadata().is_err());
+    }
+    std::fs::create_dir_all(&audit).unwrap();
+    let err = clear_stale_audit(&d).unwrap_err();
+    assert!(err.contains("junyong_audit.jsonl"), "실패한 경로를 밝혀야 함: {err}");
+    assert!(audit.is_dir());
     let _ = std::fs::remove_dir_all(&d);
 }
 
