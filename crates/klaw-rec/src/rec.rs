@@ -461,7 +461,10 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     // 닫힌 균형 괄호 블록 안에서 시작하는 약칭 선언 (#125 BLK-1: 정규식이 블록
     // 스캐너와 같은 문법으로만 매칭하도록 `「법」` 인용과 분리한다).
     let alias_block_rx = ALIAS_BLOCK_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r#"(?s)^\s*[\(（\[［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+        // `이 법에서`(법령 전체 약칭)와 `"모법"`·`"영"` 같은 다른 약칭어도 받는다
+        // (#125 합당 nb-2: `이 법에서`·`"모법"` 미수집). 한정 표기는 종전대로
+        // 조·항·호·목·장·절·관·편만 인정한다.
+        fancy_regex::Regex::new(r#"(?s)^\s*[\(（\[［]\s*이하(?:\s*이\s*(조|항|호|목|장|절|관|편|영|규칙|고시|훈령|예규|지침|법)?에서(?:는)?)?\s*["“'‘「『]?[가-힣]{1,3}["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
     });
     // 약칭 후보는 첫 적중으로 확정하지 않는다 (#22): 조·항·호 한정 약칭은
     // 법령 전체 모법 선언이 아니고, 서로 다른 법의 법령 전체 약칭이 여럿이면
@@ -570,8 +573,8 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     // `「…」` 인용이 이어지면 닫는 괄호가 뒤로 밀린 블록이다 — 블록 전체를
     // 약칭 선언으로 확정하지 않는다 (#125 BLK-2 U5b·U5d·U5e, 인접 변형
     // N17·N19·N20·N22: 접속사·괄호·구두점이 목적 구절 앞에 와도 잡는다).
-    fn alias_block_contaminated(tail: &str) -> bool {
-        tail.contains('「') || purpose_in(tail)
+    fn alias_block_contaminated(tail: &str, alias_block_rx: &fancy_regex::Regex) -> bool {
+        tail.contains('「') || purpose_in(tail, alias_block_rx)
     }
     // 닫히지 않은 괄호로 시작하는 꼬리에서 약칭 선언을 찾는다.
     // 반환: (한정 여부, 선언 끝(`한다|함`) 이후 꼬리). 선행 중첩 여는 괄호도
@@ -626,7 +629,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             if let Some((is_scoped, tail)) = alias_decl_in(blk, alias_block_rx) {
                 // 선언 뒤 블록 안에 목적 구절·다른 인용이 있으면 닫는 괄호가
                 // 뒤로 밀린 블록이라 약칭 선언으로 확정하지 않는다 (#125 BLK-2).
-                if alias_block_contaminated(tail) {
+                if alias_block_contaminated(tail, alias_block_rx) {
                     continue;
                 }
                 if is_scoped {
@@ -651,7 +654,12 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     // 같은 복합명사까지 목적 인용으로 오판하므로 어절 단위 접두만 인정한다.
     // `목적`·`취지` 두 갈래에 같은 후행 규칙을 적용해 무조사·어절 접두
     // 비대칭을 없앤다 (#125 BLK-2). 주어진 위치에서 시작하는지만 본다.
-    fn purpose_phrase_at(rest: &str) -> bool {
+    // 합당 nb-1의 목적 꼬리 `의 목적 하에/아래/범위`, `의 취지대로/상`,
+    // `의 목적(달성)을`도 같은 후행 규칙에 넣는다.
+    // `allow_bare`가 false면 `의`가 붙지 않은 꼴(`목적을`·`취지에`)은 보지
+    // 않는다 — `제5조의 목적을`·`관계 법령의 목적을`의 `목적을`이 어절 경계라서
+    // 걸리는 과잉 제외를 막는다 (#125 blk-1).
+    fn purpose_phrase_at(rest: &str, allow_bare: bool) -> bool {
         let tail: String = rest
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -661,43 +669,107 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             Some(r) => (true, r),
             None => (false, tail.as_str()),
         };
+        if !has_ui && !allow_bare {
+            return false;
+        }
         let follows = |t: &str| -> bool {
+            let t = ["(달성)", "（달성）"]
+                .iter()
+                .find_map(|p| t.strip_prefix(p))
+                .unwrap_or(t);
             (has_ui && t.is_empty())
                 || t.starts_with(['을', '를', '에', '와'])
-                || ["달성", "부합", "구현", "실현", "과취지", "및취지", "와목적", "과목적", "및목적"]
-                    .iter()
-                    .any(|p| t.starts_with(p))
+                || [
+                    "달성", "부합", "구현", "실현", "과취지", "및취지", "와목적", "과목적",
+                    "및목적", "하에", "아래", "범위", "대로", "상",
+                ]
+                .iter()
+                .any(|p| t.starts_with(p))
         };
         let mokjeok = s.strip_prefix("목적").is_some_and(|t| follows(t) || t.starts_with("달성"));
         let chwiji = s.strip_prefix("취지").is_some_and(follows);
         mokjeok || chwiji
     }
-    // 인용 뒤 구간(다음 `「…」` 인용·위임 꼬리 이전)에서 목적 구절이 어디에든
-    // 있는지 본다 (#125 BLK-1·BLK-2). 선행 구두점(전각 포함)·접속 부가절·
-    // 미닫힘 삽입의 형태를 열거하지 않고, 어절 경계마다 purpose_phrase_at을
-    // 시도한다. 어절 경계에서만 보므로 `가목적에` 같은 복합명사 내부는
-    // 목적 구절이 아니다. 구간은 다음 `「…」` 인용 또는 위임·근거 꼬리
-    // (`위임`·`따라`·`따른`·`준용`·`의하`·`적용`) 전까지로 한정해, 운용 조항의
-    // 다른 문장에 있는 목적 구절까지 끌어오지 않는다.
-    fn purpose_in(after: &str) -> bool {
-        let mut end = after.len();
-        if let Some(i) = after.find('「') {
-            end = end.min(i);
-        }
-        for marker in ["위임", "따라", "따른", "준용", "의하", "적용"] {
-            if let Some(i) = after.find(marker) {
-                end = end.min(i);
-            }
-        }
-        let window = &after[..end];
-        let mut at_boundary = true;
-        for (i, ch) in window.char_indices() {
-            if at_boundary && purpose_phrase_at(&window[i..]) {
+    // 창(window) 안에서 인용에 **직접 붙은** 목적 구절을 찾는다 (#125 blk-1).
+    // 창의 왼쪽 끝은 인용 닫는 낫표·약칭 선언 끝(`한다`)·여는 괄호 안 직후다.
+    // - `의 목적…`/`의 취지…`는 `의`가 어절 경계일 때만 잡히므로 `제5조의
+    //   목적`·`관계 법령의 목적`처럼 앞 낱말에 들러붙은 `의`는 걸리지 않는다.
+    // - 무조사 꼴(`목적을`·`취지에`)은 창 시작부터 구두점·연결어만 건넌
+    //   깨끗한 자리에서만 인정한다 — `제5조의 목적을`·`및 관계 법령의 목적을`의
+    //   `목적을`이 어절 경계로 보이는 과잉 제외를 막는다.
+    // 마커 문자열 절단(`적용례`의 `적용`, `이에 의하여`의 `의하`)을 쓰지 않으므로
+    // 합당 nb-1의 마커 부분문자열 우회도 걸리지 않는다.
+    fn purpose_scan(window: &str) -> bool {
+        let mut clean = true;
+        let mut i = 0usize;
+        while i < window.len() {
+            let ch = window[i..].chars().next().unwrap();
+            if purpose_phrase_at(&window[i..], clean) {
                 return true;
             }
-            at_boundary = !ch.is_alphanumeric();
+            if ch.is_alphanumeric() {
+                let mut j = i + ch.len_utf8();
+                while j < window.len() {
+                    let c = window[j..].chars().next().unwrap();
+                    if c.is_alphanumeric() {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !matches!(
+                    &window[i..j],
+                    "그리고" | "및" | "또는" | "내지" | "이하" | "같다" | "같음"
+                ) {
+                    clean = false;
+                }
+                i = j;
+            } else {
+                i += ch.len_utf8();
+            }
         }
         false
+    }
+    // 다음 `「…」` 인용 전까지로 창을 자른다.
+    fn cut_next_quote(s: &str) -> &str {
+        match s.find('「') {
+            Some(i) => &s[..i],
+            None => s,
+        }
+    }
+    // 인용(또는 약칭 선언) 뒤에 직접 붙은 목적 전용 인용인지 본다
+    // (#125 BLK-1·BLK-2·blk-1·합당 nb-1). 닫힌 괄호 블록은 인용에 붙은
+    // 삽입/약칭으로 보고, 약칭 블록이면 선언 뒤 꼬리(지연 닫힘 블록)에서,
+    // 그 밖의 블록이면 블록 안에서 목적 구절을 본다. 닫히지 않은 괄호도
+    // 인용에 붙은 삽입 잡음이므로 그 안에서 본다. 블록 밖에서는 창 시작부터
+    // 직접 이어진 자리에서만 목적 구절을 인정한다.
+    fn purpose_in(after: &str, alias_block_rx: &fancy_regex::Regex) -> bool {
+        let (blocks, rest) = skip_bracket_blocks(after);
+        for blk in &blocks {
+            if let Some((_, tail)) = alias_decl_in(blk, alias_block_rx) {
+                if purpose_scan(cut_next_quote(tail)) {
+                    return true;
+                }
+            }
+            let inner = blk
+                .trim_start()
+                .strip_prefix(['(', '（', '[', '［'])
+                .unwrap_or(blk);
+            let inner = inner
+                .strip_suffix([')', '）', ']', '］'])
+                .unwrap_or(inner);
+            if purpose_scan(cut_next_quote(inner)) {
+                return true;
+            }
+        }
+        if rest.starts_with(['(', '（', '[', '［']) {
+            if let Some((_, tail)) = unclosed_alias(rest, alias_block_rx) {
+                return purpose_scan(cut_next_quote(tail));
+            }
+            let inner = rest.trim_start_matches(['(', '（', '[', '［']);
+            return purpose_scan(cut_next_quote(inner));
+        }
+        purpose_scan(cut_next_quote(rest))
     }
     let mut alias_fams: Vec<String> = Vec::new();
     let mut early_alias_fams: Vec<String> = Vec::new();
@@ -728,7 +800,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                 continue;
             }
             // 제1·2조 목적 전용 문장의 약칭 선언도 모법 근거로 쓰지 않는다.
-            if (1000..3000).contains(&code) && purpose_in(&body[quote.end()..]) {
+            if (1000..3000).contains(&code) && purpose_in(&body[quote.end()..], alias_block_rx) {
                 continue;
             }
             if let Some(m) = c.get(1) {
@@ -757,7 +829,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
                     if !full && scoped {
                         continue;
                     }
-                    if purpose_in(after) {
+                    if purpose_in(after, alias_block_rx) {
                         continue;
                     }
                     let fk = family_key(m.as_str());
