@@ -362,3 +362,56 @@ pub fn law_input_sig(law: &Value) -> String {
     }
     hex
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// #19 후속(NB-3b): `flag_on` 의 거짓 표기 분기(`false`·`no`·`off`·`null`·`none`·
+    /// 수치 0)가 모두 거짓이어야 한다. 분기 하나를 지우면(`"no"` 제외 등) 여기서 죽는다.
+    #[test]
+    fn issue_19_flag_on_false_spelling_words_and_zero_are_off() {
+        for v in [
+            "false", "False", "FALSE", " false ", "no", "No", "NO", " no ", "off", "OFF",
+            " off ", "null", "NULL", "Null", "none", "NONE", "None", "0", "0.0", "-0", "",
+            "   ",
+        ] {
+            assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
+        }
+        assert!(!flag_on(Some(&json!(false))));
+        assert!(!flag_on(Some(&json!(0))));
+        assert!(!flag_on(Some(&json!(0.0))));
+        assert!(!flag_on(Some(&Value::Null)));
+        assert!(!flag_on(None));
+        // 양성 대조: 참 표기·날짜 문자열·배열은 그대로 참.
+        for v in ["true", "True", "TRUE", "1", "yes", "Yes", "2020-01-01"] {
+            assert!(flag_on(Some(&json!(v))), "flag_on({v:?}) 는 참이어야 함");
+        }
+        assert!(flag_on(Some(&json!([2020, 1, 1]))));
+    }
+
+    /// #19 후속(NB-3b): `unit_future`·`art_has_future`·`law_has_future` 가
+    /// `flag_on` 거짓 단어 표기를 하위 단위(항·호·목)와 조 단위 모두에서 거짓으로 본다.
+    #[test]
+    fn issue_19_future_false_spelling_words_are_not_volatile() {
+        for word in ["no", "off", "null", "none", "false", "0"] {
+            let law = json!({
+                "articles": [{"code": 1000, "future": word, "paras": [
+                    {"no": 1, "future": word, "items": [
+                        {"no": 1, "future": word, "subs": [
+                            {"no": 1, "future": word}
+                        ]}
+                    ]}
+                ]}]
+            });
+            assert!(!law_has_future(&law), "future: {word:?} 법령은 volatile 이 아니어야 함");
+            let hit = json!({"no": 1, "future": word});
+            assert!(!unit_future(&hit), "unit_future({word:?})");
+        }
+        let true_law = json!({"articles": [{"code": 1000, "paras": [
+            {"no": 1, "items": [{"no": 1, "subs": [{"no": 1, "future": "no"}, {"no": 2, "future": "yes"}]}]}
+        ]}]});
+        assert!(law_has_future(&true_law), "참 표기 future 는 volatile");
+    }
+}

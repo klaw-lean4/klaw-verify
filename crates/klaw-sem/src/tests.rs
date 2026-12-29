@@ -1072,3 +1072,63 @@ fn issue_19_gpu_prewarm_skips_future_subunits_and_keeps_current_siblings() {
     assert_eq!(all_texts.len(), 4);
     assert_eq!(all_items.len(), 7);
 }
+
+/// #19 후속(NB-1, M-H): `collect_cleaned_units_for_gpu` 의 조 단위 `art_future` 가드.
+/// 조 단위 `future: true` 조문은 본문·항·호가 모두 프리웜에서 빠지고, 거짓 표기
+/// (`"false"`·`"no"`) 현행 조문은 그대로 수집돼야 한다.
+#[test]
+fn issue_19_gpu_prewarm_skips_article_level_future_and_keeps_current() {
+    let mut law = json!({
+        "id": "G19A",
+        "articles": [
+            {
+                "code": 1000,
+                "future": true,
+                "text": "제1조(목적) 미래 시행 조문 본문",
+                "paras": [{"no": 1, "text": "미래 시행 조문의 항 본문", "items": [
+                    {"no": 1, "text": "1. 미래 시행 조문의 호", "subs": []}
+                ]}]
+            },
+            {
+                "code": 2000,
+                "text": "제2조(목적) 현행 조문 본문",
+                "paras": [{"no": 1, "text": "현행 조문의 항 본문", "items": []}]
+            },
+            {
+                "code": 3000,
+                "future": "false",
+                "text": "제3조(목적) 거짓 표기 현행 조문 본문",
+                "paras": [{"no": 1, "future": "no", "text": "거짓 표기 현행 항 본문", "items": []}]
+            }
+        ]
+    });
+    let mut texts = Vec::new();
+    let mut items = Vec::new();
+    collect_cleaned_units_for_gpu(&law, &mut texts, &mut items);
+    assert_eq!(
+        texts,
+        vec![
+            ksem_front::clean("제2조(목적) 현행 조문 본문", true),
+            ksem_front::clean("현행 조문의 항 본문", false),
+            ksem_front::clean("제3조(목적) 거짓 표기 현행 조문 본문", true),
+            ksem_front::clean("거짓 표기 현행 항 본문", false),
+        ],
+        "조 단위 future: true 조문은 본문·항 모두 프리웜에서 빠져야 함"
+    );
+    assert!(
+        items.is_empty(),
+        "조 단위 future: true 조문의 호는 프리웜에 수집되면 안 됨: {items:?}"
+    );
+
+    // 양성 대조: 조 단위 future 를 거짓으로 전환하면 본문·항·호가 모두 수집된다.
+    law["articles"][0]["future"] = json!(false);
+    let mut all_texts = Vec::new();
+    let mut all_items = Vec::new();
+    collect_cleaned_units_for_gpu(&law, &mut all_texts, &mut all_items);
+    assert_eq!(all_texts.len(), 6, "조 단위 future 해제 시 본문 4 + 미래 조문 본문·항 2");
+    assert_eq!(
+        all_items,
+        vec![ksem_front::clean("1. 미래 시행 조문의 호", false)],
+        "조 단위 future 해제 시 미래 조문의 호가 수집돼야 함"
+    );
+}
