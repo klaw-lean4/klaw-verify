@@ -5939,6 +5939,26 @@ fn detc_targets(
     Ok(out)
 }
 
+/// 이미 결함으로 낸 대상과 같은 대상인지 본다 (#24).
+/// 중복 제거 표시는 검사를 통과해 결함을 낸 뒤에만 남긴다. 검사 전에 표시하면
+/// 미래 시한·구판 문구 조건으로 건너뛴 대상 뒤의 같은 대상이 침묵으로 사라진다.
+/// 항·호 대상을 낸 뒤의 조 전체 대상도 같은 조의 중복 결함이라 막는다.
+fn already_emitted(
+    emitted: &HashSet<(usize, Code, i64, Code)>,
+    key: &(usize, Code, i64, Code),
+) -> bool {
+    if emitted.contains(key) {
+        return true;
+    }
+    let whole = (key.0, key.1.clone(), 0, Code::S(0));
+    if emitted.contains(&whole) {
+        return true;
+    }
+    key.2 == 0
+        && key.3 == Code::S(0)
+        && emitted.iter().any(|e| e.0 == key.0 && e.1 == key.1)
+}
+
 pub(crate) fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
     if para == 0 && *item == Code::S(0) {
         return false;
@@ -6142,18 +6162,15 @@ fn detc_bytes_inner(
         fget("종국일자")
     });
     let cases_set: HashSet<&str> = case_no_rx().find_iter(&case).map(|m| m.as_str()).collect();
-    let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut out = vec![];
     for (ruling, targets) in detc_targets(&jumun, ck, acc.as_deref_mut())? {
         for t in targets {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
-            let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
-            if done.contains(&key) || emitted.contains(&key) || emitted.contains(&whole) {
+            if already_emitted(&emitted, &key) {
                 continue;
             }
-            done.insert(key.clone());
             let arts_vec = match acc.as_deref_mut() {
                 Some(a) => a.probe_arts(ck, &l.id, &t.code),
                 None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
@@ -6223,7 +6240,16 @@ fn detc_bytes_inner(
                     "종국일자 없음, 결정 뒤 개정 여부 모름".to_string()
                 };
                 format!("헌재 {case} 위헌결정 대상 {lab}가 현행 원문에 아직 있다 ({note}){extra}")
-            } else if !deadline.is_empty() && deadline.as_str() < snapshot {
+            } else if deadline.is_empty() {
+                // 시한이 없거나 시한 표기를 못 읽은 헌법불합치를 버리면 대상이
+                // 침묵으로 사라진다 (#24). 미래 시한과 달리 경과 여부를 알 수
+                // 없으므로 시한 미확인으로 드러내 사람이 확인하게 한다.
+                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 미확인, {lab}가 현행 원문에 있다{extra}");
+                if after {
+                    m += &format!(" (종국 {decided} 뒤 {mark} {amended})");
+                }
+                m
+            } else if deadline.as_str() < snapshot {
                 let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {lab}가 현행 원문에 있다{extra}");
                 if after {
                     m += &format!(" (종국 {decided} 뒤 {mark} {amended})");
@@ -7686,18 +7712,15 @@ fn prec_bytes_inner(
         )?);
     }
 
-    let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut out = Vec::new();
     for (ruling, targets) in all_groups {
         for t in targets {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
-            let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
-            if done.contains(&key) || emitted.contains(&key) || emitted.contains(&whole) {
+            if already_emitted(&emitted, &key) {
                 continue;
             }
-            done.insert(key.clone());
             let arts_vec = match acc.as_deref_mut() {
                 Some(a) => a.probe_arts(ck, &l.id, &t.code),
                 None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
@@ -8678,7 +8701,7 @@ mod tests {
         );
 
         // 종단 대조: 년월일 시한이 지난 헌법불합치는 결함으로 나오고,
-        // 아직 지나지 않았거나 달력에 없는 시한은 결함이 되지 않는다.
+        // 아직 지나지 않은 시한은 결함이 아니며, 달력에 없는 시한은 시한 미확인으로 드러난다.
         let law_in: LawIn = serde_json::from_value(serde_json::json!({
             "id": "L24", "name": "시한시험법", "effective": "20200101",
             "articles": [{"code": 2000, "text": "제2조(시험) 시험을 한다.",
@@ -8706,7 +8729,10 @@ mod tests {
         assert_eq!(past[0]["deadline"], "20251231");
         assert_eq!(past[0]["ruling"], "헌법불합치");
         assert!(run("future.xml", "2027년 12월 31일까지 개선입법을 하여야 한다.").is_empty());
-        assert!(run("invalid.xml", "2025. 13. 40.까지 개선입법을 하여야 한다.").is_empty());
+        // 달력에 없는 시한은 못 읽은 시한이라 시한 미확인 결함으로 드러난다 (#24).
+        let invalid = run("invalid.xml", "2025. 13. 40.까지 개선입법을 하여야 한다.");
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert_eq!(invalid[0]["deadline"], "");
 
         // #140 NB-2: `까지의`·`까지에`·`까지인` 등 관형격·격조사 결합은 시한이 아니며,
         // 보조사 `까지는`·`까지도`·`까지만` 은 시한으로 인정한다.
@@ -8780,22 +8806,21 @@ mod tests {
         assert_eq!(same_sent[0]["deadline"], "20250930");
 
         // #140 NB-1b: 무기한 헌법불합치 뒤 다른 주문 항 번호(`2.`)나 `각하`·`기각` 문장의 날짜가 귀속되면 안 된다 (P5).
-        assert!(
-            run_jumun(
+        // 무기한 자체는 시한 미확인 결함 1건으로 드러나되 시한은 빈 값이어야 한다 (#24).
+        for (name, jumun) in [
+            (
                 "item2_dismiss.xml",
-                "<p>1. 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>2. 청구인이 2025년 12월 31일까지 제기한 심판청구를 각하한다.</p>"
-            )
-            .is_empty(),
-            "2항 각하 주문의 날짜가 1항 무기한 헌법불합치 시한으로 귀속되면 안 된다"
-        );
-        assert!(
-            run_jumun(
+                "<p>1. 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>2. 청구인이 2025년 12월 31일까지 제기한 심판청구를 각하한다.</p>",
+            ),
+            (
                 "unnumbered_reject.xml",
-                "<p>시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>청구인이 2025년 12월 31일까지 한 나머지 심판청구를 기각한다.</p>"
-            )
-            .is_empty(),
-            "기각 주문 문장의 날짜가 앞선 무기한 헌법불합치 시한으로 귀속되면 안 된다"
-        );
+                "<p>시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>청구인이 2025년 12월 31일까지 한 나머지 심판청구를 기각한다.</p>",
+            ),
+        ] {
+            let f = run_jumun(name, jumun);
+            assert_eq!(f.len(), 1, "{name}: {f:?}");
+            assert_eq!(f[0]["deadline"], "", "{name}: {f:?}");
+        }
         // 양성 대조(P3): 같은 1항 안의 후속 시한 문장은 정상 결합되고 뒤이은 2항 기각은 영향을 주지 않는다.
         let p3_ok = run_jumun(
             "item1_carry_then_item2.xml",
@@ -8887,22 +8912,21 @@ mod tests {
         );
 
         // #160 NB-1: `가.`/`나.`·`(1)`/`(2)` 주문 항도 숫자 항처럼 시한 폴백 연결을 끊는다.
-        assert!(
-            run_jumun(
+        // 무기한 자체는 시한 미확인 결함 1건으로 드러나되 시한은 빈 값이어야 한다 (#24).
+        for (name, jumun) in [
+            (
                 "mok_item_contamination.xml",
-                "<p>가. 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>나. 시한시험법 제2조는 2025년 12월 31일까지 적용되는 범위에서 헌법에 위반되지 아니한다.</p>"
-            )
-            .is_empty(),
-            "나항 합헌 주문의 날짜가 가항 무기한 헌법불합치 시한으로 귀속되면 안 된다"
-        );
-        assert!(
-            run_jumun(
+                "<p>가. 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>나. 시한시험법 제2조는 2025년 12월 31일까지 적용되는 범위에서 헌법에 위반되지 아니한다.</p>",
+            ),
+            (
                 "paren_item_contamination.xml",
-                "<p>(1) 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>(2) 청구인이 2025년 12월 31일까지 제기한 심판청구를 각하한다.</p>"
-            )
-            .is_empty(),
-            "(2)항 각하 주문의 날짜가 (1)항 무기한 헌법불합치 시한으로 귀속되면 안 된다"
-        );
+                "<p>(1) 시한시험법 제2조는 헌법에 합치되지 아니한다.</p><p>(2) 청구인이 2025년 12월 31일까지 제기한 심판청구를 각하한다.</p>",
+            ),
+        ] {
+            let f = run_jumun(name, jumun);
+            assert_eq!(f.len(), 1, "{name}: {f:?}");
+            assert_eq!(f[0]["deadline"], "", "{name}: {f:?}");
+        }
 
         // #160 NB-2: 괄호 연혁 마스킹을 단위 수준에서 고정한다(`detc_mask` 우회 시 실패).
         assert_eq!(
@@ -10012,6 +10036,99 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24 §5: 시한을 못 읽은 헌법불합치는 결함 없이 버려지면 안 되고,
+    /// 중복 제거 표시는 검사 전에 넣으면 안 된다. 처음 대상이 미래 시한·구판
+    /// 문구 조건으로 건너뛰어져도 뒤의 같은 대상은 다시 검사해야 하며,
+    /// 항 대상 뒤의 조 전체 대상은 중복 결함이 되면 안 된다.
+    #[test]
+    fn issue_24_detc_no_deadline_fault_and_dedup_after_check() {
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24", "name": "시한시험법", "effective": "20200101",
+            "articles": [{"code": 2000, "text": "제2조(시험) 시험을 한다.",
+                "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]}]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let run = |jumun: &str| {
+            let xml = format!(
+                "<DetcService><사건번호>2024헌바24</사건번호><종국일자>20240601</종국일자>\
+                 <주문>{jumun}</주문></DetcService>"
+            );
+            detc_bytes_tracked(&ck, "t.xml", xml.as_bytes(), "20260101")
+                .unwrap()
+                .0
+                .faults
+        };
+        // 양성: 시한이 없으면 시한 미확인 결함으로 드러난다 (침묵 소실 금지).
+        let no_dl = run("<p>시한시험법 제2조는 헌법에 합치되지 아니한다.</p>");
+        assert_eq!(no_dl.len(), 1, "{no_dl:?}");
+        assert_eq!(no_dl[0]["ruling"], "헌법불합치");
+        assert_eq!(no_dl[0]["deadline"], "");
+        assert!(
+            no_dl[0]["msg"].as_str().unwrap().contains("시한 미확인"),
+            "{no_dl:?}"
+        );
+        // 달력에 없는 시한 표기도 못 읽은 시한이라 같은 방식으로 드러난다.
+        let bad_dl = run(
+            "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2025. 13. 40.까지 개선입법을 하여야 한다.</p>",
+        );
+        assert_eq!(bad_dl.len(), 1, "{bad_dl:?}");
+        assert_eq!(bad_dl[0]["deadline"], "");
+        // 음성 대조: 미래 시한은 아직 결함이 아니고, 합헌은 결함이 아니다.
+        assert!(run(
+            "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2027년 12월 31일까지 개선입법을 하여야 한다.</p>"
+        )
+        .is_empty());
+        assert!(run("<p>시한시험법 제2조는 헌법에 위반되지 아니한다.</p>").is_empty());
+        // 양성 대조: 지난 시한은 기존대로 시한을 실어 결함이 된다.
+        let past = run(
+            "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2025년 12월 31일까지 개선입법을 하여야 한다.</p>",
+        );
+        assert_eq!(past.len(), 1, "{past:?}");
+        assert_eq!(past[0]["deadline"], "20251231");
+        // 중복 제거 선행 금지: 미래 시한으로 건너뛴 대상 뒤의 위헌 대상은 살아야 한다.
+        let skip_then = run(
+            "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2027년 12월 31일까지 개선입법을 하여야 한다.</p>\
+             <p>시한시험법 제2조는 헌법에 위반된다.</p>",
+        );
+        assert_eq!(skip_then.len(), 1, "{skip_then:?}");
+        assert_eq!(skip_then[0]["ruling"], "위헌");
+        // 항 대상 뒤 조 전체 대상, 조 전체 뒤 항 대상 모두 결함 1건이다.
+        let para_whole = run(
+            "<p>시한시험법 제2조제1항은 헌법에 위반된다.</p><p>시한시험법 제2조는 헌법에 위반된다.</p>",
+        );
+        assert_eq!(para_whole.len(), 1, "{para_whole:?}");
+        let whole_para = run(
+            "<p>시한시험법 제2조는 헌법에 위반된다.</p><p>시한시험법 제2조제1항은 헌법에 위반된다.</p>",
+        );
+        assert_eq!(whole_para.len(), 1, "{whole_para:?}");
+        // prec 도 같은 중복 규칙: 항 대상 뒤 조 전체 대상은 중복 결함이 아니다.
+        let mk = |v: serde_json::Value| {
+            let lin: LawIn = serde_json::from_value(v).unwrap();
+            compact_law(lin, "20260101", true).unwrap()
+        };
+        let parent = mk(serde_json::json!({
+            "id": "001000", "name": "가시험법", "kind": "법률",
+            "effective": "20240101", "base_date": "20240101",
+            "articles": [{"code": 10000, "text": "제10조(위임) 세부 기준은 대통령령으로 정한다.", "paras": []}]
+        }));
+        let decree = mk(serde_json::json!({
+            "id": "002000", "name": "가시험법 시행령", "kind": "대통령령",
+            "effective": "20240101", "base_date": "20240101",
+            "articles": [{"code": 5000, "text": "제5조(한도)", "paras": [
+                {"no": 1, "text": "① 신청 한도는 과세표준 외 가산금까지 포함한다.", "items": []}]}]
+        }));
+        let pck = Checker::new(vec![parent, decree], "20260101".into());
+        let pxml = "<PrecService><사건번호>2024두1</사건번호><선고일자>20250601</선고일자>\
+            <법원명>대법원</법원명><판결요지>가시험법 시행령 제5조 제1항은 모법인 가시험법 제10조의 \
+            위임범위를 벗어나 무효이다. 가시험법 시행령 제5조는 모법인 가시험법 제10조의 \
+            위임범위를 벗어나 무효이다.</판결요지></PrecService>";
+        let (po, _) = prec_bytes_tracked(&pck, "p.xml", pxml.as_bytes()).unwrap();
+        assert_eq!(po.faults.len(), 1, "{:?}", po.faults);
+        assert_eq!(po.faults[0]["para"], 1);
     }
 
     #[test]
