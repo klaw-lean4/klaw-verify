@@ -98,6 +98,46 @@ pub fn flag_on(v: Option<&Value>) -> bool {
     }
 }
 
+/// 단위(조·항·호·목) 하나의 미래 시행 여부. 거짓 표기 문자열은 `flag_on` 기준을 따른다.
+pub fn unit_future(v: &Value) -> bool {
+    flag_on(v.get("future"))
+}
+
+/// 조 또는 그 하위 단위(항·호·목) 중 하나라도 미래 시행인지 (#19).
+/// 조 단위 `future`만 보면 하위 단위 미래 규범이 분석 행으로 새고
+/// `volatile` 판정에서도 빠져 캐시에 굳는다. 모양이 깨진 하위 목록은
+/// 분석 단계의 형검증이 오류로 드러내므로 여기서는 배열만 순회한다.
+pub fn art_has_future(art: &Value) -> bool {
+    if unit_future(art) {
+        return true;
+    }
+    let Some(paras) = art.get("paras").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    paras.iter().any(|para| {
+        unit_future(para)
+            || para
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(|items| {
+                    items.iter().any(|it| {
+                        unit_future(it)
+                            || it
+                                .get("subs")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|subs| subs.iter().any(unit_future))
+                    })
+                })
+    })
+}
+
+/// 법령 안에 미래 시행 단위(조·항·호·목)가 하나라도 있는지 (#19).
+pub fn law_has_future(law: &Value) -> bool {
+    law.get("articles")
+        .and_then(|a| a.as_array())
+        .is_some_and(|arts| arts.iter().any(art_has_future))
+}
+
 /// `d[k]` (KeyError)
 pub fn req<'a>(d: &'a Value, k: &str) -> R<&'a Value> {
     d.get(k).ok_or_else(|| format!("KeyError: '{k}'"))

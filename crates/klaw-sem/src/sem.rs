@@ -301,7 +301,7 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
         return true;
     };
     for para in paras {
-        if flag_on(para.get("deleted")) {
+        if flag_on(para.get("deleted")) || klaw_rec::util::unit_future(para) {
             continue;
         }
         let Some(pt) = para.get("text").and_then(|v| v.as_str()) else {
@@ -324,7 +324,8 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
                 return true;
             };
             let t = ksem_front::clean(itext, false);
-            let ideleted = flag_on(it.get("deleted")) || t == "삭제";
+            let ideleted =
+                flag_on(it.get("deleted")) || klaw_rec::util::unit_future(it) || t == "삭제";
             if !ideleted && !t.is_empty() {
                 if unit_may_be_affected_by_delta(itext, filter)
                     || unit_may_be_affected_by_delta(&t, filter)
@@ -344,6 +345,7 @@ pub fn article_may_be_affected_by_delta(art: &Value, filter: &ksem_front::DeltaR
                         };
                         let st = ksem_front::clean(stext, false);
                         if !flag_on(sub.get("deleted"))
+                            && !klaw_rec::util::unit_future(sub)
                             && !st.is_empty()
                             && st != "삭제"
                             && (unit_may_be_affected_by_delta(stext, filter)
@@ -2081,7 +2083,7 @@ pub fn sem_article_with_ctx(
         return Ok(out);
     }
     for para in paras {
-        if flag_on(para.get("deleted")) {
+        if flag_on(para.get("deleted")) || klaw_rec::util::unit_future(para) {
             continue;
         }
         let pt = text_of(para)?;
@@ -2099,7 +2101,8 @@ pub fn sem_article_with_ctx(
             let itext = text_of(it)?;
             let t = ksem_front::clean(itext, false);
             // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
-            let ideleted = flag_on(it.get("deleted")) || t == "삭제";
+            let ideleted =
+                flag_on(it.get("deleted")) || klaw_rec::util::unit_future(it) || t == "삭제";
             if !ideleted && !t.is_empty() {
                 let cached = analyze_item_cached_with_ctx(&t, ctx)?;
                 let mut r = cached.1.clone();
@@ -2120,7 +2123,11 @@ pub fn sem_article_with_ctx(
             for sub in subs {
                 let stext = text_of(sub)?;
                 let t = ksem_front::clean(stext, false);
-                if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
+                if !flag_on(sub.get("deleted"))
+                    && !klaw_rec::util::unit_future(sub)
+                    && !t.is_empty()
+                    && t != "삭제"
+                {
                     let cached = analyze_item_cached_with_ctx(&t, ctx)?;
                     let mut r = cached.1.clone();
                     if let Some(o) = r.as_object_mut() {
@@ -2315,7 +2322,7 @@ pub fn sem_law_incremental_with_ctx(
         let csig = art_content_sig(id, art);
         let ssig = art_input_sig(id, pos, art);
         let code = art.get("code").cloned().unwrap_or_else(|| Value::from(0));
-        let fut = art_future(art);
+        let fut = klaw_rec::util::art_has_future(art);
         let (n_rows, dep_flags, used_hash) =
             if let Some(cached_rows) = prev_arts.and_then(|m| m.get(&csig)) {
                 reused_arts += 1;
@@ -2340,12 +2347,10 @@ pub fn sem_law_incremental_with_ctx(
     Ok((out, arts_meta, reused_arts, parsed_arts))
 }
 
-/// `volatile = any(x.get("future") for x in law["articles"])`
+/// 미래 시행 단위(조·항·호·목)가 하나라도 있는 법령인지 (#19).
+/// 하위 단위 `future`를 빼면 미래 규범이 든 법령이 레코드 캐시에 굳는다.
 pub fn volatile(law: &Value) -> bool {
-    law.get("articles")
-        .and_then(|a| a.as_array())
-        .map(|a| a.iter().any(art_future))
-        .unwrap_or(false)
+    klaw_rec::util::law_has_future(law)
 }
 
 enum SemCacheState {
@@ -5061,6 +5066,57 @@ mod tests {
         assert!(!volatile(&mk(json!("false"))));
         let rows = sem_law(&mk(json!("true"))).expect("sem_law no_sem=true");
         assert!(rows.is_empty(), "`no_sem: \"true\"` 조문은 분석에서 빠져야 함");
+    }
+
+    /// #19 잔여: `future`는 조에서만 봐서 항·호·목의 미래 규범이 분석 행으로
+    /// 새고 `volatile` 판정에서도 빠져 캐시에 굳을 수 있었다.
+    #[test]
+    fn issue_19_subunit_future_units_are_excluded_and_volatile() {
+        let law = json!({
+            "id": "F19S", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "text": "시장은 계획을 수립하여야 한다.", "items": [
+                    {"no": 1, "text": "1. 현행 호", "subs": []},
+                    {"no": 2, "future": true, "text": "2. 미래 호", "subs": [
+                        {"no": 1, "text": "가. 미래 호의 목"}
+                    ]},
+                    {"no": 3, "text": "3. 현행 호", "subs": [
+                        {"no": 1, "future": "true", "text": "가. 미래 목"},
+                        {"no": 2, "future": "false", "text": "나. 현행 목"}
+                    ]}
+                ]},
+                {"no": 2, "future": true, "text": "시장은 미래 계획을 수립하여야 한다.", "items": [
+                    {"no": 1, "text": "1. 미래 항의 호", "subs": []}
+                ]}
+            ]}]
+        });
+        assert!(volatile(&law), "하위 단위 future 법령은 volatile이어야 함");
+        let rows = sem_law(&law).expect("sem_law subunit future");
+        let coords: Vec<(i64, i64, i64)> = rows.iter().map(|r| (
+            r["para"].as_i64().unwrap(), r["item"].as_i64().unwrap(), r["mok"].as_i64().unwrap()
+        )).collect();
+        assert!(coords.contains(&(1, 0, 0)), "현행 항 행 유지: {coords:?}");
+        assert!(coords.contains(&(1, 1, 0)), "현행 호 행 유지: {coords:?}");
+        assert!(coords.contains(&(1, 3, 2)), "future:\"false\" 목 행 유지: {coords:?}");
+        assert!(!coords.iter().any(|c| c.0 == 2), "미래 항 행 누수: {coords:?}");
+        assert!(!coords.contains(&(1, 2, 0)), "미래 호 행 누수: {coords:?}");
+        assert!(!coords.contains(&(1, 2, 1)), "미래 호의 목 행 누수: {coords:?}");
+        assert!(!coords.contains(&(1, 3, 1)), "미래 목 행 누수: {coords:?}");
+        let law2 = json!({
+            "id": "F19S2", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "future": "false", "text": "시장은 계획을 수립하여야 한다.", "items": []}
+            ]}]
+        });
+        assert!(!volatile(&law2));
+        assert!(!sem_law(&law2).expect("sem_law false future").is_empty());
+        // 모양이 깨진 하위 목록은 volatile 순회가 건너뛰어도 분석 형검증이
+        // 명시 오류로 드러내 침묵 통과하지 않는다.
+        let law3 = json!({
+            "id": "F19S3", "sha256": "x",
+            "articles": [{"code": 1000, "text": "", "paras": "not_a_list"}]
+        });
+        assert!(sem_law(&law3).is_err());
     }
 
     #[test]

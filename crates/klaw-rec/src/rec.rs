@@ -209,7 +209,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 type_name(art)
             ));
         }
-        if truthy(art.get("deleted")) || truthy(art.get("future")) {
+        if truthy(art.get("deleted")) || crate::util::unit_future(art) {
             continue;
         }
         let code = gi(art, "code")?;
@@ -229,7 +229,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                     type_name(p)
                 ));
             }
-            if truthy(p.get("deleted")) {
+            if truthy(p.get("deleted")) || crate::util::unit_future(p) {
                 continue;
             }
             // 모양 검증은 적중 판정보다 먼저 한다: 항·호 본문이 위임 표현에 맞아도
@@ -256,7 +256,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 hit = Some((pt, pos));
             } else {
                 'outer: for it in ga(p, "items")? {
-                    if truthy(it.get("deleted")) {
+                    if truthy(it.get("deleted")) || crate::util::unit_future(it) {
                         continue;
                     }
                     let itt = gs_or(it, "text")?;
@@ -265,7 +265,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                         break 'outer;
                     }
                     for sub in ga(it, "subs")? {
-                        if truthy(sub.get("deleted")) {
+                        if truthy(sub.get("deleted")) || crate::util::unit_future(sub) {
                             continue;
                         }
                         let st = gs_or(sub, "text")?;
@@ -2356,6 +2356,27 @@ mod tests {
         ] {
             assert!(extract_ord_deleg_law(&ok).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn issue_19_ord_deleg_skips_subunit_future() {
+        // #19: 미래 항·호·목의 조례 위임이 현행 위임 근거로 새면 안 된다.
+        let law = json!({
+            "id": "L19F", "name": "시험법", "kind": "법률",
+            "articles": [{"code": 1000, "text": "", "paras": [
+                {"no": 1, "future": true, "text": "세부 사항은 조례로 정한다.", "items": []},
+                {"no": 2, "text": "", "items": [
+                    {"no": 1, "future": true, "text": "세부 사항은 조례로 정한다.", "subs": []},
+                    {"no": 2, "text": "", "subs": [
+                        {"no": 1, "future": "true", "text": "세부 사항은 조례로 정한다."}
+                    ]}
+                ]},
+                {"no": 3, "future": "false", "text": "세부 사항은 조례로 정한다.", "items": []}
+            ]}]
+        });
+        let rows = extract_ord_deleg_law(&law).unwrap();
+        let paras: Vec<i64> = rows.iter().map(|(_, _, p, _)| *p).collect();
+        assert_eq!(paras, vec![3], "현행(future:\"false\") 항만 남아야 함");
     }
 
     #[test]

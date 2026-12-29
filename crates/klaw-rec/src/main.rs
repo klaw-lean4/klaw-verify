@@ -720,11 +720,7 @@ fn main() {
                 if let (Some(rd), Some(ver), Some(st), Some(recs)) = (rec_dir, &rec_ver, &o.st, &o.recs) {
                     let lid = text::py_str(&o.id);
                     // volatile(시행 전 조문 있음) 법령은 본 경로처럼 레코드 캐시를 쓰지 않는다.
-                    let vol = law
-                        .get("articles")
-                        .and_then(|a| a.as_array())
-                        .map(|a| a.iter().any(|x| klaw_rec::util::flag_on(x.get("future"))))
-                        .unwrap_or(false);
+                    let vol = klaw_rec::util::law_has_future(law);
                     if !vol && rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
                         let r = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(|cs| {
                             recpkl::write_rec(rd, ver, law, cs.clone(), st, recs)?;

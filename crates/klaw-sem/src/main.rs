@@ -347,7 +347,7 @@ fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &m
             continue;
         };
         for para in paras {
-            if sem::flag_on(para.get("deleted")) {
+            if sem::flag_on(para.get("deleted")) || klaw_rec::util::unit_future(para) {
                 continue;
             }
             if let Some(pt) = para.get("text").and_then(|v| v.as_str()) {
@@ -362,7 +362,8 @@ fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &m
                 continue;
             };
             for it in it_arr {
-                let mut ideleted = sem::flag_on(it.get("deleted"));
+                let mut ideleted =
+                    sem::flag_on(it.get("deleted")) || klaw_rec::util::unit_future(it);
                 if let Some(it_text) = it.get("text").and_then(|v| v.as_str()) {
                     let t = ksem_front::clean(it_text, false);
                     if t == "삭제" {
@@ -379,7 +380,7 @@ fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &m
                     continue;
                 };
                 for sub in subs {
-                    if sem::flag_on(sub.get("deleted")) {
+                    if sem::flag_on(sub.get("deleted")) || klaw_rec::util::unit_future(sub) {
                         continue;
                     }
                     if let Some(stext) = sub.get("text").and_then(|v| v.as_str()) {
