@@ -1065,8 +1065,8 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let row = |item: i64, years: i64| {
-            serde_json::json!({
+        let row_opt = |item: Option<Value>, years: i64| {
+            let mut v = serde_json::json!({
                 "fam": "임기시험법",
                 "subj": "심의위원회 위원",
                 "act": "임기",
@@ -1075,7 +1075,6 @@ mod tests {
                 "level": 1,
                 "art": 5000,
                 "para": 1,
-                "item": item,
                 "lo": [years, 1],
                 "hi": [years, 1],
                 "lo_open": false,
@@ -1088,11 +1087,19 @@ mod tests {
                 "ext": false,
                 "readings": 1,
                 "text": "심의위원회 위원의 임기를 정한다."
-            })
+            });
+            if let Some(it) = item {
+                v.as_object_mut().unwrap().insert("item".into(), it);
+            }
+            v
         };
+        let row = |item: i64, years: i64| row_opt(Some(serde_json::json!(item)), years);
+        let row_no_item = |years: i64| row_opt(None, years);
+        let row_null_item = |years: i64| row_opt(Some(Value::Null), years);
         let run = |name: &str, rows: &[Value]| -> u64 {
             let p = dir.join(name);
-            std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            let body: String = rows.iter().map(|r| format!("{r}\n")).collect();
+            std::fs::write(&p, body).unwrap();
             let mut buf = Vec::new();
             check_qty_shard(&p.to_string_lossy(), &mut buf)
         };
@@ -1104,6 +1111,108 @@ mod tests {
         assert_eq!(run("qty-item-neg2.jsonl", &[row(1000, 2), row(2000, 2)]), 0);
         // 음성 3: 호 없는(0) 레코드끼리는 같은 위치로 건너뛴다
         assert_eq!(run("qty-item-neg3.jsonl", &[row(0, 2), row(0, 3)]), 0);
+
+        // NB-1: 대표 중복 제거 열쇠에 item_num 고정 (같은 구간의 다른 호가 대표 하나로 접히지 않음)
+        assert_eq!(
+            run(
+                "qty-item-dedup3-fwd.jsonl",
+                &[row(1000, 2), row(2000, 2), row(1000, 3)],
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-dedup3-rev.jsonl",
+                &[row(1000, 3), row(2000, 2), row(1000, 2)],
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-dedup3-three-items.jsonl",
+                &[row(1000, 3), row(2000, 2), row(3000, 2)],
+            ),
+            2
+        );
+        assert_eq!(
+            run(
+                "qty-item-dedup3-branch.jsonl",
+                &[row(1001, 2), row(1002, 2), row(1001, 3)],
+            ),
+            1
+        );
+
+        // NB-2a: 가지 호(제1호의1 vs 제1호의2, 본호 vs 가지 호) 양성 및 같은 가지 호 음성 대조
+        assert_eq!(
+            run("qty-item-branch-pos.jsonl", &[row(1001, 2), row(1002, 3)]),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-main-vs-branch-pos.jsonl",
+                &[row(1000, 2), row(1001, 3)],
+            ),
+            1
+        );
+        assert_eq!(
+            run("qty-item-branch-neg.jsonl", &[row(1001, 2), row(1001, 3)]),
+            0
+        );
+
+        // NB-2b: 호 없음(0 · 키 누락 · null) 대 숫자 호 양성 및 호 없음 표현 간 동치 음성 대조
+        assert_eq!(
+            run("qty-item-zero-vs-num.jsonl", &[row(0, 2), row(1000, 3)]),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-missing-vs-num.jsonl",
+                &[row_no_item(2), row(1000, 3)],
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-null-vs-num.jsonl",
+                &[row_null_item(2), row(1000, 3)],
+            ),
+            1
+        );
+        assert_eq!(
+            run(
+                "qty-item-missing-neg.jsonl",
+                &[row_no_item(2), row_no_item(3)],
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                "qty-item-null-neg.jsonl",
+                &[row_null_item(2), row_null_item(3)],
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                "qty-item-missing-vs-zero-neg.jsonl",
+                &[row_no_item(2), row(0, 3)],
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                "qty-item-null-vs-zero-neg.jsonl",
+                &[row_null_item(2), row(0, 3)],
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                "qty-item-missing-vs-null-neg.jsonl",
+                &[row_no_item(2), row_null_item(3)],
+            ),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
