@@ -209,7 +209,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 type_name(art)
             ));
         }
-        if truthy(art.get("deleted")) || crate::util::unit_future(art) {
+        if flag_on(art.get("deleted")) || crate::util::unit_future(art) {
             continue;
         }
         let code = gi(art, "code")?;
@@ -229,7 +229,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                     type_name(p)
                 ));
             }
-            if truthy(p.get("deleted")) || crate::util::unit_future(p) {
+            if flag_on(p.get("deleted")) || crate::util::unit_future(p) {
                 continue;
             }
             // 모양 검증은 적중 판정보다 먼저 한다: 항·호 본문이 위임 표현에 맞아도
@@ -256,7 +256,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 hit = Some((pt, pos));
             } else {
                 'outer: for it in ga(p, "items")? {
-                    if truthy(it.get("deleted")) || crate::util::unit_future(it) {
+                    if flag_on(it.get("deleted")) || crate::util::unit_future(it) {
                         continue;
                     }
                     let itt = gs_or(it, "text")?;
@@ -265,7 +265,7 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                         break 'outer;
                     }
                     for sub in ga(it, "subs")? {
-                        if truthy(sub.get("deleted")) || crate::util::unit_future(sub) {
+                        if flag_on(sub.get("deleted")) || crate::util::unit_future(sub) {
                             continue;
                         }
                         let st = gs_or(sub, "text")?;
@@ -808,14 +808,14 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     let mut early_alias_fams: Vec<String> = Vec::new();
     let mut cands: Vec<String> = Vec::new();
     for a in arts {
-        if truthy(a.get("deleted")) {
+        if flag_on(a.get("deleted")) {
             continue;
         }
         let code = a.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         let mut body = a.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if let Some(ps) = a.get("paras").and_then(|v| v.as_array()) {
             for p in ps {
-                if !truthy(p.get("deleted")) {
+                if !flag_on(p.get("deleted")) {
                     if let Some(pt) = p.get("text").and_then(|v| v.as_str()) {
                         body.push(' ');
                         body.push_str(pt);
@@ -2736,6 +2736,76 @@ mod tests {
             .map(|(_, a, p, _)| (a, p))
             .collect();
         assert_eq!(coords, vec![(1000, 0), (1000, 1), (2000, 1)]);
+    }
+
+    #[test]
+    fn issue_19_ord_deleg_deleted_false_spellings_are_not_deleted() {
+        // #19 후속(NB-2): `deleted` 를 truthy 로 읽으면 `"false"`·`"no"`·`"0"` 이
+        // 참이 되어 현행 조·항·호·목의 조례 위임이 빠진다. `future` 와 같은 `flag_on`
+        // 기준을 네 단위 모두에서 고정하고, 참 표기(`true`·`"true"`)만 제외되는지 본다.
+        let law = json!({
+            "id": "L19DEL", "name": "시험법", "kind": "법률",
+            "articles": [
+                {"code": 1000, "deleted": "false", "text": "기준은 조례로 정한다.", "paras": []},
+                {"code": 2000, "deleted": true, "text": "미삭제 기준은 조례로 정한다.", "paras": []},
+                {"code": 3000, "text": "", "paras": [
+                    {"no": 1, "deleted": "no", "text": "절차는 조례로 정한다.", "items": []},
+                    {"no": 2, "deleted": true, "text": "삭제 절차는 조례로 정한다.", "items": []}
+                ]},
+                {"code": 4000, "text": "", "paras": [
+                    {"no": 1, "text": "", "items": [
+                        {"no": 1, "deleted": "0", "text": "1. 세부 사항은 조례로 정한다.", "subs": []},
+                        {"no": 2, "deleted": "true", "text": "2. 삭제 세부 사항은 조례로 정한다.", "subs": []}
+                    ]}
+                ]},
+                {"code": 5000, "text": "", "paras": [
+                    {"no": 1, "text": "", "items": [
+                        {"no": 1, "text": "", "subs": [
+                            {"no": 1, "deleted": "no", "text": "가. 세부 사항은 조례로 정한다."},
+                            {"no": 2, "deleted": true, "text": "나. 삭제 세부 사항은 조례로 정한다."}
+                        ]}
+                    ]}
+                ]}
+            ]
+        });
+        let coords: Vec<(i64, i64)> = extract_ord_deleg_law(&law)
+            .unwrap()
+            .into_iter()
+            .map(|(_, a, p, _)| (a, p))
+            .collect();
+        assert_eq!(
+            coords,
+            vec![(1000, 0), (3000, 1), (4000, 1), (5000, 1)],
+            "거짓 deleted 표기 단위만 남고 참 표기 단위는 빠져야 함"
+        );
+    }
+
+    #[test]
+    fn issue_19_infer_nonstandard_fam_deleted_false_spellings_are_not_deleted() {
+        // #19 후속(NB-2): infer_nonstandard_fam 의 조·항 `deleted` 도 같은 `flag_on` 기준.
+        let art_body = "이 조는 「국가공무원법」(이하 \"법\"이라 한다)에 따른다.";
+        let arts = vec![json!({"code": 1000, "deleted": "false", "text": art_body, "paras": []})];
+        assert_eq!(
+            infer_nonstandard_fam(&arts, None).as_deref(),
+            Some("국가공무원법"),
+            "deleted: \"false\" 조문의 약칭 선언이 배제되면 안 됨"
+        );
+        let arts_deleted = vec![json!({"code": 1000, "deleted": true, "text": art_body, "paras": []})];
+        assert_eq!(infer_nonstandard_fam(&arts_deleted, None), None, "deleted: true 조문은 제외");
+
+        let para_body = "이 조는 「지방공무원법」(이하 \"법\"이라 한다)에 따른다.";
+        let para_arts = vec![json!({"code": 1000, "text": "", "paras": [
+            {"no": 1, "deleted": "no", "text": para_body}
+        ]})];
+        assert_eq!(
+            infer_nonstandard_fam(&para_arts, None).as_deref(),
+            Some("지방공무원법"),
+            "deleted: \"no\" 항의 약칭 선언이 배제되면 안 됨"
+        );
+        let para_deleted = vec![json!({"code": 1000, "text": "", "paras": [
+            {"no": 1, "deleted": true, "text": para_body}
+        ]})];
+        assert_eq!(infer_nonstandard_fam(&para_deleted, None), None, "deleted: true 항은 제외");
     }
 
     #[test]

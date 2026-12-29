@@ -2741,7 +2741,8 @@ pub struct Env<'a> {
     pub chains: Option<&'a Map<String, Value>>,
     pub knp: Option<&'a KnpTable>,
     pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
-    /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
+    /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo) 중 volatile(미래 시행 단위 있음)이
+    /// 아닌 법령의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다 (#19 후속 NB-3a)
     pub rec: Option<RecOut<'a>>,
     /// 워커 분석 시점에 벌칙·과태료 후보를 함께 계산해 `run_penalty` 의 사후 재스캔을 생략한다 (#36).
     pub compute_penalty: bool,
@@ -3537,7 +3538,10 @@ fn work_inner_with_ctx(
     let t_out = std::time::Instant::now();
     if !has_custom_table {
         if let Some(r) = &env.rec {
-            if r.todo.contains(&id) {
+            // #19 후속(NB-3a): volatile(조·항·호·목 어디든 future) 법령은 레코드 캐시에
+            // 쓰지 않는다. 읽기 경로(:3179)의 `!vol` 과 대칭을 맞춰, 미래 규범 레코드가
+            // 캐시에 굳는 경로 자체를 없앤다.
+            if !vol && r.todo.contains(&id) {
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
                 klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
             }
@@ -5041,7 +5045,8 @@ mod tests {
     #[test]
     fn issue_19_false_spelling_flags_are_not_true() {
         for v in [
-            "false", "False", "FALSE", " false ", "0", "0.0", "no", "No", "off", "",
+            "false", "False", "FALSE", " false ", "0", "0.0", "no", "No", "off", "null",
+            "None", "none", "",
         ] {
             assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
         }
@@ -5240,6 +5245,130 @@ mod tests {
         assert!(!article_may_be_affected_by_delta(&art_sub, &flt));
         art_sub["paras"][0]["items"][0]["subs"][0]["future"] = json!("0");
         assert!(article_may_be_affected_by_delta(&art_sub, &flt));
+    }
+
+    #[test]
+    fn issue_19_sem_article_excludes_article_level_future_and_keeps_false_spelling() {
+        // #19 후속(NB-1): sem_article 의 조 단위 future 가드도 고정한다.
+        // 조 단위 future:true 조문은 본문이 있어도 행을 내지 않고, 거짓 표기는 현행으로 분석된다.
+        let mut law = json!({
+            "id": "A19", "sha256": "x",
+            "articles": [
+                {"code": 1000, "future": true, "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []},
+                {"code": 2000, "text": "제2조(의무) 시장은 시설현황을 보고하여야 한다.", "paras": []}
+            ]
+        });
+        let rows = sem_law(&law).expect("sem_law article future");
+        let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
+        assert!(arts.iter().all(|&a| a == 2000), "미래 시행 조문 행이 새면 안 됨: {arts:?}");
+        assert!(!rows.is_empty(), "현행 조문 행은 남아야 함");
+        // 양성 대조: 조 단위 future 를 거짓 표기로 바꾸면 현행으로 분석된다.
+        for off in [json!(false), json!("false"), json!("no")] {
+            law["articles"][0]["future"] = off;
+            let rows = sem_law(&law).expect("sem_law article false future");
+            let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
+            assert!(arts.contains(&1000), "조 단위 future 거짓 표기는 현행으로 분석돼야 함: {arts:?}");
+        }
+        // 참 표기 문자열은 다시 제외된다.
+        law["articles"][0]["future"] = json!("true");
+        let rows = sem_law(&law).expect("sem_law article true future");
+        let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
+        assert!(!arts.contains(&1000), "조 단위 future: \"true\" 조문은 제외돼야 함: {arts:?}");
+    }
+
+    #[test]
+    fn issue_19_delta_filter_ignores_article_future_and_matches_when_current() {
+        // #19 후속(NB-1, M-G): 조 단위 `future` 도 ΔR 재분석 대상에서 빼야 한다.
+        // 조 단위 `art_future` 가드를 지우면 아래 음성 케이스가 참을 내어 죽는다.
+        let old_snap = ksem_front::RuleTableSnapshot::from_json_pair(
+            None,
+            Some(r#"{"version":1,"nouns":[],"substitutions":[]}"#),
+        )
+        .unwrap();
+        let new_snap = ksem_front::RuleTableSnapshot::from_json_pair(
+            None,
+            Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#),
+        )
+        .unwrap();
+        let flt = ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap);
+        assert!(!flt.is_empty());
+
+        // 조 단위 future:true → 본문이 ΔR 토큰을 포함해도 재분석 대상 아님
+        let mut art_future_true = json!({
+            "code": 1000, "future": true,
+            "text": "시장은 특례점검을 실시하여야 한다.", "paras": []
+        });
+        assert!(!article_may_be_affected_by_delta(&art_future_true, &flt));
+        // 양성 대조: future 를 거짓 표기로 바꾸면 즉시 적중한다.
+        for off in [json!(false), json!("false"), json!("no"), json!("0")] {
+            art_future_true["future"] = off;
+            assert!(
+                article_may_be_affected_by_delta(&art_future_true, &flt),
+                "조 단위 future 거짓 표기는 ΔR 적중이어야 함"
+            );
+        }
+        // 거짓 표기 `"no"` 조도 적중하고, 참 표기 `"true"` 조는 다시 제외된다.
+        let art_no = json!({
+            "code": 1000, "future": "no",
+            "text": "시장은 특례점검을 실시하여야 한다.", "paras": []
+        });
+        assert!(article_may_be_affected_by_delta(&art_no, &flt));
+        let art_true_str = json!({
+            "code": 1000, "future": "true",
+            "text": "시장은 특례점검을 실시하여야 한다.", "paras": []
+        });
+        assert!(!article_may_be_affected_by_delta(&art_true_str, &flt));
+    }
+
+    #[test]
+    fn issue_19_sem_rec_cache_skips_volatile_law_and_writes_current() {
+        // #19 후속(NB-3a): klaw-sem 의 레코드 캐시 쓰기 경로에도 volatile 게이트를 건다.
+        // 하위 단위 future 만 있는 법령도 레코드 캐시에 쓰이면 안 되고(음성),
+        // `future` 거짓 표기 현행 법령은 그대로 쓰여야 한다(양성 대조).
+        let dir = tmp_dir("issue19_rec_volatile");
+        let sem_dir = dir.join("sem");
+        let rec_dir = sem_dir.join("_rec");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+
+        let volatile_law = json!({
+            "id": "V19", "name": "시험법", "kind": "법률", "sha256": "sha_v19",
+            "articles": [{"code": 1000, "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": [
+                {"no": 1, "future": true, "text": "시장은 특례점검을 실시하여야 한다.", "items": []}
+            ]}]
+        });
+        let current_law = json!({
+            "id": "C19", "name": "시험법", "kind": "법률", "sha256": "sha_c19",
+            "articles": [{"code": 1000, "future": "false", "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": [
+                {"no": 1, "future": "no", "text": "시장은 정기점검을 실시하여야 한다.", "items": []}
+            ]}]
+        });
+        let rec_ver = klaw_rec::recpkl::P::Int(1);
+        let mut todo = HashSet::new();
+        todo.insert("V19".to_string());
+        todo.insert("C19".to_string());
+        let env = Env {
+            sem_dir: &sem_dir,
+            version: "test-v1",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo }),
+            compute_penalty: false,
+        };
+        let wv = worker(&volatile_law, &env);
+        assert!(wv.err.is_none(), "volatile law err: {:?}", wv.err);
+        let wc = worker(&current_law, &env);
+        assert!(wc.err.is_none(), "current law err: {:?}", wc.err);
+        assert!(
+            !klaw_rec::recpkl::rec_path(&rec_dir, "V19").exists(),
+            "하위 단위 future 법령은 sem/_rec 에 쓰이면 안 됨"
+        );
+        assert!(
+            klaw_rec::recpkl::rec_path(&rec_dir, "C19").exists(),
+            "future 거짓 표기 현행 법령은 sem/_rec 에 쓰여야 함"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
