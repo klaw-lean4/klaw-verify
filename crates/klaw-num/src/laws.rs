@@ -217,7 +217,7 @@ fn i_of(v: Option<&Value>, what: &str) -> i64 {
     }
 }
 
-/// 파이썬 truthiness. 숫자는 0 만 거짓이다(#754). 조문의 `deleted`·`future`·`no_sem` 에 쓴다.
+/// 파이썬 truthiness. 숫자는 0 만 거짓이다(#754). `flag_on` 이 문자열이 아닌 입력의 폴백으로 쓴다.
 /// 예전에는 글자에서 `-`·`0`·`.` 만 지워 참거짓을 봐서 `0e10`·`0.0e5` 가 참이 됐다.
 fn truthy(v: Option<&Value>) -> bool {
     match v {
@@ -227,6 +227,36 @@ fn truthy(v: Option<&Value>) -> bool {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// 표지 칸(`deleted`·`future`·`no_sem`)의 참 판정. 기준은 `klaw_rec::util::flag_on`
+/// 하나로 통일한다 (#760, #19, #149 NB-A): 거짓 표기 문자열(`"False"`·`" false "`·`"0"`·
+/// `"no"`·`"off"`·`"null"`·`"none"`)을 참으로 읽으면 삭제·시행 전·별표 자리가 거꾸로
+/// 뒤집힌다. 생산자는 불리언이나 날짜 배열을 쓰며, 그 밖의 비어 있지 않은 문자열
+/// (참 표기·날짜 문자열 등)은 기존대로 참이다. 문자열이 아닌 입력은 `truthy` 그대로다.
+fn flag_on(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return false;
+            }
+            if t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("null")
+                || t.eq_ignore_ascii_case("none")
+            {
+                return false;
+            }
+            // "0"·"0.0" 같은 수치 0 문자열은 거짓, "1" 등은 참.
+            if let Ok(n) = t.parse::<f64>() {
+                return n != 0.0;
+            }
+            true
+        }
+        other => truthy(other),
     }
 }
 
@@ -410,9 +440,9 @@ impl Law {
                 );
                 continue;
             }
-            let deleted = truthy(a.get("deleted"));
-            let future = truthy(a.get("future"));
-            let no_sem = truthy(a.get("no_sem"));
+            let deleted = flag_on(a.get("deleted"));
+            let future = flag_on(a.get("future"));
+            let no_sem = flag_on(a.get("no_sem"));
             let own_name = own_name_of(a.get("own_name"), "조");
             // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다. #840: 시행 전(future)·no_sem 조도,
             // #20: 기준 법령이 따로 있는 own_name(삼단비교) 조도 현행 범위가 아니다.
@@ -488,13 +518,13 @@ impl Law {
                 let no = i_of(p.get("no"), "항 번호");
                 if !deleted
                     && !skeleton_skip
-                    && !truthy(p.get("deleted"))
+                    && !flag_on(p.get("deleted"))
                     && !seen_paras.insert(no)
                     && dup_paras.insert((code, no))
                 {
                     eprintln!("경고: 법령 {} ({:?}) 조 {} 의 항 번호가 중복된다: {}", id, name, code, no);
                 }
-                if truthy(p.get("deleted")) {
+                if flag_on(p.get("deleted")) {
                     if !cand_deleted_paras.contains(&no) {
                         cand_deleted_paras.push(no);
                     }
@@ -508,7 +538,7 @@ impl Law {
                 .collect();
             let non_live_fine_paras: Vec<i64> = raw_paras.iter().filter_map(|p| {
                 let has_deleted_child = arr(p.get("items"), "항 items").iter().any(|it| {
-                    truthy(it.get("deleted")) || arr(it.get("subs"), "호 subs").iter().any(|s| truthy(s.get("deleted")))
+                    flag_on(it.get("deleted")) || arr(it.get("subs"), "호 subs").iter().any(|s| flag_on(s.get("deleted")))
                 });
                 has_deleted_child.then(|| i_of(p.get("no"), "항 번호"))
             }).collect();
@@ -536,7 +566,7 @@ impl Law {
             for p in raw_paras {
                 let pno = i_of(p.get("no"), "항 번호");
                 let ptext = s_of(p.get("text"), "항 text");
-                let pdel = truthy(p.get("deleted"));
+                let pdel = flag_on(p.get("deleted"));
                 let mut items = Vec::new();
                 let mut skipped_empty_header = 0usize;
                 let mut seen_items: HashSet<i64> = HashSet::new();
@@ -547,10 +577,10 @@ impl Law {
                         .iter()
                         .map(|s| Sub {
                             text: s_of(s.get("text"), "목 text"),
-                            deleted: truthy(s.get("deleted")),
+                            deleted: flag_on(s.get("deleted")),
                         })
                         .collect();
-                    let idel = truthy(it.get("deleted"));
+                    let idel = flag_on(it.get("deleted"));
                     // #964: 행정규칙 조문 본문을 줄머리 번호로 나눌 때 첫 호 앞 머리말 조각이
                     // `no: 0`, 빈 text·subs 인 호로 들어온다. 이는 호가 아니라 머리말 자리이므로
                     // 첫 자리에서만 건너뛴다. 첫 자리가 아니거나 삭제 표시가 있는 빈 `no: 0` 호와
@@ -1227,7 +1257,7 @@ mod level_tests {
 
     /// #2 validNB-1: `klaw-num` 정체성 참거짓 칸(`context`·`old_version`)은 다른 세 크레이트처럼
     /// JSON true/false 만 받는다. null·누락은 거짓, 문자열 `"false"`·숫자는 판정을 뒤집지 않고 멈춘다.
-    /// 조문의 `deleted`·`future`·`no_sem` 은 #754 파이썬 참거짓을 그대로 유지한다.
+    /// 조문의 `deleted`·`future`·`no_sem` 은 `flag_on` 계약으로 읽는다 (#19, #149 NB-A).
     #[test]
     fn identity_flags_reject_string_false_and_numbers() {
         let mut v = unit_json();
@@ -1259,5 +1289,217 @@ mod level_tests {
             let r = std::panic::catch_unwind(|| Law::from_value(&bad));
             assert!(r.is_err(), "정체성 칸 {key}={val} 가 오류 없이 접혔다");
         }
+    }
+}
+
+#[cfg(test)]
+mod issue_149_nb_a_tests {
+    use super::{flag_on, units, Law};
+    use serde_json::{json, Value};
+
+    fn base_law(articles: Value) -> Value {
+        json!({"id": "L149", "name": "시험법", "kind": "법률", "annexes": [], "articles": articles})
+    }
+
+    /// #149 NB-A: `flag_on` 이 거짓 표기 문자열과 수치 0 문자열을 모두 거짓으로 보고,
+    /// 참 표기·날짜 문자열·불리언·배열은 기존대로 참으로 본다 (INV-10 양성/음성 대조).
+    #[test]
+    fn issue_149_flag_on_false_spellings_are_off_and_true_spellings_are_on() {
+        for v in [
+            "false", "False", "FALSE", " false ", "no", "No", "NO", " no ", "off", "OFF",
+            " off ", "null", "NULL", "Null", "none", "NONE", "None", "0", "0.0", "-0", "",
+            "   ",
+        ] {
+            assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
+        }
+        assert!(!flag_on(None));
+        assert!(!flag_on(Some(&Value::Null)));
+        assert!(!flag_on(Some(&json!(false))));
+        assert!(!flag_on(Some(&json!(0))));
+        assert!(!flag_on(Some(&json!(0.0))));
+        assert!(!flag_on(Some(&json!([]))));
+        for v in ["true", "True", "TRUE", "1", "yes", "Yes", "2027-01-01"] {
+            assert!(flag_on(Some(&json!(v))), "flag_on({v:?}) 는 참이어야 함");
+        }
+        assert!(flag_on(Some(&json!(true))));
+        assert!(flag_on(Some(&json!(1))));
+        assert!(flag_on(Some(&json!([2027, 1, 1]))));
+    }
+
+    /// #149 NB-A: 조 표지 `deleted`·`future`·`no_sem` 의 거짓 표기 문자열은 참으로 읽지 않는다.
+    /// 예전에는 raw `truthy` 였으므로 비어 있지 않은 `"false"`·`"no"`·`"0"` 이 조를 삭제·시행 전·
+    /// 별표 자리로 만들어 `codes_sorted` 와 `units` 에서 조를 통째로 뺐다.
+    #[test]
+    fn issue_149_article_deleted_future_no_sem_false_spellings_are_not_flags() {
+        for (key, val) in [
+            ("deleted", "false"),
+            ("deleted", "no"),
+            ("deleted", "0"),
+            ("deleted", " off "),
+            ("deleted", "null"),
+            ("deleted", "none"),
+            ("deleted", ""),
+            ("future", "False"),
+            ("future", "no"),
+            ("future", "0.0"),
+            ("future", "NULL"),
+            ("no_sem", "none"),
+            ("no_sem", "0"),
+        ] {
+            let mut art = json!({"code": 1000, "text": "제1조 현행 본문", "paras": []});
+            art[key] = json!(val);
+            let law = Law::from_value(&base_law(json!([art])));
+            let a = &law.articles[0];
+            assert!(
+                !a.deleted && !a.future && !a.no_sem,
+                "{key}={val:?} 는 거짓 표기다: deleted={} future={} no_sem={}",
+                a.deleted,
+                a.future,
+                a.no_sem
+            );
+            assert_eq!(law.codes_sorted, vec![1000], "{key}={val:?} 조가 범위에서 빠졌다");
+            let got: Vec<(i64, i64, i64)> = units(&law).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+            assert_eq!(got, vec![(1000, 0, 0)], "{key}={val:?} 조 단위가 빠졌다");
+        }
+        // 양성 대조: 참 표기(문자열·불리언·수치 1·날짜 문자열)는 그대로 표지가 켜진다.
+        for (key, val) in [
+            ("deleted", json!(true)),
+            ("deleted", json!("true")),
+            ("deleted", json!("1")),
+            ("deleted", json!("yes")),
+            ("deleted", json!(1)),
+            ("future", json!(true)),
+            ("future", json!("true")),
+            ("future", json!("2027-01-01")),
+            ("future", json!(1)),
+            ("no_sem", json!(true)),
+            ("no_sem", json!("TRUE")),
+        ] {
+            let mut art = json!({"code": 1000, "text": "제1조 현행 본문", "paras": []});
+            art[key] = val.clone();
+            let law = Law::from_value(&base_law(json!([art])));
+            assert!(law.codes_sorted.is_empty(), "{key}={val} 조가 범위에 남았다");
+            assert!(units(&law).is_empty(), "{key}={val} 조 단위가 남았다");
+            assert!(!law.art_live(&law.articles[0]), "{key}={val} 조가 현행으로 남았다");
+        }
+    }
+
+    /// #149 NB-A: 항·호·목의 `deleted` 거짓 표기 문자열은 삭제로 읽지 않는다(사이트 4곳:
+    /// 중복 항 판정, `deleted_paras`, `non_live_fine_paras`, `Para`/`Item`/`Sub` 필드).
+    /// 예전 `truthy` 는 `"false"`·`"no"`·`"0"` 을 삭제로 뒤집어 항·호·목을 숨기고
+    /// `non_live_fine_paras` 에 엉뚱한 항을 넣었다.
+    #[test]
+    fn issue_149_para_item_sub_deleted_false_spellings_stay_live() {
+        let law = Law::from_value(&base_law(json!([{
+            "code": 1000, "text": "제1조 본문", "paras": [
+                {"no": 1, "text": "항 하나", "deleted": "false", "items": [
+                    {"no": 1001, "text": "호 하나", "deleted": " no ", "subs": [
+                        {"no": 1, "text": "목 하나", "deleted": "0"}
+                    ]}
+                ]}
+            ]
+        }])));
+        let a = &law.articles[0];
+        let p = &a.paras[0];
+        let it = &p.items[0];
+        let sb = &it.subs[0];
+        assert!(!p.deleted && !it.deleted && !sb.deleted, "거짓 표기 문자열이 삭제로 읽혔다");
+        assert!(a.deleted_paras.is_empty(), "{:?}", a.deleted_paras);
+        assert!(a.non_live_fine_paras.is_empty(), "{:?}", a.non_live_fine_paras);
+        let got: Vec<(i64, i64, i64)> = units(&law).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+        assert_eq!(got, vec![(1000, 0, 0), (1000, 1, 0), (1000, 1, 1001)]);
+        let item_text = units(&law).into_iter().find(|(_, p, i, _)| *p == 1 && *i == 1001).map(|(_, _, _, t)| t).unwrap();
+        assert!(item_text.contains("호 하나") && item_text.contains("목 하나"), "{item_text}");
+
+        // 양성 대조 (항 삭제): 참 표기면 항이 살아 있지 않고 `deleted_paras` 에 남는다.
+        for d in [json!(true), json!("true"), json!("1")] {
+            let law = Law::from_value(&base_law(json!([{
+                "code": 1000, "text": "제1조 본문", "paras": [
+                    {"no": 1, "text": "항 하나", "deleted": d, "items": []}
+                ]
+            }])));
+            let a = &law.articles[0];
+            assert!(a.paras[0].deleted, "{d} 항 삭제가 꺼졌다");
+            assert_eq!(a.deleted_paras, vec![1], "{d}");
+            assert!(!law.para_live(a, &a.paras[0]), "{d}");
+            let got: Vec<(i64, i64, i64)> = units(&law).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+            assert_eq!(got, vec![(1000, 0, 0)], "{d}: {got:?}");
+        }
+        // 양성 대조 (호 삭제): 참 표기면 호가 빠지고 그 항이 `non_live_fine_paras` 에 들어간다.
+        for d in [json!(true), json!("true"), json!("1")] {
+            let law = Law::from_value(&base_law(json!([{
+                "code": 1000, "text": "제1조 본문", "paras": [
+                    {"no": 1, "text": "항 하나", "items": [
+                        {"no": 1001, "text": "호 하나", "deleted": d, "subs": []}
+                    ]}
+                ]
+            }])));
+            let a = &law.articles[0];
+            assert!(a.paras[0].items[0].deleted, "{d} 호 삭제가 꺼졌다");
+            assert_eq!(a.non_live_fine_paras, vec![1], "{d}");
+            assert!(!law.item_live(a, &a.paras[0], &a.paras[0].items[0]), "{d}");
+            let got: Vec<(i64, i64, i64)> = units(&law).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
+            assert_eq!(got, vec![(1000, 0, 0), (1000, 1, 0)], "{d}: {got:?}");
+        }
+        // 양성 대조 (목 삭제): 참 표기면 목이 빠지고 그 항이 `non_live_fine_paras` 에 들어간다.
+        for d in [json!(true), json!("true"), json!("yes")] {
+            let law = Law::from_value(&base_law(json!([{
+                "code": 1000, "text": "제1조 본문", "paras": [
+                    {"no": 1, "text": "항 하나", "items": [
+                        {"no": 1001, "text": "호 하나", "subs": [
+                            {"no": 1, "text": "목 하나", "deleted": d}
+                        ]}
+                    ]}
+                ]
+            }])));
+            let a = &law.articles[0];
+            assert!(a.paras[0].items[0].subs[0].deleted, "{d} 목 삭제가 꺼졌다");
+            assert_eq!(a.non_live_fine_paras, vec![1], "{d}");
+            let u = units(&law);
+            let item_text = u.iter().find(|(_, p, i, _)| *p == 1 && *i == 1001).map(|(_, _, _, t)| t.clone()).unwrap();
+            assert!(item_text.contains("호 하나") && !item_text.contains("목 하나"), "{d}: {item_text}");
+        }
+    }
+
+    /// #149 NB-A: 삭제 거짓 표기 항·호 사본은 중복 번호(`dup_paras`·`dup_items`) 판정에 참여한다.
+    /// 예전에는 `"false"`·`"0"` 사본이 삭제로 읽혀 중복이 조용히 빠졌다.
+    #[test]
+    fn issue_149_duplicate_para_and_item_with_false_spelling_are_counted() {
+        // 중복 항: 같은 항 번호 사본 하나가 `deleted: "false"` 거짓 표기다.
+        let law = Law::from_value(&base_law(json!([{
+            "code": 1000, "text": "제1조 본문", "paras": [
+                {"no": 1, "text": "첫 항", "items": []},
+                {"no": 1, "text": "둘째 항", "deleted": "false", "items": []}
+            ]
+        }])));
+        assert!(law.dup_paras.contains(&(1000, 1)), "{:?}", law.dup_paras);
+        // 중복 호: 같은 항 안의 같은 호 번호 사본 하나가 `deleted: "0"` 거짓 표기다.
+        let law = Law::from_value(&base_law(json!([{
+            "code": 1000, "text": "제1조 본문", "paras": [
+                {"no": 1, "text": "첫 항", "items": [
+                    {"no": 1001, "text": "첫 호", "subs": []},
+                    {"no": 1001, "text": "둘째 호", "deleted": "0", "subs": []}
+                ]}
+            ]
+        }])));
+        assert!(law.dup_items.contains(&(1000, 1, 1001)), "{:?}", law.dup_items);
+
+        // 양성 대조: 삭제 참 표기 사본은 중복으로 세지 않는다.
+        let law = Law::from_value(&base_law(json!([{
+            "code": 1000, "text": "제1조 본문", "paras": [
+                {"no": 1, "text": "첫 항", "items": []},
+                {"no": 1, "text": "둘째 항", "deleted": true, "items": []}
+            ]
+        }])));
+        assert!(law.dup_paras.is_empty(), "{:?}", law.dup_paras);
+        let law = Law::from_value(&base_law(json!([{
+            "code": 1000, "text": "제1조 본문", "paras": [
+                {"no": 1, "text": "첫 항", "items": [
+                    {"no": 1001, "text": "첫 호", "subs": []},
+                    {"no": 1001, "text": "둘째 호", "deleted": "true", "subs": []}
+                ]}
+            ]
+        }])));
+        assert!(law.dup_items.is_empty(), "{:?}", law.dup_items);
     }
 }
