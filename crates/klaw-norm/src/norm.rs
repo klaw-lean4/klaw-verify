@@ -108,6 +108,11 @@ fn art_parts(m: &regex::Captures) -> (i128, i128, i128) {
     let sub = m.get(2).map_or(0, |g| p(g.as_str()));
     assert!(main >= 1, "조·호 주번호가 1 미만이다: {main}");
     assert!(sub < 1000, "조·호 가지번호가 코드 자리(1000)를 넘는다: {sub}");
+    // `제1조의0`은 가지번호 0이라 `제1조`와 같은 코드로 접힌다.
+    assert!(
+        m.get(2).is_none() || sub >= 1,
+        "조·호 가지번호가 1 미만이다: {sub}"
+    );
     let code = main
         .checked_mul(1000)
         .and_then(|a| a.checked_add(sub))
@@ -130,18 +135,25 @@ fn range_mid_codes(
     if !rx().range_sep.is_match(sep) {
         return Vec::new();
     }
-    if ps == 0 && sub == 0 && main > pm {
-        assert!(
-            main - pm <= RANGE_EXPAND_MAX,
-            "범위 전개 상한({RANGE_EXPAND_MAX})을 넘는 조·호 범위다: {pm}부터 {main}까지"
-        );
-        return ((pm + 1)..main).map(|n| n * 1000).collect();
-    }
-    if pm == main && sub > ps {
+    // 역방향 범위는 오타성 인용이다. 끝점만 남겨 침묵으로 접지 않는다.
+    assert!(
+        (main, sub) >= (pm, ps),
+        "역방향 조·호 범위다: {pm}의{ps}부터 {main}의{sub}까지"
+    );
+    if pm == main {
         // 가지번호는 art_parts 에서 1000 미만으로 검증돼 폭이 상한을 넘을 수 없다.
         return ((ps + 1)..sub).map(|b| pm * 1000 + b).collect();
     }
-    Vec::new()
+    assert!(
+        main - pm <= RANGE_EXPAND_MAX,
+        "범위 전개 상한({RANGE_EXPAND_MAX})을 넘는 조·호 범위다: {pm}부터 {main}까지"
+    );
+    // 가지번호↔주번호 혼합 끝점(제1조의2부터 제3조까지)도 중간 주번호와
+    // 끝점 가지번호 앞 코드를 전개한다. 시작 주번호의 뒤 가지번호와 중간
+    // 주번호의 가지번호는 존재 여부를 알 수 없어 열거하지 않는다.
+    let mut out: Vec<i128> = ((pm + 1)..main).map(|n| n * 1000).collect();
+    out.extend((0..sub).map(|b| main * 1000 + b));
+    out
 }
 
 /// 인용 문자열에서 모든 조 코드와 `제A조부터 제B조까지` 범위 안의 조 코드를 전개해 돌려준다 (#555).
@@ -172,6 +184,9 @@ fn extract_para_nums(t: &str) -> Vec<i128> {
             .unwrap_or_else(|_| panic!("항 번호가 i128 범위를 넘는다: {}", &m[1]));
         assert!(n >= 1, "항 번호가 1 미만이다: {n}");
         if let Some((pe, pn)) = prev {
+            if r.range_sep.is_match(&t[pe..gm.start()]) {
+                assert!(n >= pn, "역방향 항 범위다: {pn}부터 {n}까지");
+            }
             if r.range_sep.is_match(&t[pe..gm.start()]) && n > pn {
                 assert!(
                     n - pn <= RANGE_EXPAND_MAX,
@@ -2346,6 +2361,41 @@ mod tests {
         // 대조: 범위 밖 단위는 들어가지 않는다.
         assert!(!arts.contains(&301_000));
         assert!(!extract_item_codes("제1호의1부터 제1호의3까지").contains(&1004));
+    }
+
+    #[test]
+    fn mixed_branch_main_ranges_expand_middle_main_codes() {
+        // 가지번호↔주번호 혼합 끝점도 중간 주번호를 빠뜨리지 않는다.
+        assert_eq!(
+            extract_art_codes("제1조의2부터 제3조까지"),
+            vec![1002, 2000, 3000]
+        );
+        assert_eq!(
+            extract_art_codes("제1조부터 제3조의2까지"),
+            vec![1000, 2000, 3000, 3001, 3002]
+        );
+        assert_eq!(
+            extract_item_codes("제1호의2부터 제3호까지"),
+            vec![1002, 2000, 3000]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "역방향 조·호 범위다")]
+    fn reversed_range_is_not_folded_to_endpoints() {
+        let _ = extract_art_codes("제5조부터 제1조까지");
+    }
+
+    #[test]
+    #[should_panic(expected = "역방향 항 범위다")]
+    fn reversed_para_range_is_not_folded_to_endpoints() {
+        let _ = extract_para_nums("제5항부터 제1항까지");
+    }
+
+    #[test]
+    #[should_panic(expected = "가지번호가 1 미만이다")]
+    fn branch_zero_is_not_folded_to_main_code() {
+        let _ = extract_art_codes("제1조의0");
     }
 
     #[test]
