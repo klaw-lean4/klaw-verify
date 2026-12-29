@@ -1557,9 +1557,11 @@ fn absorb_stats_blob_into_totals(
 ) -> Result<(), String> {
     let st_val: Value = serde_json::from_slice(&blob.st_json_bytes)
         .map_err(|e| format!("segpack st json: {e}"))?;
+    // st.expired 와 blob 의 expired_counts 는 같은 수의 두 사본이다. 어긋나면
+    // 손상·혼합 캐시이므로 침묵으로 한쪽만 세지 않는다 (#19).
+    klaw_sem::total::check_st_expired(&st_val, &blob.expired_counts)?;
     total.absorb(&st_val)?;
-    const EXP_NAMES: [&str; 5] = ["norm", "qty", "def", "deadline", "typing"];
-    for (nm, &nx) in EXP_NAMES.iter().zip(blob.expired_counts.iter()) {
+    for (nm, &nx) in klaw_sem::total::EXP_KEYS.iter().zip(blob.expired_counts.iter()) {
         if nx > 0 {
             *total.expired.entry((*nm).to_string()).or_insert(0) += nx;
         }
@@ -3299,9 +3301,12 @@ fn cmd_run(o: Opts) {
             if let Some(pen_pair) = w.penalty {
                 precomputed_penalty.insert(lid.clone(), pen_pair);
             }
-            total
-                .absorb(w.st.as_ref().unwrap())
-                .unwrap_or_else(|e| die(&e));
+            {
+                let st = w.st.as_ref().unwrap();
+                let exp: [i64; 5] = w.expired.map(|(_, n)| n);
+                klaw_sem::total::check_st_expired(st, &exp).unwrap_or_else(|e| die(&e));
+                total.absorb(st).unwrap_or_else(|e| die(&e));
+            }
             for (nm, nx) in w.expired {
                 if nx > 0 {
                     *total.expired.entry(nm.to_string()).or_insert(0) += nx;
