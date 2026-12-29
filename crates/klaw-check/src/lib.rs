@@ -4467,6 +4467,24 @@ fn detc_has_deadline_action(after: &str) -> bool {
         ("효력을 상실", &["한", "하였", "된", "되었"]),
         ("효력 상실", &["한", "하였", "된", "되었"]),
         (
+            "한시적으로 적용",
+            &[
+                "되던",
+                "되는",
+                "되어",
+                "된",
+                "하던",
+                "하는 것",
+                " 중",
+                "하였",
+                "한다고 하였",
+                "하라고 하였",
+                "하기로 하였",
+                "하기로 결정한",
+                "하기로 결정하였",
+            ],
+        ),
+        (
             "계속하여 적용",
             &[
                 "되던",
@@ -4648,6 +4666,8 @@ fn detc_clause_head(s: &str) -> &str {
         "인 후",
         "하는 한편",
         "하는 동시에",
+        "하는 반면",
+        "하는 데 반하여",
         ", ",
         "위 법률조항은",
         "위 조항은",
@@ -4696,6 +4716,7 @@ fn detc_clause_head(s: &str) -> &str {
                     "종전 조항",
                     "종전의 조항",
                     "옛 조항",
+                    "옛 법률조항",
                 ]
                     .iter()
                     .filter_map(|m| after_marker.find(m))
@@ -4712,6 +4733,7 @@ fn detc_clause_head(s: &str) -> &str {
                         "이 조항은",
                         "해당 조항은",
                         "본 조항은",
+                        "위 법조항은",
                     ]
                         .iter()
                         .any(|m| after_old.contains(m))
@@ -4878,7 +4900,12 @@ fn detc_is_date_range_end(before: &str, after: &str) -> bool {
     .any(|m| period_head.starts_with(m))
         // 지시 수식어 열거를 놓쳐도 앞부분의 기간 명사+`에 관한`은
         // 기간 수식이다 (5라운드 NB-2).
-        || ["과세기간에 관한", "사업연도에 관한", "기간에 관한"]
+        || [
+            "과세기간에 관한",
+            "과세연도에 관한",
+            "사업연도에 관한",
+            "기간에 관한",
+        ]
             .iter()
             .any(|m| {
                 after_head
@@ -4898,6 +4925,8 @@ fn detc_is_date_range_end(before: &str, after: &str) -> bool {
         || after_head.starts_with("로정함")
         || after_head.starts_with("로 본다")
         || after_head.starts_with("로본다")
+        || after_head.starts_with("로 간주한다")
+        || after_head.starts_with("로간주한다")
         || after_head.starts_with("로한다")
         || after_head.starts_with("로정한다");
     for sep in ["부터", "에서", "내지", "~", "∼", "～"] {
@@ -5121,6 +5150,14 @@ fn detc_paren_history_before(before: &str) -> bool {
         "라고 하였",
         "다고 했",
         "라고 했",
+        "구법은",
+        "구법도",
+        "구 법률조항은",
+        "옛 조항은",
+        "종전의 조항은",
+        "종전 법률조항은",
+        "개정 전 조항은",
+        "개정되기 전 조항은",
     ]
     .iter()
     .any(|m| seg.contains(m))
@@ -5171,13 +5208,49 @@ fn detc_paren_explicit_deadline(sent: &str) -> Option<String> {
         });
         // 연혁 검사는 후보 자기 절만 본다 (5라운드 BLK-1): 앞 절의
         // 연혁 주어가 뒤의 실제 후보까지 거부하면 안 된다.
-        let own_start = [", ", "; ", "하고 ", "이고 ", "으며 ", "으나 ", "지만 ", "하며 ", "면서 ", "는데 ", ". "]
-            .iter()
-            .filter_map(|sep| before.rfind(sep).map(|i| i + sep.len()))
-            .max()
-            .unwrap_or(0);
+        let own_start = [
+            ", ",
+            "; ",
+            "하고 ",
+            "이고 ",
+            "으며 ",
+            "으나 ",
+            "지만 ",
+            "하며 ",
+            "면서 ",
+            "는데 ",
+            "하나 ",
+            "하되 ",
+            ". ",
+        ]
+        .iter()
+        .filter_map(|sep| before.rfind(sep).map(|i| i + sep.len()))
+        .max()
+        .unwrap_or(0);
         let own_clause = &before[own_start..];
-        if quoted || in_bracket_quote || detc_paren_history_before(own_clause) {
+        // 쉼표가 주어·연혁 부사구 뒤의 단순 휴지이면 자기 절을 끊지
+        // 않는다 (6라운드 BLK-1): `종전의 조항은, (…)`·`…에 따라, (…)`는
+        // 앞 구간에 술어가 없어 후보를 지배한다. 앞 구간에 술어가 있는
+        // 5라운드 형태(`… 계속 적용한다, 계속 적용한다 (2027…)`)는
+        // 자기 절만 본다.
+        let history_seg: &str = if own_start > 0
+            && before[..own_start].trim_end().ends_with(',')
+            && {
+                let prev_trim = before[..own_start]
+                    .trim_end()
+                    .trim_end_matches(',')
+                    .trim_end();
+                (prev_trim.ends_with('은')
+                    || prev_trim.ends_with('는')
+                    || prev_trim.ends_with("에 따라")
+                    || prev_trim.ends_with("대로"))
+                    && !RULING_SUBJECTS.iter().any(|m| own_clause.contains(m))
+            } {
+            &before
+        } else {
+            own_clause
+        };
+        if quoted || in_bracket_quote || detc_paren_history_before(history_seg) {
             continue;
         }
         let inner: String = chars[a + 1..b.saturating_sub(1)].iter().collect();
@@ -5232,7 +5305,21 @@ fn detc_paren_explicit_deadline(sent: &str) -> Option<String> {
         ]
         .iter()
         .any(|m| tail_body.starts_with(m));
+        let history_comparison = [
+            "구법과",
+            "옛 조항과",
+            "옛 법률조항과",
+            "개정 전 조항과",
+            "종전 조항과",
+            "종전의 조항과",
+        ]
+        .iter()
+        .any(|m| tail_head.contains(m))
+            && ["마찬가지로", "같이", "동일하게"]
+                .iter()
+                .any(|m| tail_head.contains(m));
         let directive_tail = !old_tail
+            && !history_comparison
             && (["계속", "개선입법", "개정", "효력", "잠정"]
             .iter()
             .any(|kw| tail_body.starts_with(kw))
@@ -5247,6 +5334,7 @@ fn detc_paren_explicit_deadline(sent: &str) -> Option<String> {
                 "입법자는",
                 "국회는",
                 "당분간",
+                "한시적으로 적용",
             ]
             .iter()
             .any(|m| tail_head.contains(m))
@@ -9350,6 +9438,100 @@ mod tests {
             ("(2021년 12월 31일을 시한으로) 구법은 계속 적용한다", None),
         ] {
             assert_eq!(detc_deadline_of(sent).as_deref(), want, "5라운드 NB-3: {sent}");
+        }
+
+        // #160 6라운드 BLK-1: 쉼표 휴지와 연혁 비교 꼬리.
+        for (sent, want) in [
+            (
+                "종전의 조항은, (2021년 12월 31일을 시한으로) 계속 적용한다",
+                None,
+            ),
+            (
+                "종전 결정에서 정한 바에 따라, (2021년 12월 31일을 시한으로) 계속 적용한다",
+                None,
+            ),
+            (
+                "이전 결정에서 달리 정한 대로, (2021년 12월 31일을 시한으로) 계속 적용한다",
+                None,
+            ),
+            ("구법은, (2021년 12월 31일을 시한으로) 계속 적용한다", None),
+            (
+                "위 법률조항은 (2021년 12월 31일을 시한으로) 구법과 마찬가지로 계속 적용한다",
+                None,
+            ),
+            (
+                "(2021년 12월 31일을 시한으로) 옛 조항과 같이 계속 적용한다",
+                None,
+            ),
+            (
+                "위 법률조항은 (2021년 12월 31일을 시한으로) 개정 전 조항과 마찬가지로 계속 적용한다",
+                None,
+            ),
+            // 양성 대조: 판결 주어 뒤 쉼표와 대조 뒤 새 주어는 구제한다.
+            (
+                "위 법률조항은, (2025년 12월 31일을 시한으로) 계속 적용한다",
+                Some("20251231"),
+            ),
+            (
+                "종전 결정과 달리 위 법률조항은 (2027년 12월 31일을 시한으로) 계속 적용한다",
+                Some("20271231"),
+            ),
+            (
+                "종전의 조항은 (2021년 12월 31일을 시한으로) 계속 적용한다, 계속 적용한다 (2027년 12월 31일을 시한으로)",
+                Some("20271231"),
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "6라운드 BLK-1: {sent}");
+        }
+        assert!(
+            run_jumun(
+                "paren_history_comma_carry.xml",
+                "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 종전의 조항은, (2021년 12월 31일을 시한으로) 계속 적용한다. 위 법률조항은 2027년 6월 30일까지 계속 적용한다.</p>"
+            )
+            .is_empty(),
+            "carry 문장의 연혁 괄호가 미래 시한을 가리면 안 된다"
+        );
+
+        // #160 6라운드 NB-1/NB-2/NB-3 변형.
+        for (sent, want) in [
+            (
+                "위 법률조항은 2027년 6월 30일을 시한으로 계속 적용하는 반면 종전 결정에서 정하기로 하였던 바와 달리 개정한다",
+                Some("20270630"),
+            ),
+            (
+                "위 법률조항은 2027년 6월 30일을 시한으로 계속 적용하는 데 반하여 종전 결정에서 정하기로 하였던 바와 달리 개정한다",
+                Some("20270630"),
+            ),
+            (
+                "2021년 12월 31일을 시한으로 정하였으며 달리 계속 적용하기로 하였던 옛 법률조항과 달리 위 법률조항은 2027년 6월 30일까지 계속 적용한다",
+                Some("20270630"),
+            ),
+            (
+                "2021년 12월 31일을 시한으로 정하였으며 달리 계속 적용하기로 하였던 구법과 달리 위 법조항은 2027년 6월 30일까지 계속 적용한다",
+                Some("20270630"),
+            ),
+            (
+                "2020년 1월 1일부터 그 다음 해 말인 어느 시점까지의 기간을 정하여 둔 규정에서 2021년 12월 31일까지 해당 과세연도에 관한 시한시험법 제2조",
+                None,
+            ),
+            (
+                "2020년 1월 1일부터 시행되어 적용되며 효력이 이어지는 이 규정은 2027년 12월 31일까지로 간주한다",
+                Some("20271231"),
+            ),
+            (
+                "위 법률조항은 (2027년 12월 31일을 시한으로) 한시적으로 적용된다",
+                Some("20271231"),
+            ),
+            (
+                "종전의 조항은 (2021년 12월 31일을 시한으로) 계속 적용하나 계속 적용한다 (2027년 12월 31일을 시한으로)",
+                Some("20271231"),
+            ),
+            (
+                "종전의 조항은 (2021년 12월 31일을 시한으로) 계속 적용하되 계속 적용한다 (2027년 12월 31일을 시한으로)",
+                Some("20271231"),
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "6라운드 NB: {sent}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
