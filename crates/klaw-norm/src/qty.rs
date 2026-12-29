@@ -27,7 +27,7 @@ pub fn rx() -> &'static Rx {
         qty: pyre(&format!(
             r"{NUM}\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|인|퍼센트|%)\s*(이내|이상|이하|미만|(?:[을를]\s*)?초과|부터|까지|전까지)?"
         )),
-        ratio: pyre(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
+        ratio: pyre(r"(\d+(?:,\d{3})*)\s*분의\s*(\d+(?:,\d{3})*)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
         date: pyre(concat!(
             r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|",
             r"\d{1,2}\s*월\s*(?:말일?|초|중|분)|(?:매년|매월|매분기)\s*\d{1,2}\s*(?:월|일)"
@@ -43,7 +43,7 @@ pub fn rx() -> &'static Rx {
         ym: pyre(r"(\d+)\s*년\s*(\d+)\s*개월"),
         hm: pyre(r"(\d+)\s*시간\s*(\d+)\s*분"),
         comp_krw: pyre(r"(\d[\d,.]*(?:\s*(?:조|억|천만|백만|십만|만|천|백)\s*(?:\d[\d,.]*)?)+)\s*원"),
-        frac: pyre(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
+        frac: pyre(r"(\d+(?:,\d{3})*)\s*⁄\s*(\d+(?:,\d{3})*)\s*(이상|이하|미만|(?:[을를]\s*)?초과)?"),
     })
 }
 
@@ -94,6 +94,47 @@ pub fn mask_nonbounds(text: &str) -> String {
 
 /// (lo, hi, lo_open, hi_open), hi None = 열림
 pub type Iv = (BigRational, Option<BigRational>, bool, bool);
+
+/// 단위 바로 뒤에 붙은 한글이 조사·꾸밈말이 아니면 다른 낱말의 일부로 본다(`3원칙`·`3주식회사`·`3시간표`·`3명칭`) (#821).
+/// 접미 접두 일치만 보면 `3일전망`(`전`)·`3명만세`(`만`)·`3년간격`(`간`)이 통과하고, 반대로
+/// `3일내에`·`3일째에`·`3년차에`·`3개월분`·`3일사이에` 같은 진짜 수량이 사라진다 (#22 리뷰).
+/// 가장 긴 접미를 고른 뒤 그 뒤가 조사·어미로 이어지는지까지 본다.
+const UNIT_SUFFIXES: &[&str] = &[
+    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "동안", "이내", "이상", "이하", "미만", "초과", "전까지",
+    "이나", "짜리", "가량", "정도", "대로", "안에", "사이", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도",
+    "만", "전", "후", "간", "씩", "반", "당", "쯤", "내", "째", "차", "분", "인",
+];
+/// 접미 뒤에 이어질 수 있는 조사·어미 (`3일전까지`·`3개월분을`·`3년간의`·`3일이고`).
+const UNIT_SUFFIX_TAILS: &[&str] = &[
+    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "이나", "라도", "조차", "마저", "밖에", "처럼", "보다",
+    "든지", "지만", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도", "만", "면", "나", "든", "와", "과",
+    "뿐", "인", "고", "다", "며",
+];
+
+fn unit_boundary_ok(t: &str, unit_end: usize, u: &str) -> bool {
+    // 맨 `월` 은 달력의 달(`3월에 시행`)로 읽힐 수 있어 구간 수량으로 보지 않는다. 기간은 `개월` 로 쓴다.
+    if u == "월" {
+        return false;
+    }
+    let rest = &t[unit_end..];
+    let Some(c) = rest.chars().next() else { return true };
+    if !('\u{ac00}'..='\u{d7a3}').contains(&c) {
+        return true;
+    }
+    let Some(suf) = UNIT_SUFFIXES.iter().filter(|s| rest.starts_with(**s)).max_by_key(|s| s.len()) else {
+        return false;
+    };
+    // `분` 은 기간·금액의 몫(`3개월분`·`3일분`)만 살리고 인원(`3인분`)·분 단위 자체(`3분분`)는 살리지 않는다.
+    if *suf == "분" && matches!(u, "명" | "인" | "분") {
+        return false;
+    }
+    let tail = &rest[suf.len()..];
+    match tail.chars().next() {
+        None => true,
+        Some(c) if !('\u{ac00}'..='\u{d7a3}').contains(&c) => true,
+        Some(_) => UNIT_SUFFIX_TAILS.iter().any(|s| tail.starts_with(s)),
+    }
+}
 
 fn unit(u: &str) -> Option<(&'static str, Option<u64>)> {
     Some(match u {
@@ -212,7 +253,42 @@ fn parse_small_krw(t: &str) -> Option<BigRational> {
     Some(v)
 }
 
+/// 쉼표가 든 숫자 덩어리의 자리 묶음이 바른지 본다 (`1,234`는 바르고 `1,23`·`12,3456`은 아니다).
+/// 복합 금액 정규화가 쉼표를 지우기 전에 검사해야 `1,23만원`이 123만원으로 접히지 않는다 (#23).
+fn comma_grouping_ok(raw: &str) -> bool {
+    let mut run = String::new();
+    let mut check = |run: &str| -> bool {
+        if !run.contains(',') {
+            return true;
+        }
+        let int_part = run.split('.').next().unwrap_or(run);
+        if run.matches('.').count() > 1 || int_part.len() != run.len() && run[int_part.len() + 1..].contains(',') {
+            return false;
+        }
+        let mut groups = int_part.split(',');
+        let first = groups.next().unwrap_or("");
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        groups.all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+    };
+    for c in raw.chars() {
+        if c.is_ascii_digit() || c == ',' || c == '.' {
+            run.push(c);
+        } else {
+            if !check(&run) {
+                return false;
+            }
+            run.clear();
+        }
+    }
+    check(&run)
+}
+
 fn parse_krw_amount(raw: &str) -> Option<BigInt> {
+    if !comma_grouping_ok(raw) {
+        return None;
+    }
     let mut s: String = raw
         .chars()
         .filter(|&c| !(klaw_xml::py::is_space(c) || c == ','))
@@ -322,11 +398,11 @@ fn norm_rel(rel: Option<&str>) -> Option<&'static str> {
 /// 꼬리만 읽으면 부호가 사라지고 금액이 바뀌어 침묵으로 접힌다 (#23).
 fn malformed_number_tail(text: &str, start: usize) -> bool {
     text[..start].chars().next_back().is_some_and(|c| {
-        c.is_numeric()
+        (c.is_ascii_digit() || ('\u{ff10}'..='\u{ff19}').contains(&c))
             || matches!(
                 c,
                 ',' | '.' | '-' | '_' | '~' | '\u{2212}' | '\u{ff0d}' | '\u{2013}' | '\u{2014}'
-                    | '\u{223c}' | '\u{ff5e}' | '\u{ff0c}' | '\u{ff0e}'
+                    | '\u{223c}' | '\u{ff5e}' | '\u{ff0c}' | '\u{ff0e}' | '\u{00b1}'
             )
     })
 }
@@ -346,6 +422,13 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
         let all = m.get(0).unwrap();
         let u_match = m.get(2).unwrap();
         let u = strip_all_ws(u_match.as_str());
+        // 생산자 klaw-rec와 같은 단위 경계: 달력 `월`·`3원칙` 같은 비수량 낱말은
+        // 수량이 아니므로 malformed 꼬리 판정·poison 대상에서도 뺀다 (#23 BLK-1).
+        // 관계어(이내·초과 등)가 붙으면 수량 문맥이 확정되므로 경계 검사를 건너뛴다
+        // (`30일을초과하여`의 `을초과`는 단위 뒤 접미 목록에 없다).
+        if m.get(3).is_none() && !unit_boundary_ok(&text, u_match.end(), &u) {
+            continue;
+        }
         if malformed_number_tail(&text, all.start()) {
             // 잘못된 표기의 참값을 모르므로 같은 종류의 다른 구간까지 버린다.
             // 꼬리만 건너뛰면 `5일-10일`에서 앞의 `5일` 정확값만 남아 구간이 좁아진다.
@@ -411,8 +494,20 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
             }
             continue;
         }
-        let den = py_int(&m[1]);
-        let num = py_int(&m[2]);
+        // 분자 뒤에 쉼표·소수점 꼬리가 붙으면 (`100분의 1,23`) 잘린 값으로 접지 않는다.
+        let tail = &text[m.get(2).unwrap().end()..];
+        let mut tail_chars = tail.chars();
+        if matches!(tail_chars.next(), Some(',' | '.'))
+            && tail_chars.next().is_some_and(|c| c.is_ascii_digit())
+        {
+            match exact.iter_mut().find(|(k, _)| *k == "ratio") {
+                Some(e) => e.1 = e.1.max(2),
+                None => exact.push(("ratio", 2)),
+            }
+            continue;
+        }
+        let den = py_int(&m[1].replace(',', ""));
+        let num = py_int(&m[2].replace(',', ""));
         let rel = norm_rel(m.get(3).map(|x| x.as_str()));
         if den.is_zero() {
             continue;
@@ -742,5 +837,35 @@ mod tests {
             assert_eq!(qs.len(), 1, "{txt}");
             assert_eq!(qs[0].0, kind, "{txt}");
         }
+    }
+
+    #[test]
+    fn adversarial_review_blk_cases_23() {
+        // BLK-1: 비수량 낱말·달력 월은 유효 구간을 poison하지 않는다 (klaw-rec 패리티).
+        for (txt, kind) in [
+            ("3개월 이내, 1-2월에 시행", "month"),
+            ("10만원 이하, 제1-3원칙", "won"),
+            ("5일 이내, 1-2일전망", "day"),
+            ("5명 이상, 제1-2명칭", "person"),
+        ] {
+            let qs = quantities_ex(txt);
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, kind, "{txt}");
+        }
+        // BLK-2a: 원문자 항·호 표지는 숫자 표기의 일부가 아니다.
+        for txt in ["①5일 이내에 신고하여야 한다", "①100만원 이하의 과태료", "⑴5일 이내"] {
+            assert_eq!(quantities_ex(txt).len(), 1, "{txt}: {:?}", quantities_ex(txt));
+        }
+        // BLK-2b: 쉼표 자리 묶음 분모는 유효한 비율이다.
+        let qs = quantities_ex("1,000분의 25");
+        assert_eq!(qs.len(), 1, "{qs:?}");
+        assert_eq!((qs[0].1).0, BigRational::new(BigInt::from(25), BigInt::from(1000)));
+        assert_eq!(quantities_ex("10,000분의 5 이상").len(), 1);
+        // BLK-3: 복합 금액 쉼표 묶음·분자 꼬리·±는 침묵 접히지 않는다.
+        for txt in ["1,23만원", "12,3456만원", "1억 1,23만원", "100분의 1,23", "100분의 1.2.3", "±5퍼센트"] {
+            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        }
+        // 양성 대조: 바른 쉼표 묶음 복합 금액은 남는다.
+        assert_eq!(quantities_ex("1억 5,000만원").len(), 1);
     }
 }
