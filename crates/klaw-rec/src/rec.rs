@@ -539,6 +539,19 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         }
         s
     }
+    // 법령·자치법규·행정규칙 접미사로 끝나되 비법령 접미사(`방법`·`명령` 등)로 끝나지는
+    // 않는지. 음절 수와 무관하게 접미사만 보므로 `이라`의 `이` 분리 판정에서도 쓴다 (#153 nb-1).
+    fn ends_with_law_suffix(term: &str) -> bool {
+        let compact: String = term.chars().filter(|ch| !ch.is_whitespace()).collect();
+        const LAW_SUFFIXES: [&str; 11] = [
+            "법률", "법", "령", "규칙", "규정", "조례", "고시", "훈령", "예규", "지침", "세칙",
+        ];
+        const NON_LAW_SUFFIXES: [&str; 7] = [
+            "방법", "기법", "요법", "명령", "연령", "발령", "수령",
+        ];
+        LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
+            && !NON_LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
+    }
     // 약칭어 허용 판정 (#125 NB-2): 1~3음절(`"법"`·`"영"`·`"모법"`·`"조례"`)은 그대로
     // 인정하고, 4음절 이상은 법령·자치법규·행정규칙 접미사로 끝나는 축약 약칭만
     // 인정해 `"징계혐의자"`·`"산정방법"`·`"시정명령"` 같은 비법령 약칭을 배제한다.
@@ -551,14 +564,7 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
         if syllables <= 3 {
             return true;
         }
-        const LAW_SUFFIXES: [&str; 11] = [
-            "법률", "법", "령", "규칙", "규정", "조례", "고시", "훈령", "예규", "지침", "세칙",
-        ];
-        const NON_LAW_SUFFIXES: [&str; 7] = [
-            "방법", "기법", "요법", "명령", "연령", "발령", "수령",
-        ];
-        LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
-            && !NON_LAW_SUFFIXES.iter().any(|sfx| compact.ends_with(sfx))
+        ends_with_law_suffix(&compact)
     }
     fn has_jongseong(ch: char) -> bool {
         ('\u{AC00}'..='\u{D7A3}').contains(&ch) && (ch as u32 - 0xAC00) % 28 != 0
@@ -580,9 +586,17 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             // 무따옴표 `(이하 공무원법이라 한다)`에서 탐욕 매칭(`[가-힣]{1,30}`)이 서술격 조사
             // `이라`의 `이`까지 흡수한 경우, 직후가 닫는 따옴표 없이 `라`이고 앞 음절에 받침이
             // 있으면 조사 `이`를 분리해 본래 약칭어로 접미사를 판정한다 (#144 NB-A).
+            // 받침 없는 법령 접미사 어간 + `이라`(`자치조례이라`·`보수고시이라`·`보수예규이라`)도
+            // 어간이 법령 접미사로 끝나면 흡수하고, 어간이 법령 접미사가 아닌 `입법추이` 같은
+            // 3음절 어간은 받침 없이 떼지 않는다 (#153 nb-1).
             if cand[g3.end()..].starts_with('라') {
                 match raw_term.strip_suffix('이') {
-                    Some(stem) if stem.chars().next_back().is_some_and(has_jongseong) => stem,
+                    Some(stem)
+                        if ends_with_law_suffix(stem)
+                            || stem.chars().next_back().is_some_and(has_jongseong) =>
+                    {
+                        stem
+                    }
                     _ => raw_term,
                 }
             } else {
@@ -727,10 +741,15 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
             }
             // 띄어 쓴 조사(`의 목적 을 달성…`·`의 취지 에 따라…`)는 어절 경계가 뒤따를 때만
             // 인정해 `의 목적 에너지`·`의 목적 와해`·`의 목적 을종` 오탐을 막는다 (#144 NB-B).
+            // 붙여 쓴 분기(`을`·`를`·`에`·`와`로 시작)가 받는 복합 조사(`에서는`·`에서도`·
+            // `에서만`·`에까지`·`을조차`·`를조차`)도 같은 목록에 넣어 패리티를 맞춘다 (#153 nb-2).
             let trimmed = raw.trim_start();
-            if ["을", "를", "에는", "에도", "에서", "에만", "에", "와는", "와도", "와"]
-                .iter()
-                .any(|p| trimmed.strip_prefix(p).is_some_and(is_eojeol_end))
+            if [
+                "을조차", "을", "를조차", "를", "에서는", "에서도", "에서만", "에서", "에는", "에도",
+                "에만", "에까지", "에", "와는", "와도", "와",
+            ]
+            .iter()
+            .any(|p| trimmed.strip_prefix(p).is_some_and(is_eojeol_end))
             {
                 return true;
             }
