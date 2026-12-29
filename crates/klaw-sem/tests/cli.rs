@@ -418,7 +418,10 @@ fn issue_19_ord_deleg_only_with_run_options_is_rejected_without_output() {
     assert_eq!(rejected.status.code(), Some(2), "무시될 옵션이 있으면 사용법 오류여야 함");
     let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert!(stderr.contains("--ord-deleg-only"), "오류가 단독 추출을 밝혀야 함: {stderr}");
-    assert!(stderr.contains("--version") && stderr.contains("--refs"), "무시될 옵션을 밝혀야 함: {stderr}");
+    assert!(
+        stderr.contains("--version") && stderr.contains("--refs") && stderr.contains("--jobs"),
+        "무시될 옵션을 밝혀야 함: {stderr}"
+    );
     assert!(
         !out.join("ordinance_delegations.jsonl").exists(),
         "거부된 실행은 산출물을 쓰면 안 됨"

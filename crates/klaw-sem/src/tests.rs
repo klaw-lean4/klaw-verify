@@ -63,18 +63,31 @@ fn issue_19_ord_deleg_only_rejects_other_run_options() {
     )
     .unwrap();
     assert!(validate_run(&full).is_ok(), "ord-deleg-only 없는 run 조합은 허용해야 함");
-    for extra in [
-        "version", "ksem-dir", "refs", "chains", "junyong", "junyong-cache", "knp", "json",
-        "jobs", "window", "coverage", "typing", "report", "chains-out", "knp-collect",
-        "kiwi-model", "kiwi-lib", "knp-templates", "knp-keep", "penalty", "penalty-stats",
-        "ord-deleg", "rec-ver", "rec-todo", "rec-todo-out", "code-delta",
-    ] {
+    // 허용 3종을 뺀 나머지는 옵션표에서 파생한다 — RUN_OPTS 에 옵션이 추가돼도 커버리지가 따라간다.
+    const ALLOWED: [&str; 3] = ["laws", "out", "ord-deleg-only"];
+    for name in ALLOWED {
+        assert!(
+            run_spec().iter().any(|(n, _)| *n == name),
+            "옵션표에 --{name} 이 있어야 함"
+        );
+    }
+    let extras: Vec<(&str, bool)> = run_spec()
+        .iter()
+        .filter(|(name, _)| !ALLOWED.contains(name))
+        .map(|(name, takes)| (*name, *takes))
+        .collect();
+    assert_eq!(
+        extras.len(),
+        run_spec().len() - 3,
+        "단독 추출 허용 3종을 뺀 나머지 전부를 검사해야 함"
+    );
+    for (extra, takes) in &extras {
         let flag = format!("--{extra}");
-        let o = opts(
-            &args(&["--laws", "a", "--out", "o", "--ord-deleg-only", &flag, "x"]),
-            run_spec(),
-        )
-        .unwrap();
+        let mut raw = vec!["--laws", "a", "--out", "o", "--ord-deleg-only", flag.as_str()];
+        if *takes {
+            raw.push("x");
+        }
+        let o = opts(&args(&raw), run_spec()).unwrap();
         let err = validate_run(&o).expect_err("단독 추출과 다른 run 옵션의 동시 지정은 오류여야 함");
         assert!(err.contains(&flag), "오류가 무시될 옵션을 밝혀야 함: {err}");
     }
