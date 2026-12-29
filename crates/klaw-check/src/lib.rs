@@ -7543,6 +7543,21 @@ mod tests {
         );
         assert_eq!(f.len(), 1, "{:?}", msgs(&f));
         assert_eq!(f[0]["interim"], "계속적용", "{f:?}");
+        // 위헌 절의 `같은 법` 표지도 문맥을 세워 뒤 맨몸 절이 상속한다.
+        let f = run(
+            "x.xml",
+            "시험법 제1조는 헌법에 위반된다. 같은 법 제2조는 헌법에 위반된다 하더라도 제3조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 3, "{:?}", msgs(&f));
+        // 한정합헌 절의 잠정 적용 문구도 앞선 불합치로 전이한다.
+        let f = run(
+            "y.xml",
+            &format!(
+                "{base}같은 법 제2조는 일정하게 해석하는 한 헌법에 위반되지 아니하나 계속 적용된다."
+            ),
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert_eq!(f[0]["interim"], "계속적용", "{f:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
