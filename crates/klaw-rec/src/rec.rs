@@ -1331,7 +1331,6 @@ pub static KNP_COLLECT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
 
 const DEONTIC: &[&str] = &["OBL", "PERM", "PROH", "NOPOWER"];
 const POS: &[&str] = &["OBL", "PERM"];
-const MAX_FOLD: usize = 25;
 
 fn mod_of(ir: &Value) -> Option<&str> {
     ir.get("mod").and_then(|v| v.as_str())
@@ -1447,8 +1446,11 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
         if !(unit == "article" || unit == "para") || !truthy(r.get("ir")) || !in_deontic(mod_of(&ir_list(r)[0])) {
             continue;
         }
+        // 호 개수 상한을 두지 않는다: 옛 상한(25개)을 넘으면 침묵 무접힘이라
+        // 규범이 "다음 각 호" 원문 그대로 남아 조건이 통째로 소실됐다 (#22 잔여).
+        // 접힌 레코드는 호마다 하나라 입력 호 수에 선형이다.
         let its = match items.get(&(gi(r, "art")?, gi(r, "para")?)) {
-            Some(v) if !v.is_empty() && v.len() <= MAX_FOLD => v,
+            Some(v) if !v.is_empty() => v,
             _ => continue,
         };
         let ir0 = &ir_list(r)[0];
