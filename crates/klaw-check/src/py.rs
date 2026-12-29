@@ -12,7 +12,7 @@ pub use klaw_xml::py::{decimal_class, decimal_value, is_decimal, is_space, norm,
 // ------------------------------------------------------------ 정수
 
 /// 파이썬 int. 조문·항·호 번호는 원문 자릿수만큼 커질 수 있으므로 i64 를 넘으면 10진 문자열로 든다.
-/// 늘 정규형(i64 에 들면 S, 앞자리 0 없음)이라 같음·해시가 파이썬 int 의 같음과 같다.
+/// 생성자는 정규형(i64 에 들면 S, 앞자리 0 없음)을 만들며, 비정규 B 도 정규화해 순서·같음·해시·부호가 파이썬 int 와 같다.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Code {
     S(i64),
@@ -23,23 +23,72 @@ pub enum Code {
 // B 문자열 사전순이라, 자릿수가 다른 큰 수(예: 2*10^19 와 10^20)나 음수 큰 수가
 // 숫자 순서와 어긋나 범위 전개(`lo < c < hi`)에서 중간 조가 탈락한다 (#24).
 // 정규형(부호, 앞자리 0 없는 자릿수)으로 숫자 비교를 직접 구현한다.
-impl Code {
-    fn normalized(&self) -> (bool, std::borrow::Cow<'_, str>) {
+struct U64Dec {
+    buf: [u8; 20],
+    start: u8,
+}
+
+impl U64Dec {
+    #[inline]
+    fn new(mut n: u64) -> Self {
+        let mut buf = [0u8; 20];
+        let mut i = 20usize;
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        Self {
+            buf,
+            start: i as u8,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[self.start as usize..]).expect("ascii digits")
+    }
+}
+
+enum NormDigits<'a> {
+    Stack(U64Dec),
+    Borrowed(&'a str),
+}
+
+impl std::ops::Deref for NormDigits<'_> {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
         match self {
-            Code::S(v) => (
-                *v < 0,
-                std::borrow::Cow::Owned(v.unsigned_abs().to_string()),
-            ),
+            NormDigits::Stack(d) => d.as_str(),
+            NormDigits::Borrowed(s) => s,
+        }
+    }
+}
+
+impl Code {
+    #[inline]
+    fn normalized(&self) -> (bool, NormDigits<'_>) {
+        match self {
+            Code::S(v) => (*v < 0, NormDigits::Stack(U64Dec::new(v.unsigned_abs()))),
             Code::B(s) => {
                 let (neg, rest) = match s.strip_prefix('-') {
                     Some(r) => (true, r),
                     None => (false, &**s),
                 };
-                let digits = rest.trim_start_matches('0');
-                if digits.is_empty() {
-                    (false, std::borrow::Cow::Borrowed("0"))
+                if rest.is_empty() {
+                    (neg, NormDigits::Borrowed(""))
                 } else {
-                    (neg, std::borrow::Cow::Borrowed(digits))
+                    let digits = rest.trim_start_matches('0');
+                    if digits.is_empty() {
+                        (false, NormDigits::Borrowed("0"))
+                    } else {
+                        (neg, NormDigits::Borrowed(digits))
+                    }
                 }
             }
         }
@@ -55,6 +104,7 @@ impl Eq for Code {}
 impl std::hash::Hash for Code {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         let (neg, digits) = self.normalized();
+        let digits: &str = &digits;
         (neg && digits != "0").hash(state);
         digits.hash(state);
     }
@@ -69,6 +119,7 @@ impl Ord for Code {
         use std::cmp::Ordering;
         let (an, ad) = self.normalized();
         let (bn, bd) = other.normalized();
+        let (ad, bd): (&str, &str) = (&ad, &bd);
         let sign = |neg: bool, d: &str| {
             if d == "0" {
                 0
@@ -78,14 +129,14 @@ impl Ord for Code {
                 1
             }
         };
-        match sign(an, &ad).cmp(&sign(bn, &bd)) {
+        match sign(an, ad).cmp(&sign(bn, bd)) {
             Ordering::Equal => {}
             o => return o,
         }
         if ad == "0" {
             return Ordering::Equal;
         }
-        let mag = ad.len().cmp(&bd.len()).then_with(|| ad.cmp(&bd));
+        let mag = ad.len().cmp(&bd.len()).then_with(|| ad.cmp(bd));
         if an {
             mag.reverse()
         } else {
@@ -97,9 +148,13 @@ impl Ord for Code {
 impl Code {
     pub const ZERO: Code = Code::S(0);
 
-    /// 파이썬 참거짓 (0 이면 거짓)
+    /// 파이썬 참거짓 (0 이면 거짓; 비정규 `B("0")`·`B("-0")` 도 정규화 `Ord`/`Eq` 와 일치, 힙 할당 없음)
+    #[inline]
     pub fn nz(&self) -> bool {
-        !matches!(self, Code::S(0))
+        match self {
+            Code::S(v) => *v != 0,
+            Code::B(_) => self.cmp(&Code::ZERO) != std::cmp::Ordering::Equal,
+        }
     }
 
     /// 10진 문자열에서 정규형 Code 를 만든다 (i64::MIN 까지 S 로 유지).
@@ -154,11 +209,12 @@ impl Code {
         }
     }
 
-    /// 0 보다 작은가 (큰 수는 음수 표시가 붙은 것만)
+    /// 0 보다 작은가 (비정규 `B("-0")` 등은 0 이므로 거짓, 힙 할당 없음)
+    #[inline]
     pub fn is_negative(&self) -> bool {
         match self {
             Code::S(v) => *v < 0,
-            Code::B(s) => s.starts_with('-'),
+            Code::B(_) => self.cmp(&Code::ZERO) == std::cmp::Ordering::Less,
         }
     }
 
@@ -463,6 +519,135 @@ mod tests {
         assert_eq!(h(&Code::B("5".into())), h(&Code::S(5)));
         assert_eq!(Code::B("-0".into()), Code::S(0));
         assert_eq!(h(&Code::B("-0".into())), h(&Code::S(0)));
+        // 앞자리 0 정규화 대조 (#170 NB-1): 단일·다중 앞자리 0 양·음수 동등·해시·순서 및 불일치 음성 대조
+        assert_eq!(Code::B("05".into()), Code::S(5));
+        assert_eq!(h(&Code::B("05".into())), h(&Code::S(5)));
+        assert_ne!(Code::B("05".into()), Code::S(6));
+        assert_ne!(Code::B("-05".into()), Code::S(5));
+        assert_eq!(Code::B("-005".into()), Code::S(-5));
+        assert_eq!(h(&Code::B("-005".into())), h(&Code::S(-5)));
+        assert_eq!(Code::B("00123".into()), Code::S(123));
+        assert_eq!(h(&Code::B("00123".into())), h(&Code::S(123)));
+        assert!(Code::B("99".into()) < Code::B("00123".into()));
+        assert!(Code::B("00123".into()) < Code::B("200".into()));
+        assert_eq!(Code::B("-00".into()), Code::S(0));
+        assert_eq!(h(&Code::B("-00".into())), h(&Code::S(0)));
+        assert_eq!(
+            Code::B("0009223372036854775808".into()),
+            Code::from_dec("9223372036854775808")
+        );
+        assert_eq!(
+            h(&Code::B("0009223372036854775808".into())),
+            h(&Code::from_dec("9223372036854775808"))
+        );
+        // 스택 10진 버퍼(U64Dec) 전 자릿수·i64 경계 동등·해시 대조 (#173 NB-1)
+        for (sv, bs) in [
+            (0i64, "000"),
+            (9, "09"),
+            (10, "010"),
+            (1234567890, "01234567890"),
+            (-1234567890, "-01234567890"),
+            (i64::MAX, "009223372036854775807"),
+            (i64::MIN, "-009223372036854775808"),
+        ] {
+            let lhs = Code::S(sv);
+            let rhs = Code::B(bs.into());
+            assert_eq!(lhs, rhs, "stack U64Dec eq mismatch: {sv} vs {bs}");
+            assert_eq!(h(&lhs), h(&rhs), "stack U64Dec hash mismatch: {sv} vs {bs}");
+        }
+        // nz() / is_negative() 정규화 의미 통일 대조 (#170 NB-2, #173 NB-1/NB-2): cmp(&Code::ZERO) 기준
+        for z in [
+            Code::ZERO,
+            Code::B("0".into()),
+            Code::B("00".into()),
+            Code::B("-0".into()),
+            Code::B("-00".into()),
+        ] {
+            assert_eq!(z, Code::ZERO);
+            assert_eq!(h(&z), h(&Code::ZERO));
+            assert!(!z.nz(), "zero form must be falsy: {z:?}");
+            assert!(!z.is_negative(), "zero form must not be negative: {z:?}");
+        }
+        // 자릿수가 전혀 없는 비정규 B("")·B("-")는 0형이 아니다 (#173 NB-2 음성 대조)
+        let empty_b = Code::B("".into());
+        let minus_b = Code::B("-".into());
+        assert_ne!(empty_b, Code::ZERO);
+        assert_ne!(minus_b, Code::ZERO);
+        assert_ne!(empty_b, minus_b);
+        assert!(empty_b.nz() && !empty_b.is_negative());
+        assert!(minus_b.nz() && minus_b.is_negative());
+        for pos in [
+            Code::S(1),
+            Code::S(i64::MAX),
+            Code::B("05".into()),
+            Code::from_dec("9223372036854775808"),
+        ] {
+            assert!(pos.nz(), "positive must be truthy: {pos:?}");
+            assert!(!pos.is_negative(), "positive must not be negative: {pos:?}");
+        }
+        for neg in [
+            Code::S(-1),
+            Code::S(i64::MIN),
+            Code::B("-05".into()),
+            Code::from_dec("-9223372036854775809"),
+        ] {
+            assert!(neg.nz(), "negative must be truthy: {neg:?}");
+            assert!(neg.is_negative(), "negative must be negative: {neg:?}");
+        }
+        // 쌍대 일관성 오라클: 정규형·비정규형 전 표본에서 Eq/Ord/Hash/nz/is_negative 모순 0건
+        let samples = [
+            Code::ZERO,
+            Code::S(1),
+            Code::S(-1),
+            Code::S(5),
+            Code::S(-5),
+            Code::S(i64::MAX),
+            Code::S(i64::MIN),
+            Code::B("0".into()),
+            Code::B("00".into()),
+            Code::B("-0".into()),
+            Code::B("-00".into()),
+            Code::B("05".into()),
+            Code::B("-005".into()),
+            Code::B("".into()),
+            Code::B("-".into()),
+            Code::B("--5".into()),
+            Code::B("+5".into()),
+            Code::from_dec("9223372036854775808"),
+            Code::from_dec("-9223372036854775809"),
+        ];
+        for a in &samples {
+            assert_eq!(
+                a.nz(),
+                a.cmp(&Code::ZERO) != std::cmp::Ordering::Equal,
+                "nz oracle: {a:?}"
+            );
+            assert_eq!(
+                a.is_negative(),
+                a.cmp(&Code::ZERO) == std::cmp::Ordering::Less,
+                "is_negative oracle: {a:?}"
+            );
+            for b in &samples {
+                assert_eq!(
+                    a == b,
+                    a.cmp(b) == std::cmp::Ordering::Equal,
+                    "eq oracle: {a:?} vs {b:?}"
+                );
+                if a == b {
+                    assert_eq!(h(a), h(b), "hash oracle: {a:?} vs {b:?}");
+                }
+                for c in &samples {
+                    if a.cmp(b) != std::cmp::Ordering::Greater
+                        && b.cmp(c) != std::cmp::Ordering::Greater
+                    {
+                        assert!(
+                            a.cmp(c) != std::cmp::Ordering::Greater,
+                            "transitivity: {a:?}, {b:?}, {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn code_div() {
