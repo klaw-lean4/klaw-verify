@@ -126,21 +126,27 @@ fn detc_rulings() -> &'static [(&'static str, fancy_regex::Regex)] {
         vec![
             (
                 "한정위헌",
-                frx(r"해석하는\s*한\s*헌법에\s*위반(?:된다|되고|되며)(?!고)"),
+                frx(r"해석하는\s*한\s*헌법에\s*위반(?:된다|되고|되며|되나|되므로|되지만)(?!고)"),
             ),
             (
                 "한정합헌",
-                frx(r"해석하는\s*한\s*헌법에\s*위반되지\s*아니(?:한다|하고|하며)"),
+                frx(r"해석하는\s*한\s*헌법에\s*위반되지\s*아니(?:한다|하고|하며|하나|하므로|하지만|하더라도)"),
             ),
             (
                 "위헌선언불가",
-                frx(r"헌법에\s*위반된다고\s*선언할\s*수\s*없"),
+                frx(r"헌법에\s*위반된다고\s*선언할\s*수\s*없(?:다|으나|으므로|지만)?"),
             ),
-            ("합헌", frx(r"헌법에\s*위반되지\s*아니(?:한다|하고|하며)")),
-            ("위헌", frx(r"헌법에\s*위반(?:된다|되고|되며)(?!고)")),
+            (
+                "합헌",
+                frx(r"헌법에\s*위반되지\s*아니(?:한다|하고|하며|하나|하므로|하지만|하더라도)"),
+            ),
+            (
+                "위헌",
+                frx(r"헌법에\s*위반(?:된다|되고|되며|되나|되므로|되지만)(?!고)"),
+            ),
             (
                 "헌법불합치",
-                frx(r"헌법에\s*합치(?:되지|하지)\s*아니(?:한다|하나|하고|하므로|하며)"),
+                frx(r"헌법에\s*합치(?:되지|하지)\s*아니(?:한다|하나|하고|하므로|하며|하지만|하더라도)"),
             ),
         ]
     })
@@ -3865,6 +3871,43 @@ fn detc_split_sents(jumun: &str) -> Vec<&str> {
     out
 }
 
+/// 한 문장 안에 판정 술어가 여럿이면 술어 끝에서 절을 나눈다 (#24).
+/// 나누지 않으면 문장 전체 판정을 목록 순서로 골라, 합헌 절 뒤 위헌 대상이
+/// 사라지거나 합헌 대상이 위헌 결함으로 샌다. 한정위헌·한정합헌처럼 긴
+/// 술어가 짧은 술어를 품으면 긴 쪽 하나만 남긴다.
+fn detc_clause_split(sent: &str) -> Vec<&str> {
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    for (order, (_, rx)) in detc_rulings().iter().enumerate() {
+        for m in rx.find_iter(sent).flatten() {
+            hits.push((m.start(), m.end(), order));
+        }
+    }
+    if hits.len() < 2 {
+        return vec![sent];
+    }
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let mut ends: Vec<usize> = Vec::new();
+    let mut covered_until = 0usize;
+    for (start, end, _) in hits {
+        if start < covered_until {
+            continue;
+        }
+        covered_until = end;
+        ends.push(end);
+    }
+    if ends.len() < 2 {
+        return vec![sent];
+    }
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    for end in &ends[..ends.len() - 1] {
+        out.push(&sent[last..*end]);
+        last = *end;
+    }
+    out.push(&sent[last..]);
+    out
+}
+
 /// 헌재결정례(`detc_file`) 1건이 전역 `Checker` 에서 조회한 비국소 증인 (`#388` Part 3).
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DetcWitness {
@@ -4307,7 +4350,18 @@ fn detc_targets(
     let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
     let mut last_hbh: Option<usize> = None;
     let mut last_law: Option<(usize, bool)> = None;
+    // 이어진 절(같은 문장의 둘째 절부터)은 앞 절 법령 문맥을 물려받는다.
+    // 절을 나누기 전에는 한 문장 안에서 법령 귀속이 뒤 조까지 유지됐으므로,
+    // `같은 법` 표지 없는 맨몸 `제N조`도 앞 절 법령으로 귀속해야 한다.
+    let mut sents: Vec<(String, bool)> = Vec::new();
     for sent in detc_split_sents(jumun) {
+        for (i, clause) in detc_clause_split(sent).into_iter().enumerate() {
+            sents.push((clause.to_string(), i > 0));
+        }
+    }
+    for (sent, continuation) in &sents {
+        let sent = sent.as_str();
+        let continuation = *continuation;
         if strip(sent).is_empty() {
             continue;
         }
@@ -4323,6 +4377,26 @@ fn detc_targets(
         } else {
             ""
         };
+        // 잠정 적용 문구는 위헌 절 자기 것일 수 있어, 시한과 함께 실렸거나
+        // 합헌·무판정 절에 실렸을 때만 앞선 불합치로 이어 준다.
+        let carry_interim =
+            dl.is_some() || matches!(ruling, None | Some("합헌") | Some("한정합헌"));
+        if ruling != Some("헌법불합치") {
+            if let Some(idx_h) = last_hbh {
+                if dl.is_some() || (carry_interim && !interim.is_empty()) {
+                    for t in &mut out[idx_h].1 {
+                        if let Some(ref d) = dl {
+                            if t.deadline.is_empty() {
+                                t.deadline = d.clone();
+                            }
+                        }
+                        if carry_interim && t.interim.is_empty() {
+                            t.interim = interim;
+                        }
+                    }
+                }
+            }
+        }
         let Some(ruling) = ruling else {
             if let Some(idx_h) = last_hbh {
                 if dl.is_some() || !interim.is_empty() {
@@ -4362,8 +4436,14 @@ fn detc_targets(
                     _ => break,
                 }
             }
-            let mut cur: Option<usize> = None;
-            let mut cur_old = false;
+            let (mut cur, mut cur_old) = if continuation {
+                match last_law {
+                    Some((li, old)) => (Some(li), old),
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
             let mut last_art_ctx: Option<(usize, Code, bool, i64, Code)> = None;
             let mut pos_c = 0usize;
             let mut open_qual = false;
@@ -7250,6 +7330,167 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("제2조 제1항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
+    }
+
+    #[test]
+    fn detc_mixed_ruling_sentence_keeps_each_clause_ruling() {
+        // #24: 한 문장에 합헌·위헌 절이 함께 있으면 판정 목록 순서가 아니라
+        // 절마다 자기 판정을 가져야 한다. 합헌 절 대상이 위헌 결함으로 새거나
+        // 위헌 절 대상이 합헌으로 사라지면 안 된다 (INV-02·INV-05).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24M", "name": "시험법", "effective": "20200101",
+            "articles": [
+                {"code": 1000, "text": "제1조(시험) 시험을 한다.", "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]},
+                {"code": 2000, "text": "제2조(시험) 시험을 한다.", "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]},
+                {"code": 3000, "text": "제3조(시험) 시험을 한다.", "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]},
+                {"code": 4000, "text": "제4조(시험) 시험을 한다.", "paras": [{"no": 1, "text": "① 시험을 한다.", "items": []}]}
+            ]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let dir = std::env::temp_dir().join(format!("klaw_detc_24m_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |name: &str, jumun: &str| {
+            let path = dir.join(name);
+            let xml = format!(
+                "<DetcService><사건번호>2024헌바24</사건번호><종국일자>20240601</종국일자>\
+                 <주문><p>{jumun}</p></주문></DetcService>"
+            );
+            std::fs::write(&path, xml).unwrap();
+            detc_file(&ck, path.to_str().unwrap(), "20260101")
+                .unwrap()
+                .faults
+        };
+        let msgs = |fs: &[Obj]| {
+            fs.iter()
+                .filter_map(|f| f.get("msg").and_then(|v| v.as_str()).map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        // 합헌 뒤 위헌 (이슈 예시 형태): 위헌 대상만 남는다.
+        let f = run(
+            "a.xml",
+            "시험법 제1조는 헌법에 위반되지 아니한다 하더라도 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        // 위헌 뒤 합헌: 순서가 바뀌어도 위헌 대상이 사라지지 않는다.
+        let f = run(
+            "b.xml",
+            "시험법 제3조는 헌법에 위반된다 하더라도 같은 법 제4조는 헌법에 위반되지 아니한다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제3조"), "{:?}", msgs(&f));
+        // 연결 어미 `아니하나`: 합헌 대상이 위헌 결함으로 새지 않는다.
+        let f = run(
+            "c.xml",
+            "시험법 제1조는 헌법에 위반되지 아니하나 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        // 연결 어미 `위반되나`: 위헌 대상이 합헌으로 사라지지 않는다.
+        let f = run(
+            "d.xml",
+            "시험법 제3조는 헌법에 위반되나 같은 법 제4조는 헌법에 위반되지 아니한다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제3조"), "{:?}", msgs(&f));
+        // 음성 대조: 합헌 단독은 결함이 없고, 위헌 단독 문장의 복수 대상은 모두 남는다.
+        assert!(run("e.xml", "시험법 제1조는 헌법에 위반되지 아니한다.").is_empty());
+        let f = run("f.xml", "시험법 제1조, 같은 법 제2조는 헌법에 위반된다.");
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        // 헌법불합치 뒤 위헌: 시한이 뒤 절에 있어도 불합치 대상의 시한으로 읽힌다.
+        let f = run(
+            "g.xml",
+            "시험법 제1조는 헌법에 합치되지 아니한다 하더라도 2025년 12월 31일까지 개선입법을 하여야 하고, 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        assert!(
+            f.iter().any(|x| x["ruling"] == "헌법불합치" && x["deadline"] == "20251231"),
+            "{f:?}"
+        );
+        assert!(f.iter().any(|x| x["ruling"] == "위헌"), "{f:?}");
+        // 한정합헌 뒤 위헌, 위헌선언불가 뒤 위헌도 절 판정을 각각 지킨다.
+        let f = run(
+            "h.xml",
+            "시험법 제1조는 일정하게 해석하는 한 헌법에 위반되지 아니한다 하더라도 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        let f = run(
+            "i.xml",
+            "시험법 제1조는 헌법에 위반된다고 선언할 수 없으나 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        // 세 절 혼합: 가운데 위헌만 남고, 위헌이 둘인 혼합은 둘 다 남는다.
+        let f = run(
+            "j.xml",
+            "시험법 제1조는 헌법에 위반되지 아니하나 같은 법 제2조는 헌법에 위반되나 같은 법 제3조는 헌법에 위반되지 아니한다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        let f = run(
+            "k.xml",
+            "시험법 제1조는 헌법에 위반되나 같은 법 제2조는 헌법에 위반되지 아니하나 같은 법 제3조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        // 시한·잠정 적용이 `다만` 뒤 위헌 절에 실려도 앞선 불합치에 이어진다.
+        let f = run(
+            "l.xml",
+            "시험법 제1조는 헌법에 합치되지 아니한다. 다만 2025년 12월 31일까지 계속 적용하고, 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        assert!(
+            f.iter().any(|x| x["ruling"] == "헌법불합치"
+                && x["deadline"] == "20251231"
+                && x["interim"] == "계속적용"),
+            "{f:?}"
+        );
+        // `같은 법` 표지 없는 맨몸 조도 같은 문장 앞 절 법령으로 귀속된다.
+        // 이슈 예시 그대로의 문형과 위헌→위헌 회귀를 고정한다.
+        let f = run(
+            "m.xml",
+            "시험법 제1조는 헌법에 위반되지 아니한다 하더라도 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        let f = run(
+            "n.xml",
+            "시험법 제1조는 헌법에 위반된다 하더라도 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        let f = run(
+            "o.xml",
+            "시험법 제1조는 헌법에 위반되지 아니하나 제2조는 헌법에 위반되나 제3조는 헌법에 위반되지 아니한다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        // 쉼표 없는 시한 문구는 문장 분리로 처리되지 않아 시한 이어주기가 필요하다.
+        let f = run(
+            "p.xml",
+            "시험법 제1조는 헌법에 합치되지 아니한다. 2025년 12월 31일까지 개선입법을 하여야 하고 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 2, "{:?}", msgs(&f));
+        assert!(
+            f.iter()
+                .any(|x| x["ruling"] == "헌법불합치" && x["deadline"] == "20251231"),
+            "{f:?}"
+        );
+        // 한정위헌 대조: 뒤 위헌 절만 결함이 되고 합헌 절과는 섞이지 않는다.
+        let f = run(
+            "q.xml",
+            "시험법 제1조는 일정하게 해석하는 한 헌법에 위반된다 하더라도 같은 법 제2조는 헌법에 위반된다.",
+        );
+        assert_eq!(f.len(), 1, "{:?}", msgs(&f));
+        assert!(msgs(&f)[0].contains("제2조"), "{:?}", msgs(&f));
+        assert!(run(
+            "r.xml",
+            "시험법 제1조는 일정하게 해석하는 한 헌법에 위반된다 하더라도 같은 법 제2조는 헌법에 위반되지 아니한다.",
+        )
+        .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
