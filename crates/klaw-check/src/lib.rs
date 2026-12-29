@@ -4427,17 +4427,73 @@ fn detc_is_history_deadline(after: &str) -> bool {
 /// `2020년 1월 1일부터 2021년 12월 31일까지`·`2020. 1. 1.부터 2021. 12. 31.까지`처럼
 /// 앞선 날짜 범위 시작(`부터`·`에서`·`내지`·`~`)에 묶인 적용기간 종료일인지 판별한다 (#140 NB-1).
 fn detc_is_date_range_end(before: &str) -> bool {
-    let b = before.trim_end();
     for sep in ["부터", "에서", "내지", "~", "∼", "～"] {
-        if let Some(pre) = b.strip_suffix(sep) {
-            let pre = pre.trim_end().trim_end_matches('.');
-            return pre
+        let mut from = 0;
+        while let Some(rel) = before[from..].find(sep) {
+            let at = from + rel;
+            let pre = before[..at].trim_end().trim_end_matches('.');
+            let intervening = &before[at + sep.len()..];
+            let date_like_start = pre
                 .chars()
                 .next_back()
                 .is_some_and(|c| is_decimal(c) || matches!(c, '일' | '월' | '년'));
+            // `선고일부터 …까지`는 잠정 효력 기간의 시작이라 종료일을 버리지 않는다.
+            let interim_start = ["선고일", "공포일", "결정일", "선언일"]
+                .iter()
+                .any(|p| pre.ends_with(p));
+            if date_like_start
+                && !interim_start
+                && intervening.chars().count() <= 16
+                && !intervening.contains(['.', ';', '\n'])
+            {
+                return true;
+            }
+            from = at + sep.len();
         }
     }
     false
+}
+
+/// 괄호 안이 날짜+`시한으로`만으로 이뤄진 명시 시한(`(2027년 12월 31일을 시한으로)`)은
+/// 연혁 괄호와 달리 마스킹에서 구제한다 (#160 NB-3). 괄호 안에 다른 서술이 섞이거나
+/// 괄호 뒤에 잠정적용·개선입법 서술이 바로 이어지지 않으면(종전 결정 인용 등) 구제하지 않는다.
+fn detc_paren_explicit_deadline(sent: &str) -> Option<String> {
+    let chars: Vec<char> = sent.chars().collect();
+    for (a, b) in balanced_paren_spans(sent) {
+        let inner: String = chars[a + 1..b.saturating_sub(1)].iter().collect();
+        let inner = inner.trim();
+        let Some(d) = detc_deadline().captures(inner) else {
+            continue;
+        };
+        let Some(m0) = d.get(0) else { continue };
+        if m0.start() != 0 || m0.end() != inner.len() || !m0.as_str().ends_with("시한으로") {
+            continue;
+        }
+        let (y, m, day) = if let (Some(y), Some(m), Some(day)) = (d.get(1), d.get(2), d.get(3)) {
+            (y, m, day)
+        } else if let (Some(y), Some(m), Some(day)) = (d.get(4), d.get(5), d.get(6)) {
+            (y, m, day)
+        } else if let (Some(y), Some(m), Some(day)) = (d.get(7), d.get(8), d.get(9)) {
+            (y, m, day)
+        } else {
+            continue;
+        };
+        let ymd = (small_int(y.as_str()), small_int(m.as_str()), small_int(day.as_str()));
+        if !p_valid(ymd) {
+            continue;
+        }
+        let tail: String = chars[b..].iter().take(12).collect();
+        let tail = tail.trim_start();
+        if tail.is_empty()
+            || tail.starts_with(['.', ';'])
+            || ["계속", "개선입법", "개정", "효력", "잠정"]
+                .iter()
+                .any(|kw| tail.starts_with(kw))
+        {
+            return Some(format!("{:04}{:02}{:02}", ymd.0, ymd.1, ymd.2));
+        }
+    }
+    None
 }
 
 /// 주문 문장에서 개선입법 시한 날짜(`YYYYMMDD`)를 읽는다 (#24, #140 NB-1·NB-2, #160).
@@ -4448,7 +4504,8 @@ fn detc_is_date_range_end(before: &str) -> bool {
 fn detc_deadline_of(sent: &str) -> Option<String> {
     let sb = char_bytes(sent);
     let (ms, _) = detc_mask(sent, &sb);
-    let mut best: Option<(u8, String)> = None;
+    let mut best: Option<(u8, String)> =
+        detc_paren_explicit_deadline(sent).map(|d| (3, d));
     for d in detc_deadline().captures_iter(&ms) {
         let Some(m0) = d.get(0) else {
             continue;
@@ -7691,6 +7748,31 @@ mod tests {
             .as_deref(),
             Some("20270630")
         );
+
+        // #160 NB-3 잔여: 괄호 안 단독 명시 시한은 구제하고, 종전 결정 인용 괄호와
+        // 서술이 섞인 연혁 괄호는 구제하지 않는다.
+        for (sent, want) in [
+            (
+                "위 법률조항은 (2027년 12월 31일을 시한으로) 계속 적용한다",
+                Some("20271231"),
+            ),
+            (
+                "종전 결정(2021년 12월 31일을 시한으로)과 달리 위 법률조항은 2027년 6월 30일을 시한으로 계속 적용한다",
+                Some("20270630"),
+            ),
+            ("시한시험법(2021년 12월 31일을 시한으로 개정된 것) 제2조", None),
+            // #160 NB-4 잔여: 범위 시작·종료일 사이 개입어가 있어도 적용기간 종료일이다.
+            (
+                "2020년 1월 1일부터 시행되어 2021년 12월 31일까지 과세기간에 관한 시한시험법 제2조",
+                None,
+            ),
+            (
+                "2020년 1월 1일부터 시행되어 2021년 12월 31일까지 과세기간에 관한 시한시험법 제2조는 헌법에 합치되지 아니하나 2027년 6월 30일을 시한으로 계속 적용한다",
+                Some("20270630"),
+            ),
+        ] {
+            assert_eq!(detc_deadline_of(sent).as_deref(), want, "NB-3/4 잔여: {sent}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
