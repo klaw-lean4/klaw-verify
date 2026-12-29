@@ -75,6 +75,10 @@ const REF: &str = concat!(
     "\n"
 );
 
+/// 읽은 것으로 세는 최소 결정례: 주문·전문이 하나도 없는 XML 은 `detc_seen` 에
+/// 들지 않는다 (#24, INV-03).
+const DETC_OK: &str = "<DetcService><사건번호>2024헌바1</사건번호><주문>가시험법 제1조는 헌법에 위반되지 아니한다.</주문></DetcService>";
+
 /// 필수 입력 0건 오류(#24)를 피하는 중립 위임 행: 총리령 위임은 검사 대상이 아니다.
 const DELEG: &str = concat!(
     r#"{"law":"L1","law_name":"가시험법","art":1000,"para":0,"to":"총리령","quote":"총리령으로 정한다"}"#,
@@ -365,7 +369,7 @@ fn snapshot_needs_detc_and_must_be_a_date() {
 fn duplicate_detc_directory_is_counted_once() {
     let c = Case::new("detc_dup_dir");
     let dir = c.mkdir("d");
-    std::fs::write(Path::new(&dir).join("a.xml"), "<root/>").unwrap();
+    std::fs::write(Path::new(&dir).join("a.xml"), DETC_OK).unwrap();
     let mut args = with_stats(c.base(), &c);
     arg(&mut args, "--detc", &format!("{dir},{dir}"));
     arg(&mut args, "--snapshot", "20260101");
@@ -380,7 +384,7 @@ fn duplicate_detc_directory_is_counted_once() {
 fn detc_directory_alias_is_counted_once() {
     let c = Case::new("detc_alias");
     let dir = c.mkdir("d");
-    std::fs::write(Path::new(&dir).join("a.xml"), "<root/>").unwrap();
+    std::fs::write(Path::new(&dir).join("a.xml"), DETC_OK).unwrap();
     let alias = c.path("alias");
     std::os::unix::fs::symlink(&dir, &alias).unwrap();
     let mut args = with_stats(c.base(), &c);
@@ -402,7 +406,7 @@ fn unreadable_detc_files_are_reported_in_stats() {
     let c = Case::new("detc_unreadable");
     let dir = c.mkdir("d");
     let d = Path::new(&dir);
-    std::fs::write(d.join("ok.xml"), "<root/>").unwrap();
+    std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
     std::fs::write(d.join("broken.xml"), "<NotXML").unwrap();
     std::fs::write(d.join("binary.xml"), [0xff, 0xfe, 0x00]).unwrap();
     std::fs::write(d.join(".hidden.xml"), "<root/>").unwrap();
@@ -417,6 +421,34 @@ fn unreadable_detc_files_are_reported_in_stats() {
     assert!(st.contains("\"detc_unreadable\": 2"), "{st}");
     assert!(st.contains("\"detc_skipped\": 2"), "{st}");
     assert!(stderr(&o).contains("읽지 못했"), "{}", stderr(&o));
+}
+
+#[test]
+fn detc_directory_of_fieldless_xml_is_an_error() {
+    // 주문·전문 없는 XML 만 있으면 읽은 결정례가 0건이라 공허 통과하지 않는다 (#24).
+    let c = Case::new("detc_fieldless");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    std::fs::write(d.join("wrong.xml"), "<root><bar>본문</bar></root>").unwrap();
+    std::fs::write(
+        d.join("case_only.xml"),
+        "<DetcService><사건번호>2024헌바1</사건번호></DetcService>",
+    )
+    .unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("읽은 헌재결정례가 0건"), "{}", stderr(&o));
+
+    // 대조 양성: 주문 있는 결정례가 하나라도 있으면 성공하고 나머지는 unreadable 로 남는다.
+    std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let st = stats(&c);
+    assert!(st.contains("\"detc_seen\": 1"), "{st}");
+    assert!(st.contains("\"detc_unreadable\": 2"), "{st}");
 }
 
 // ------------------------------------------------------------ 3. 인자 경계
@@ -797,7 +829,7 @@ fn nested_detc_directory_is_counted_once() {
     let dir = c.mkdir("d");
     let sub = Path::new(&dir).join("sub");
     std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(sub.join("a.xml"), "<root/>").unwrap();
+    std::fs::write(sub.join("a.xml"), DETC_OK).unwrap();
     // 자식을 먼저 줘도 부모에 포함되므로 한 번만 센다.
     let mut args = with_stats(c.base(), &c);
     arg(
@@ -819,7 +851,7 @@ fn detc_fifo_xml_is_skipped_not_read() {
     let c = Case::new("detc_fifo");
     let dir = c.mkdir("d");
     let d = Path::new(&dir);
-    std::fs::write(d.join("ok.xml"), "<root/>").unwrap();
+    std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
     let fifo = d.join("pipe.xml");
     let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
     assert!(st.success());
@@ -995,7 +1027,7 @@ fn detc_broken_symlink_xml_is_counted_unreadable() {
     let c = Case::new("detc_broken_symlink");
     let dir = c.mkdir("d");
     let d = Path::new(&dir);
-    std::fs::write(d.join("ok.xml"), "<root/>").unwrap();
+    std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
     std::os::unix::fs::symlink(d.join("missing_target.xml"), d.join("broken.xml")).unwrap();
     let mut args = with_stats(c.base(), &c);
     arg(&mut args, "--detc", &dir);
