@@ -90,19 +90,70 @@ fn rx() -> &'static Rx {
     })
 }
 
-/// 조 코드 (주번호, 가지번호, int(g1)*1000 + int(g2)). i128 을 넘으면 i128::MIN 표지.
-fn art_parts(m: &regex::Captures) -> (Option<i128>, Option<i128>, i128) {
-    let p = |s: &str| -> Option<i128> {
-        let v = crate::py::py_int(s);
-        i128::try_from(v).ok()
+/// 범위 전개 폭 상한. 실제 법령의 조·항·호 범위보다 훨씬 크되, 손상된
+/// 거대 범위가 메모리 폭증으로 이어지지 않게 막는다. 상한을 넘는 범위는
+/// 중간 단위를 침묵으로 빠뜨리지 않고 오류로 드러낸다 (#23).
+const RANGE_EXPAND_MAX: i128 = 10_000;
+
+/// 조·호 코드 (주번호, 가지번호, 주번호*1000 + 가지번호).
+/// i128 을 넘는 번호를 공유 표지(i128::MIN)로 접으면 서로 다른 거대 번호가
+/// 같은 코드가 되어 인용·특칙 대조에서 서로를 가리킨 것으로 오판한다.
+/// 가지번호 1000 이상도 다음 주번호 코드와 충돌하므로 함께 드러낸다 (#23).
+fn art_parts(m: &regex::Captures) -> (i128, i128, i128) {
+    let p = |s: &str| -> i128 {
+        i128::try_from(crate::py::py_int(s))
+            .unwrap_or_else(|_| panic!("조·호 코드가 i128 범위를 넘는다: {s}"))
     };
     let main = p(&m[1]);
-    let sub = m.get(2).map_or(Some(0), |g| p(g.as_str()));
-    let code = match (main.and_then(|x| x.checked_mul(1000)), sub) {
-        (Some(a), Some(b)) => a.checked_add(b).unwrap_or(i128::MIN),
-        _ => i128::MIN,
-    };
+    let sub = m.get(2).map_or(0, |g| p(g.as_str()));
+    assert!(main >= 1, "조·호 주번호가 1 미만이다: {main}");
+    assert!(sub < 1000, "조·호 가지번호가 코드 자리(1000)를 넘는다: {sub}");
+    // `제1조의0`은 가지번호 0이라 `제1조`와 같은 코드로 접힌다.
+    assert!(
+        m.get(2).is_none() || sub >= 1,
+        "조·호 가지번호가 1 미만이다: {sub}"
+    );
+    let code = main
+        .checked_mul(1000)
+        .and_then(|a| a.checked_add(sub))
+        .unwrap_or_else(|| panic!("조·호 코드가 i128 범위를 넘는다: {main}의{sub}"));
     (main, sub, code)
+}
+
+/// `제A조부터 제B조까지`·가지 범위에서 양끝 사이 중간 코드들.
+/// 구분자가 범위 표지가 아니면 빈 목록이다. 전개 폭이 상한을 넘으면
+/// 중간 단위를 침묵으로 빠뜨리지 않고 드러낸다 (#23).
+fn range_mid_codes(
+    prev: Option<(usize, i128, i128)>,
+    main: i128,
+    sub: i128,
+    sep: &str,
+) -> Vec<i128> {
+    let Some((_, pm, ps)) = prev else {
+        return Vec::new();
+    };
+    if !rx().range_sep.is_match(sep) {
+        return Vec::new();
+    }
+    // 역방향 범위는 오타성 인용이다. 끝점만 남겨 침묵으로 접지 않는다.
+    assert!(
+        (main, sub) >= (pm, ps),
+        "역방향 조·호 범위다: {pm}의{ps}부터 {main}의{sub}까지"
+    );
+    if pm == main {
+        // 가지번호는 art_parts 에서 1000 미만으로 검증돼 폭이 상한을 넘을 수 없다.
+        return ((ps + 1)..sub).map(|b| pm * 1000 + b).collect();
+    }
+    assert!(
+        main - pm <= RANGE_EXPAND_MAX,
+        "범위 전개 상한({RANGE_EXPAND_MAX})을 넘는 조·호 범위다: {pm}부터 {main}까지"
+    );
+    // 가지번호↔주번호 혼합 끝점(제1조의2부터 제3조까지)도 중간 주번호와
+    // 끝점 가지번호 앞 코드를 전개한다. 시작 주번호의 뒤 가지번호와 중간
+    // 주번호의 가지번호는 존재 여부를 알 수 없어 열거하지 않는다.
+    let mut out: Vec<i128> = ((pm + 1)..main).map(|n| n * 1000).collect();
+    out.extend((0..sub).map(|b| main * 1000 + b));
+    out
 }
 
 /// 인용 문자열에서 모든 조 코드와 `제A조부터 제B조까지` 범위 안의 조 코드를 전개해 돌려준다 (#555).
@@ -113,28 +164,11 @@ fn extract_art_codes(t: &str) -> Vec<i128> {
     for m in r.ref_art.captures_iter(t) {
         let gm = m.get(0).unwrap();
         let (main, sub, code) = art_parts(&m);
-        if let (Some((pe, pm, ps)), Some(cm), Some(cs)) = (prev, main, sub) {
-            if r.range_sep.is_match(&t[pe..gm.start()]) {
-                if ps == 0 && cs == 0 && cm > pm && cm - pm <= 200 {
-                    for n in (pm + 1)..cm {
-                        if let Some(c) = n.checked_mul(1000) {
-                            out.push(c);
-                        }
-                    }
-                } else if pm == cm && cs > ps && cs - ps <= 100 {
-                    for b in (ps + 1)..cs {
-                        if let Some(c) = pm.checked_mul(1000).and_then(|x| x.checked_add(b)) {
-                            out.push(c);
-                        }
-                    }
-                }
-            }
+        if let Some((pe, _, _)) = prev {
+            out.extend(range_mid_codes(prev, main, sub, &t[pe..gm.start()]));
         }
         out.push(code);
-        prev = match (main, sub) {
-            (Some(cm), Some(cs)) => Some((gm.end(), cm, cs)),
-            _ => None,
-        };
+        prev = Some((gm.end(), main, sub));
     }
     out
 }
@@ -145,14 +179,20 @@ fn extract_para_nums(t: &str) -> Vec<i128> {
     let mut prev: Option<(usize, i128)> = None;
     for m in r.ref_para.captures_iter(t) {
         let gm = m.get(0).unwrap();
-        let Ok(n) = i128::try_from(crate::py::py_int(&m[1])) else {
-            continue;
-        };
+        // 거대 항 번호를 건너뛰면 그 항 인용이 항 조건 없는 인용으로 접힌다 (#23).
+        let n = i128::try_from(crate::py::py_int(&m[1]))
+            .unwrap_or_else(|_| panic!("항 번호가 i128 범위를 넘는다: {}", &m[1]));
+        assert!(n >= 1, "항 번호가 1 미만이다: {n}");
         if let Some((pe, pn)) = prev {
-            if r.range_sep.is_match(&t[pe..gm.start()]) && n > pn && n - pn <= 100 {
-                for k in (pn + 1)..n {
-                    out.push(k);
-                }
+            if r.range_sep.is_match(&t[pe..gm.start()]) {
+                assert!(n >= pn, "역방향 항 범위다: {pn}부터 {n}까지");
+            }
+            if r.range_sep.is_match(&t[pe..gm.start()]) && n > pn {
+                assert!(
+                    n - pn <= RANGE_EXPAND_MAX,
+                    "범위 전개 상한({RANGE_EXPAND_MAX})을 넘는 항 범위다: {pn}부터 {n}까지"
+                );
+                out.extend((pn + 1)..n);
             }
         }
         out.push(n);
@@ -168,25 +208,12 @@ fn extract_item_codes(t: &str) -> Vec<i128> {
     for m in r.ref_item.captures_iter(t) {
         let gm = m.get(0).unwrap();
         let (main, sub, code) = art_parts(&m);
-        if let (Some((pe, pm, ps)), Some(cm), Some(cs)) = (prev, main, sub) {
-            if r.range_sep.is_match(&t[pe..gm.start()])
-                && ps == 0
-                && cs == 0
-                && cm > pm
-                && cm - pm <= 200
-            {
-                for n in (pm + 1)..cm {
-                    if let Some(c) = n.checked_mul(1000) {
-                        out.push(c);
-                    }
-                }
-            }
+        // 호 가지 범위도 조 가지 범위와 같이 전개한다 (#23).
+        if let Some((pe, _, _)) = prev {
+            out.extend(range_mid_codes(prev, main, sub, &t[pe..gm.start()]));
         }
         out.push(code);
-        prev = match (main, sub) {
-            (Some(cm), Some(cs)) => Some((gm.end(), cm, cs)),
-            _ => None,
-        };
+        prev = Some((gm.end(), main, sub));
     }
     out
 }
@@ -293,22 +320,8 @@ fn cited_parent_targets(refs: &[String], law_name: &str) -> Vec<(i128, Vec<i128>
             let gm = m.get(0).unwrap();
             let (main, sub, code) = art_parts(m);
             let mut codes = Vec::new();
-            if let (Some((pe, pm, ps)), Some(cm), Some(cs)) = (prev, main, sub) {
-                if r.range_sep.is_match(&t[pe..gm.start()]) {
-                    if ps == 0 && cs == 0 && cm > pm && cm - pm <= 200 {
-                        for n in (pm + 1)..cm {
-                            if let Some(c) = n.checked_mul(1000) {
-                                codes.push(c);
-                            }
-                        }
-                    } else if pm == cm && cs > ps && cs - ps <= 100 {
-                        for b in (ps + 1)..cs {
-                            if let Some(c) = pm.checked_mul(1000).and_then(|x| x.checked_add(b)) {
-                                codes.push(c);
-                            }
-                        }
-                    }
-                }
+            if let Some((pe, _, _)) = prev {
+                codes.extend(range_mid_codes(prev, main, sub, &t[pe..gm.start()]));
             }
             codes.push(code);
             let next_start = arts_m
@@ -319,10 +332,7 @@ fn cited_parent_targets(refs: &[String], law_name: &str) -> Vec<(i128, Vec<i128>
             for c in codes {
                 out.push((c, paras.clone()));
             }
-            prev = match (main, sub) {
-                (Some(cm), Some(cs)) => Some((gm.end(), cm, cs)),
-                _ => None,
-            };
+            prev = Some((gm.end(), main, sub));
         }
     }
     out
@@ -972,28 +982,11 @@ fn override_targets_other<'a>(spec: &'a Norm, target: &Norm, same_law: bool) -> 
             }
             let (main, sub, code) = art_parts(m);
             let mut codes = Vec::new();
-            if let (Some((pe, pm, ps)), Some(cm), Some(cs)) = (prev_art, main, sub) {
-                if r.range_sep.is_match(&ov[pe..gm.start()]) {
-                    if ps == 0 && cs == 0 && cm > pm && cm - pm <= 200 {
-                        for n in (pm + 1)..cm {
-                            if let Some(c) = n.checked_mul(1000) {
-                                codes.push(c);
-                            }
-                        }
-                    } else if pm == cm && cs > ps && cs - ps <= 100 {
-                        for b in (ps + 1)..cs {
-                            if let Some(c) = pm.checked_mul(1000).and_then(|x| x.checked_add(b)) {
-                                codes.push(c);
-                            }
-                        }
-                    }
-                }
+            if let Some((pe, _, _)) = prev_art {
+                codes.extend(range_mid_codes(prev_art, main, sub, &ov[pe..gm.start()]));
             }
             codes.push(code);
-            prev_art = match (main, sub) {
-                (Some(cm), Some(cs)) => Some((gm.end(), cm, cs)),
-                _ => None,
-            };
+            prev_art = Some((gm.end(), main, sub));
             let ctx_ok = if same_law {
                 match &cur_ctx {
                     OvLawCtx::Bare | OvLawCtx::SameLaw => true,
@@ -2345,6 +2338,104 @@ mod tests {
         let arts = cited_parent_arts(&decree_refs, "갑법 시행령");
         assert!(arts.contains(&3000) && arts.contains(&4000) && arts.contains(&5000));
         assert!(cited_parent_arts(&["영 제3조".into()], "갑법").is_empty());
+    }
+
+    #[test]
+    fn art_item_para_codes_expand_wide_and_branch_ranges() {
+        // #23: 상한(조 200·가지/항 100)을 넘는 범위도 중간 단위를 빠뜨리지 않는다.
+        let arts = extract_art_codes("제1조부터 제300조까지");
+        assert_eq!(arts.len(), 300);
+        assert!(arts.contains(&150_000));
+        let paras = extract_para_nums("제1항부터 제150항까지");
+        assert_eq!(paras.len(), 150);
+        assert!(paras.contains(&75));
+        // 호 가지 범위도 조 가지 범위와 같이 전개한다.
+        assert_eq!(
+            extract_item_codes("제1호의1부터 제1호의3까지"),
+            vec![1001, 1002, 1003]
+        );
+        assert_eq!(
+            extract_art_codes("제1조의1부터 제1조의3까지"),
+            vec![1001, 1002, 1003]
+        );
+        // 대조: 범위 밖 단위는 들어가지 않는다.
+        assert!(!arts.contains(&301_000));
+        assert!(!extract_item_codes("제1호의1부터 제1호의3까지").contains(&1004));
+    }
+
+    #[test]
+    fn mixed_branch_main_ranges_expand_middle_main_codes() {
+        // 가지번호↔주번호 혼합 끝점도 중간 주번호를 빠뜨리지 않는다.
+        assert_eq!(
+            extract_art_codes("제1조의2부터 제3조까지"),
+            vec![1002, 2000, 3000]
+        );
+        assert_eq!(
+            extract_art_codes("제1조부터 제3조의2까지"),
+            vec![1000, 2000, 3000, 3001, 3002]
+        );
+        assert_eq!(
+            extract_item_codes("제1호의2부터 제3호까지"),
+            vec![1002, 2000, 3000]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "역방향 조·호 범위다")]
+    fn reversed_range_is_not_folded_to_endpoints() {
+        let _ = extract_art_codes("제5조부터 제1조까지");
+    }
+
+    #[test]
+    #[should_panic(expected = "역방향 항 범위다")]
+    fn reversed_para_range_is_not_folded_to_endpoints() {
+        let _ = extract_para_nums("제5항부터 제1항까지");
+    }
+
+    #[test]
+    #[should_panic(expected = "가지번호가 1 미만이다")]
+    fn branch_zero_is_not_folded_to_main_code() {
+        let _ = extract_art_codes("제1조의0");
+    }
+
+    #[test]
+    #[should_panic(expected = "가지번호가 코드 자리(1000)를 넘는다")]
+    fn branch_at_code_digit_is_rejected() {
+        let _ = extract_art_codes("제1조의1000");
+    }
+
+    #[test]
+    #[should_panic(expected = "주번호가 1 미만이다")]
+    fn main_zero_is_rejected() {
+        let _ = extract_art_codes("제0조");
+    }
+
+    #[test]
+    #[should_panic(expected = "범위 전개 상한")]
+    fn absurd_para_range_width_is_not_silently_truncated() {
+        let _ = extract_para_nums("제1항부터 제999999항까지");
+    }
+
+    #[test]
+    #[should_panic(expected = "조·호 코드가 i128 범위를 넘는다")]
+    fn art_code_overflow_is_not_folded_to_a_shared_marker() {
+        // 서로 다른 거대 조 번호가 같은 i128::MIN 표지로 접히면 서로를
+        // 가리킨 것으로 오판한다. 표지 대신 오류로 드러낸다 (#23).
+        let huge = "9".repeat(40);
+        let _ = extract_art_codes(&format!("제{huge}조"));
+    }
+
+    #[test]
+    #[should_panic(expected = "항 번호가 i128 범위를 넘는다")]
+    fn para_number_overflow_is_not_silently_skipped() {
+        let huge = "9".repeat(40);
+        let _ = extract_para_nums(&format!("제{huge}항"));
+    }
+
+    #[test]
+    #[should_panic(expected = "범위 전개 상한")]
+    fn absurd_range_width_is_not_silently_truncated() {
+        let _ = extract_art_codes("제1조부터 제999999조까지");
     }
 
     #[test]
