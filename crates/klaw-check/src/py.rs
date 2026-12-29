@@ -150,9 +150,14 @@ pub fn itemlabel(code: &Code) -> String {
     }
 }
 
-/// `int(s)` 의 값 (s 는 `\d{1,2}` 처럼 짧은 10진 글자열)
+/// `int(s)` 의 값 (s 는 보통 `\d{1,2}` 처럼 짧은 10진 글자열).
+/// 주문 항 번호처럼 자릿수 상한이 없는 입력이 섞여도 넘쳐 패닉하거나
+/// 감긴 값으로 실제 번호와 비교되지 않게 포화시킨다 (#24).
 pub fn small_int(s: &str) -> i64 {
-    s.chars().fold(0i64, |acc, c| acc * 10 + decimal_value(c).expect("decimal") as i64)
+    s.chars().fold(0i64, |acc, c| {
+        acc.saturating_mul(10)
+            .saturating_add(decimal_value(c).expect("decimal") as i64)
+    })
 }
 
 /// `re.sub(r"\D", "", s)` (유니코드 십진 숫자는 ASCII `'0'..'9'` 로 정규화)

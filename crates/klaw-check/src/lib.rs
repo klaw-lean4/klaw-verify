@@ -3676,8 +3676,14 @@ pub fn sccs<N: Clone + Eq + std::hash::Hash>(g: &IndexMap<N, IndexSet<N>>) -> Ve
 // ------------------------------------------------------------ 헌재결정례 대조
 
 /// `ymd(s)`: 'YYYYMMDD' 또는 'YYYY. M. D.' → 'YYYYMMDD', 아니면 ''.
+///
+/// 달력에 없는 날짜(`20261340`·`2026. 13. 40.`)와 사건번호 같은 8자리 숫자는
+/// 날짜로 쓰지 않는다. 무효 후보를 문자열 비교에 넣으면 종국일자 뒤 개정
+/// 여부가 거꾸로 판정되므로, 후보를 자리 순서대로 보아 처음 만나는 유효한
+/// 달력 날짜만 돌려준다. 전각 등 유니코드 십진 숫자는 ASCII 로 정규화한다 (#24).
 pub fn ymd(s: &str) -> String {
-    // (?<!\d)(\d{8})(?!\d): 10진 글자 연속이 정확히 8자인 첫 자리
+    let mut cands: Vec<(usize, (i64, i64, i64))> = Vec::new();
+    // (?<!\d)(\d{8})(?!\d): 10진 글자 연속이 정확히 8자인 자리
     let cs: Vec<(usize, char)> = s.char_indices().collect();
     let mut i = 0;
     while i < cs.len() {
@@ -3687,18 +3693,45 @@ pub fn ymd(s: &str) -> String {
                 j += 1;
             }
             if j - i == 8 {
-                let end = if j < cs.len() { cs[j].0 } else { s.len() };
-                return s[cs[i].0..end].to_string();
+                let d: Vec<i64> = cs[i..j]
+                    .iter()
+                    .map(|(_, c)| decimal_value(*c).expect("decimal") as i64)
+                    .collect();
+                cands.push((
+                    cs[i].0,
+                    (
+                        d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3],
+                        d[4] * 10 + d[5],
+                        d[6] * 10 + d[7],
+                    ),
+                ));
             }
             i = j;
         } else {
             i += 1;
         }
     }
-    match ymd_rx().captures(s) {
-        Some(d) => format!("{}{:02}{:02}", &d[1], small_int(&d[2]), small_int(&d[3])),
-        None => String::new(),
+    for d in ymd_rx().captures_iter(s) {
+        let m = d.get(0).unwrap();
+        // 다섯 자리 이상 숫자의 뒷부분을 연도로, 세 자리 이상 숫자의 앞부분을
+        // 일로 읽지 않는다 (`12026. 1. 1.`·`2026. 1. 123`).
+        if s[..m.start()].chars().next_back().is_some_and(is_decimal)
+            || s[m.end()..].chars().next().is_some_and(is_decimal)
+        {
+            continue;
+        }
+        cands.push((
+            m.start(),
+            (small_int(&d[1]), small_int(&d[2]), small_int(&d[3])),
+        ));
     }
+    cands.sort_by_key(|(pos, _)| *pos);
+    for (_, (y, m, d)) in cands {
+        if p_valid((y, m, d)) {
+            return format!("{y:04}{m:02}{d:02}");
+        }
+    }
+    String::new()
 }
 
 /// `sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))` — 숨은 파일·폴더(점으로 시작)는 glob 처럼 건너뛴다.
@@ -6603,6 +6636,36 @@ mod tests {
         assert_eq!(ymd("20050331\n"), "20050331");
         assert_eq!(ymd("2005. 3. 31."), "20050331");
         assert_eq!(ymd("120050331"), "");
+    }
+
+    /// #24: 종국일자 등에서 읽는 날짜는 달력에 있어야 하고, 전각 숫자는
+    /// ASCII 로 정규화되며, 사건번호 같은 8자리 숫자를 날짜로 오인하지 않는다.
+    #[test]
+    fn issue_24_ymd_rejects_nonexistent_dates_and_normalizes_unicode_digits() {
+        // 양성: 윤년·전각 숫자·무효 후보 뒤의 유효 날짜는 읽는다
+        assert_eq!(ymd("20240229"), "20240229");
+        assert_eq!(ymd("２０２４０２２９"), "20240229");
+        assert_eq!(ymd("２０２４. ２. ２９."), "20240229");
+        assert_eq!(ymd("사건 12345678 종국 20240601"), "20240601");
+        assert_eq!(ymd("2026. 13. 40. / 2026. 6. 1."), "20260601");
+        // 음성: 없는 날짜·사건번호만 있는 값·연도 앞자리 숫자는 날짜가 아니다
+        assert_eq!(ymd("20261340"), "");
+        assert_eq!(ymd("20260229"), "");
+        assert_eq!(ymd("2026. 13. 40."), "");
+        assert_eq!(ymd("사건 12345678"), "");
+        assert_eq!(ymd("12026. 1. 1."), "");
+        assert_eq!(ymd("2026. 1. 123"), "");
+    }
+
+    /// #24: 주문의 거대 항 번호가 작은 정수 변환에서 넘쳐 패닉하거나
+    /// 감긴 값으로 실제 항과 비교되지 않는다.
+    #[test]
+    fn issue_24_huge_detc_para_number_saturates_instead_of_overflowing() {
+        let subs = parse_detc_subunits("제99999999999999999999항", 0, &Code::S(0), false).unwrap();
+        assert_eq!(subs, vec![(i64::MAX, Code::S(0), false)]);
+        // 양성 대조: 보통 항 번호는 그대로 읽는다
+        let subs = parse_detc_subunits("제3항", 0, &Code::S(0), false).unwrap();
+        assert_eq!(subs, vec![(3, Code::S(0), false)]);
     }
     #[test]
     fn d8_tuple_and_digits_only_handle_unicode_decimals() {
