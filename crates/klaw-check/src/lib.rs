@@ -1156,6 +1156,19 @@ fn extract_note_detc_cases(v: &Value) -> Vec<String> {
     out
 }
 
+/// 별표·별지 `kind` 도메인 검증. 생산자(klaw-resolve `annex_scan`, klaw-xml 별표 목록)는
+/// 1(별표)·2(별지)만 낸다. 그 밖의 값을 별지로 접거나 목록에 그대로 적재하면 깨진 입력이
+/// 그럴듯한 결함·거짓 해소로 둔갑하므로, 인용 행과 법령 별표 목록 양쪽에서 명시 오류로
+/// 거부한다 (#24, #139 리뷰 NB-2·NB-3).
+fn check_annex_kind(kind: &Code) -> R<()> {
+    if *kind != Code::S(1) && *kind != Code::S(2) {
+        return Err(format!(
+            "annex kind 를 알 수 없다: {kind} (1=별표, 2=별지 필요)"
+        ));
+    }
+    Ok(())
+}
+
 pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     let context = flag(&l.context, "context")?;
     let annex_unsure = flag(&l.annex_unsure, "annex_unsure")?;
@@ -1220,7 +1233,13 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     }
     let mut have = HashSet::new();
     for x in &l.annexes {
-        have.insert((Code::from_value(&x.kind)?, Code::from_value(&x.code)?));
+        // 목록 쪽 kind 도 인용 쪽과 대칭으로 검증한다. 손상된 kind 가 적재되면 정상 인용이
+        // 거짓 danglingAnnex 가 되거나 손상 인용과 우연히 맞아 해소로 통과할 수 있다
+        // (#139 리뷰 NB-3). 본번 0 code 는 상류가 실제로 낼 수 있어 적재는 유지하고,
+        // 해소 차단은 annex_fault 의 main_zero 게이트가 맡는다 (#139).
+        let kind = Code::from_value(&x.kind)?;
+        check_annex_kind(&kind)?;
+        have.insert((kind, Code::from_value(&x.code)?));
     }
     let add_text = text_of(&l.addendum)?;
     let add = if add_text.is_empty() {
@@ -2808,7 +2827,12 @@ impl Checker {
         // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
         // 비문자열 `to` 는 위에서 명시 오류로 거부해 거짓 결함으로 둔갑하지 않게 한다 (#766).
         // 건너뛰는 행은 나머지 칸을 요구하지 않는다 — 생산자가 그 칸들을 채운다는 보장이 없다 (#766 리뷰).
+        // 단 kind 칸이 명시돼 있으면 그 값은 검증한다. 조기 반환이 kind 검증보다 앞서면
+        // {"to": "대통령령", "kind": 999} 같은 손상이 미검증으로 통과한다 (#139 리뷰 NB-2).
         if to.is_some_and(|s| !s.is_empty()) {
+            if x.contains_key("kind") {
+                check_annex_kind(&get_code(x, "kind")?)?;
+            }
             return Ok(None);
         }
         let law = get_str(x, "law")?;
@@ -2817,11 +2841,7 @@ impl Checker {
         let _ = get_code(x, "para")?;
         let _ = get_code(x, "item")?;
         let kind = get_code(x, "kind")?;
-        // 생산자(klaw-resolve annex_scan)는 kind 1(별표)·2(별지)만 낸다. 그 밖의 값(0·999 등)을
-        // 별지로 접으면 깨진 입력이 그럴듯한 결함으로 둔갑하므로 명시 오류로 거부한다 (#24).
-        if kind != Code::S(1) && kind != Code::S(2) {
-            return Err(format!("annex kind 를 알 수 없다: {kind} (1=별표, 2=별지 필요)"));
-        }
+        check_annex_kind(&kind)?;
         let annex = get_code(x, "annex")?;
         let _ = get_str(x, "quote")?;
         let li = *self
@@ -6632,6 +6652,23 @@ mod tests {
         // 건너뛰는 행은 나머지 칸이 없어도 오류가 아니다 (#766 리뷰).
         let bare_sub = obj(vec![("to", s("대통령령"))]);
         assert!(ck.annex_fault(&bare_sub).unwrap().is_none());
+        // #139 NB-2 양성 대조: 위임 행에 정상 kind(1·2)가 명시돼도 그대로 건너뛴다.
+        for kind in [1, 2] {
+            let row = obj(vec![("to", s("대통령령")), ("kind", Value::from(kind))]);
+            assert!(
+                ck.annex_fault(&row).unwrap().is_none(),
+                "to 위임 행 kind={kind} 는 건너뛰어야 한다"
+            );
+        }
+        // #139 NB-2 음성 대조: 위임 행에 명시된 손상 kind 는 조기 반환으로 미검증
+        // 통과하지 않고 명시 오류다.
+        for kind in [Value::from(0), Value::from(999), s("corrupt"), Value::Bool(true)] {
+            let row = obj(vec![("to", s("대통령령")), ("kind", kind.clone())]);
+            assert!(
+                ck.annex_fault(&row).is_err(),
+                "to 위임 행 kind={kind} 는 명시 오류여야 한다"
+            );
+        }
         // 건너뛰지 않는 행은 칸 누락이 여전히 명시 오류다.
         let bare = obj(vec![("to", s(""))]);
         assert!(ck.annex_fault(&bare).is_err());
@@ -6674,6 +6711,66 @@ mod tests {
                 .unwrap()
                 .unwrap_or_else(|| panic!("kind={kind} annex={annex} 는 결함이어야 한다"));
             assert_eq!(f.get("kind").and_then(|v| v.as_str()), Some("danglingAnnex"));
+        }
+
+        // #139 NB-1 양성 대조: 정상 본번이 have 에 있으면 kind 1·2 모두 해소(Ok(None))된다.
+        // 이 단언이 없으면 have 해소를 전면 무력화(main_zero=true)하거나 kind 2 해소만
+        // 막는 변이가 시험을 통과한다 (리뷰 M5·M6 생존).
+        let mut have_law = mk_law("ORD_HAVE", false);
+        have_law.have.insert((Code::S(1), Code::S(1000)));
+        have_law.have.insert((Code::S(2), Code::S(1000)));
+        have_law.have.insert((Code::S(2), Code::S(2000)));
+        let ck_have = Checker::new(vec![have_law], String::new());
+        for (kind, annex) in [(1, 1000), (2, 1000), (2, 2000)] {
+            let mut ok = mk_ref("ORD_HAVE");
+            ok.insert("kind".into(), Value::from(kind));
+            ok.insert("annex".into(), Value::from(annex));
+            assert!(
+                ck_have.annex_fault(&ok).unwrap().is_none(),
+                "kind={kind} annex={annex} 는 have 해소로 통과해야 한다"
+            );
+        }
+        // #139 NB-1 음성 대조: 같은 code 라도 kind 가 다르면 해소되지 않는다
+        // (have 에는 (2, 2000)만 있고 (1, 2000)은 없다).
+        let mut mismatch = mk_ref("ORD_HAVE");
+        mismatch.insert("kind".into(), Value::from(1));
+        mismatch.insert("annex".into(), Value::from(2000));
+        let f_mismatch = ck_have.annex_fault(&mismatch).unwrap().unwrap();
+        assert_eq!(
+            f_mismatch.get("kind").and_then(|v| v.as_str()),
+            Some("danglingAnnex")
+        );
+
+        // #139 NB-3 양성 대조: compact_law 는 정상 kind 1·2 목록을 적재하고, 상류가
+        // 실제로 낼 수 있는 본번 0 code 도 적재 자체는 유지한다(해소 차단은 위 main_zero).
+        let mk_compact = |annexes: Value| {
+            let v = serde_json::json!({
+                "id": "ORD_COMPACT", "name": "시험법", "articles": [],
+                "annexes": annexes,
+            });
+            let l: LawIn = serde_json::from_value(v).expect("law in");
+            compact_law(l, "20260101", false)
+        };
+        let compacted = mk_compact(serde_json::json!([
+            {"kind": 1, "code": 1000},
+            {"kind": 2, "code": 1000},
+            {"kind": 1, "code": 0},
+        ]))
+        .expect("정상 kind 목록은 적재돼야 한다");
+        assert!(compacted.have.contains(&(Code::S(1), Code::S(1000))));
+        assert!(compacted.have.contains(&(Code::S(2), Code::S(1000))));
+        assert!(compacted.have.contains(&(Code::S(1), Code::S(0))));
+        // #139 NB-3 음성 대조: 목록 쪽 손상 kind 는 인용 쪽과 대칭으로 명시 오류다.
+        for kind in [
+            Value::from(0),
+            Value::from(999),
+            s("corrupt"),
+            Value::Bool(true),
+        ] {
+            assert!(
+                mk_compact(serde_json::json!([{"kind": kind, "code": 1000}])).is_err(),
+                "annexes kind={kind} 는 명시 오류여야 한다"
+            );
         }
     }
 
