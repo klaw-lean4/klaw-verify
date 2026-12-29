@@ -2812,13 +2812,23 @@ impl Checker {
         let _ = get_code(x, "para")?;
         let _ = get_code(x, "item")?;
         let kind = get_code(x, "kind")?;
+        // 생산자(klaw-resolve annex_scan)는 kind 1(별표)·2(별지)만 낸다. 그 밖의 값(0·999 등)을
+        // 별지로 접으면 깨진 입력이 그럴듯한 결함으로 둔갑하므로 명시 오류로 거부한다 (#24).
+        if kind != Code::S(1) && kind != Code::S(2) {
+            return Err(format!("annex kind 를 알 수 없다: {kind} (1=별표, 2=별지 필요)"));
+        }
         let annex = get_code(x, "annex")?;
         let _ = get_str(x, "quote")?;
         let li = *self
             .byid
             .get(law)
             .ok_or_else(|| format!("KeyError: {law}"))?;
-        if self.laws[li].have.contains(&(kind.clone(), annex.clone())) {
+        // annex 는 본번*1000+가지번호 인코딩이라 본번 0(별표 0·별지 제0호서식·가지번호만 있는 값)은
+        // 실재할 수 없는 인용이다. 원문에 그런 인용이 있으면 생산자가 그대로 낼 수 있으므로 입력
+        // 오류로 전체 검사를 죽이지 않되, 목록에 같은 값이 있어도 해소된 것으로 보지 않고 결함으로
+        // 낸다 (#24).
+        let main_zero = annex.divmod1000().0 == "0";
+        if !main_zero && self.laws[li].have.contains(&(kind.clone(), annex.clone())) {
             return Ok(None);
         }
         let k1 = kind == Code::S(1);
@@ -6594,6 +6604,46 @@ mod tests {
         // 건너뛰지 않는 행은 칸 누락이 여전히 명시 오류다.
         let bare = obj(vec![("to", s(""))]);
         assert!(ck.annex_fault(&bare).is_err());
+
+        // #24 양성 대조: kind 2(별지) 본번 있는 인용은 정상 결함 경로를 탄다.
+        let mut form_ref = mk_ref("ORD_SURE");
+        form_ref.insert("kind".into(), Value::from(2));
+        form_ref.insert("annex".into(), Value::from(1000));
+        let f_form = ck.annex_fault(&form_ref).unwrap().unwrap();
+        assert!(
+            f_form
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("별지 제1호서식")),
+            "{f_form:?}"
+        );
+        // #24 음성 대조: kind 0·999 는 별지로 접히지 않고 명시 오류다.
+        for kind in [0, 999] {
+            let mut bad = mk_ref("ORD_SURE");
+            bad.insert("kind".into(), Value::from(kind));
+            bad.insert("annex".into(), Value::from(1000));
+            assert!(
+                ck.annex_fault(&bad).is_err(),
+                "kind={kind} 는 명시 오류여야 한다"
+            );
+        }
+        // #24 음성 대조: 본번 0(0·가지번호만)은 목록에 같은 값이 있어도 해소로 통과하지 않고
+        // 결함으로 남는다. 전체 검사를 죽이는 입력 오류는 아니다.
+        let mut zero_law = mk_law("ORD_ZERO", false);
+        zero_law.have.insert((Code::S(1), Code::S(0)));
+        zero_law.have.insert((Code::S(2), Code::S(0)));
+        zero_law.have.insert((Code::S(1), Code::S(5)));
+        let ck_zero = Checker::new(vec![zero_law], String::new());
+        for (kind, annex) in [(1, 0), (2, 0), (1, 5)] {
+            let mut bad = mk_ref("ORD_ZERO");
+            bad.insert("kind".into(), Value::from(kind));
+            bad.insert("annex".into(), Value::from(annex));
+            let f = ck_zero
+                .annex_fault(&bad)
+                .unwrap()
+                .unwrap_or_else(|| panic!("kind={kind} annex={annex} 는 결함이어야 한다"));
+            assert_eq!(f.get("kind").and_then(|v| v.as_str()), Some("danglingAnnex"));
+        }
     }
 
     #[test]
