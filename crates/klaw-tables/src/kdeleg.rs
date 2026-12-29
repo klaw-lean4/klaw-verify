@@ -1322,6 +1322,34 @@ mod tests {
         let (parent, dec) = pair("20261301");
         let (_recs_baddate, why_baddate) = scan(&[parent, dec], "20261301");
         assert_eq!(why_baddate.get("invalidEffectiveDate"), None, "{why_baddate:?}");
+
+        // 조문 단위(a_ref.effective): 법령 헤더 시행일은 비어 있고 피인용 조문만 없는 날짜인 경우 (verify#135 nb-1).
+        let art_pair = |art_eff: &str| {
+            let parent = crate::law::law_of(
+                &format!(
+                    r#"{{"id":"P","name":"시험위임법","kind":"법률","context":false,"effective":"","articles":[{{"code":2000,"effective":"{art_eff}","text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}}]}}"#
+                ),
+                false,
+            );
+            let dec = crate::law::law_of(
+                r#"{"id":"D","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 다음과 같다.","paras":[]}]}"#,
+                false,
+            );
+            (parent, dec)
+        };
+        let (p_art_bad, d_art_bad) = art_pair("20261301");
+        let (recs_art_bad, why_art_bad) = scan(&[p_art_bad, d_art_bad], "20261229");
+        assert_eq!(recs_art_bad.len(), 1);
+        assert!(!recs_art_bad[0].skew, "조문 시행일이 없는 날짜면 skew 가 아니다");
+        assert_eq!(
+            why_art_bad.get("invalidEffectiveDate"),
+            Some(&1),
+            "피인용 조문의 없는 시행일도 why 에 1건으로 세어야 한다: {why_art_bad:?}"
+        );
+        let (p_art_ok, d_art_ok) = art_pair("20270101");
+        let (recs_art_ok, why_art_ok) = scan(&[p_art_ok, d_art_ok], "20261229");
+        assert!(recs_art_ok[0].skew, "유효한 미래 조문 시행일은 skew");
+        assert_eq!(why_art_ok.get("invalidEffectiveDate"), None, "{why_art_ok:?}");
     }
     use std::time::Instant;
 
