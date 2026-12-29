@@ -2399,6 +2399,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "가지번호가 코드 자리(1000)를 넘는다")]
+    fn branch_at_code_digit_is_rejected() {
+        let _ = extract_art_codes("제1조의1000");
+    }
+
+    #[test]
+    #[should_panic(expected = "주번호가 1 미만이다")]
+    fn main_zero_is_rejected() {
+        let _ = extract_art_codes("제0조");
+    }
+
+    #[test]
+    #[should_panic(expected = "범위 전개 상한")]
+    fn absurd_para_range_width_is_not_silently_truncated() {
+        let _ = extract_para_nums("제1항부터 제999999항까지");
+    }
+
+    #[test]
     #[should_panic(expected = "조·호 코드가 i128 범위를 넘는다")]
     fn art_code_overflow_is_not_folded_to_a_shared_marker() {
         // 서로 다른 거대 조 번호가 같은 i128::MIN 표지로 접히면 서로를
