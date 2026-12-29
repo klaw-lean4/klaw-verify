@@ -278,6 +278,23 @@ enum LawLine {
     Blank,
 }
 
+/// 감싸기 줄의 `err` 가 실제 오류를 뜻하는지 판정한다 (#19).
+/// 생산자는 성공 줄에 `err: null` 을 쓰므로 null·빈 문자열·`false`·`0`·빈 배열/객체는
+/// 오류 없음으로 본다. 그 밖의 값(비어 있지 않은 문자열, `true`, 0 아닌 수, 비어 있지
+/// 않은 배열/객체)은 오류 사유로 돌려준다. 법령이 함께 있어도 이 사유를 버리면
+/// 부분 실패한 법령이 정상으로 채택되므로, 호출부는 오류 줄로 세야 한다.
+fn wrapper_err(v: &Value) -> Option<String> {
+    match v.get("err") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) if n.as_f64() == Some(0.0) => None,
+        Some(Value::Array(a)) if a.is_empty() => None,
+        Some(Value::Object(o)) if o.is_empty() => None,
+        Some(x) => Some(pyjson::std_string(x)),
+    }
+}
+
 fn parse_law_line(path: &str, n: usize, l: &str) -> Result<LawLine, String> {
     if l.trim().is_empty() {
         return Ok(LawLine::Blank);
@@ -285,14 +302,19 @@ fn parse_law_line(path: &str, n: usize, l: &str) -> Result<LawLine, String> {
     let v: Value =
         serde_json::from_str(l).map_err(|e| format!("law json ({path}:{}): {e}", n + 1))?;
     if v.get("file").is_some() && v.get("law").is_some() {
+        let file = v
+            .get("file")
+            .and_then(|x| x.as_str())
+            .unwrap_or("(file 없음)")
+            .to_string();
+        // `err` 와 법령이 함께 있는 줄은 오류를 버리고 법령을 채택하지 않는다 (#19).
+        if let Some(err) = wrapper_err(&v) {
+            return Ok(LawLine::ErrLine { file, err });
+        }
         match v.get("law") {
             Some(Value::Null) | None => Ok(LawLine::ErrLine {
-                file: v
-                    .get("file")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("(file 없음)")
-                    .to_string(),
-                err: v.get("err").map(pyjson::std_string).unwrap_or_default(),
+                file,
+                err: String::new(),
             }),
             Some(x) => Ok(LawLine::Law(x.clone())),
         }
@@ -572,6 +594,26 @@ fn ref_pairs(path: &str) -> Result<Vec<(Option<String>, Option<String>)>, String
         }
         let v: Value =
             serde_json::from_str(&l).map_err(|e| format!("ref json ({}:{}): {e}", path, n + 1))?;
+        // 비객체 줄(`123`·`"x"`·`[1]`·`true`)은 `get` 이 전부 None 이라
+        // `(None, None)` 간선으로 침묵 변환됐다. 모양이 깨진 줄은 오류다 (#19).
+        if !v.is_object() {
+            return Err(format!(
+                "refs {}:{}: 줄이 JSON 객체가 아닙니다: {v}",
+                path,
+                n + 1
+            ));
+        }
+        // `src` 없는 객체도 같은 `(None, _)` 침묵 변환이다. `dst: null` 은
+        // 빈 인용으로 허용하지만 인용 주체(`src`) 없는 줄은 허용하지 않는다 (#19).
+        match v.get("src") {
+            None | Some(Value::Null) => {
+                return Err(format!("refs {}:{}: src 가 없습니다", path, n + 1));
+            }
+            Some(Value::String(src)) if src.trim().is_empty() => {
+                return Err(format!("refs {}:{}: src 가 비어 있습니다", path, n + 1));
+            }
+            _ => {}
+        }
         let g = |k: &str| -> Result<Option<String>, String> {
             match v.get(k) {
                 None | Some(Value::Null) => Ok(None),
