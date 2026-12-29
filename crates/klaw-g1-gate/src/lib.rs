@@ -112,6 +112,18 @@ fn junyong_line_set<'a>(
     Ok(out)
 }
 
+/// refs 줄마다 준용 표시 여부. 같은 내용의 refs 줄이 여럿이면 첫 등장만 준용이다
+/// (기존 첫 위치 의미론, #107 validNB). 중복 줄의 검사 출력은 동일해서 파이프라인
+/// 산출물만으로는 이 의미론을 가를 수 없으므로, 표시 계산을 순수 함수로 떼어
+/// 대조 테스트로 직접 고정한다(INV-10).
+fn junyong_flags(jun_set: &HashSet<&str>, ref_lines: &[&str]) -> Vec<bool> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    ref_lines
+        .iter()
+        .map(|ln| jun_set.contains(ln) && seen.insert(ln))
+        .collect()
+}
+
 fn sha256_hex(parts: &[&[u8]]) -> String {
     let mut h = Sha256::new();
     for p in parts {
@@ -317,6 +329,7 @@ fn run_pipeline_snapshot_opts(
     let ref_lines: Vec<&str> = refs_buf.lines().filter(|l| !l.trim().is_empty()).collect();
     // #2: 준용은 refs 줄 번호가 아니라 내용으로 맞춘다.
     let jun_set = junyong_line_set(&jlines, &ref_lines)?;
+    let jun_flags = junyong_flags(&jun_set, &ref_lines);
 
     // 2. Check (CachedLaw 골격 캐시 + 11개 결함 섹션 순서 + 시행령 역 1-hop deleg_fault)
     let chk_cache_dir = cache_dir.map(|c| c.join("check"));
@@ -374,16 +387,13 @@ fn run_pipeline_snapshot_opts(
         }
     }
 
-    let mut jun_seen: HashSet<&str> = HashSet::new();
     let mut jun_by_line: HashMap<&str, (Node, Node)> = HashMap::new();
     let mut checked_by_line: HashMap<&str, String> = HashMap::new();
     let mut received: HashSet<(String, String, Code)> = HashSet::new();
     let mut refs_checked_lines: Vec<String> = Vec::with_capacity(ref_lines.len());
 
-    for &ln in &ref_lines {
+    for (&ln, &is_jun) in ref_lines.iter().zip(&jun_flags) {
         let mut r_obj: Map<String, Value> = serde_json::from_str(ln).map_err(|e| e.to_string())?;
-        // 같은 내용의 refs 줄이 여럿이면 첫 등장만 준용이다(기존 첫 위치 의미론).
-        let is_jun = jun_set.contains(ln) && jun_seen.insert(ln);
         let out = ck.check_ref(&mut r_obj, is_jun)?;
         let checked_ln = check_obj_line(&r_obj);
         if let Some(f) = out.fault {
@@ -1209,6 +1219,32 @@ mod tests {
         assert!(err.contains("junyong line missing from refs"), "{err}");
         // 음성: 준용이 비면 빈 집합이다(없는 준용을 만들지 않는다).
         assert!(junyong_line_set(&[], &refs1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn issue2_junyong_duplicate_ref_lines_flag_first_occurrence_only() {
+        // #107 validNB: 같은 내용의 refs 줄이 여럿이면 첫 등장만 준용이다.
+        // 양성: 중복된 준용 줄은 첫 자리만 표시되고 뒤 중복은 표시되지 않는다.
+        let a = "{\"src\":\"A\"}";
+        let b = "{\"src\":\"B\"}";
+        let jun_set = junyong_line_set(&[a], &[a, a, b, a]).unwrap();
+        assert_eq!(
+            junyong_flags(&jun_set, &[a, a, b, a]),
+            vec![true, false, false, false]
+        );
+        // 양성: 준용 줄이 뒤에서 처음 등장하면 그 자리만 표시된다.
+        let jun_set_b = junyong_line_set(&[b], &[a, b, b]).unwrap();
+        assert_eq!(
+            junyong_flags(&jun_set_b, &[a, b, b]),
+            vec![false, true, false]
+        );
+        // 음성: 준용이 비면 중복이 있어도 어느 줄도 표시되지 않는다(INV-03).
+        let empty = junyong_line_set(&[], &[a, a]).unwrap();
+        assert_eq!(junyong_flags(&empty, &[a, a]), vec![false, false]);
+        // 음성: 준용 목록에 같은 줄이 두 번 와도 집합은 하나라 표시는 한 번뿐이다.
+        let dup_jun = junyong_line_set(&[a, a], &[a, a]).unwrap();
+        assert_eq!(dup_jun.len(), 1);
+        assert_eq!(junyong_flags(&dup_jun, &[a, a]), vec![true, false]);
     }
 
     #[test]
