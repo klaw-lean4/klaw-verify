@@ -1476,6 +1476,9 @@ fn general_reservation(exc: &str) -> bool {
 /// 일반 유보 예외 하나가 상대 규범을 가리킬 수 있는지 본다. "다른 법령·관계 법령"은
 /// 다른 법령의 규정을, "다른 법률"은 다른 법률(위계 1 이하)의 규정을 가리키고, 그 밖의
 /// "법령·지침에 따른 경우"는 같은 법령의 규정을 가리킨다.
+/// 자치법규(조례·자치규칙)의 "법령에 따른 경우" 유보는 자기 문서가 아니라 상위 국가법령
+/// (법률·대통령령·총리령·부령, level<=3)의 규정을 가리킨다 (M1 verify#3: fam 격리 해제로
+/// 국가법령↔조례 쌍이 검사 대상에 들어오면서 법률유보 예외가 충돌로 새는 것을 막는다).
 fn reservation_covers(pos: &Norm, neg: &Norm, exc: &str) -> bool {
     let t = strip_all_ws(exc);
     let other_statute = t.contains("다른법률");
@@ -1487,7 +1490,12 @@ fn reservation_covers(pos: &Norm, neg: &Norm, exc: &str) -> bool {
     let same_law_word = ["법령", "법률", "지침", "규정", "이법", "이영", "이규칙"]
         .iter()
         .any(|w| rest.contains(w));
+    // 조례가 "법령에 따른 경우"라고 유보하면 그 법령은 상위 국가법령이다.
+    // 행정규칙(level 4)·다른 조례는 법령이 아니므로 이 유보에 들지 않는다.
+    let bare_statute = rest.contains("법령") || rest.contains("법률");
+    let pos_is_higher_statute = !is_ordinance(pos) && pos.level <= 3 && pos.level < neg.level;
     (same_law_word && pos.law == neg.law)
+        || (bare_statute && is_ordinance(neg) && pos_is_higher_statute)
         || (other_law && pos.law != neg.law)
         || (other_statute && pos.law != neg.law && pos.level <= 1)
 }
@@ -2822,6 +2830,59 @@ mod tests {
         assert!(reserved_by_law(&other_statute, &neg_statute));
         assert!(!reserved_by_law(&other, &neg_statute));
         assert!(!reserved_by_law(&pos, &neg_statute));
+    }
+
+    #[test]
+    fn ordinance_bare_statute_reservation_abstains_against_higher_national_statute_m1() {
+        // M1 verify#3: 조례 금지의 "법령에 따른 경우" 유보는 상위 국가법령(법률·대통령령·부령)을 가리킨다.
+        let ord_neg = mk_norm("PROH", &[], &["법령에따른"]);
+        let mut statute = mk_norm("OBL", &[], &[]);
+        statute.law = "N1".into();
+        statute.law_name = "시험법".into();
+        statute.level = 1;
+        assert!(reserved_by_law(&statute, &ord_neg), "조례의 법령 유보는 법률 상대를 보류해야 한다");
+        // "법령 및 지침에 따른" 복합 유보(생산자 원자)도 같은 법령 유보다.
+        let ord_neg2 = mk_norm("PROH", &[], &["및(법령,지침에따른)"]);
+        assert!(reserved_by_law(&statute, &ord_neg2));
+        // 대통령령(level 2)·부령(level 3)도 법령이다.
+        for lv in [2i128, 3] {
+            let mut lower = mk_norm("PERM", &[], &[]);
+            lower.law = format!("L{lv}");
+            lower.level = lv;
+            assert!(reserved_by_law(&lower, &ord_neg), "level {lv} 국가법령 상대");
+        }
+        // 음성: 행정규칙(level 4)은 법령이 아니다.
+        let mut admin = mk_norm("PERM", &[], &[]);
+        admin.law = "A1".into();
+        admin.level = 4;
+        admin.org = Some("국토교통부".into());
+        assert!(!reserved_by_law(&admin, &ord_neg), "행정규칙은 법령 유보에 들지 않는다");
+        // 음성: "지침에 따른"만 있는 유보는 법령 유보가 아니다.
+        let ord_guide = mk_norm("PROH", &[], &["지침에따른"]);
+        assert!(!reserved_by_law(&statute, &ord_guide));
+        // 음성: 방향 — 국가법령 쪽의 같은 유보는 하위 조례를 가리키지 않는다.
+        let mut stat_neg = mk_norm("PROH", &[], &["법령에따른"]);
+        stat_neg.law = "N2".into();
+        stat_neg.law_name = "시험법".into();
+        stat_neg.level = 1;
+        let mut ord_pos = mk_norm("PERM", &[], &[]);
+        ord_pos.law = "O1".into();
+        ord_pos.level = 5;
+        assert!(!reserved_by_law(&ord_pos, &stat_neg), "국가법령의 유보는 조례 상대를 보류하지 않는다");
+        // 음성: 같은 위계 조례(level 5)는 법령이 아니다. 자치규칙(level 6)의 유보는 국가법령에 든다.
+        assert!(!reserved_by_law(&ord_pos, &ord_neg), "조례 상대는 법령 유보에 들지 않는다");
+        let mut rule6_neg = mk_norm("PROH", &[], &["법령에따른"]);
+        rule6_neg.law = "O2".into();
+        rule6_neg.level = 6;
+        rule6_neg.doc = "ordin".into();
+        assert!(reserved_by_law(&statute, &rule6_neg));
+        assert!(!reserved_by_law(&ord_pos, &rule6_neg), "자치규칙 유보도 조례 상대는 보류하지 않는다");
+        // 음성: 종전 동작 유지 — 국가법령(시행령) 쪽의 "법령에 따른" 유보는 다른 국가법령 상대를 보류하지 않는다.
+        let mut decree_neg = mk_norm("PROH", &[], &["법령에따른"]);
+        decree_neg.law = "D2".into();
+        decree_neg.law_name = "시험법 시행령".into();
+        decree_neg.level = 2;
+        assert!(!reserved_by_law(&statute, &decree_neg), "국가법령 상호 간 종전 동작 유지");
     }
 
     #[test]
