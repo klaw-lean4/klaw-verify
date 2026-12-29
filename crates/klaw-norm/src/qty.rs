@@ -373,7 +373,13 @@ pub fn normalize_compound_units(text: &str) -> String {
                     after_jo.len() - after_jo.trim_start_matches(klaw_xml::py::is_space).len();
                 let keep_prefix = &amt[..jpos + '조'.len_utf8() + ws_len];
                 let rem = &after_jo[ws_len..];
-                parse_krw_amount(rem).map(|w| format!("{keep_prefix}{w}원"))
+                if rem.chars().any(|c| c.is_ascii_digit()) {
+                    parse_krw_amount(rem).map(|w| format!("{keep_prefix}{w}원"))
+                } else {
+                    // `제1조 원인으로`처럼 금액이 없는 조문 인용은 원문 그대로 둔다.
+                    // 센티널을 내면 뒤의 유효 금액까지 poison된다 (#23).
+                    Some(format!("{keep_prefix}{rem}원"))
+                }
             } else {
                 None
             }
@@ -433,7 +439,9 @@ fn rel_boundary_ok(text: &str, end: usize) -> bool {
     const TAILS: &[&str] = &[
         "하여", "하고", "하면", "해서", "해야", "으로", "든지", "라도", "조차", "마저", "밖에",
         "처럼", "보다", "지만", "하", "해", "되", "된", "인", "에", "로", "시", "의", "를", "을",
-        "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면",
+        "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면", "부터",
+        "까지", "일", "임", "라고", "라면", "라서", "니까", "므로", "는데", "면서", "도록", "거나",
+        "자", "든", "게", "듯", "바", "수",
     ];
     TAILS.iter().any(|s| rest.starts_with(s))
 }
@@ -468,7 +476,7 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
             }
             // 관계어가 단위에 붙어 있으면 관계어 뒤 경계를 본다 (`30일을초과하여`는
             // 살리고 `1-2일이내신고`는 복합 낱말로 거른다). 띄어 쓴 관계어는 확정이다.
-            Some(rel) if rel.start() == u_match.end() => {
+            Some(rel) if rel.start() == u_match.end() || malformed_number_tail(&text, all.start()) => {
                 if !rel_boundary_ok(&text, all.end()) {
                     continue;
                 }
@@ -941,5 +949,19 @@ mod tests {
         }
         assert_eq!(quantities_ex("1시간 30분").len(), 1);
         assert_eq!(quantities_ex("1년 6개월").len(), 1);
+    }
+
+    #[test]
+    fn adversarial_review_round3_blk_cases_23() {
+        // R3 BLK-1: 금액 없는 조문 인용이 뒤 유효 금액을 poison하지 않는다.
+        for txt in ["제1조 원인으로 인하여 10만원 이하", "제2조 원인이 된 경우 100만원 이하", "제5조 원에 한하여 100만원 이하"] {
+            assert_eq!(quantities_ex(txt).len(), 1, "{txt}: {:?}", quantities_ex(txt));
+        }
+        // R3 BLK-2: 붙여 쓴 관계어 뒤 조사·어미는 수량 문맥이다.
+        for txt in ["10만원이상부터 100만원이하까지", "3개월이내일 것", "1년이상일 경우", "30일이내라고", "3개월이내임을", "3년이상자"] {
+            assert!(!quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        }
+        // NB-1: 띄어 쓴 관계어라도 잘못된 꼬리+붙은 명사 어절은 유효 구간을 poison하지 않는다.
+        assert_eq!(quantities_ex("5일 이내, 1-2일 이내신고").len(), 1);
     }
 }
