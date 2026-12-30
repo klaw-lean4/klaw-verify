@@ -17,7 +17,7 @@ klaw-xml = { git = "https://github.com/klaw-lean4/klaw-ingest", tag = "v0.1.2" }
 ksem-earley = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 ksem-front = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
 libc = "0.2"
-libloading = "0.8"
+libloading = "0.9"
 md-5 = "0.11"
 num-bigint = "0.5"
 num-integer = "0.1"
