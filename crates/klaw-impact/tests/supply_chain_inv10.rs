@@ -1512,6 +1512,16 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
             updates.len()
         ));
     }
+    // klaw-spec#45 follow-up parity: every `groups.<name>` entry must declare at
+    // least one `patterns` item; a pattern-less group fails closed like the
+    // klaw-parser check.sh [7/7] and klaw-web/klaw-infra supply-chain gates.
+    for upd in &updates {
+        for (gname, pats) in &upd.groups {
+            if pats.is_empty() {
+                errs.push(format!("dependabot.yml: group `{gname}` has no patterns"));
+            }
+        }
+    }
 
     let check_entry = |eco_name: &str,
                        want_prefix: &str,
@@ -5764,6 +5774,15 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
             "ignore scalar",
             extended_dep.replacen(ignore_block, "    ignore: \"klaw-*\"\n", 1),
             "ignore",
+        ),
+        (
+            "group without patterns",
+            extended_dep.replacen(
+                "      minor-and-patch:\n        patterns:\n          - \"*\"\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                "      minor-and-patch:\n        update-types:\n          - \"minor\"\n          - \"patch\"\n",
+                1,
+            ),
+            "has no patterns",
         ),
         (
             "unknown schedule key",
