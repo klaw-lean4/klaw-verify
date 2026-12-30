@@ -145,7 +145,7 @@ impl Re {
     pub fn idx(&self, name: &str) -> usize {
         self.names.iter().position(|n| n.as_deref() == Some(name)).expect("그룹 이름")
     }
-    fn caps<'t>(c: fancy_regex::Captures<'t>, text: &'t str, base: usize) -> Caps<'t> {
+    fn caps<'t>(c: fancy_regex::Captures<'t, str>, text: &'t str, base: usize) -> Caps<'t> {
         let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
         Caps { text, pos }
     }

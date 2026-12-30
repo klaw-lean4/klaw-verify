@@ -68,7 +68,8 @@ fn defin_qty_with_trailing_newline_is_fast_and_same() {
 /// `klaw-rec` 의 정규식 역추적 상한이 유한해 병적 식이 끝나지 않고 오류로 멈춘다.
 #[test]
 fn pyre_has_finite_backtrack_limit() {
-    let r = PyRe::new(r"(?=(a+)+$)");
+    // fancy-regex 0.22 는 (a+)+ 를 최적화해 상한에 닿지 않으므로, 여전히 역추적하는 (a|aa)+ 로 본다.
+    let r = PyRe::new(r"(?=(a|aa)+$)");
     // 끝 줄바꿈이 있어 `(?=\n?\z)` 판(역추적 엔진)으로 돈다.
     let s = format!("{}b\n", "a".repeat(40));
     let t = Instant::now();

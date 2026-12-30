@@ -90,7 +90,7 @@ struct CudaApi {
 
 unsafe fn load_sym<T: Copy>(lib: &Library, names: &[&[u8]]) -> Option<T> {
     for name in names {
-        if let Ok(sym) = lib.get::<T>(name) {
+        if let Ok(sym) = lib.get::<T>(*name) {
             return Some(*sym);
         }
     }

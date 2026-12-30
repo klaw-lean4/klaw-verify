@@ -158,18 +158,18 @@ impl PyRe {
     pub fn is_match_plain(&self, h: &str) -> bool {
         self.plain.is_match(h).expect("regex")
     }
-    pub fn captures<'h>(&self, h: &'h str) -> Option<Captures<'h>> {
+    pub fn captures<'h>(&self, h: &'h str) -> Option<Captures<'h, str>> {
         self.pick(h).captures(h).expect("regex")
     }
     /// finditer (빈 일치가 없는 식에만 쓴다)
-    pub fn captures_all<'h>(&self, h: &'h str) -> Vec<Captures<'h>> {
+    pub fn captures_all<'h>(&self, h: &'h str) -> Vec<Captures<'h, str>> {
         self.pick(h).captures_iter(h).map(|c| c.expect("regex")).collect()
     }
     pub fn count(&self, h: &str) -> usize {
         self.pick(h).find_iter(h).count()
     }
     /// `re.sub(p, f, h)` (빈 일치가 없는 식에만 쓴다)
-    pub fn sub_with(&self, h: &str, mut f: impl FnMut(&Captures) -> String) -> String {
+    pub fn sub_with(&self, h: &str, mut f: impl FnMut(&Captures<'_, str>) -> String) -> String {
         let mut out = String::new();
         let mut last = 0;
         for c in self.pick(h).captures_iter(h) {

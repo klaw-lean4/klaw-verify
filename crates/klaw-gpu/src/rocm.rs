@@ -86,7 +86,7 @@ struct HipApi {
 
 unsafe fn load_sym<T: Copy>(lib: &Library, names: &[&[u8]]) -> Option<T> {
     for name in names {
-        if let Ok(sym) = lib.get::<T>(name) {
+        if let Ok(sym) = lib.get::<T>(*name) {
             return Some(*sym);
         }
     }
@@ -242,8 +242,8 @@ fn open_hip_and_rtc_libs() -> Option<(Library, Library, Vec<Library>)> {
             "hiprtc0602.dll",
             "hiprtc.dll",
         ];
-        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(n) }.ok())?;
-        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(n) }.ok())?;
+        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
         Some((hip_lib, rtc_lib, Vec::new()))
     }
 
@@ -296,8 +296,8 @@ fn open_hip_and_rtc_libs() -> Option<(Library, Library, Vec<Library>)> {
             }
         }
 
-        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(n) }.ok())?;
-        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(n) }.ok())?;
+        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
         Some((hip_lib, rtc_lib, helpers))
     }
 }
