@@ -5977,6 +5977,21 @@ fn already_emitted(
         && emitted.iter().any(|e| e.0 == key.0 && e.1 == key.1)
 }
 
+/// 한국어 조사 이/가 (#179 NB-2): 마지막 글자에 받침이 있으면 `이`, 없으면 `가`.
+/// 조문 표기(`제2조`, `제2조 제1항`, `제2조 제1항 제1호`)의 끝 글자로 고른다.
+fn ga_iga(word: &str) -> &'static str {
+    match word.chars().last() {
+        Some(c) if ('\u{ac00}'..='\u{d7a3}').contains(&c) => {
+            if (c as u32 - 0xac00) % 28 != 0 {
+                "이"
+            } else {
+                "가"
+            }
+        }
+        _ => "가",
+    }
+}
+
 pub(crate) fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
     if para == 0 && *item == Code::S(0) {
         return false;
@@ -6249,6 +6264,7 @@ fn detc_bytes_inner(
             } else {
                 ""
             };
+            let josa = ga_iga(&lab);
             let msg = if ruling == "위헌" {
                 let note = if after {
                     format!("종국 {decided} 뒤 {mark} {amended}")
@@ -6257,18 +6273,20 @@ fn detc_bytes_inner(
                 } else {
                     "종국일자 없음, 결정 뒤 개정 여부 모름".to_string()
                 };
-                format!("헌재 {case} 위헌결정 대상 {lab}가 현행 원문에 아직 있다 ({note}){extra}")
+                format!(
+                    "헌재 {case} 위헌결정 대상 {lab}{josa} 현행 원문에 아직 있다 ({note}){extra}"
+                )
             } else if deadline.is_empty() {
                 // 시한이 없거나 시한 표기를 못 읽은 헌법불합치를 버리면 대상이
                 // 침묵으로 사라진다 (#24). 미래 시한과 달리 경과 여부를 알 수
                 // 없으므로 시한 미확인으로 드러내 사람이 확인하게 한다.
-                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 미확인, {lab}가 현행 원문에 있다{extra}");
+                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 미확인, {lab}{josa} 현행 원문에 있다{extra}");
                 if after {
                     m += &format!(" (종국 {decided} 뒤 {mark} {amended})");
                 }
                 m
             } else if deadline.as_str() < snapshot {
-                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {lab}가 현행 원문에 있다{extra}");
+                let mut m = format!("헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {lab}{josa} 현행 원문에 있다{extra}");
                 if after {
                     m += &format!(" (종국 {decided} 뒤 {mark} {amended})");
                 }
@@ -7827,8 +7845,9 @@ fn prec_bytes_inner(
             } else {
                 "선고일자 없음, 선고 뒤 개정 여부 모름".to_string()
             };
+            let josa = ga_iga(&lab);
             let msg = format!(
-                "대법원 {case} {ruling} 판시 대상 {lab}가 현행 하위법령 원문에 아직 있다 ({note}){extra}"
+                "대법원 {case} {ruling} 판시 대상 {lab}{josa} 현행 하위법령 원문에 아직 있다 ({note}){extra}"
             );
             emitted.insert(key);
             let present_val = Value::Array(present.into_iter().map(Value::String).collect());
@@ -10181,6 +10200,24 @@ mod tests {
         assert_eq!(no_dl.len(), 1, "{no_dl:?}");
         assert_eq!(no_dl[0]["ruling"], "헌법불합치");
         assert_eq!(no_dl[0]["deadline"], "");
+        // #179 NB-2: 받침 없는 `제2조` 는 `가`, 받침 있는 `제2조 제1항` 은 `이`.
+        assert!(
+            no_dl[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조가 현행 원문에 있다"),
+            "{no_dl:?}"
+        );
+        let no_dl_para = run("<p>시한시험법 제2조제1항은 헌법에 합치되지 아니한다.</p>");
+        assert_eq!(no_dl_para.len(), 1, "{no_dl_para:?}");
+        assert_eq!(no_dl_para[0]["deadline"], "");
+        assert!(
+            no_dl_para[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조 제1항이 현행 원문에 있다"),
+            "{no_dl_para:?}"
+        );
         assert!(
             no_dl[0]["msg"].as_str().unwrap().contains("시한 미확인"),
             "{no_dl:?}"
@@ -10203,6 +10240,26 @@ mod tests {
         );
         assert_eq!(past.len(), 1, "{past:?}");
         assert_eq!(past[0]["deadline"], "20251231");
+        // #179 NB-2: 시한 경과 분기도 받침에 맞는 조사를 쓴다.
+        assert!(
+            past[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조가 현행 원문에 있다"),
+            "{past:?}"
+        );
+        let past_para = run(
+            "<p>시한시험법 제2조제1항은 헌법에 합치되지 아니한다. 2025년 12월 31일까지 개선입법을 하여야 한다.</p>",
+        );
+        assert_eq!(past_para.len(), 1, "{past_para:?}");
+        assert_eq!(past_para[0]["deadline"], "20251231");
+        assert!(
+            past_para[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조 제1항이 현행 원문에 있다"),
+            "{past_para:?}"
+        );
         // 중복 제거 선행 금지: 미래 시한으로 건너뛴 대상 뒤의 위헌 대상은 살아야 한다.
         let skip_then = run(
             "<p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2027년 12월 31일까지 개선입법을 하여야 한다.</p>\
@@ -10219,6 +10276,21 @@ mod tests {
             "<p>시한시험법 제2조는 헌법에 위반된다.</p><p>시한시험법 제2조제1항은 헌법에 위반된다.</p>",
         );
         assert_eq!(whole_para.len(), 1, "{whole_para:?}");
+        // #179 NB-2: 위헌 분기의 조사도 받침에 맞는다.
+        assert!(
+            para_whole[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조 제1항이 현행 원문에 아직 있다"),
+            "{para_whole:?}"
+        );
+        assert!(
+            whole_para[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제2조가 현행 원문에 아직 있다"),
+            "{whole_para:?}"
+        );
         // prec 도 같은 중복 규칙: 항 대상 뒤 조 전체 대상은 중복 결함이 아니다.
         let mk = |v: serde_json::Value| {
             let lin: LawIn = serde_json::from_value(v).unwrap();
@@ -10243,6 +10315,71 @@ mod tests {
         let (po, _) = prec_bytes_tracked(&pck, "p.xml", pxml.as_bytes()).unwrap();
         assert_eq!(po.faults.len(), 1, "{:?}", po.faults);
         assert_eq!(po.faults[0]["para"], 1);
+        // #179 NB-2: prec 메시지의 조사도 받침에 맞는다(항=받침 있음).
+        assert!(
+            po.faults[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제5조 제1항이 현행 하위법령 원문에 아직 있다"),
+            "{:?}",
+            po.faults
+        );
+        // #179 NB-2 대조: 받침 없는 `제5조` 는 `가`.
+        let pxml_whole = "<PrecService><사건번호>2024두3</사건번호><선고일자>20250601</선고일자>\
+            <법원명>대법원</법원명><판결요지>가시험법 시행령 제5조는 모법인 가시험법 제10조의 \
+            위임범위를 벗어나 무효이다.</판결요지></PrecService>";
+        let (po_whole, _) = prec_bytes_tracked(&pck, "p3.xml", pxml_whole.as_bytes()).unwrap();
+        assert_eq!(po_whole.faults.len(), 1, "{:?}", po_whole.faults);
+        assert_eq!(po_whole.faults[0]["para"], 0);
+        assert!(
+            po_whole.faults[0]["msg"]
+                .as_str()
+                .unwrap()
+                .contains("제5조가 현행 하위법령 원문에 아직 있다"),
+            "{:?}",
+            po_whole.faults
+        );
+        // #179 NB-1: prec 도 구판 주문으로 건너뛴 대상이 판결요지의 현행 문구로
+        // 다시 나오면 결함이어야 한다(skip-then-emit, INV-10 양성 대조).
+        let pxml_skip_then_emit =
+            "<PrecService><사건번호>2024두4</사건번호><선고일자>20250601</선고일자>\
+            <법원명>대법원</법원명>\
+            <주문>구 「가시험법 시행령」 제5조 제1항 중 ‘없는문구’ 부분은 법률의 위임 없이 \
+            납세의무를 확장한 것으로서 효력이 없다.</주문>\
+            <판결요지>가시험법 시행령 제5조 제1항은 모법인 가시험법 제10조의 위임범위를 \
+            벗어나 무효이다.</판결요지></PrecService>";
+        let (po_ste, _) =
+            prec_bytes_tracked(&pck, "p4.xml", pxml_skip_then_emit.as_bytes()).unwrap();
+        assert_eq!(po_ste.faults.len(), 1, "{:?}", po_ste.faults);
+        assert_eq!(po_ste.faults[0]["para"], 1);
+        assert_eq!(po_ste.faults[0]["old_version"], false);
+        // 음성 대조(INV-10): 구판 주문만 있고 현행 문구가 없으면 결함이 아니다.
+        let pxml_old_only =
+            "<PrecService><사건번호>2024두5</사건번호><선고일자>20250601</선고일자>\
+            <법원명>대법원</법원명>\
+            <주문>구 「가시험법 시행령」 제5조 제1항 중 ‘없는문구’ 부분은 법률의 위임 없이 \
+            납세의무를 확장한 것으로서 효력이 없다.</주문></PrecService>";
+        let (po_old_only, _) =
+            prec_bytes_tracked(&pck, "p5.xml", pxml_old_only.as_bytes()).unwrap();
+        assert_eq!(po_old_only.faults.len(), 0, "{:?}", po_old_only.faults);
+        // 부분 문구로 건너뛴 대상(부분 대상, 현행 문구 부재) 뒤 현행 문구 재등장도 같다.
+        let pxml_partial_ste =
+            "<PrecService><사건번호>2024두6</사건번호><선고일자>20250601</선고일자>\
+            <법원명>대법원</법원명>\
+            <주문>가시험법 시행령 제5조 제1항 중 ‘없는문구’ 부분은 법률의 위임 없이 \
+            납세의무를 확장한 것으로서 효력이 없다.</주문>\
+            <판결요지>가시험법 시행령 제5조 제1항은 모법인 가시험법 제10조의 위임범위를 \
+            벗어나 무효이다.</판결요지></PrecService>";
+        let (po_partial_ste, _) =
+            prec_bytes_tracked(&pck, "p6.xml", pxml_partial_ste.as_bytes()).unwrap();
+        assert_eq!(
+            po_partial_ste.faults.len(),
+            1,
+            "{:?}",
+            po_partial_ste.faults
+        );
+        assert_eq!(po_partial_ste.faults[0]["para"], 1);
+        assert_eq!(po_partial_ste.faults[0]["old_version"], false);
     }
 
     #[test]
