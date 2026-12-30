@@ -104,8 +104,8 @@ fn period_before(text: &str, end: usize) -> bool {
 /// 가장 긴 접미를 고른 뒤 그 뒤가 조사·어미로 이어지는지까지 본다.
 const UNIT_SUFFIXES: &[&str] = &[
     "에서", "에게", "에도", "으로", "까지", "부터", "마다", "동안", "이내", "이상", "이하", "미만", "초과", "전까지",
-    "이나", "짜리", "가량", "정도", "대로", "안에", "사이", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도",
-    "만", "전", "후", "간", "씩", "반", "당", "쯤", "내", "째", "차", "분", "인",
+    "이나", "짜리", "가량", "정도", "대로", "안에", "사이", "상당", "어치", "이", "가", "은", "는", "을", "를", "의",
+    "에", "로", "도", "만", "전", "후", "간", "씩", "반", "당", "쯤", "내", "째", "차", "분", "인", "권",
 ];
 /// 접미 뒤에 이어질 수 있는 조사·어미 (`3일전까지`·`3개월분을`·`3년간의`·`3일이고`).
 const UNIT_SUFFIX_TAILS: &[&str] = &[
@@ -131,11 +131,16 @@ fn unit_boundary_ok(t: &str, unit_end: usize, u: &str) -> bool {
     if *suf == "분" && matches!(u, "명" | "인" | "분") {
         return false;
     }
+    // `권` 은 화폐 액면(`1만원권`·`5천원권`)만 살리고 기간·인원 복합어(`3일권`·`5인권`)는 살리지 않는다 (#23).
+    if *suf == "권" && !u.ends_with('원') {
+        return false;
+    }
     let tail = &rest[suf.len()..];
     match tail.chars().next() {
         None => true,
         Some(c) if !('\u{ac00}'..='\u{d7a3}').contains(&c) => true,
-        Some(_) => UNIT_SUFFIX_TAILS.iter().any(|s| tail.starts_with(s)),
+        // 서술격 관형사형 `-인`(`10만원인 경우`) 뒤에는 격조사가 붙지 않는다. `원인으로`·`원인이`는 명사 `원인`이다 (#23).
+        Some(_) => *suf != "인" && UNIT_SUFFIX_TAILS.iter().any(|s| tail.starts_with(s)),
     }
 }
 
@@ -306,6 +311,65 @@ fn parse_krw_amount(raw: &str) -> Option<BigInt> {
     }
 }
 
+fn is_art_sep(c: char) -> bool {
+    matches!(
+        c,
+        '·' | 'ㆍ' | '・' | '⋅' | ',' | '~' | '∼' | '〜' | '-' | '−' | '–' | '—'
+    )
+}
+
+fn ends_with_je_digits(s: &str) -> bool {
+    let mut saw_digit = false;
+    for c in s.chars().rev() {
+        if c.is_ascii_digit() {
+            saw_digit = true;
+        } else if is_art_sep(c) || klaw_xml::py::is_space(c) {
+        } else if c == '제' {
+            return saw_digit;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+/// `comp_krw` 매칭 직전 텍스트가 조문 접두(`제`, `제1·`, `제1, `, `제1~` 등)로 끝나는지 본다 (#23).
+fn preceded_by_article_je(prefix: &str) -> bool {
+    let p = prefix.trim_end_matches(klaw_xml::py::is_space);
+    if p.ends_with('제') {
+        return true;
+    }
+    p.chars().next_back().is_some_and(is_art_sep) && ends_with_je_digits(p)
+}
+
+/// 수량 숫자 바로 앞이 공백 없는 가지 조·항·호 접두(`제1조의`, `제1·2조의`, `제1조의2·` 등)인지 본다 (#23).
+fn preceded_by_subarticle_prefix(prefix: &str) -> bool {
+    let mut p = prefix;
+    if p.chars().next_back().is_some_and(is_art_sep) {
+        let trimmed = p.trim_end_matches(|c: char| c.is_ascii_digit() || is_art_sep(c));
+        if trimmed.len() == p.len() {
+            return false;
+        }
+        p = trimmed;
+    }
+    for suf in ["조의", "항의", "호의"] {
+        if let Some(before) = p.strip_suffix(suf) {
+            return ends_with_je_digits(before);
+        }
+    }
+    false
+}
+
+fn is_korean_krw_unit_only(s: &str) -> bool {
+    let r = s.trim_matches(klaw_xml::py::is_space);
+    !r.is_empty()
+        && r.chars().all(|c| {
+            matches!(c, '조' | '억' | '천' | '백' | '십' | '만') || klaw_xml::py::is_space(c)
+        })
+        && r.chars()
+            .any(|c| matches!(c, '조' | '억' | '천' | '백' | '십' | '만'))
+}
+
 pub fn normalize_compound_units(text: &str) -> String {
     let r = rx();
     // 잘못된 숫자 꼬리 뒤의 복합 수량은 접지 않는다. 접으면 `1,2시간 30분`이
@@ -331,14 +395,16 @@ pub fn normalize_compound_units(text: &str) -> String {
         let m0 = m.get(0).unwrap();
         out.push_str(&t[last..m0.start()]);
         let amt = m.get(1).unwrap().as_str();
-        let preceded_by_je = t[..m0.start()].trim_end_matches(klaw_xml::py::is_space).ends_with('제');
-        let replaced = if preceded_by_je && amt.contains('조') {
+        let mut kept_prefix: Option<&str> = None;
+        let mut kept_sep = "";
+        let replaced = if preceded_by_article_je(&t[..m0.start()]) && amt.contains('조') {
             if let Some(jpos) = amt.find('조') {
                 let after_jo = &amt[jpos + '조'.len_utf8()..];
                 let ws_len = after_jo.len() - after_jo.trim_start_matches(klaw_xml::py::is_space).len();
                 let keep_prefix = &amt[..jpos + '조'.len_utf8() + ws_len];
                 let rem = &after_jo[ws_len..];
-                if rem.chars().any(|c| c.is_ascii_digit()) {
+                kept_prefix = Some(keep_prefix);
+                if rem.chars().any(|c| c.is_ascii_digit()) || is_korean_krw_unit_only(rem) {
                     parse_krw_amount(rem).map(|w| format!("{keep_prefix}{w}원"))
                 } else {
                     // `제1조 원인으로`처럼 금액이 없는 조문 인용은 원문 그대로 둔다.
@@ -348,15 +414,41 @@ pub fn normalize_compound_units(text: &str) -> String {
             } else {
                 None
             }
+        } else if preceded_by_subarticle_prefix(&t[..m0.start()]) {
+            let digits_len = amt.len() - amt.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let after_num = &amt[digits_len..];
+            let ws_len = after_num.len() - after_num.trim_start_matches(klaw_xml::py::is_space).len();
+            let keep_prefix = &amt[..digits_len + ws_len];
+            let rem = &after_num[ws_len..];
+            kept_prefix = Some(keep_prefix);
+            // 숫자와 화폐 단위가 공백 없이 붙은 `제1조의2억원`에서는 가지 번호(`2`)와 금액(`억`)을
+            // 구분자 없이 잇자 `2100000000원`처럼 자릿수가 합병되고 금액이 사라진다(blk-1).
+            // 공백판 `제1조의2 억원`과 같이 구분자를 하나 두어 `제1조의2 100000000원`으로 접는다.
+            let sep = if ws_len == 0 { " " } else { "" };
+            kept_sep = sep;
+            if !rem.is_empty()
+                && unit_boundary_ok(&t, m0.end(), "원")
+                && (rem.chars().any(|c| c.is_ascii_digit()) || is_korean_krw_unit_only(rem))
+            {
+                parse_krw_amount(rem).map(|w| format!("{keep_prefix}{sep}{w}원"))
+            } else {
+                Some(format!("{keep_prefix}{rem}원"))
+            }
         } else {
             parse_krw_amount(amt).map(|w| format!("{w}원"))
         };
         match replaced {
             Some(rep) => out.push_str(&rep),
             // 파싱 실패한 복합 금액을 원문으로 남기면 하위 구간만 부분 매칭돼
-            // 잘못된 정확값이 된다 (`1,23억 5,000만원` -> 5,000만원). 쉼표 꼬리
-            // 표지를 내어 won 구간 전체를 버리게 한다 (#23).
-            None => out.push_str(",0원"),
+            // 잘못된 정확값이 된다 (`1,23억 5,000만원` -> 5,000만원). 조문 접두는
+            // 남기고 쉼표 꼬리 표지를 내어 won 구간 전체를 버리게 한다 (#23).
+            None => {
+                if let Some(kp) = kept_prefix {
+                    out.push_str(kp);
+                }
+                out.push_str(kept_sep);
+                out.push_str(",0원");
+            }
         }
         last = m0.end();
     }
@@ -393,23 +485,55 @@ fn malformed_number_tail(text: &str, start: usize) -> bool {
     })
 }
 
+fn next_is_non_hangul(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_none_or(|c| !('\u{ac00}'..='\u{d7a3}').contains(&c))
+}
+
 /// `quantities_ex(text)` → (남긴 구간, 버린 구간 수)
 /// 관계어 바로 뒤에 붙은 한글이 조사·어미이면 수량 문맥이 이어지고, 명사 어간이
-/// 붙으면 (`1-2일이내신고`) 수량이 아니라 복합 낱말의 일부다 (#23).
+/// 붙으면 (`1-2일이내신고`·`30일이내일정`·`30일이내네트워크`) 수량이 아니라 복합 낱말의 일부다 (#23).
 fn rel_boundary_ok(text: &str, end: usize) -> bool {
     let rest = &text[end..];
-    let Some(c) = rest.chars().next() else { return true };
-    if !('\u{ac00}'..='\u{d7a3}').contains(&c) {
+    if next_is_non_hangul(rest) {
         return true;
     }
-    const TAILS: &[&str] = &[
+    const OPEN_TAILS: &[&str] = &[
         "하여", "하고", "하면", "해서", "해야", "으로", "든지", "라도", "조차", "마저", "밖에",
-        "처럼", "보다", "지만", "하", "해", "되", "된", "인", "에", "로", "시", "의", "를", "을",
-        "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면", "부터",
-        "까지", "일", "임", "라고", "라면", "라서", "니까", "므로", "는데", "면서", "도록", "거나",
-        "자", "든", "게", "듯", "바", "수", "여", "였", "라", "란", "입", "죠", "네",
+        "처럼", "보다", "지만", "부터", "까지", "라고", "라면", "라서", "라는", "라야", "라니",
+        "라던", "라든", "라기", "라며", "여야", "여서", "여도", "입니", "니까", "므로", "는데",
+        "면서", "도록", "거나", "하", "해", "되", "된", "인", "에", "로", "시", "의", "를", "을",
+        "은", "는", "이", "가", "도", "만", "와", "과", "나", "며", "고", "다", "면", "임", "든",
+        "듯", "바", "수", "였",
     ];
-    TAILS.iter().any(|s| rest.starts_with(s))
+    if OPEN_TAILS.iter().any(|s| rest.starts_with(s)) {
+        return true;
+    }
+    if let Some(after) = rest.strip_prefix("일") {
+        return next_is_non_hangul(after)
+            || ["것", "때", "경우", "뿐", "지", "까"]
+                .iter()
+                .any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("자") {
+        return next_is_non_hangul(after)
+            || after.starts_with("마자")
+            || UNIT_SUFFIX_TAILS.iter().any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("게") {
+        return next_is_non_hangul(after)
+            || ["끔", "는", "도", "만"].iter().any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("네요") {
+        return next_is_non_hangul(after);
+    }
+    for s in ["라", "란", "죠", "네", "여"] {
+        if let Some(after) = rest.strip_prefix(s) {
+            return next_is_non_hangul(after);
+        }
+    }
+    false
 }
 
 pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
@@ -425,7 +549,18 @@ pub fn quantities_ex(text: &str) -> R<(Vec<(&'static str, Iv)>, i64)> {
         let u_match = m.get(2).unwrap();
         let u = norm(u_match.as_str());
         // 맨 `월`은 관계어가 붙어도 달력의 달이다 (`3월부터`를 기간으로 읽지 않는다).
-        if u == "월" {
+        // 쉼표·소수점 꼬리(`제1조의2,0원` 파싱 실패 센티널 포함)와 쉼표·소수점이 든 숫자
+        // (`제1조의2,000원`)는 subarticle 가지번호로 건너뛰지 않고 poison·충돌 판정 대상으로 둔다 (#23 blk-1).
+        let num_txt = m.get(1).unwrap().as_str();
+        let punct_tail = t[..m0.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| matches!(c, ',' | '.'));
+        let subarticle_num = preceded_by_subarticle_prefix(&t[..m0.start()])
+            && !punct_tail
+            && !num_txt.contains(',')
+            && !num_txt.contains('.');
+        if u == "월" || subarticle_num {
             continue;
         }
         match m.get(3) {
@@ -684,11 +819,253 @@ mod tests {
 
     #[test]
     fn adversarial_review_round4_blk_cases_23() {
-        for txt in ["3개월이내여야 한다", "30일이내라는 조건", "30일이내라야 유효하다", "3개월이내란 뜻", "3개월이내였다", "30일이내였고", "3개월이내입니다", "10만원이상여야"] {
+        for txt in [
+            "3개월이내여야 한다",
+            "30일이내라는 조건",
+            "30일이내라야 유효하다",
+            "3개월이내란 뜻",
+            "3개월이내였다",
+            "30일이내였고",
+            "3개월이내입니다",
+            "10만원이상여야",
+            "3개월이내죠",
+            "30일이내네",
+            "3개월이내네요",
+        ] {
             let (qs, _) = quantities_ex(txt).expect("quantities_ex");
             assert!(!qs.is_empty(), "{txt}: {qs:?}");
         }
         let (qs, _) = quantities_ex("5일 이내, 1-2일이내신고").expect("quantities_ex");
         assert_eq!(qs.len(), 1, "{qs:?}");
+    }
+
+    #[test]
+    fn adversarial_review_nb6_followup_cases_23() {
+        let won = |n: i64| Q::from_integer(BigInt::from(n));
+
+        // 1) NB-1: 다중/가지 조·항·호 인용 접두 및 `원인으로` 명사는 화폐로 접히지 않는다.
+        for (txt, hi) in [
+            ("제1·2조 원인으로 인하여 10만원 이하", 100_000i64),
+            ("제1ㆍ2조 원인으로 인하여 10만원 이하", 100_000),
+            ("제1~2조 원인으로 인하여 10만원 이하", 100_000),
+            ("제1-2조 원인으로 인하여 10만원 이하", 100_000),
+            ("제1, 2조 원인으로 인하여 10만원 이하", 100_000),
+            ("제1조의2 원인으로 인하여 10만원 이하", 100_000),
+            ("제5조의2 원에 한하여 100만원 이하", 1_000_000),
+            ("제4조의2 원내에서 50만원 이하", 500_000),
+            ("제1조의2~3 원에 한하여 10만원 이하", 100_000),
+            ("별표 2 원인으로 인하여 10만원 이하", 100_000),
+        ] {
+            let (qs, dr) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(dr, 0, "{txt}");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, Q::zero(), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(won(hi)), "{txt}");
+        }
+        assert_eq!(
+            normalize_compound_units("제1·2조 원인으로 인하여 10만원 이하"),
+            "제1·2조 원인으로 인하여 100000원 이하"
+        );
+        let (qs, _) = quantities_ex("제1조의 2만원").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.lo, won(20_000));
+        let (qs, _) = quantities_ex("10만원인 경우").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.lo, won(100_000));
+
+        // 2) NB-2: 화폐 `상당`·`어치`·`권` 추출 및 비화폐 `3일권`·`3원권리` 거부.
+        for (txt, expected) in [
+            ("3억 원상당", 300_000_000i64),
+            ("1억 원상당의 재산", 100_000_000),
+            ("3억 원어치", 300_000_000),
+            ("1만원권", 10_000),
+            ("5천원권", 5_000),
+            ("1만원권으로", 10_000),
+        ] {
+            let (qs, dr) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(dr, 0, "{txt}");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, won(expected), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(won(expected)), "{txt}");
+        }
+        for txt in ["3일권", "1개월권", "5인권", "3원권리", "3원칙"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("5일 이내, 1-3일권").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+
+        // 3) NB-3: `제N조` 뒤 무숫자 한글 수사 금액 추출.
+        for (txt, expected) in [
+            ("제1조 억원", 100_000_000i64),
+            ("제1조 만 원", 10_000),
+            ("제1조 천만원", 10_000_000),
+            ("제1조 백만원", 1_000_000),
+            ("제1조의2 억원", 100_000_000),
+        ] {
+            let (qs, dr) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(dr, 0, "{txt}");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, won(expected), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(won(expected)), "{txt}");
+        }
+
+        // 4) NB-4: 관계어 뒤 접미 접두 일치 명사 복합어는 거부하고 유효 구간도 poison하지 않는다.
+        for txt in [
+            "30일이내일정",
+            "30일이내일반",
+            "3개월이내자격",
+            "3개월이내자료",
+            "2개월이내게시",
+            "30일이내여부",
+            "30일이내여건",
+            "30일이내입장",
+            "30일이내입력",
+            "30일이내네트워크",
+            "3개월이내네이버",
+            "30일이내라인",
+            "30일이내라벨",
+            "30일이내란말",
+        ] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("5일 이내, 1-2일이내일정").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        let (qs, _) = quantities_ex("5일 이내, 1-2일이내네트워크").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        for txt in ["30일이내라", "3년이상자의", "3개월이내일것"] {
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(!qs.is_empty(), "{txt}: {qs:?}");
+        }
+
+        // 6) QWEN-F1: 복합 금액 파싱 실패 센티널에서도 `제N조` 인용 접두는 소실되지 않는다.
+        for (txt, expected_norm) in [
+            ("제1조 1,23억 5,000만원", "제1조 ,0원"),
+            ("제12조 1,23억 5,000만원", "제12조 ,0원"),
+            ("제1조 1,23원", "제1조 ,0원"),
+            ("제1조 1,23만원", "제1조 ,0원"),
+            ("제1조 12,3456원", "제1조 ,0원"),
+            ("제1·2조 1,23억 5,000만원", "제1·2조 ,0원"),
+        ] {
+            assert_eq!(normalize_compound_units(txt), expected_norm, "{txt}");
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        let (qs, _) = quantities_ex("제1조 1,23억 5,000만원 또는 10만원").expect("quantities_ex");
+        assert!(qs.is_empty());
+        assert_eq!(
+            normalize_compound_units("제1조 1억 5,000만원"),
+            "제1조 150000000원"
+        );
+    }
+
+    #[test]
+    fn adversarial_review_blk1_subarticle_no_space_keeps_amount() {
+        let won = |n: i64| Q::from_integer(BigInt::from(n));
+        // blk-1: 공백 없는 `제N조의N`+화폐 한글단위에서 가지 번호와 금액을 구분자 없이
+        // 이어 붙이면 `제1조의2100000000원`처럼 자릿수가 합병되고 금액이 []로 사라진다.
+        // 공백판 `제1조의2 억원`과 같이 구분자를 두어 `제1조의2 100000000원`으로 접는다.
+        for (txt, expected_norm, expected) in [
+            ("제1조의2억원", "제1조의2 100000000원", 100_000_000i64),
+            ("제1조의2만원", "제1조의2 10000원", 10_000),
+            ("제1조의2천만원", "제1조의2 10000000원", 10_000_000),
+            ("제1조의2천만 원", "제1조의2 10000000원", 10_000_000),
+            ("제1조의2백만원", "제1조의2 1000000원", 1_000_000),
+            ("제1조의2만 5천원", "제1조의2 15000원", 15_000),
+            ("제1조의25천만원", "제1조의25 10000000원", 10_000_000),
+            ("제1조의2억5천만원", "제1조의2 150000000원", 150_000_000),
+            ("제1항의2억원", "제1항의2 100000000원", 100_000_000),
+            ("제1호의2만원", "제1호의2 10000원", 10_000),
+            ("제1조의2억원의", "제1조의2 100000000원의", 100_000_000),
+            ("제1조의2만원을", "제1조의2 10000원을", 10_000),
+        ] {
+            assert_eq!(normalize_compound_units(txt), expected_norm, "{txt}");
+            let (qs, dr) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(dr, 0, "{txt}");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, won(expected), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(won(expected)), "{txt}");
+        }
+        // `이하` 구간도 같은 금액 위에서 [0..금액]으로 유지된다.
+        for (txt, hi) in [
+            ("제1조의2억원 이하", 100_000_000i64),
+            ("제1조의2천만원 이하", 10_000_000),
+        ] {
+            let (qs, dr) = quantities_ex(txt).expect("quantities_ex");
+            assert_eq!(dr, 0, "{txt}");
+            assert_eq!(qs.len(), 1, "{txt}: {qs:?}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, Q::zero(), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(won(hi)), "{txt}");
+        }
+        // 공백판 `제1조의2 억원`(조의2 + 억원=1억)은 기존 동작을 유지한다.
+        assert_eq!(normalize_compound_units("제1조의2 억원"), "제1조의2 100000000원");
+        let (qs, dr) = quantities_ex("제1조의2 억원").expect("quantities_ex");
+        assert_eq!(dr, 0);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.lo, won(100_000_000));
+    }
+    #[test]
+    fn adversarial_review_r38442_blk1_sentinel_and_valid_nb1_followup() {
+        let won = |n: i64| Q::from_integer(BigInt::from(n));
+        // blk-1 후속: 공백 없는 가지 번호(`제1조의2`) 뒤 파싱 실패(None) 분기에서 센티널을
+        // `제1조의2,0원`으로 붙이면 quantities_ex의 subarticle skip이 이 꼬리를 건너뛰어
+        // poison이 풀리고 뒤의 `10만원`이 누출된다. 구분자 한 칸을 두어 `제1조의2 ,0원`으로
+        // 남기고, 쉼표 꼬리 센티널은 subarticle skip보다 먼저 poison한다 (#23 blk-1).
+        for (txt, expected_norm) in [
+            ("제1조의2억 1,23만원", "제1조의2 ,0원"),
+            ("제1조의2억 1,23만원 10만원", "제1조의2 ,0원 100000원"),
+            ("제1조의2억 1,23만원 또는 10만원", "제1조의2 ,0원 또는 100000원"),
+            ("제1조의21,23만원 10만원", "제1조의21 ,0원 100000원"),
+            ("제1조의2,0억원 10만원", "제1조의2 ,0원 100000원"),
+            ("제1조의21,23억원 10만원", "제1조의21 ,0원 100000원"),
+            ("제1조의2만 1,23원 10만원", "제1조의2 ,0원 100000원"),
+            ("제1조의2 1,23만원 10만원", "제1조의2 ,0원 100000원"),
+            ("제1조의2,0원", "제1조의2,0원"),
+            ("제1조의2,0원 10만원", "제1조의2,0원 100000원"),
+            ("제1조의2 ,0원 10만원", "제1조의2 ,0원 100000원"),
+            ("제1조의2,000원 10만원", "제1조의2,000원 100000원"),
+            ("제1조의2.0원 10만원", "제1조의2.0원 100000원"),
+        ] {
+            assert_eq!(normalize_compound_units(txt), expected_norm, "{txt}");
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        // 대조: 같은 접두의 정상 금액과 `제1조의2~3 원에 한하여 10만원 이하`는 유지된다.
+        let (qs, _) = quantities_ex("제1조의2억원").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.lo, won(100_000_000));
+        let (qs, _) = quantities_ex("제1조의2~3 원에 한하여 10만원 이하").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.hi, Some(won(100_000)));
+
+        // valid_nb1 후속: 단위 경계가 없는 비수량 낱말에는 구분자를 넣지 않고 원문을 유지한다.
+        for txt in [
+            "제1조의2만원칙",
+            "제1조의2억원의무",
+            "제1조의2억원칙",
+            "제1조의2만원권리",
+            "제1조의2천만원칙",
+            "제1조의2백만원칙",
+            "제1조의2만 원칙",
+            "제1조의2원칙",
+        ] {
+            assert_eq!(normalize_compound_units(txt), txt, "{txt}");
+            let (qs, _) = quantities_ex(txt).expect("quantities_ex");
+            assert!(qs.is_empty(), "{txt}: {qs:?}");
+        }
+        // 대조: 비수량 낱말 뒤에 떨어진 유효 금액 `10만원`은 그대로 추출된다.
+        assert_eq!(
+            normalize_compound_units("제1조의2만원칙 10만원"),
+            "제1조의2만원칙 100000원"
+        );
+        let (qs, _) = quantities_ex("제1조의2만원칙 10만원").expect("quantities_ex");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].1.lo, won(100_000));
     }
 }
