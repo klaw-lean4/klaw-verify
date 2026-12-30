@@ -1479,6 +1479,8 @@ fn general_reservation(exc: &str) -> bool {
 /// 자치법규(조례·자치규칙)의 "법령에 따른 경우" 유보는 자기 문서가 아니라 상위 국가법령
 /// (법률·대통령령·총리령·부령, level<=3)의 규정을 가리킨다 (M1 verify#3: fam 격리 해제로
 /// 국가법령↔조례 쌍이 검사 대상에 들어오면서 법률유보 예외가 충돌로 새는 것을 막는다).
+/// 같은 자리의 "법률에 따른 경우"는 법령 가운데 법률(level<=1)만 가리킨다 — `다른 법률`
+/// 분기와 같은 위계 상한이다 (verify#182 NB-1).
 fn reservation_covers(pos: &Norm, neg: &Norm, exc: &str) -> bool {
     let t = strip_all_ws(exc);
     let other_statute = t.contains("다른법률");
@@ -1490,12 +1492,17 @@ fn reservation_covers(pos: &Norm, neg: &Norm, exc: &str) -> bool {
     let same_law_word = ["법령", "법률", "지침", "규정", "이법", "이영", "이규칙"]
         .iter()
         .any(|w| rest.contains(w));
-    // 조례가 "법령에 따른 경우"라고 유보하면 그 법령은 상위 국가법령이다.
+    // 조례가 "법령에 따른 경우"라고 유보하면 그 법령은 상위 국가법령(level<=3)이다.
+    // "법률에 따른 경우"는 그중 법률(level<=1)만 가리킨다 — 시행령·시행규칙은 법률이
+    // 아니므로 `다른법률` 분기와 같은 위계 상한(level<=1)을 쓴다 (verify#182 NB-1).
     // 행정규칙(level 4)·다른 조례는 법령이 아니므로 이 유보에 들지 않는다.
-    let bare_statute = rest.contains("법령") || rest.contains("법률");
+    let bare_statute = rest.contains("법령");
+    let bare_act = rest.contains("법률");
     let pos_is_higher_statute = !is_ordinance(pos) && pos.level <= 3 && pos.level < neg.level;
+    let pos_is_higher_act = !is_ordinance(pos) && pos.level <= 1 && pos.level < neg.level;
     (same_law_word && pos.law == neg.law)
         || (bare_statute && is_ordinance(neg) && pos_is_higher_statute)
+        || (bare_act && is_ordinance(neg) && pos_is_higher_act)
         || (other_law && pos.law != neg.law)
         || (other_statute && pos.law != neg.law && pos.level <= 1)
 }
@@ -2871,6 +2878,16 @@ mod tests {
         assert!(!reserved_by_law(&ord_pos, &stat_neg), "국가법령의 유보는 조례 상대를 보류하지 않는다");
         // 음성: 같은 위계 조례(level 5)는 법령이 아니다. 자치규칙(level 6)의 유보는 국가법령에 든다.
         assert!(!reserved_by_law(&ord_pos, &ord_neg), "조례 상대는 법령 유보에 들지 않는다");
+        // verify#182 NB-2: pos_is_higher_statute 의 !is_ordinance(pos) 가드 pin —
+        // 자치법규 표지(doc=ordin)가 붙은 양성은 위계가 낮아도(level 3) 국가법령이 아니다.
+        let mut ord_doc3 = mk_norm("PERM", &[], &[]);
+        ord_doc3.law = "O3".into();
+        ord_doc3.level = 3;
+        ord_doc3.doc = "ordin".into();
+        assert!(
+            !reserved_by_law(&ord_doc3, &ord_neg),
+            "자치법규 표지 양성은 법령 유보에 들지 않는다"
+        );
         let mut rule6_neg = mk_norm("PROH", &[], &["법령에따른"]);
         rule6_neg.law = "O2".into();
         rule6_neg.level = 6;
@@ -2883,6 +2900,142 @@ mod tests {
         decree_neg.law_name = "시험법 시행령".into();
         decree_neg.level = 2;
         assert!(!reserved_by_law(&statute, &decree_neg), "국가법령 상호 간 종전 동작 유지");
+    }
+
+    #[test]
+    fn ordinance_bare_law_reservation_covers_only_statutes_nb1() {
+        // verify#182 NB-1: 조례 금지의 "법률에 따른 경우" 유보는 법령 가운데 법률(level<=1)만
+        // 가리킨다 — 같은 함수의 `다른법률` 분기와 같은 위계 상한이다. 시행령(level 2)·
+        // 시행규칙(level 3)은 법률이 아니므로 이 유보에 들지 않는다.
+        let ord_law = mk_norm("PROH", &[], &["법률에따른"]);
+        let mut statute = mk_norm("OBL", &[], &[]);
+        statute.law = "N1".into();
+        statute.law_name = "시험법".into();
+        statute.level = 1;
+        assert!(reserved_by_law(&statute, &ord_law), "법률 유보는 법률 상대를 보류해야 한다");
+        // 헌법(level 0)도 상위 국가규범이라 `다른법률` 분기와 같은 상한(level<=1)에 든다.
+        let mut constitution = mk_norm("OBL", &[], &[]);
+        constitution.law = "C0".into();
+        constitution.level = 0;
+        assert!(reserved_by_law(&constitution, &ord_law));
+        for lv in [2i128, 3] {
+            let mut lower = mk_norm("PERM", &[], &[]);
+            lower.law = format!("L{lv}");
+            lower.level = lv;
+            assert!(
+                !reserved_by_law(&lower, &ord_law),
+                "법률 유보는 level {lv} 시행령·시행규칙을 보류하지 않는다"
+            );
+        }
+        // 생산자 원자("법률 및 지침에 따른 경우" = 및(법률,지침에따른))도 같은 상한이다.
+        let ord_law_guide = mk_norm("PROH", &[], &["및(법률,지침에따른)"]);
+        assert!(reserved_by_law(&statute, &ord_law_guide));
+        let mut decree = mk_norm("PERM", &[], &[]);
+        decree.law = "D2".into();
+        decree.level = 2;
+        assert!(!reserved_by_law(&decree, &ord_law_guide));
+        // 대조: "법령에 따른" 유보는 시행령·시행규칙도 보류한다(기존 동작 유지).
+        let ord_statute = mk_norm("PROH", &[], &["법령에따른"]);
+        assert!(reserved_by_law(&decree, &ord_statute));
+        let mut rule3 = mk_norm("PERM", &[], &[]);
+        rule3.law = "R3".into();
+        rule3.level = 3;
+        assert!(reserved_by_law(&rule3, &ord_statute));
+        // NB-2 대조: 자치법규 표지(doc=ordin) 양성은 위계 1이어도 법률 유보에 들지 않는다.
+        let mut ord_doc1 = mk_norm("PERM", &[], &[]);
+        ord_doc1.law = "O4".into();
+        ord_doc1.level = 1;
+        ord_doc1.doc = "ordin".into();
+        assert!(
+            !reserved_by_law(&ord_doc1, &ord_law),
+            "자치법규 표지 양성은 법률 유보에 들지 않는다"
+        );
+        // 음성: 국가법령 쪽 "법률에 따른" 유보는 하위 조례 상대를 보류하지 않는다.
+        let mut nat_law_neg = mk_norm("PROH", &[], &["법률에따른"]);
+        nat_law_neg.law = "N9".into();
+        nat_law_neg.law_name = "시험법".into();
+        nat_law_neg.level = 1;
+        let mut ord_pos = mk_norm("PERM", &[], &[]);
+        ord_pos.law = "O1".into();
+        ord_pos.level = 5;
+        assert!(!reserved_by_law(&ord_pos, &nat_law_neg), "국가법령의 유보는 조례 상대를 보류하지 않는다");
+        // 음성: 같은 위계의 "법률" 유보 상대 조례(level 5)는 보류하지 않는다.
+        assert!(!reserved_by_law(&ord_pos, &ord_law), "조례 상대는 법률 유보에 들지 않는다");
+    }
+
+    #[test]
+    fn ordinance_reservation_low_level_ordin_and_decree_neg_controls_nb1_adv() {
+        // verify#182 nb2 후속(검증 #38421 valid_nb low 2건): 이전 테스트가 pin 하지 못했던
+        // 음성대조를 고정한다.
+        let mut other_statute = mk_norm("PERM", &[], &[]);
+        other_statute.law = "N1".into();
+        other_statute.law_name = "다른 시험법".into();
+        other_statute.level = 1;
+
+        // (1) 시행령(level 2) 쪽 "법률에 따른 경우" 유보는 조례가 아니므로 타 법률(level 1)
+        //     양성을 보류하지 않는다 — bare_act arm 의 is_ordinance(neg) 가드 pin.
+        let mut decree_law_neg = mk_norm("PROH", &[], &["법률에따른"]);
+        decree_law_neg.law = "D2".into();
+        decree_law_neg.law_name = "시험법 시행령".into();
+        decree_law_neg.level = 2;
+        assert!(
+            !reserved_by_law(&other_statute, &decree_law_neg),
+            "시행령 쪽 법률 유보는 타 법률 상대를 보류하지 않는다"
+        );
+        // 대조: 같은 양성이라도 neg 가 조례(level 5)이면 법률 유보가 발화한다.
+        let ord_law_neg = mk_norm("PROH", &[], &["법률에따른"]);
+        assert!(
+            reserved_by_law(&other_statute, &ord_law_neg),
+            "조례 쪽 법률 유보는 타 법률 상대를 보류해야 한다"
+        );
+
+        // (2) 자치법규 표지(doc=ordin)가 붙은 level 1 neg 는 조례다 — 위계가 양성보다
+        //     엄격히 더 높아야만(pos.level < neg.level) 보류한다.
+        let mut ordin_lv1_statute_neg = mk_norm("PROH", &[], &["법령에따른"]);
+        ordin_lv1_statute_neg.law = "O5".into();
+        ordin_lv1_statute_neg.level = 1;
+        ordin_lv1_statute_neg.doc = "ordin".into();
+        for lv in [1i128, 2, 3] {
+            let mut pos = mk_norm("PERM", &[], &[]);
+            pos.law = format!("N{lv}");
+            pos.level = lv;
+            assert!(
+                !reserved_by_law(&pos, &ordin_lv1_statute_neg),
+                "ordin level 1 neg 는 level {lv} 양성을 보류하지 않는다"
+            );
+        }
+        let mut ordin_lv1_act_neg = mk_norm("PROH", &[], &["법률에따른"]);
+        ordin_lv1_act_neg.law = "O6".into();
+        ordin_lv1_act_neg.level = 1;
+        ordin_lv1_act_neg.doc = "ordin".into();
+        assert!(
+            !reserved_by_law(&other_statute, &ordin_lv1_act_neg),
+            "ordin level 1 neg 는 같은 위계 level 1 양성을 보류하지 않는다"
+        );
+        // 대조: 같은 자치법규 표지 neg 가 level 2 이면 level 1 양성은 보류한다(1 < 2).
+        let mut ordin_lv2_act_neg = mk_norm("PROH", &[], &["법률에따른"]);
+        ordin_lv2_act_neg.law = "O7".into();
+        ordin_lv2_act_neg.level = 2;
+        ordin_lv2_act_neg.doc = "ordin".into();
+        assert!(
+            reserved_by_law(&other_statute, &ordin_lv2_act_neg),
+            "ordin level 2 neg 는 level 1 양성을 보류해야 한다"
+        );
+
+        // (3) B10b: 괄호 없는 변형 원자 "법률및지침에따른" 도 general_reservation 을
+        //     통과하고 bare_act 로 읽혀 법률 상한(level<=1)을 따른다.
+        let ord_law_guide_plain = mk_norm("PROH", &[], &["법률및지침에따른"]);
+        assert!(
+            reserved_by_law(&other_statute, &ord_law_guide_plain),
+            "법률및지침에따른 유보는 법률 상대를 보류해야 한다"
+        );
+        let mut decree = mk_norm("PERM", &[], &[]);
+        decree.law = "D2".into();
+        decree.level = 2;
+        assert!(
+            !reserved_by_law(&decree, &ord_law_guide_plain),
+            "법률및지침에따른 유보는 시행령 상대를 보류하지 않는다"
+        );
     }
 
     #[test]

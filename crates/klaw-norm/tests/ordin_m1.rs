@@ -1679,3 +1679,127 @@ fn ordinance_statutory_reservation_abstains_instead_of_national_conflict_m1() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ordinance_bare_law_reservation_producer_consumer_nb182() {
+    // verify#182 NB-1: 생산자 exc_atom 이 내는 "법률에 따른 경우" 원자가 조례 금지의 예외에
+    // 붙으면 법률(level 1) 상대만 판단 보류하고, 시행령·시행규칙(level 2–3) 상대는 종전대로
+    // 국가-자치 충돌로 남는다. PR #182 테스트는 `법령` 원자만 다뤘고 `법률` 원자의
+    // 생산자→소비자 경로는 비어 있었다.
+    let root = tmpdir("ordin_law_reserve_nb182");
+    let law_only = klaw_rec::text::exc_atom("법률에 따른 경우", &[]);
+    assert_eq!(law_only, "법률에따른", "생산자 법률 유보 원자 형식");
+    let law_and_guide = klaw_rec::text::exc_atom("법률 및 지침에 따른 경우", &[]);
+    assert_eq!(law_and_guide, "및(법률,지침에따른)", "생산자 복합 법률 유보 원자 형식");
+    let statute_only = klaw_rec::text::exc_atom("법령에 따른 경우", &[]);
+    assert_eq!(statute_only, "법령에따른", "생산자 법령 유보 원자 형식");
+
+    let national = |level: i64, law: &str, law_name: &str, modal: &str| {
+        norm_row(
+            "환경시험법", level, law, law_name, 5000, modal, "장관", "허가", 1,
+            json!([]), json!([]), json!([]), json!([]),
+        )
+    };
+    let seoul = |modal: &str, excs: Value| {
+        norm_row(
+            "환경시험법@서울특별시", 5, "O0001", "서울특별시 환경시험 조례", 3000, modal,
+            "장관", "허가", 2, json!([]), excs, json!([]), json!([]),
+        )
+    };
+    let run_case = |name: &str, rows: Vec<Value>| -> (Value, PathBuf) {
+        let shards = root.join(format!("{name}_shards"));
+        let out = root.join(format!("{name}_out"));
+        let lines = klaw_rec::shard_lines(&records(rows, vec![])).unwrap();
+        write_lines(&shards, &lines);
+        run(&shards, &out, false);
+        (stats(&out), out)
+    };
+
+    // 1) 양성: 법률(level 1) 상대 + 조례 PROH "법률에 따른 경우" → 판단 보류 1건, 충돌 0건.
+    let (st_law, out_law) = run_case(
+        "law",
+        vec![
+            national(1, "N0001", "환경시험법", "OBL"),
+            seoul("PROH", json!([law_only])),
+        ],
+    );
+    assert_eq!(st_law["conflicts"], 0, "법률 유보는 법률 상대를 국가-자치 충돌로 내지 않는다: {st_law}");
+    assert_eq!(st_law["abstained"], 1, "판단 보류 1건: {st_law}");
+    let ab = fs::read_to_string(out_law.join("abstained.jsonl")).unwrap();
+    assert_eq!(ab.lines().count(), 1, "{ab}");
+    let abrow: Value = serde_json::from_str(ab.lines().next().unwrap()).unwrap();
+    assert!(abrow["why"].as_str().unwrap().contains("판단 보류"), "{ab}");
+    assert!(
+        abrow["b"].to_string().contains("서울특별시 환경시험 조례"),
+        "조례 쪽이 보류 상대여야 한다: {ab}"
+    );
+    assert_eq!(
+        fs::read_to_string(out_law.join("conflicts.jsonl")).unwrap(),
+        "",
+        "충돌 산출물이 비어야 한다"
+    );
+
+    // 2) 양성 대조(INV-03): 같은 쌍에서 유보 예외가 없으면 종전대로 국가-자치 충돌 1건.
+    let (st_plain, _) = run_case(
+        "plain",
+        vec![
+            national(1, "N0001", "환경시험법", "OBL"),
+            seoul("PROH", json!([])),
+        ],
+    );
+    assert_eq!(st_plain["conflicts"], 1, "유보 없는 대조군은 충돌 1건: {st_plain}");
+    assert_eq!(st_plain["abstained"], 0, "{st_plain}");
+
+    // 3) 음성(NB-1): 시행령(level 2)·시행규칙(level 3) 상대는 법률이 아니므로 충돌로 남는다.
+    for (name, lv, law, law_name) in [
+        ("decree", 2i64, "N0002", "환경시험법 시행령"),
+        ("rule", 3i64, "N0003", "환경시험법 시행규칙"),
+    ] {
+        let (st, out) = run_case(
+            name,
+            vec![
+                national(lv, law, law_name, "OBL"),
+                seoul("PROH", json!([law_only])),
+            ],
+        );
+        assert_eq!(st["conflicts"], 1, "level {lv} 상대는 법률 유보에 들지 않는다: {st}");
+        assert_eq!(st["abstained"], 0, "level {lv} 상대는 보류가 아니다: {st}");
+        let conf = fs::read_to_string(out.join("conflicts.jsonl")).unwrap();
+        let crow: Value = serde_json::from_str(conf.lines().next().unwrap()).unwrap();
+        assert_eq!(crow["scope"], "국가-자치 충돌", "{conf}");
+    }
+
+    // 4) 대조: 같은 시행령(level 2) 상대라도 "법령에 따른 경우" 유보라면 판단 보류한다
+    //    (같은 쌍 모양이 도달·비교된다는 비공허 대조).
+    let (st_decree_beop, _) = run_case(
+        "decree_beop",
+        vec![
+            national(2, "N0002", "환경시험법 시행령", "OBL"),
+            seoul("PROH", json!([statute_only])),
+        ],
+    );
+    assert_eq!(st_decree_beop["conflicts"], 0, "법령 유보는 시행령 상대를 보류한다: {st_decree_beop}");
+    assert_eq!(st_decree_beop["abstained"], 1, "{st_decree_beop}");
+
+    // 5) 양성(복합 유보): "법률 및 지침에 따른 경우" 생산자 원자도 법률 상대만 보류한다.
+    let (st_mix, _) = run_case(
+        "mix",
+        vec![
+            national(1, "N0001", "환경시험법", "OBL"),
+            seoul("PROH", json!([law_and_guide])),
+        ],
+    );
+    assert_eq!(st_mix["conflicts"], 0, "복합 법률 유보도 법률 상대를 충돌로 내지 않는다: {st_mix}");
+    assert_eq!(st_mix["abstained"], 1, "{st_mix}");
+    let (st_mix_decree, _) = run_case(
+        "mix_decree",
+        vec![
+            national(2, "N0002", "환경시험법 시행령", "OBL"),
+            seoul("PROH", json!([law_and_guide])),
+        ],
+    );
+    assert_eq!(st_mix_decree["conflicts"], 1, "복합 법률 유보도 시행령 상대는 충돌이다: {st_mix_decree}");
+    assert_eq!(st_mix_decree["abstained"], 0, "{st_mix_decree}");
+
+    let _ = fs::remove_dir_all(&root);
+}
