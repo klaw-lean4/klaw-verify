@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.dependencies]
 aho-corasick = "1"
 bytemuck = { version = "1.18", features = ["derive"] }
-fancy-regex = "0.14"
+fancy-regex = "0.22"
 indexmap = "2"
 klaw-check = { path = "crates/klaw-check" }
 klaw-knp = { git = "https://github.com/klaw-lean4/klaw-parser", tag = "v0.1.1" }
