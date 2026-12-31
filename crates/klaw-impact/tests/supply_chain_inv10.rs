@@ -4265,14 +4265,28 @@ fn parse_cargo_lock(text: &str, errs: &mut Vec<String>) -> Vec<LockPackage> {
         if !in_package {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((raw_key, value)) = split_toml_kv(line) else {
             continue;
         };
-        let key = key.trim();
-        if !matches!(key, "name" | "version" | "source" | "checksum") {
+        // `[[package]]` keys are TOML keys, so quoted forms (`"checksum" = "..."`,
+        // `'source' = "..."`) are valid and must decode to the same names as bare keys.
+        let key = if raw_key.starts_with('"') || raw_key.starts_with('\'') {
+            match unquote_toml_segment(raw_key) {
+                Ok(decoded) => decoded,
+                Err(e) => {
+                    errs.push(format!(
+                        "Cargo.lock:{line_no}: invalid TOML key in [[package]] entry: {e}"
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            raw_key.to_string()
+        };
+        if !matches!(key.as_str(), "name" | "version" | "source" | "checksum") {
             continue;
         }
-        let Some(parsed) = unquote_toml_string(value.trim()) else {
+        let Some(parsed) = unquote_toml_string(value) else {
             errs.push(format!(
                 "Cargo.lock:{line_no}: `{key}` in [[package]] must be a quoted string"
             ));
@@ -4281,7 +4295,7 @@ fn parse_cargo_lock(text: &str, errs: &mut Vec<String>) -> Vec<LockPackage> {
         let Some(pkg) = out.last_mut() else {
             continue;
         };
-        let slot = match key {
+        let slot = match key.as_str() {
             "name" => &mut pkg.name,
             "version" => &mut pkg.version,
             "source" => &mut pkg.source,
@@ -6234,6 +6248,105 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     assert!(
         e6_restored.is_empty(),
         "restored Cargo.lock must pass audit: {e6_restored:#?}"
+    );
+
+    // POS 6b (klaw-verify#213 validNB1): TOML quoted keys in `[[package]]` entries
+    // (`"checksum" = "..."`, `'source' = "..."`, valid TOML) must be parsed like bare keys
+    // instead of being skipped as unknown; a hand-edited lockfile must not fail on key quoting.
+    let quoted_basic_pkg = "[[package]]\n\"name\" = \"lock-probe-quoted-basic\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\" = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n";
+    let quoted_mixed_pkg = "[[package]]\n'name' = \"lock-probe-quoted-mixed\"\n'version' = \"0.1.0\"\n'source' = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"check\\u0073um\" = \"1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n";
+    let quoted_dep_with_eq_pkg = "[[package]]\n\"name\" = \"lock-probe-quoted-dep\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\" = \"2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\ndependencies = [\n \"git-dep 0.1.0 (git+https://example.invalid/x?tag=v1#0123456789abcdef0123456789abcdef01234567)\",\n]\n";
+    let quoted_pos_lock =
+        format!("{lock_orig}\n{quoted_basic_pkg}\n{quoted_mixed_pkg}\n{quoted_dep_with_eq_pkg}");
+    fs::write(p6.join("Cargo.lock"), &quoted_pos_lock).unwrap();
+    let e6_quoted_pos = audit_supply_chain(&p6);
+    assert!(
+        e6_quoted_pos.is_empty(),
+        "Cargo.lock with quoted TOML keys (`\"checksum\" = \"...\"`) must pass audit: {e6_quoted_pos:#?}"
+    );
+
+    // POS 6b negative pairs: quoted keys still require exact key matching, string values,
+    // duplicate detection, valid key syntax, and the same value checks (quoting is no bypass).
+    let quoted_bad_locks: Vec<(&str, String)> = vec![
+        (
+            "quoted key with inner trailing space is not `checksum`",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-space\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum \" = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"),
+        ),
+        (
+            "quoted key with non-string value",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-nonstring\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\" = 123\n"),
+        ),
+        (
+            "bare and quoted duplicate key in one entry",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-dup\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\" = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nchecksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"),
+        ),
+        (
+            "malformed quoted key line",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-malformed\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\"x = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"),
+        ),
+        (
+            "unterminated quoted key line",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-unterminated\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"),
+        ),
+        (
+            "quoted `source` with non-crates.io registry",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-evil\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://evil.example/index\"\n\"checksum\" = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n"),
+        ),
+        (
+            "quoted `checksum` with malformed hex",
+            format!("{lock_orig}\n[[package]]\n\"name\" = \"lock-probe-quoted-short\"\n\"version\" = \"0.1.0\"\n\"source\" = \"registry+https://github.com/rust-lang/crates.io-index\"\n\"checksum\" = \"0123456789abcdef\"\n"),
+        ),
+    ];
+    for (label, mutated) in &quoted_bad_locks {
+        fs::write(p6.join("Cargo.lock"), mutated).unwrap();
+        let e = audit_supply_chain(&p6);
+        assert!(
+            e.iter().any(|x| x.contains("Cargo.lock")),
+            "quoted-key NEG `{label}` expected a Cargo.lock error, got {e:#?}"
+        );
+        if label.contains("quoted key with inner trailing space") {
+            assert!(
+                e.iter().any(|x| x.contains("without `checksum`")),
+                "quoted `\"checksum \"` must not satisfy `checksum`: {e:#?}"
+            );
+        }
+        if label.contains("non-string value") {
+            assert!(
+                e.iter().any(|x| x.contains("must be a quoted string")),
+                "quoted key with non-string value must report a type error: {e:#?}"
+            );
+        }
+        if label.contains("duplicate key") {
+            assert!(
+                e.iter().any(|x| x.contains("duplicate `checksum` key")),
+                "bare+quoted duplicate checksum must report a duplicate key error: {e:#?}"
+            );
+        }
+        if label.contains("malformed quoted key") {
+            assert!(
+                e.iter().any(|x| x.contains("invalid TOML key")),
+                "malformed quoted key must report a key error: {e:#?}"
+            );
+        }
+        if label.contains("non-crates.io registry") {
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("disallowed or unpinned source")),
+                "quoted `source` must be parsed and rejected as disallowed source: {e:#?}"
+            );
+        }
+        if label.contains("malformed hex") {
+            assert!(
+                e.iter().any(|x| x.contains("malformed crates.io checksum")),
+                "quoted `checksum` value must be validated: {e:#?}"
+            );
+        }
+    }
+    fs::write(p6.join("Cargo.lock"), &lock_orig).unwrap();
+    let e6_quoted_restored = audit_supply_chain(&p6);
+    assert!(
+        e6_quoted_restored.is_empty(),
+        "restored Cargo.lock after quoted-key probes must pass audit: {e6_quoted_restored:#?}"
     );
 
     let _ = fs::remove_dir_all(&tmp_base);
