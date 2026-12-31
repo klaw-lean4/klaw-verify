@@ -4232,6 +4232,171 @@ struct WfGraphNode {
     calls: BTreeSet<PathBuf>,
 }
 
+#[derive(Debug)]
+struct LockPackage {
+    line: usize,
+    name: Option<String>,
+    version: Option<String>,
+    source: Option<String>,
+    checksum: Option<String>,
+}
+
+fn parse_cargo_lock(text: &str, errs: &mut Vec<String>) -> Vec<LockPackage> {
+    let mut out: Vec<LockPackage> = Vec::new();
+    let mut in_package = false;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(raw).trim();
+        if line == "[[package]]" {
+            out.push(LockPackage {
+                line: line_no,
+                name: None,
+                version: None,
+                source: None,
+                checksum: None,
+            });
+            in_package = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_package = false;
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !matches!(key, "name" | "version" | "source" | "checksum") {
+            continue;
+        }
+        let Some(parsed) = unquote_toml_string(value.trim()) else {
+            errs.push(format!(
+                "Cargo.lock:{line_no}: `{key}` in [[package]] must be a quoted string"
+            ));
+            continue;
+        };
+        let Some(pkg) = out.last_mut() else {
+            continue;
+        };
+        let slot = match key {
+            "name" => &mut pkg.name,
+            "version" => &mut pkg.version,
+            "source" => &mut pkg.source,
+            _ => &mut pkg.checksum,
+        };
+        if slot.replace(parsed).is_some() {
+            errs.push(format!(
+                "Cargo.lock:{line_no}: duplicate `{key}` key in [[package]] entry"
+            ));
+        }
+    }
+    out
+}
+
+// Cargo.lock git source canonical form: `git+<url>?tag=<tag>#<40-hex>` or `git+<url>?rev=<rev>#<40-hex>`.
+fn parse_lock_git_source(src: &str) -> Option<(&str, Option<(&str, &str)>, &str)> {
+    let rest = src.strip_prefix("git+")?;
+    let (loc, rev) = rest.rsplit_once('#')?;
+    let (url, query) = loc.split_once('?')?;
+    let (kind, val) = query.split_once('=')?;
+    match kind {
+        "tag" | "rev" if !val.is_empty() => Some((url, Some((kind, val)), rev)),
+        _ => None,
+    }
+}
+
+fn audit_root_lock(
+    root: &Path,
+    git_decls: &[(String, Option<String>, Option<String>)],
+    errs: &mut Vec<String>,
+) {
+    let Ok(text) = fs::read_to_string(root.join("Cargo.lock")) else {
+        return;
+    };
+    let pkgs = parse_cargo_lock(&text, errs);
+    if pkgs.is_empty() {
+        errs.push("Cargo.lock has no [[package]] entries".into());
+        return;
+    }
+    let members: BTreeSet<&str> = EXPECTED_MEMBERS.into_iter().collect();
+    let mut seen_members: BTreeSet<String> = BTreeSet::new();
+    for pkg in &pkgs {
+        let Some(name) = pkg.name.as_deref().filter(|s| !s.is_empty()) else {
+            errs.push(format!(
+                "Cargo.lock:{}: [[package]] entry missing `name`",
+                pkg.line
+            ));
+            continue;
+        };
+        let Some(version) = pkg.version.as_deref().filter(|s| !s.is_empty()) else {
+            errs.push(format!(
+                "Cargo.lock:{}: package `{name}` missing `version`",
+                pkg.line
+            ));
+            continue;
+        };
+        match pkg.source.as_deref() {
+            None => {
+                if !members.contains(name) {
+                    errs.push(format!(
+                        "Cargo.lock:{}: package `{name}` {version} has no source but is not a workspace member (internal patch/path entry forbidden)",
+                        pkg.line
+                    ));
+                } else if !seen_members.insert(name.to_string()) {
+                    errs.push(format!(
+                        "Cargo.lock:{}: duplicate workspace member entry `{name}`",
+                        pkg.line
+                    ));
+                }
+            }
+            Some(src) if src == "registry+https://github.com/rust-lang/crates.io-index" => {
+                match pkg.checksum.as_deref() {
+                    Some(cs) if is_lower_hex_n(cs, 64) => {}
+                    Some(cs) => errs.push(format!(
+                        "Cargo.lock:{}: package `{name}` {version} has malformed crates.io checksum `{cs}` (expected 64 lowercase hex)",
+                        pkg.line
+                    )),
+                    None => errs.push(format!(
+                        "Cargo.lock:{}: package `{name}` {version} has crates.io registry source without `checksum`",
+                        pkg.line
+                    )),
+                }
+            }
+            Some(src) => {
+                let pinned = parse_lock_git_source(src).is_some_and(|(url, query, rev)| {
+                    is_lower_hex_40(rev)
+                        && git_decls.iter().any(|(dep_url, dep_tag, dep_rev)| {
+                            dep_url == url
+                                && match query {
+                                    Some(("tag", t)) => {
+                                        dep_tag.as_deref() == Some(t) && dep_rev.is_none()
+                                    }
+                                    Some(("rev", r)) => {
+                                        dep_rev.as_deref() == Some(r) && dep_tag.is_none()
+                                    }
+                                    _ => false,
+                                }
+                        })
+                });
+                if !pinned {
+                    errs.push(format!(
+                        "Cargo.lock:{}: package `{name}` {version} has disallowed or unpinned source `{src}` (only crates.io registry or manifest-pinned git tag/rev allowed)",
+                        pkg.line
+                    ));
+                }
+            }
+        }
+    }
+    for m in EXPECTED_MEMBERS {
+        if !seen_members.contains(m) {
+            errs.push(format!("Cargo.lock: missing workspace member entry `{m}`"));
+        }
+    }
+}
+
 fn audit_supply_chain(root: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     let mut visited_local_actions = BTreeSet::new();
@@ -5013,6 +5178,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
     }
 
     let expected_members: BTreeSet<&str> = EXPECTED_MEMBERS.into_iter().collect();
+    let mut git_decls: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut ws_deps: BTreeMap<String, Vec<&FlatTomlEntry>> = BTreeMap::new();
     for ent in &root_doc.entries {
         if ent.full_path.len() >= 3
@@ -5109,6 +5275,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     "root Cargo.toml: git dependency `{dep_name}` must pin an immutable `tag` or 40-hex `rev`"
                 )),
             }
+            git_decls.push((git_url.clone(), tag_val.clone(), rev_val.clone()));
         } else if let Some(p) = &path_val {
             let expected_rel = format!("crates/{dep_name}");
             if p.contains("..")
@@ -5179,6 +5346,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             }
         }
     }
+    audit_root_lock(root, &git_decls, &mut errs);
     let mut seen_members = BTreeSet::new();
     if let Ok(rd) = fs::read_dir(root.join("crates")) {
         for ent in rd.flatten() {
@@ -5969,6 +6137,103 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     assert!(
         e_valid_quoted.is_empty(),
         "semantically valid quoted workspace inheritance must pass audit: {e_valid_quoted:#?}"
+    );
+
+    // POS 6 (klaw-verify#205 validNB-2): root Cargo.lock integrity — registry entries must use the
+    // crates.io registry source with a 64-hex checksum, git entries must stay pinned to the manifest
+    // tag/rev, and source-less entries may only be workspace members (no internal patch/path entry).
+    let p6 = tmp_base.join("pos_lock_integrity");
+    copy_fixture(&real_root, &p6);
+    let lock_orig = fs::read_to_string(p6.join("Cargo.lock")).unwrap();
+    let roxmltree_registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a\"";
+    assert!(
+        lock_orig.contains(roxmltree_registry),
+        "Cargo.lock fixture must contain the roxmltree crates.io registry entry"
+    );
+    let valid_extra_pkg = "[[package]]\nname = \"lock-probe-ok\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n";
+    fs::write(
+        p6.join("Cargo.lock"),
+        format!("{lock_orig}\n{valid_extra_pkg}"),
+    )
+    .unwrap();
+    let e6_ok = audit_supply_chain(&p6);
+    assert!(
+        e6_ok.is_empty(),
+        "valid crates.io registry lock entry with a 64-hex checksum must pass audit: {e6_ok:#?}"
+    );
+
+    let bad_locks: Vec<(&str, String)> = vec![
+        (
+            "missing checksum",
+            lock_orig.replacen(
+                "checksum = \"4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a\"\n",
+                "",
+                1,
+            ),
+        ),
+        (
+            "malformed checksum",
+            lock_orig.replacen(
+                "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a",
+                "4a9cd7b33b888386",
+                1,
+            ),
+        ),
+        (
+            "non-crates.io registry source",
+            lock_orig.replacen(
+                roxmltree_registry,
+                "source = \"registry+https://evil.example/index\"\nchecksum = \"4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a\"",
+                1,
+            ),
+        ),
+        (
+            "unpinned git source for registry package",
+            lock_orig.replacen(
+                roxmltree_registry,
+                "source = \"git+https://evil.example/roxmltree?tag=v1#0123456789abcdef0123456789abcdef01234567\"",
+                1,
+            ),
+        ),
+        (
+            "internal patch entry (registry source stripped)",
+            lock_orig.replacen(&format!("{roxmltree_registry}\n"), "", 1),
+        ),
+        (
+            "injected source-less non-member package",
+            format!("{lock_orig}\n[[package]]\nname = \"serde-injected\"\nversion = \"1.0.999\"\n"),
+        ),
+        (
+            "pinned git tag tampered",
+            lock_orig.replacen("?tag=v0.1.2#", "?tag=v0.1.9#", 1),
+        ),
+        (
+            "pinned git commit truncated",
+            lock_orig.replacen(
+                "?tag=v0.1.2#56ebb41eae952d42adcde595e48136a0c34a7a93",
+                "?tag=v0.1.2#56ebb41e",
+                1,
+            ),
+        ),
+    ];
+    for (label, mutated) in bad_locks {
+        assert_ne!(
+            mutated.as_str(),
+            lock_orig,
+            "lock NEG `{label}` mutation must not be a no-op"
+        );
+        fs::write(p6.join("Cargo.lock"), &mutated).unwrap();
+        let e = audit_supply_chain(&p6);
+        assert!(
+            e.iter().any(|x| x.contains("Cargo.lock")),
+            "lock NEG `{label}` expected a Cargo.lock error, got {e:#?}"
+        );
+    }
+    fs::write(p6.join("Cargo.lock"), &lock_orig).unwrap();
+    let e6_restored = audit_supply_chain(&p6);
+    assert!(
+        e6_restored.is_empty(),
+        "restored Cargo.lock must pass audit: {e6_restored:#?}"
     );
 
     let _ = fs::remove_dir_all(&tmp_base);
