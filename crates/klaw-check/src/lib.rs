@@ -3294,6 +3294,11 @@ impl Checker {
                 vec![],
                 format!("「{dname}」 {al}는 없다"),
             )),
+            // 조 자체가 삭제된 조문(deleted: true)은 조·항 단위 인용 모두 등급 A deletedArticle 이다.
+            // 조문은 살아 있고 항만 전부 삭제된 조문(deleted: false, 모든 Para.deleted)은
+            // art_matches 가 항을 짚은 인용에만 항 삭제를 보므로 조 단위 인용(dst_para=0)이 해소된다.
+            // 이 경계는 `issue24_deleted_article_and_all_deleted_para_citation_boundary` 로 고정했고,
+            // 조 단위 인용을 결함으로 볼지 하는 명세는 미확정이다(#24/INV-10).
             Some(arts) if arts.iter().all(|a| a.deleted) => Some(fault(
                 "A",
                 "deletedArticle",
@@ -11525,6 +11530,213 @@ mod tests {
                 "{label}: msg={msg}"
             );
         }
+    }
+
+    #[test]
+    fn issue24_deleted_article_and_all_deleted_para_citation_boundary() {
+        // #24 후속(#210 검증 후속): 삭제된 조문·항을 조 단위(dst_para=0, 호·목 없음)로
+        // 인용했을 때의 경계를 고정한다(INV-10 양성·음성 대조).
+        //  - 조 자체가 삭제된 조문(deleted: true)은 조 단위 인용이든 제1항 인용이든
+        //    등급 A deletedArticle 이다(해소로 접히지 않는다).
+        //  - 조문은 살아 있고(deleted: false) 항만 전부 삭제된 조문은 조 단위 인용이
+        //    현행 해소(ok)이고, 항을 짚으면 등급 A deletedPara 다. 조 단위 인용을
+        //    결함으로 볼지 하는 명세는 미확정(#24/INV-10)이므로 현행 동작만 고정한다.
+        //  - 항이 아예 없는 본문 조문(항 0개)은 조 단위 인용이 해소되고 제1항 인용은
+        //    danglingPara 다(항 전부 삭제와 구분).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24A",
+            "name": "삭제조문시험법",
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 5000,
+                    "deleted": false,
+                    "text": "제5조(번호 없는 단일 항) 살아있는 무번호 단일 항.",
+                    "paras": [{
+                        "no": 0,
+                        "deleted": false,
+                        "items": [
+                            {
+                                "no": 1000,
+                                "text": "1. 살아있는 호",
+                                "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                            },
+                            {"no": 2000, "text": "2. 살아있는 호 둘", "subs": []}
+                        ]
+                    }]
+                },
+                {
+                    "code": 6000,
+                    "deleted": true,
+                    "text": "제6조(삭제) 삭제된 조문.",
+                    "paras": []
+                },
+                {
+                    "code": 6002,
+                    "deleted": true,
+                    "text": "제6조의2(삭제) 삭제된 조문.",
+                    "paras": [{"no": 1, "deleted": true, "items": []}]
+                },
+                {
+                    "code": 7000,
+                    "deleted": false,
+                    "text": "제7조(삭제된 번호 항) 제1항이 삭제된 조문.",
+                    "paras": [{
+                        "no": 1,
+                        "deleted": true,
+                        "items": [{
+                            "no": 1000,
+                            "text": "1. 살아있는 호",
+                            "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                        }]
+                    }]
+                },
+                {
+                    "code": 8000,
+                    "deleted": false,
+                    "text": "제8조(삭제된 무번호 단일 항) 삭제된 항 아래 살아있는 호·목.",
+                    "paras": [{
+                        "no": 0,
+                        "deleted": true,
+                        "items": [
+                            {
+                                "no": 1000,
+                                "text": "1. 살아있는 호",
+                                "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                            },
+                            {"no": 2000, "text": "2. 살아있는 호 둘", "subs": []}
+                        ]
+                    }]
+                },
+                {
+                    "code": 9000,
+                    "deleted": false,
+                    "text": "제9조(삭제된 두 항) 항 둘 다 삭제된 조문.",
+                    "paras": [
+                        {"no": 1, "deleted": true, "items": []},
+                        {"no": 2, "deleted": true, "items": []}
+                    ]
+                },
+                {
+                    "code": 9500,
+                    "deleted": false,
+                    "text": "제95조(항 없음) 항 없는 본문 조문.",
+                    "paras": []
+                },
+                {
+                    "code": 9600,
+                    "deleted": false,
+                    "text": "제96조(살아있는 번호 항) 제1항 살아있음.",
+                    "paras": [{"no": 1, "deleted": false, "items": []}]
+                }
+            ]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        type Fault = (String, String, String); // grade, kind, msg
+        let check = |art: i64, para: i64, item: i64, mok: i64| -> (bool, Option<Fault>) {
+            let mut r = obj(vec![
+                ("src", s("L24A")),
+                ("src_name", s("삭제조문시험법")),
+                ("src_art", Value::from(5000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L24A")),
+                ("dst_name", s("삭제조문시험법")),
+                ("dst_art", Value::from(art)),
+                ("dst_para", Value::from(para)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s("제5조")),
+            ]);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            let f = out.fault.map(|f| {
+                let field =
+                    |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (field("grade"), field("kind"), field("msg"))
+            });
+            (out.ok, f)
+        };
+
+        // 양성 대조: 살아있는 조문은 조 단위·항 단위 인용이 모두 해소된다.
+        assert_eq!(check(9600, 0, 0, 0), (true, None));
+        assert_eq!(check(9600, 1, 0, 0), (true, None));
+        assert_eq!(check(5000, 0, 0, 0), (true, None));
+        assert_eq!(check(5000, 1, 0, 0), (true, None));
+        assert_eq!(check(5000, 1, 1000, 0), (true, None));
+
+        // 음성 대조: 조 자체가 삭제된 조문(deleted: true)은 조 단위 인용(제1항 없음)도
+        // 제1항 인용도 해소되지 않고 등급 A deletedArticle 이다.
+        for (art, para, label) in [
+            (6000, 0, "삭제된 조문 조 단위"),
+            (6000, 1, "삭제된 조문 제1항"),
+            (6002, 0, "삭제된 가지번호 조문 조 단위"),
+            (6002, 1, "삭제된 가지번호 조문 제1항"),
+        ] {
+            let (ok, f) = check(art, para, 0, 0);
+            assert!(!ok, "{label}: 삭제된 조문은 해소되면 안 됨");
+            let (grade, kind, msg) = f.expect(label);
+            assert_eq!(
+                (grade.as_str(), kind.as_str()),
+                ("A", "deletedArticle"),
+                "{label}: msg={msg}"
+            );
+            let al = if art == 6000 {
+                "제6조"
+            } else {
+                "제6조의2"
+            };
+            assert!(
+                msg.contains(&format!("「삭제조문시험법」 {al}는 삭제되었다")),
+                "{label}: msg={msg}"
+            );
+        }
+
+        // 경계 고정: 조문 자체는 살아 있고(deleted: false) 항이 전부 삭제된 조문은
+        // 조 단위 인용(dst_para=0, 호·목 없음)이 현행 해소(ok)다.
+        for (art, label) in [
+            (7000, "삭제된 번호 항 조문 조 단위"),
+            (8000, "삭제된 무번호 단일 항 조문 조 단위"),
+            (9000, "두 항 모두 삭제된 조문 조 단위"),
+        ] {
+            let (ok, f) = check(art, 0, 0, 0);
+            assert!(ok, "{label}: 현행 조 단위 인용은 해소(ok) — fault={f:?}");
+            assert!(f.is_none(), "{label}: fault 없음");
+        }
+        // 같은 조문이라도 항을 짚으면 등급 A deletedPara 로 남는다.
+        for (art, para, label) in [
+            (7000, 1, "삭제된 번호 항"),
+            (8000, 1, "삭제된 무번호 단일 항"),
+            (9000, 1, "두 항 모두 삭제 — 제1항"),
+            (9000, 2, "두 항 모두 삭제 — 제2항"),
+        ] {
+            let (ok, f) = check(art, para, 0, 0);
+            assert!(!ok, "{label}: 삭제된 항은 해소되면 안 됨");
+            let (grade, kind, msg) = f.expect(label);
+            assert_eq!(
+                (grade.as_str(), kind.as_str()),
+                ("A", "deletedPara"),
+                "{label}: msg={msg}"
+            );
+        }
+        // 삭제된 항 아래 호를 짚어도 deletedPara 가 먼저다(#210 고정과 같은 우선순위).
+        let (ok, f) = check(8000, 1, 1000, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("삭제 항·호").1, "deletedPara");
+        // 없는 제2항은 danglingPara.
+        let (ok, f) = check(7000, 2, 0, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("없는 제2항").1, "danglingPara");
+
+        // 대조: 항이 아예 없는 본문 조문(paras: [])은 조 단위 인용이 해소되고
+        // 제1항 인용은 danglingPara 다 — "항 전부 삭제"와 구분한다.
+        assert_eq!(check(9500, 0, 0, 0), (true, None));
+        let (ok, f) = check(9500, 1, 0, 0);
+        assert!(!ok);
+        let (_, kind, msg) = f.expect("항 0개 조문 제1항");
+        assert_eq!(kind, "danglingPara");
+        assert!(msg.contains("제1항이 없다 (항 0개)"), "{msg}");
     }
 
     #[test]
