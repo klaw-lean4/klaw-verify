@@ -4553,8 +4553,9 @@ fn push_carry(extra: &mut Vec<Extra>, doubt: Option<&'static str>, bare: bool, s
 /// 제외 서술 뒤에 오는 인용(`(제3호를 제외하고 제4호를 적용한다)`의 제4호),
 /// 중첩 괄호 안의 제외 서술(`(제3호(종전 규정은 제외한다)에 따른다)`)은
 /// 실체 인용으로 남긴다. 제외를 부정하거나(`제외하지 아니한다`,
-/// `제외 대상이 아니다`) 포함 서술이 먼저 오는 경우
+/// `제외 대상이 아니다`) 포함 연결형이 먼저 오는 경우
 /// (`(제3호를 포함하고 제4호는 제외한다)`의 제3호)도 실체 인용이다.
+/// 제외 대상을 수식하는 `포함하는`·`포함하여`는 제외로 남긴다.
 /// 괄호를 400자 안에서 찾지 못하면 종전대로 전개한다.
 fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
     const WIN: usize = 400;
@@ -4651,12 +4652,89 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
     // 인용 뒤 제외 서술 사이에 적용·준용·포함 서술이나 단서가 끼면, 제외는
     // 다른 대상을 빼는 별도 절이고 이 인용은 실체 인용이다
     // (`(제3호를 적용하고 제4호는 제외한다)`,
-    // `(제3호를 포함하고 제4호는 제외한다)`의 제3호). `포함되는`·`포함된`
-    // 같은 수식형은 가드에 넣지 않는다.
+    // `(제3호를 포함하고 제4호는 제외한다)`의 제3호). 포함 가드는 연결형
+    // `포함하고`·`포함하며`만 본다 (#24 blk1): `포함하는 사업자는 제외한다`,
+    // `포함하여 … 사업자는 제외한다` 는 제외 대상을 수식하는 말이라 이
+    // 인용을 실체로 만들지 않는다.
     let between: String = chars[e..excl_at].iter().collect();
-    !["적용하", "준용하", "포함하", "다만", "그러나"]
+    !["적용하", "준용하", "포함하고", "포함하며", "다만", "그러나"]
         .iter()
         .any(|k| between.contains(k))
+}
+
+/// 제외 부정·포함 앵커와 뒤 상대 인용 사이의 간격이 같은 절 안 사슬인가 (#24 blk2).
+///
+/// `(제3호를 제외하지 아니하고 제4호를 적용한다)`, `(제3호를 포함하고
+/// 제4호 …)` 처럼 제외를 부정하거나 포함 서술을 앞세운 앵커는 실체 인용으로
+/// 남는데, 뒤 인용도 그 연결형 바로 뒤에서 이어지면 앞 인용의 대상·항을
+/// 이어받아야 한다(제4호 소실 방지). 제외 술어 앞에는 조사만 오고, 절
+/// 경계(`… 사업자는 다음 각 호 중 제4호`)·문장 경계(`.`)는 넘지 않는다.
+fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
+    if gap.contains('.') || gap.contains('。') {
+        return false;
+    }
+    let norm: String = gap
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '，')
+        .map(|c| if c == '）' { ')' } else { c })
+        .collect();
+    let particle_only = |before: &str| {
+        !before.is_empty()
+            && before
+                .chars()
+                .all(|c| matches!(c, '을' | '를' | '은' | '는' | '이' | '가' | '에'))
+    };
+    // 포함 연결형: `제3호를 포함하고`·`제3호를 포함하며` 뒤 인용.
+    if let Some(at) = norm.rfind("포함") {
+        if particle_only(&norm[..at])
+            && matches!(
+                &norm[at + "포함".len()..],
+                "하고" | "하며" | "하고는" | "하고서"
+            )
+        {
+            return true;
+        }
+    }
+    // 제외 부정 연결형: `제외하지 아니하고/아니하며/않고/않으며`,
+    // `제외 대상이 아니고/아니며` 꼴. `제외하지 아니한다) 및` 병렬도 잇는다.
+    let Some(at) = norm.rfind("제외") else {
+        return false;
+    };
+    if !particle_only(&norm[..at]) {
+        return false;
+    }
+    let rest = &norm[at + "제외".len()..];
+    const NEG_STEMS: &[&str] = &[
+        "하지아니",
+        "하지않",
+        "하지는아니",
+        "하지는않",
+        "하지못",
+        "되지아니",
+        "되지않",
+        "대상이아니",
+        "대상은아니",
+        "대상에해당하지",
+        "대상에해당되지",
+        "에해당하지",
+        "에해당되지",
+        "하는것은아니",
+        "하는것이아니",
+    ];
+    const CONNS: &[&str] = &["하고", "하며", "하여", "고", "으며", "고는", "고서"];
+    const PAR_CONNS: &[&str] = &["", "및", "또는", "와", "과", "그리고"];
+    NEG_STEMS.iter().any(|stem| {
+        let Some(tail) = rest.strip_prefix(stem) else {
+            return false;
+        };
+        CONNS.contains(&tail)
+            || tail
+                .strip_prefix("한다)")
+                .is_some_and(|t| PAR_CONNS.contains(&t))
+            || tail
+                .strip_prefix("함)")
+                .is_some_and(|t| PAR_CONNS.contains(&t))
+    })
 }
 
 /// 제외 앵커와 뒤 상대 인용 사이의 간격이 같은 절 안 사슬인가 (#24 blk2).
@@ -6045,6 +6123,13 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                         && anchors[p].unit == want_unit
                         && gap.chars().count() <= 60
                         && excl_anchor_gap_ok(&gap))
+                    // 제외 부정·포함 앵커 뒤 사슬 (#24 blk2):
+                    // `(제3호를 제외하지 아니하고 제4호를 적용한다)`,
+                    // `(제3호를 포함하고 제4호…)` 의 제4호는 부정·포함
+                    // 연결형 바로 뒤에서 앞 인용의 대상·항을 이어받는다.
+                    || (anchors[p].unit == want_unit
+                        && gap.chars().count() <= 60
+                        && neg_incl_anchor_gap_ok(&gap))
             });
             let mut tgt: Option<String> = Some(own.clone());
             let mut art = code.v;
