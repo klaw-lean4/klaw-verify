@@ -450,6 +450,17 @@ fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<F
 /// 한 번의 좌→우 패스로 `┌`↔`┘` 짝을 스택으로 맞춘 뒤 시작 `┌` 순으로 내보내므로, 닫히지 않은 `┌` 가
 /// 겹쳐 있는 본문에서도 문자 방문이 선형 O(L) 이다 (#69).
 pub fn boxes(text: &str) -> Vec<&str> {
+    scan_boxes(text, false)
+}
+
+/// 닫힌 상자와 함께, 닫히지 않은 `┌` 의 꼬리(그 `┌` 부터 다음 `┌` 전까지, 없으면 본문 끝까지)를
+/// 시작 `┌` 순으로 돌려준다. 표 추출이 미닫힘 상자의 행을 잃지 않도록 `scan_law` 가 쓴다 (#18).
+/// 상자 문제 통계·경고는 `boxes` 와 같이 상자 하나에 한 번씩 센다.
+pub fn boxes_with_tails(text: &str) -> Vec<&str> {
+    scan_boxes(text, true)
+}
+
+fn scan_boxes(text: &str, with_tails: bool) -> Vec<&str> {
     // 1패스: `┌` 의 바이트 위치를 모으고, 스택으로 각 `┌` 의 짝 `┘` 바로 뒤 바이트 위치를 기록한다.
     // 스택 매칭은 `┌` 마다 남은 본문을 다시 훑는 이중 루프와 같은 짝을 주되 방문은 문자당 한 번뿐이다.
     let mut opens: Vec<usize> = Vec::new();
@@ -487,7 +498,16 @@ pub fn boxes(text: &str) -> Vec<&str> {
             }
             None => {
                 // 닫히지 않은 상자를 경고와 통계로 남기고, 이 `┌` 만 건너뛰어 뒤쪽의 정상 상자는 살린다 (#822).
-                note_box_problem("표 상자가 닫히지 않았다 (┘ 가 없다): 닫히지 않은 상자를 건너뛴다");
+                // 꼬리를 읽는 쪽(`scan_law`)은 다음 `┌` 전까지의 본문을 후보로 내보내 행을 잃지 않는다 (#18).
+                note_box_problem(if with_tails {
+                    "표 상자가 닫히지 않았다 (┘ 가 없다): 꼬리를 읽는다"
+                } else {
+                    "표 상자가 닫히지 않았다 (┘ 가 없다): 닫히지 않은 상자를 건너뛴다"
+                });
+                if with_tails {
+                    let end = opens.get(k + 1).copied().unwrap_or(text.len());
+                    out.push(&text[s..end]);
+                }
                 k += 1;
             }
         }
@@ -1186,7 +1206,7 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
             continue;
         }
         let mut ld: Option<String> = None;
-        for (k, bx) in boxes(&text).into_iter().enumerate() {
+        for (k, bx) in boxes_with_tails(&text).into_iter().enumerate() {
             let Some((header, rows, failed)) = read_table(bx)? else { continue };
             let mut t = Table {
                 header,
