@@ -1,0 +1,154 @@
+//! #24 제외 괄호 안 인용 전개 금지 회귀 시험.
+//!
+//! `(제3호를 제외한다)` 류 괄호 안 인용은 제외 대상의 지시일 뿐 실체
+//! 인용이 아니므로 `refs` 로 전개하지 않는다. 괄호 밖 제외 서술, 제외
+//! 서술 뒤의 인용, 중첩 괄호 안 제외 서술은 실체 인용으로 남는다
+//! (INV-10 양·음성 대조). 법령 dict 는 합성 픽스처다.
+
+use klaw_resolve::{resolve_one, Art, ArtHead, Ctx, Law, LawHead, PInt, Para};
+
+fn p(v: i64) -> PInt {
+    PInt::small(v)
+}
+
+fn ctx() -> Ctx {
+    let mut c = Ctx::default();
+    for (id, name, codes) in [
+        ("G", "갑법", &[1000, 3000, 5000, 6000, 7000][..]),
+        ("T", "시험법", &[1000, 5000][..]),
+    ] {
+        c.add(&LawHead {
+            id: id.to_string(),
+            kind: "법률".to_string(),
+            name: name.to_string(),
+            org: String::new(),
+            context: true,
+            articles: codes
+                .iter()
+                .map(|k| ArtHead {
+                    code: p(*k),
+                    deleted: false,
+                    future: false,
+                })
+                .collect(),
+            expired: Vec::new(),
+        });
+    }
+    c.finish();
+    c
+}
+
+fn law(text: &str) -> Law {
+    Law {
+        id: "T".to_string(),
+        name: "시험법".to_string(),
+        doc: String::new(),
+        own_name: None,
+        org: String::new(),
+        context: false,
+        annex_known: true,
+        alias_text: String::new(),
+        kind: String::new(),
+        old_version: false,
+        effective: String::new(),
+        doc_date: String::new(),
+        mst: String::new(),
+        prom_date: String::new(),
+        articles: vec![Art {
+            code: p(1000),
+            text: "제1조(목적) 이 법은 시험을 목적으로 한다.".to_string(),
+            deleted: false,
+            paras: vec![Para {
+                no: p(1),
+                text: text.to_string(),
+                deleted: false,
+                items: vec![],
+            }],
+            own_name: None,
+            future: false,
+        }],
+        expired: Vec::new(),
+    }
+}
+
+/// `(dst, 조, 항, 호, 목)` 목록
+fn targets(text: &str) -> Vec<(Option<String>, i64, i64, i64, i64)> {
+    let out = resolve_one(&law(text), &ctx());
+    out.refs
+        .iter()
+        .map(|r| (r.dst.clone(), r.dst_art, r.dst_para, r.dst_item, r.dst_mok))
+        .collect()
+}
+
+fn has(text: &str, art: i64, para: i64, item: i64, mok: i64) -> bool {
+    targets(text)
+        .iter()
+        .any(|(_, a, pa, i, m)| (*a, *pa, *i, *m) == (art, para, item, mok))
+}
+
+#[test]
+fn exclusion_paren_citations_are_not_expanded() {
+    // 양성: 각 호 뒤 제외 괄호의 호는 전개되지 않고, 앞 실체 인용은 남는다.
+    let t = "「갑법」 제5조제1항 각 호(제3호를 제외한다)의 사업에 따른다.";
+    assert!(has(t, 5000, 1, 0, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 양성: 병렬 제외(`제3호 및 제4호는 제외한다`)는 둘 다 전개되지 않는다.
+    let t = "「갑법」 제5조제1항 각 호(제3호 및 제4호는 제외한다)의 사업에 따른다.";
+    assert!(!has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+
+    // 양성: 제외 대상을 수식하는 형태(`제3호에 해당되는 사업자는 제외한다`).
+    let t = "「갑법」 제5조제1항 각 호에 따른 사업자(제3호에 해당되는 사업자는 제외한다)에 따른다.";
+    assert!(!has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 양성: 괄호 안 범위 제외는 끝점·중간 단위 모두 전개되지 않는다.
+    let t = "「갑법」 제5조제1항 각 호(제1호부터 제3호까지를 제외한다)의 사업에 따른다.";
+    assert!(!has(t, 5000, 1, 1000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 2000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 양성: 괄호 안 조 인용 제외.
+    let t = "이 법(「갑법」 제5조와 제6조는 제외한다)을 적용한다.";
+    assert!(!has(t, 5000, 0, 0, 0), "{:?}", targets(t));
+    assert!(!has(t, 6000, 0, 0, 0), "{:?}", targets(t));
+
+    // 양성: 제외 괄호 안 목 인용.
+    let t = "「갑법」 제5조제1항제1호 각 목(나목을 제외한다)에 따른다.";
+    assert!(has(t, 5000, 1, 1000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 1000, 2), "{:?}", targets(t));
+}
+
+#[test]
+fn substantive_citations_around_exclusion_stay() {
+    // 음성: 괄호 밖 제외 서술의 인용은 종전대로 전개된다.
+    let t = "「갑법」 제5조제1항제3호를 제외한 각 호의 사업에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 음성: 제외 서술 뒤 인용은 실체 인용이다.
+    let t = "「갑법」 제5조제1항 각 호(제3호를 제외하고 제4호를 적용한다)에 따른다.";
+    assert!(!has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+
+    // 음성: 적용 서술이 먼저 오는 인용은 뒤 제외 서술에 접히지 않는다.
+    let t = "「갑법」 제5조제1항 각 호(제3호를 적용하고 제4호는 제외한다)에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+
+    // 음성: 제외 없는 괄호 안 인용은 그대로 전개된다.
+    let t = "「갑법」 제5조제1항 각 호(제3호의 규정에 따른다)의 사업에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 음성: 중첩 괄호 안 제외 서술은 바깥 인용을 제외로 만들지 않는다.
+    let t = "「갑법」 제5조제1항제3호(종전 규정은 제외한다)에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+
+    // 음성: 제외 괄호 뒤 병렬 인용은 같은 법령으로 이어진다.
+    let t = "「갑법」 제5조제1항 각 호(제3호를 제외한다) 및 제6조에 따른다.";
+    assert!(has(t, 6000, 0, 0, 0), "{:?}", targets(t));
+    assert!(
+        targets(t).iter().all(|(d, ..)| d.as_deref() == Some("G")),
+        "{:?}",
+        targets(t)
+    );
+}
