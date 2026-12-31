@@ -13843,6 +13843,43 @@ mod tests {
         assert!(jump[0]["msg"].as_str().unwrap().contains("제1호 다음 제3호"), "{:?}", z.signals);
     }
 
+    /// #20 잔여: 호 삭제 표지가 호 항목으로 쪼개지지 않고 항 본문에만
+    /// 있으면(items=[1,3]) itemJump 오탐이 나면 안 되고, 삭제 자리 뒤가
+    /// 실제로 비면 삭제 번호를 numbers 에 넣어 그대로 낸다 (INV-10).
+    #[test]
+    fn issue_20_para_body_deleted_item_occupies_jump_slot() {
+        let mk = |para_text: &str, last_item: i64| {
+            let j = serde_json::json!({
+                "id": "L20", "name": "시험법",
+                "articles": [{
+                    "code": 1000,
+                    "text": "제1조(목적) 이 법은 시험을 목적으로 한다.",
+                    "paras": [{
+                        "no": 1, "text": para_text,
+                        "items": [
+                            {"no": 1000, "text": "1. 첫째", "subs": []},
+                            {"no": last_item, "text": "마지막 호", "subs": []}
+                        ]
+                    }]
+                }]
+            });
+            compact_law(serde_json::from_value::<LawIn>(j).unwrap(), "20260101", false).unwrap()
+        };
+        let jump_numbers = |l: &Law| {
+            l.signals.iter().filter(|s| s["kind"] == "itemJump")
+                .map(|s| s["numbers"].clone()).collect::<Vec<_>>()
+        };
+        // 음성: 항 본문에만 있는 `2. 삭제` 가 빈자리를 차지한다
+        let ok = mk("① 다음 각 호와 같다. 1. 첫째 2. 삭제 <2024. 6. 1.> 3. 셋째", 3000);
+        assert!(jump_numbers(&ok).is_empty(), "항 본문 삭제 표지 오탐: {:?}", ok.signals);
+        // 양성 대조: 삭제 자리 뒤가 실제로 비면 [1,2,4] 로 낸다
+        let pos = mk("① 다음 각 호와 같다. 1. 첫째 2. 삭제 <2024. 6. 1.> 4. 넷째", 4000);
+        assert_eq!(jump_numbers(&pos), vec![serde_json::json!([1, 2, 4])], "{:?}", pos.signals);
+        // 양성 대조: 산문 속 삭제 언급은 자리 표지가 아니다
+        let prose = mk("① 제2호를 삭제한다.", 3000);
+        assert_eq!(jump_numbers(&prose), vec![serde_json::json!([1, 3])], "{:?}", prose.signals);
+    }
+
     /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.
     #[test]
     fn issue_839_amend_date_and_body_key_skip_deleted() {
