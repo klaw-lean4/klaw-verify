@@ -436,11 +436,11 @@ fn run_pipeline_snapshot_opts(
     // 3. Chains + Sem (조문 단위 art_sig + _rec 피클 캐시) + Junyong (간선 캐시 + serial 재부여)
     let briefs: Vec<LawBrief> = laws
         .iter()
-        .map(|l| LawBrief {
-            id: klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)),
-            name: l.get("name").and_then(|v| v.as_str()).map(String::from),
-            kind: l.get("kind").and_then(|v| v.as_str()).map(String::from),
-            context: l.get("context").and_then(|v| v.as_bool()).unwrap_or(false),
+        .map(|l| {
+            LawBrief::from_value(
+                l,
+                l.get("context").and_then(|v| v.as_bool()).unwrap_or(false),
+            )
         })
         .collect();
 

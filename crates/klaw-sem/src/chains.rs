@@ -5,15 +5,117 @@
 //! 이 판은 이웃을 정렬해 돌므로 dict 순서는 정렬된 DFS 의 역후위 순서다. 값은 열쇠로 찾아 쓰므로 순서는 결과에 닿지 않는다.
 
 use indexmap::IndexMap;
-use klaw_rec::text::{family_key, level_of};
+use klaw_rec::text::{family_key, level_of, py_str};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use unicode_normalization::UnicodeNormalization;
 
 pub struct LawBrief {
+    /// 원본 법령의 klaw-spec 정규 타입 `RecordId` 해시 참조 (#2).
+    /// 소비자가 줄 위치가 아니라 정체성·판본으로 요약을 원본 법령에 대조할 수 있게
+    /// 생성 지점(`from_value`·segpack 줄 캐시 복원)에서 원본 정체성 칸으로 채운다.
+    /// 어떤 산출물에도 직렬화하지 않으므로 기존 출력 바이트는 바뀌지 않는다.
+    pub record_id: klaw_spec::RecordId,
     pub id: String,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub context: bool,
+}
+
+/// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
+pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
+const LAW_RECORD_TYPE: &str = "Law";
+
+/// `klaw.law_identity.v1` 정규 페이로드. 키를 ASCII 사전순으로 고정한 정적 구조체라
+/// `preserve_order` 활성 여부와 무관하게 klaw-num·타 크레이트와 바이트 단위로 같다.
+/// 판본 칸(`doc_date`·`effective`·`mst`·`prom_date`)은 누락·null·`""`를 `""`로, 정수는 십진
+/// 문자열로 접고, 문자열 칸은 전부 NFC 정규화한다(#83 규약).
+/// 주의: 이 접기 규칙 복제는 klaw-num/check/resolve/tables에 이은 다섯 번째 사본이다.
+/// 페이로드 조립을 klaw-spec 공용 헬퍼로 승격하는 정공법은 spec 계약 변경이라 별도 RFC 대상이다.
+#[derive(Serialize)]
+struct CanonicalLawIdentityPayload {
+    context: bool,
+    doc: String,
+    doc_date: String,
+    effective: String,
+    id: String,
+    kind: String,
+    mst: String,
+    name: String,
+    old_version: bool,
+    prom_date: String,
+    schema: &'static str,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+}
+
+fn nfc(s: &str) -> String {
+    s.nfc().collect()
+}
+
+/// 정체성 문자열 칸(`name`·`kind`·`doc`). 누락·null·빈값·비문자열은 빈 문자열로 접는다.
+/// typed `Law` 역직렬화는 비문자열을 오류로 내지만, `Value` 요약 경로는 기존 `brief` 추출과
+/// 같이 관대하게 읽되 정체성 해시는 문자열 칸이 있는 정상 입력에서 typed 경로와 일치한다.
+fn identity_string(l: &Value, key: &str) -> String {
+    l.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null·빈값은 빈 문자열,
+/// 문자열은 그대로, 정수는 십진 문자열로 접는다(#83 규약).
+fn edition_string(l: &Value, key: &str) -> String {
+    match l.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.as_i64().map(|i| i.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// 정체성 참거짓 칸(`old_version`·`context`). 누락·null·비참거짓은 거짓으로 접는다(#85).
+/// `LawBrief.context` 표지 판정(`flag_on` 등)과 달리 해시 칸은 typed `Law`와 같은
+/// 참거짓 칸만 읽으므로, 문자열 `"false"` 같은 손상 입력이 정체성을 뒤집지 않는다.
+fn identity_bool(l: &Value, key: &str) -> bool {
+    l.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// 법령 `Value`의 klaw-spec 정규 타입 `RecordId` 해시 참조 (#2, klaw-num #83과 동일 규약).
+///
+/// 정체성 칸(id·name·kind·doc·old_version·context)과 판본 칸(effective·doc_date·mst·prom_date)을
+/// NFC 정규화해 정규 JSON 해시한다. `id`는 요약 `id`와 같은 `py_str` 추출을 써서
+/// 숫자 id도 요약과 정체성이 어긋나지 않는다.
+pub fn record_id_from_value(l: &Value) -> klaw_spec::RecordId {
+    let payload = CanonicalLawIdentityPayload {
+        context: identity_bool(l, "context"),
+        doc: nfc(&identity_string(l, "doc")),
+        doc_date: nfc(&edition_string(l, "doc_date")),
+        effective: nfc(&edition_string(l, "effective")),
+        id: nfc(&py_str(l.get("id").unwrap_or(&Value::Null))),
+        kind: nfc(&identity_string(l, "kind")),
+        mst: nfc(&edition_string(l, "mst")),
+        name: nfc(&identity_string(l, "name")),
+        old_version: identity_bool(l, "old_version"),
+        prom_date: nfc(&edition_string(l, "prom_date")),
+        schema: LAW_IDENTITY_SCHEMA_V1,
+        record_type: LAW_RECORD_TYPE,
+    };
+    klaw_spec::RecordId::from_canonical_json(&payload)
+        .expect("Law identity canonical JSON serialization must not fail")
+}
+
+impl LawBrief {
+    /// 법령 `Value`에서 요약을 만든다. `context` 표지 판정은 호출부마다 의미가 달라
+    /// (klaw-sem `flag_on`, klaw-g1-gate 참거짓 칸) 호출부가 판정한 값을 그대로 싣고,
+    /// `record_id` 해시의 context 칸은 typed `Law` 규약대로 참거짓 칸에서 따로 읽는다.
+    pub fn from_value(l: &Value, context: bool) -> Self {
+        let os = |k: &str| l.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+        LawBrief {
+            record_id: record_id_from_value(l),
+            id: py_str(l.get("id").unwrap_or(&Value::Null)),
+            name: os("name"),
+            kind: os("kind"),
+            context,
+        }
+    }
 }
 
 const ROOT: &str = "\u{0}ROOT";
@@ -271,7 +373,7 @@ mod tests {
     use super::*;
 
     fn brief(id: &str, name: &str, kind: &str) -> LawBrief {
-        LawBrief { id: id.into(), name: Some(name.into()), kind: Some(kind.into()), context: false }
+        LawBrief::from_value(&serde_json::json!({"id": id, "name": name, "kind": kind}), false)
     }
 
     /// #760: 센티넬과 같은 id(`ROOT`)인 법령은 결과에서 빠지고 사슬이 끊겼다.
@@ -321,13 +423,92 @@ mod tests {
         assert_eq!(d["a"], "R");
     }
 
+    /// #2: `LawBrief` 정체성 칸은 원본 법령 `Value`의 `RecordId`를 그대로 싣는다(INV-10 양성/음성 대조).
+    /// 양성: 본문만 다른 같은 정체성은 klaw-num KAT 해시를 받고, null·누락·빈값 접기와
+    /// 정수 판본·NFD 표기도 typed `Law` 경로와 같다. 음성: 판본·연혁·문맥 칸이 다르면 갈린다.
+    #[test]
+    fn law_brief_record_id_binds_source_law_identity() {
+        let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률",
+            "articles": [{"code": 1000, "text": "제1조(목적) 이 법은 시험을 목적으로 한다."}]});
+        let brief = LawBrief::from_value(&base, false);
+        assert_eq!(brief.record_id, record_id_from_value(&base));
+        assert_eq!(
+            brief.record_id.0,
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            "LawBrief 정체성은 klaw-num KAT와 같은 해시여야 한다"
+        );
+        // 양성 대조: 조 본문만 바뀌어도 요약 정체성은 유지된다.
+        let mut body = base.clone();
+        body["articles"][0]["text"] = serde_json::json!("제1조(목적) 전혀 다른 본문이다.");
+        assert_eq!(
+            LawBrief::from_value(&body, false).record_id,
+            brief.record_id,
+            "본문 변경은 LawBrief 정체성을 바꾸지 않는다"
+        );
+        // 음성 대조: 같은 id라도 판본·연혁·문맥·보조 문서 칸이 다르면 정체성이 갈린다.
+        for (key, val) in [
+            ("effective", serde_json::json!("20260101")),
+            ("doc_date", serde_json::json!("20251225")),
+            ("mst", serde_json::json!("123456")),
+            ("prom_date", serde_json::json!("20250101")),
+            ("old_version", serde_json::json!(true)),
+            ("context", serde_json::json!(true)),
+            ("doc", serde_json::json!("thdCmp_cite")),
+        ] {
+            let mut v = base.clone();
+            v[key] = val;
+            assert_ne!(record_id_from_value(&v), brief.record_id, "{key} 변경은 정체성을 가른다");
+        }
+        // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT: 칸 순열·교환 뮤턴트 고정.
+        let mut full = base.clone();
+        full["effective"] = serde_json::json!("20260101");
+        full["doc_date"] = serde_json::json!("20251225");
+        full["mst"] = serde_json::json!("123456");
+        full["prom_date"] = serde_json::json!("20250101");
+        assert_eq!(
+            record_id_from_value(&full).0,
+            "9c9f241284168d2e345e83f71cc07c94b223b1a0fdd18fc4d41a2de5486e8f3c",
+            "판본 만재 KAT는 타 크레이트와 같은 해시여야 한다"
+        );
+        // null·누락·빈값 접기: 판본·정체성 문자열 칸과 참거짓 칸 모두 typed 경로와 같다.
+        for key in ["effective", "doc_date", "mst", "prom_date", "doc"] {
+            for val in [serde_json::Value::Null, serde_json::json!("")] {
+                let mut v = base.clone();
+                v[key] = val;
+                assert_eq!(record_id_from_value(&v), brief.record_id, "{key} null/빈값은 누락과 같다");
+            }
+        }
+        for key in ["old_version", "context"] {
+            for val in [serde_json::Value::Null, serde_json::json!(false)] {
+                let mut v = base.clone();
+                v[key] = val;
+                assert_eq!(record_id_from_value(&v), brief.record_id, "{key} null/거짓은 누락과 같다");
+            }
+        }
+        // 정수 판본 칸은 십진 문자열과 같다.
+        let mut eff_int = base.clone();
+        eff_int["effective"] = serde_json::json!(20260101);
+        let mut eff_str = base.clone();
+        eff_str["effective"] = serde_json::json!("20260101");
+        assert_eq!(record_id_from_value(&eff_int), record_id_from_value(&eff_str), "effective 정수=십진 문자열");
+        // NFD 이름·종류는 NFC 원본과 같다.
+        let mut nfd = base.clone();
+        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
+        assert_eq!(record_id_from_value(&nfd), brief.record_id, "NFD 이름·종류는 NFC 원본과 같다");
+        // context 표지 판정(호출부)과 해시 칸(참거짓 칸)은 분리된다:
+        // 문자열 "false"는 표지로는 호출부 판정을 따르되 해시에서는 거짓으로 접힌다.
+        let mut ctx_str = base.clone();
+        ctx_str["context"] = serde_json::json!("false");
+        let ctx_brief = LawBrief::from_value(&ctx_str, true);
+        assert!(ctx_brief.context, "context 표지는 호출부 판정을 그대로 싣는다");
+        assert_eq!(ctx_brief.record_id, brief.record_id, "context 문자열은 해시에서 거짓으로 접힌다");
+    }
+
     #[test]
     fn issue_643_multi_parent_delegation_chains_preserve_hierarchy() {
-        let brief = |id: &str, name: &str, kind: &str| LawBrief {
-            id: id.into(),
-            name: Some(name.into()),
-            kind: Some(kind.into()),
-            context: false,
+        let brief = |id: &str, name: &str, kind: &str| {
+            LawBrief::from_value(&serde_json::json!({"id": id, "name": name, "kind": kind}), false)
         };
         let laws = vec![
             brief("L1", "테스트법", "법률"),

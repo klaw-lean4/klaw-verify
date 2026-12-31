@@ -29,7 +29,10 @@ const PACK_MAGIC: &[u8; 8] = b"KLWRBP01";
 const FRAME_MAGIC: &[u8; 8] = b"KLWFRM01";
 /// 포맷 버전 2: 매니페스트 내 `rec_ver`/`law_sha256`/`ctx_sig` 직렬화에서 Python pickle 바이트를 제거하고
 /// 태그·길이 접두 정규 바이너리 서명(`KSIG1`)으로 전환한다 (`#2`). 구 v1(pickle 기반) 파일은 버전 불일치로 안전하게 Miss 재계산한다.
-const FORMAT_VERSION: u32 = 2;
+/// 포맷 버전 3: 줄 스캔 캐시(`CachedLawLineScan`)에 법령 정체성 `record_id` 해시 문자열을 실어
+/// 캐시 적중 시에도 `LawBrief` 정체성을 원본 법령과 같게 복원한다 (`#2`). 구 v2 파일은 버전 불일치로
+/// 안전하게 Miss 재계산한다(과잉 무효화만 허용, 과소 무효화 없음).
+const FORMAT_VERSION: u32 = 3;
 
 const MANIFEST_HEADER_LEN: usize = 8 + 4 + 8 + 8 + 32; // 60B
 const PACK_HEADER_LEN: usize = 8 + 4 + 16; // 28B
@@ -160,6 +163,9 @@ pub type CachedOrdRow = (String, i64, i64, Vec<u8>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedLawLineScan {
     pub line_sha256: [u8; 32],
+    /// 원본 법령의 `klaw.law_identity.v1` `RecordId` 해시 문자열(64자 hex, `#2`).
+    /// 줄 캐시 적중 시 `LawBrief.record_id`를 재파싱 없이 복원하기 위해 함께 저장한다.
+    pub record_id: String,
     pub law_id: String,
     pub name: Option<String>,
     pub kind: Option<String>,
@@ -832,6 +838,7 @@ impl SemRecManifest {
         w.write_u32(self.line_scan_cache.len() as u32);
         for ls in &self.line_scan_cache {
             w.write_fixed(&ls.line_sha256);
+            w.write_str(&ls.record_id);
             w.write_str(&ls.law_id);
             w.write_opt_str(&ls.name);
             w.write_opt_str(&ls.kind);
@@ -976,6 +983,12 @@ impl SemRecManifest {
         let mut line_scan_cache = Vec::with_capacity(n_ls.min(4096));
         for _ in 0..n_ls {
             let line_sha256 = r.read_fixed::<32>()?;
+            let record_id = r.read_str()?;
+            if record_id.len() != 64 || !record_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "segpack line_scan record_id is not a 64-char hex hash: {record_id:?}"
+                ));
+            }
             let law_id = r.read_str()?;
             let name = r.read_opt_str()?;
             let kind = r.read_opt_str()?;
@@ -1005,6 +1018,7 @@ impl SemRecManifest {
             let pre_ctx = read_pre_ctx(&mut r)?;
             line_scan_cache.push(CachedLawLineScan {
                 line_sha256,
+                record_id,
                 law_id,
                 name,
                 kind,
@@ -2334,6 +2348,56 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #2: 줄 스캔 캐시는 법령 정체성 `record_id`를 함께 저장·복원하고,
+    /// 해시 모양이 깨진 캐시는 침묵 복원하지 않고 거부한다(음성 대조).
+    #[test]
+    fn line_scan_cache_roundtrips_record_id_and_rejects_malformed_hash() {
+        let record_id = "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b".to_string();
+        let manifest = |rid: String| SemRecManifest {
+            pack_generation_nonce: [7; 16],
+            pack_file_len: 28,
+            code_build_sig: "csig".into(),
+            sem_version: "v1".into(),
+            rec_ver_sig: b"rv1".to_vec(),
+            json_style: 0,
+            np_enabled: false,
+            knp_env_sig: "k0".into(),
+            extra_ord_deleg_sig: String::new(),
+            line_scan_cache: vec![CachedLawLineScan {
+                line_sha256: [3; 32],
+                record_id: rid,
+                law_id: "L1".into(),
+                name: Some("시험법".into()),
+                kind: Some("법률".into()),
+                context: false,
+                volatile: false,
+                law_sha256_sig: vec![],
+                law_input_sig: String::new(),
+                ord_result: Ok(vec![]),
+                pre_ctx: Err("context law".into()),
+            }],
+            laws: vec![],
+            shard_channels: vec![ChannelMeta::empty(); NUM_SHARD_BUCKETS],
+            typing_channel: ChannelMeta::empty(),
+            penalty_channel: ChannelMeta::empty(),
+            stats_channel: ChannelMeta::empty(),
+            cached_coverage_base_json: None,
+            cached_penalty_stats_json: None,
+            cached_junyong: None,
+        };
+        let enc = manifest(record_id.clone()).encode_compressed(1).unwrap();
+        let dec = SemRecManifest::decode_compressed(&enc).unwrap();
+        assert_eq!(dec.line_scan_cache.len(), 1);
+        assert_eq!(dec.line_scan_cache[0].record_id, record_id, "캐시 복원 정체성이 원본과 다르다");
+        assert_eq!(dec.line_scan_cache[0].law_id, "L1");
+        for bad in ["", "xyz", &"g".repeat(64)] {
+            let enc = manifest(bad.to_string()).encode_compressed(1).unwrap();
+            let err = SemRecManifest::decode_compressed(&enc)
+                .expect_err("깨진 record_id 캐시는 거부해야 한다");
+            assert!(err.contains("record_id"), "unexpected error: {err}");
+        }
+    }
+
     #[test]
     fn precomputed_law_ctx_matches_recpkl_ctx_sig_across_statute_and_case_variants() {
         let mut chains = serde_json::Map::new();
@@ -2847,14 +2911,25 @@ mod tests {
         let mut raw_manifest = fs::read(&manifest_path).unwrap();
         assert_eq!(
             u32::from_le_bytes(raw_manifest[8..12].try_into().unwrap()),
-            2,
-            "on-disk manifest must carry FORMAT_VERSION == 2"
+            3,
+            "on-disk manifest must carry FORMAT_VERSION == 3"
         );
         assert!(SemRecManifest::decode_compressed(&raw_manifest).is_ok());
-        // 양성 대조: v2 매니페스트+Pack 쌍은 쌍 단위 로드도 성공해야 아래 v1 거부가 공허하지 않다.
+        // 양성 대조: v3 매니페스트+Pack 쌍은 쌍 단위 로드도 성공해야 아래 구버전 거부가 공허하지 않다.
         assert!(
             matches!(SemRecManifest::try_load_pair(&dir), Ok(Some(_))),
-            "v2 manifest+pack pair must load before v1 downgrade"
+            "v3 manifest+pack pair must load before legacy downgrade"
+        );
+
+        // 음성 대조: 구 v2(record_id 없는 줄 캐시) 매니페스트도 버전 불일치로 거부되어
+        // 정체성 없는 요약이 캐시에서 복원되지 않는다.
+        let mut v2_manifest = raw_manifest.clone();
+        v2_manifest[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let v2_err = SemRecManifest::decode_compressed(&v2_manifest)
+            .expect_err("legacy v2 manifest must be rejected");
+        assert!(
+            v2_err.contains("version mismatch"),
+            "unexpected error for v2 manifest: {v2_err}"
         );
 
         // 구 v1 헤더(1u32) 매니페스트는 과소 무효화 없이 즉시 거부되어 안전하게 Miss 재계산된다.
@@ -2874,8 +2949,8 @@ mod tests {
         let mut raw_pack = fs::read(&pack_path).unwrap();
         assert_eq!(
             u32::from_le_bytes(raw_pack[8..12].try_into().unwrap()),
-            2,
-            "on-disk pack must carry FORMAT_VERSION == 2 before v1 downgrade"
+            3,
+            "on-disk pack must carry FORMAT_VERSION == 3 before v1 downgrade"
         );
         raw_pack[8..12].copy_from_slice(&1u32.to_le_bytes());
         fs::write(&pack_path, &raw_pack).unwrap();
