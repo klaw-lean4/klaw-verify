@@ -75,6 +75,8 @@ re_static!(
     r"(?m)^[^\S\n]*(제\d+조(?:의\d+)?)(?:[^\S\n]+|$)"
 );
 re_static!(add_addendum_head_rx, r"(?m)^[^\S\n]*부칙(?:[^\S\n]|<|$)");
+// 타법개정 부칙 머리 뒤 괄호의 개정 법령명 (#24): `부칙 <법률 제21065호, 2025. 10. 1.> (정부조직법)`
+re_static!(addendum_owner_rx, r"^부\s*칙\s*<[^>\n]{1,80}>\s*\(([^()\n]{1,80})\)");
 re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
 re_static!(
     amend_mark,
@@ -249,6 +251,18 @@ fn add_sent_split(s: &str) -> Vec<&str> {
     }
     out.push(&s[piece_start..]);
     out
+}
+
+/// 부칙 머리 괄호의 개정 법령명 (#24).
+///
+/// 타법개정으로 붙은 부칙은 `부칙 <법률 제21065호, 2025. 10. 1.> (정부조직법)`처럼
+/// 머리 뒤 괄호에 그 부칙의 주인 법령명이 붙고, 그 부칙의 개정규정 인용은 붙어 있는
+/// 법령이 아니라 그 개정 법령(이 법)의 본문 조문이다. 자법 부칙 머리에는 괄호
+/// 법령명이 없다.
+fn addendum_owner(text: &str) -> Option<String> {
+    let c = addendum_owner_rx().captures(text.trim_start())?;
+    let name = c.get(1)?.as_str().trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// 부칙 한 절 안의 조 경계: (문자 위치, 타법개정 조인가)
@@ -727,6 +741,9 @@ const MAX_ADDENDUM_SUB_RANGE: i64 = 1_000;
 struct Addendum {
     /// `l.get('addendum_date', '')` 의 str()
     date_str: String,
+    /// 부칙 머리 괄호의 개정 법령명 (#24). 타법개정 부칙이면 그 법령이
+    /// 개정규정 인용의 주인이고, 자법 부칙이면 `None`.
+    owner: Option<String>,
     /// 개정규정이 가리키는 조와 그 문장 앞 120자(번호)
     refs: Vec<(Code, u32)>,
     quotes: Vec<String>,
@@ -736,6 +753,9 @@ struct Addendum {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedAddendum {
     date_str: String,
+    /// 구 캐시에는 없는 칸이라 기본값 `None`(자법 부칙)으로 읽는다 (#24).
+    #[serde(default)]
+    owner: Option<String>,
     refs: Vec<(Code, u32)>,
     quotes: Vec<String>,
     dates: Vec<((Code, String, String, String), Vec<String>)>,
@@ -894,6 +914,7 @@ impl Law {
             .collect();
         let add = self.add.as_ref().map(|a| CachedAddendum {
             date_str: a.date_str.clone(),
+            owner: a.owner.clone(),
             refs: a.refs.clone(),
             quotes: a.quotes.clone(),
             dates: a
@@ -934,6 +955,7 @@ impl Law {
         let arts: IndexMap<Code, Vec<Art>> = c.arts.into_iter().collect();
         let add = c.add.map(|a| Addendum {
             date_str: a.date_str,
+            owner: a.owner,
             refs: a.refs,
             quotes: a.quotes,
             dates: a
@@ -1260,6 +1282,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     } else {
         let mut ad = Addendum {
             date_str: py_str(&l.addendum_date)?,
+            owner: addendum_owner(&add_text),
             refs: Vec::new(),
             quotes: Vec::new(),
             dates: IndexMap::new(),
@@ -3425,31 +3448,56 @@ impl Checker {
     }
 
     /// 부칙: 없는 조의 개정규정(A), 같은 조에 시행일 둘 이상(M)
+    ///
+    /// 부칙 머리에 다른 법령명이 붙은 타법개정 부칙이면 개정규정 인용은 그 개정
+    /// 법령의 본문 조문이다(#24). 그 법령이 입력에 있으면 그 본문과 대조하고,
+    /// 없으면 자기 본문을 근거로 없는 조라고 하지 않는다.
     pub fn addendum_faults(&self) -> Vec<Obj> {
         let mut out = Vec::new();
         for l in &self.laws {
             let Some(ad) = &l.add else { continue };
-            let idx = self.idx(&l.id).unwrap();
+            let own_idx = self.idx(&l.id).unwrap();
+            let other_owner = ad.owner.as_deref().filter(|nm| norm(nm) != norm(&l.name));
+            let owner = other_owner.and_then(|nm| {
+                self.byname
+                    .get(&norm(nm))
+                    .map(|&i| &self.laws[i])
+                    .filter(|o| !o.context)
+            });
             for (code, qi) in &ad.refs {
+                let (idx, dst_id, owner_name) = match (other_owner, owner) {
+                    (Some(_), Some(o)) => (&o.arts, o.id.as_str(), Some(o.name.as_str())),
+                    (Some(_), None) => continue,
+                    (None, _) => (own_idx, l.id.as_str(), None),
+                };
                 if !idx.contains_key(code) {
-                    out.push(obj(vec![
+                    let mut f = obj(vec![
                         ("grade", s("A")),
                         ("kind", s("addendumDangling")),
                         ("law", s(&l.id)),
                         ("law_name", s(&l.name)),
                         ("art", Value::from(0)),
-                        ("dst", s(&l.id)),
+                        ("dst", s(dst_id)),
                         ("dst_art", code.to_value()),
                         ("quote", s(&ad.quotes[*qi as usize])),
-                        (
-                            "msg",
-                            s(&format!(
-                                "최근 부칙({})이 가리키는 {}의 개정규정이 본문에 없다",
+                    ]);
+                    let msg = match owner_name {
+                        Some(nm) => {
+                            f.insert("dst_name".into(), s(nm));
+                            format!(
+                                "최근 부칙({})이 가리키는 「{nm}」 {}의 개정규정이 본문에 없다",
                                 ad.date_str,
                                 artlabel(code)
-                            )),
+                            )
+                        }
+                        None => format!(
+                            "최근 부칙({})이 가리키는 {}의 개정규정이 본문에 없다",
+                            ad.date_str,
+                            artlabel(code)
                         ),
-                    ]));
+                    };
+                    f.insert("msg".into(), s(&msg));
+                    out.push(f);
                 }
             }
             for ((code, pn, itn, mkn), ds) in &ad.dates {
@@ -11374,6 +11422,218 @@ mod tests {
             !keys.iter().any(|k| k == "addendumDangling:7000"),
             "타법개정 조문 안의 개정규정을 자법 것으로 오인하면 안 됨: {keys:?}"
         );
+    }
+
+    /// #24: 타법개정 부칙 머리에 붙는 `(법령명)`의 주인 법령 본문과 대조한다.
+    /// 붙어 있는 법령(타법개정 대상 법령)의 본문에서 찾아 addendumDangling을 내면 오탐이다.
+    #[test]
+    fn issue24_addendum_head_owner_law_attributes_dangling_check() {
+        let mk = |id: &str, name: &str, addendum: &str, arts: &[i64]| -> serde_json::Value {
+            let articles: Vec<serde_json::Value> = arts
+                .iter()
+                .map(|c| {
+                    serde_json::json!({"code": c, "text": format!("제{}조 시험.", c / 1000)})
+                })
+                .collect();
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "effective": "20260101",
+                "addendum_date": "20251001",
+                "addendum": addendum,
+                "articles": articles,
+            })
+        };
+        let mk_ctx = |id: &str, name: &str, arts: &[i64]| -> serde_json::Value {
+            let mut v = mk(id, name, "", arts);
+            v["context"] = serde_json::json!(true);
+            v
+        };
+        let faults = |laws: Vec<serde_json::Value>| -> Vec<Obj> {
+            let laws: Vec<Law> = laws
+                .into_iter()
+                .map(|v| {
+                    compact_law(serde_json::from_value(v).unwrap(), "20260101", false).unwrap()
+                })
+                .collect();
+            let ck = Checker::new(laws, "20260101".into());
+            ck.addendum_faults()
+                .into_iter()
+                .filter(|f| f.get("kind").and_then(|v| v.as_str()) == Some("addendumDangling"))
+                .collect()
+        };
+        let triples = |fs: &[Obj]| -> Vec<(String, String, String)> {
+            fs.iter()
+                .map(|f| {
+                    (
+                        f.get("law")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        f.get("dst")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        f.get("dst_art").map(|v| v.to_string()).unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+        // 타법개정 부칙: 머리에 개정 법령명 `(정부조직법)`이 붙고, 개정규정 인용은 그 법의 조문이다.
+        let other_add = concat!(
+            "부칙 <법률 제21065호, 2025. 10. 1.> (정부조직법) ",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 제19조제4항 및 제23조의 개정규정은 2026년 1월 2일부터 시행한다. ",
+            "제7조(다른 법률의 개정) ① 대상시험법 일부를 다음과 같이 개정한다. ",
+            "제1조 중 \"가\"를 \"나\"로 한다."
+        );
+        // 양성: 인용된 조문(제19조·제23조)이 주인 법령(정부조직법) 본문에 있으면 결함이 아니다.
+        let fs = faults(vec![
+            mk("L24TGT", "대상시험법", other_add, &[1000]),
+            mk("L24GOV", "정부조직법", "", &[19000, 23000]),
+        ]);
+        assert!(
+            fs.is_empty(),
+            "타법개정 부칙의 인용은 주인 법령 본문에서 대조해야 함: {:?}",
+            triples(&fs)
+        );
+
+        // 대조군: 머리의 `부 칙`처럼 칙 앞에 칸이 있어도 같은 머리로 읽는다.
+        let spaced_head = other_add.replacen("부칙 <", "부 칙 <", 1);
+        let fs = faults(vec![
+            mk("L24TGT", "대상시험법", &spaced_head, &[1000]),
+            mk("L24GOV", "정부조직법", "", &[19000, 23000]),
+        ]);
+        assert!(fs.is_empty(), "`부 칙` 머리도 주인 법령으로 귀속해야 함: {:?}", triples(&fs));
+
+        // 음성 1: 주인 법령(정부조직법) 본문에 없는 조(제23조)는 주인 법령을 대상으로 결함이다.
+        let fs = faults(vec![
+            mk("L24TGT", "대상시험법", other_add, &[1000]),
+            mk("L24GOV", "정부조직법", "", &[19000]),
+        ]);
+        assert_eq!(
+            triples(&fs),
+            vec![(
+                "L24TGT".to_string(),
+                "L24GOV".to_string(),
+                "23000".to_string()
+            )],
+            "주인 법령에 없는 개정규정만 주인 법령을 대상으로 결함이어야 함"
+        );
+        assert_eq!(fs[0].get("dst_name").and_then(|v| v.as_str()), Some("정부조직법"));
+        assert_eq!(
+            fs[0].get("msg").and_then(|v| v.as_str()),
+            Some("최근 부칙(20251001)이 가리키는 「정부조직법」 제23조의 개정규정이 본문에 없다")
+        );
+
+        // 음성 2 (대조군): 부칙 머리에 다른 법령명이 없는 자법 부칙은 종전대로 자기 본문과 대조한다.
+        let own_add = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        let fs = faults(vec![
+            mk("L24OWN", "대상시험법", own_add, &[1000]),
+            mk("L24GOV", "정부조직법", "", &[19000, 23000]),
+        ]);
+        assert_eq!(
+            triples(&fs),
+            vec![(
+                "L24OWN".to_string(),
+                "L24OWN".to_string(),
+                "19000".to_string()
+            )],
+            "자법 부칙의 없는 조문은 계속 자기 법을 대상으로 결함이어야 함"
+        );
+        assert_eq!(fs[0].get("dst_name"), None, "자법 부칙 결함에 dst_name이 붙으면 안 됨");
+        assert_eq!(
+            fs[0].get("msg").and_then(|v| v.as_str()),
+            Some("최근 부칙(20251001)이 가리키는 제19조의 개정규정이 본문에 없다")
+        );
+
+        // 음성 3: 머리의 괄호 법령명이 자기 이름과 같으면(공백 정규화 포함) 자법 부칙이다.
+        let self_named = concat!(
+            "부칙 <법률 제1호, 2025. 10. 1.> (대상 시험법) ",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        let fs = faults(vec![
+            mk("L24OWN", "대상시험법", self_named, &[1000]),
+            mk("L24GOV", "정부조직법", "", &[19000, 23000]),
+        ]);
+        assert_eq!(
+            triples(&fs),
+            vec![(
+                "L24OWN".to_string(),
+                "L24OWN".to_string(),
+                "19000".to_string()
+            )],
+            "괄호 법령명이 자기 이름이면 자기 본문과 대조해야 함"
+        );
+        assert_eq!(fs[0].get("dst_name"), None, "자기 이름의 괄호는 타법 귀속이 아니다");
+
+        // 주인 법령명에 공백이 있어도 이름을 정규화해 찾고 그 본문과 대조한다.
+        let spaced_owner = other_add.replacen("(정부조직법)", "(공공 시험 법)", 1);
+        let fs = faults(vec![
+            mk("L24TGT", "대상시험법", &spaced_owner, &[1000]),
+            mk("L24GOV", "공공시험법", "", &[19000]),
+        ]);
+        assert_eq!(
+            triples(&fs),
+            vec![(
+                "L24TGT".to_string(),
+                "L24GOV".to_string(),
+                "23000".to_string()
+            )],
+            "공백 있는 주인 법령명도 정규화해 찾아야 함"
+        );
+
+        // 음성 4: 주인 법령이 입력에 없으면 자기 본문과 대조한 결함을 내지 않는다(귀속 불가).
+        let fs = faults(vec![mk("L24TGT", "대상시험법", other_add, &[1000])]);
+        assert!(
+            fs.is_empty(),
+            "주인 법령이 입력에 없으면 자법 본문을 대상으로 결함을 내면 안 됨: {:?}",
+            triples(&fs)
+        );
+        // 주인 법령이 문맥 전용 뼈대로만 있어도 본문 대조 근거가 아니다.
+        let fs = faults(vec![
+            mk("L24TGT", "대상시험법", other_add, &[1000]),
+            mk_ctx("L24GOV", "정부조직법", &[19000]),
+        ]);
+        assert!(
+            fs.is_empty(),
+            "문맥 전용 주인 법령은 귀속 본문이 아님: {:?}",
+            triples(&fs)
+        );
+
+        // 캐시 왕복(to_cached→from_cached)에서도 부칙 주인이 보존되어야 한다.
+        let round: Vec<Law> = vec![
+            compact_law(
+                serde_json::from_value(mk("L24TGT", "대상시험법", other_add, &[1000])).unwrap(),
+                "20260101",
+                false,
+            )
+            .unwrap(),
+            compact_law(
+                serde_json::from_value(mk("L24GOV", "정부조직법", "", &[19000, 23000])).unwrap(),
+                "20260101",
+                false,
+            )
+            .unwrap(),
+        ]
+        .into_iter()
+        .map(|l| Law::from_cached(l.to_cached()))
+        .collect();
+        let ck = Checker::new(round, "20260101".into());
+        assert!(
+            ck.addendum_faults()
+                .iter()
+                .all(|f| f.get("kind").and_then(|v| v.as_str()) != Some("addendumDangling")),
+            "캐시 왕복 뒤에도 부칙 주인 귀속이 보존되어야 함"
+        );
+        // 구 캐시의 CachedAddendum에는 owner 칸이 없다(기본값 None = 자법 부칙).
+        let old_cache: CachedAddendum =
+            serde_json::from_str(r#"{"date_str":"","refs":[],"quotes":[],"dates":[]}"#).unwrap();
+        assert!(old_cache.owner.is_none(), "구 캐시는 owner 없이 읽혀야 함");
     }
 
     #[test]
