@@ -10600,4 +10600,27 @@ mod tests {
         }
     }
 
+    /// #223 validNB 후속: strip_balanced_parens 의 긴 자격 괄호(80자 초과)·
+    /// 중첩 괄호·전각 괄호·짝 없는 괄호 경계를 고정한다. 열거 간격 판정이
+    /// 긴 괄호 때문에 끊기거나, 짝 없는 닫는 괄호가 사라져 열거로
+    /// 오인되면 안 된다.
+    #[test]
+    fn strip_balanced_parens_long_nested_and_unbalanced_bounds() {
+        // 80자 초과 자격 괄호도 공백 하나로 접힌다
+        let long = format!(", ({}) 및 ", "자격 요건에 관한 긴 설명 ".repeat(10));
+        assert!(long.chars().count() > 80);
+        assert_eq!(strip_balanced_parens(&long), ",   및 ");
+        // 중첩 괄호는 바깥 그룹 전체가 한 공백으로 접힌다
+        assert_eq!(strip_balanced_parens(", (바깥 (안쪽) 꼬리) 및 "), ",   및 ");
+        // 전각 괄호도 같은 규칙이다
+        assert_eq!(strip_balanced_parens(", （자격） 및 "), ",   및 ");
+        // 짝 없는 닫는 괄호는 남겨 열거 간격으로 오인하지 않는다
+        assert_eq!(strip_balanced_parens(") 및 "), ") 및 ");
+        assert_eq!(strip_balanced_parens(", (자격)) 및 "), ",  ) 및 ");
+        // 짝 없는 여는 괄호 뒤는 괄호 안으로 보고 접는다(현재 동작 고정)
+        assert_eq!(strip_balanced_parens(", (자격 및 "), ",  ");
+        // 괄호 없는 간격과 빈 문자열은 그대로다
+        assert_eq!(strip_balanced_parens(", 및 "), ", 및 ");
+        assert_eq!(strip_balanced_parens(""), "");
+    }
 }
