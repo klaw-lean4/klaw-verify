@@ -251,3 +251,59 @@ fn manifest_and_shard_symlinks_fail_closed() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn noncontract_jsonl_is_rejected_even_with_manifest() {
+    // 종류 접두사가 맞지 않는 JSONL 은 생산자가 매니페스트에 싣지 않고 거부하는데,
+    // 소비자가 침묵으로 버리면 미지 종류·구분자 변형 샤드가 소실된 채 성공한다.
+    for bad in [
+        "foo-00.jsonl",
+        "keep.jsonl",
+        "norm_00.jsonl",
+        ".hidden.jsonl",
+        "manifest.jsonl",
+        "_manifest.JSONL",
+        "._manifest.jsonl",
+        "norm-00.jsonl.bak",
+        "norm-01.jsonl ",
+    ] {
+        let root = tmpdir("noncontract");
+        let shards = root.join("shards");
+        fs::create_dir_all(&shards).unwrap();
+        fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+        fs::write(shards.join(bad), "{\"x\":1}\n").unwrap();
+        // 매니페스트가 정규 집합과 정확히 맞아도 계약 밖 JSONL 은 거부돼야 한다.
+        write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+        let r = run(&shards, &root.join("out"));
+        assert!(
+            !r.status.success(),
+            "{bad} 가 거부되지 않았다: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+    // count=0 매니페스트 + 구분자 변형 샤드만 있는 입력도 0건 성공이 아니다.
+    let root = tmpdir("noncontract_zero");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm_00.jsonl"), "{\"x\":1}\n").unwrap();
+    write_manifest(&shards, &[]);
+    let r = run(&shards, &root.join("out"));
+    assert!(
+        !r.status.success(),
+        "norm_00.jsonl 만 있는 입력이 0건 성공으로 통과했다"
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // 양성 대조: `_` 메타 JSONL 과 비JSONL 파일은 생산자 계약대로 허용한다.
+    let root = tmpdir("noncontract_ok");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    fs::write(shards.join("_meta.jsonl"), "{\"x\":1}\n").unwrap();
+    fs::write(shards.join("keep.txt"), "KEEP\n").unwrap();
+    write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+    let r = run(&shards, &root.join("out"));
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let _ = fs::remove_dir_all(&root);
+}

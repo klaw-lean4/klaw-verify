@@ -52,7 +52,59 @@ fn looks_like_shard_name(name: &str, prefix: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     // 선행 점이 몇 개든 숨김 샤드 시도로 본다 (..norm-00.jsonl 침묵 제외 금지).
     let base = lower.trim_start_matches('.');
-    base.starts_with(&format!("{prefix}-")) && base.ends_with(".jsonl")
+    // `.jsonl` 뒤에 꼬리가 붙은 이름(`norm-00.jsonl.bak`·말미 공백)도 샤드 시도로 본다.
+    base.starts_with(&format!("{prefix}-")) && base.contains(".jsonl")
+}
+
+/// 샤드 디렉터리의 계약 밖 JSONL 을 거부한다 (#856 잔여).
+/// 생산자(`build_shards_manifest_from_dir`)는 `_` 메타를 뺀 모든 `*.jsonl`(대소문자 무시)이
+/// 정규 샤드 이름이 아니면 매니페스트에 싣지 않고 오류로 드러내는데, 소비자가 종류 접두사가
+/// 맞는 파일만 훑으면 미지 종류(`foo-00.jsonl`)·무관 이름(`keep.jsonl`)·구분자 변형
+/// (`norm_00.jsonl`)이 매니페스트가 있어도 침묵으로 버려져 데이터가 소실된다.
+/// 매니페스트로 보이는 변형 이름(`_manifest.JSONL`·`._manifest.jsonl`)도 검증 우회라 거부한다.
+/// `_` 접두 메타 JSONL 과 비JSONL 파일(`keep.txt`)은 생산자 계약대로 허용한다.
+fn reject_noncontract_jsonl(dir: &Path) {
+    let rd = fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    for e in rd {
+        let e = e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let name = e.file_name();
+        let Some(n) = name.to_str() else {
+            let bytes: Vec<u8> = name
+                .as_encoded_bytes()
+                .iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            if bytes.ends_with(b".jsonl") {
+                panic!("샤드 파일 이름이 UTF-8 이 아니다: {}", e.path().display());
+            }
+            continue;
+        };
+        if n == "_manifest.jsonl" {
+            continue;
+        }
+        let lower = n.to_ascii_lowercase();
+        if lower.trim_start_matches('.') == "_manifest.jsonl" {
+            panic!(
+                "매니페스트로 보이는 비정규 이름이다 (정규 이름 _manifest.jsonl 만 허용): {}",
+                e.path().display()
+            );
+        }
+        if ["norm", "qty", "def", "dl"]
+            .iter()
+            .any(|pre| is_regular_shard_name(n, pre))
+        {
+            continue;
+        }
+        if n.starts_with('_') && lower.ends_with(".jsonl") {
+            continue;
+        }
+        if lower.ends_with(".jsonl") {
+            panic!(
+                "샤드 계약 밖 JSONL 파일이다 (정규 샤드 {{norm,qty,def,dl}}-NN.jsonl, NN=00..63, 또는 _ 메타만 허용): {}",
+                e.path().display()
+            );
+        }
+    }
 }
 
 /// 샤드 파일 목록. 정규 이름 밖의 샤드형 파일은 읽지도 버리지도 않고 오류로 드러낸다 (#856).
@@ -915,6 +967,7 @@ pub fn run_checks_dir(
         // 없는데 매니페스트(0건 기록)도 없으면 잘못 가리킨 빈 디렉터리를 0건 성공으로
         // 통과시키지 않는다 (INV-03, #856). 레코드 0건인 정상 견본은 생산자가
         // count=0 매니페스트를 남기므로 그대로 통과한다.
+        reject_noncontract_jsonl(sd);
         let has_manifest = validate_shard_manifest(sd, &discovered);
         if discovered.is_empty() && !has_manifest {
             panic!(
@@ -968,6 +1021,7 @@ pub fn run_checks_dir(
     // 대조해 확정한다. 사전 검사 뒤 교체·추가·절단된 샤드가 침묵 통과하지 않는다.
     {
         let discovered: Vec<PathBuf> = tasks.iter().map(|(_, p)| p.clone()).collect();
+        reject_noncontract_jsonl(sd);
         let has_manifest = validate_shard_manifest(sd, &discovered);
         if discovered.is_empty() && !has_manifest {
             panic!(
@@ -1442,6 +1496,8 @@ fn snap_one(t: T, p: PathBuf) -> InputSnap {
 
 /// 교체 직전에 입력 디렉터리를 다시 훑어 시작 때와 같은 세대인지 비교한다.
 fn snapshot_inputs(sd: &Path) -> Vec<InputSnap> {
+    // 실행 중 계약 밖 JSONL 이 끼어들어도 교체 직전에 드러낸다 (#856).
+    reject_noncontract_jsonl(sd);
     let mut v = Vec::new();
     for (t, pre) in [
         (T::Norm, "norm"),
