@@ -4713,6 +4713,9 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
 /// 남는데, 뒤 인용도 그 연결형 바로 뒤에서 이어지면 앞 인용의 대상·항을
 /// 이어받아야 한다(제4호 소실 방지). 제외 술어 앞에는 조사만 오고, 절
 /// 경계(`… 사업자는 다음 각 호 중 제4호`)·문장 경계(`.`)는 넘지 않는다.
+/// 보조사 `도`·`만`(`제3호도 제외하지 아니하고`)과 짧은 주어 수식
+/// `의 규정`+조사(`제3호의 규정은 제외하지 아니하고`)도 조사 자리로 본다
+/// (#220 validNB).
 fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
     if gap.contains('.') || gap.contains('。') {
         return false;
@@ -4723,10 +4726,14 @@ fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
         .map(|c| if c == '）' { ')' } else { c })
         .collect();
     let particle_only = |before: &str| {
-        !before.is_empty()
-            && before
-                .chars()
-                .all(|c| matches!(c, '을' | '를' | '은' | '는' | '이' | '가' | '에'))
+        let b = before.strip_prefix("의규정").unwrap_or(before);
+        !b.is_empty()
+            && b.chars().all(|c| {
+                matches!(
+                    c,
+                    '을' | '를' | '은' | '는' | '이' | '가' | '에' | '도' | '만'
+                )
+            })
     };
     // 포함 연결형: `제3호를 포함하고`·`제3호를 포함하며` 뒤 인용.
     if let Some(at) = norm.rfind("포함") {
