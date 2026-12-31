@@ -778,3 +778,155 @@ fn deleted_sub_escaped_stray_err_and_subcommand_cli_boundaries() {
     );
     assert_explicit_error(&cmd(&["deleg", "--laws"]), "deleg 값 누락");
 }
+
+#[test]
+fn unclosed_box_tail_is_read_as_a_table_without_losing_rows() {
+    // 닫는 `└…┘` 줄만 빠진 상자. 예전에는 상자 전체를 건너뛰어 표와 행이 통째로 소실됐다 (#18).
+    let rows_body = "┌────┬────────────────┐\n│과세표준│세율                            │\n├────┼────────────────┤\n│1천만원 이하│과세표준의 100분의 10          │\n├────┼────────────────┤\n│1천만원 초과│100만원 + (1천만원을 초과하는 금액의 100분의 20)│";
+    let closed_text = format!("{rows_body}\n└────┴────────────────┘");
+    let open_text = rows_body; // `└` 줄이 없다
+
+    // 양성: 닫히지 않은 상자도 꼬리(행들)를 읽어 표로 낸다. 미닫힘 자체는 계속 보고된다.
+    let d = Dir::new("unclosed_tail");
+    let laws = d.write("open.jsonl", &law_with_box("009101", "소득세법", open_text));
+    let o = cmd(&[
+        "run",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_open"),
+        "--no-lean",
+    ]);
+    assert_no_panic(&o, "미닫힘 상자 꼬리");
+    assert!(o.status.success(), "{}", err(&o));
+    let s = summary(&o);
+    assert_eq!(
+        s["tax"]["tables"], 1,
+        "미닫힘 상자의 행이 표로 읽혀야 함: {s}"
+    );
+    assert_eq!(s["tax"]["rows"], 2, "미닫힘 상자의 두 행이 남아야 함: {s}");
+    assert_eq!(s["tax"]["row_failed"], 0, "{s}");
+    assert_eq!(s["tax"]["faults"], 0, "{s}");
+    assert_eq!(
+        s["tax"]["box_problems"], 1,
+        "미닫힘 자체는 계속 보고돼야 함: {s}"
+    );
+    assert!(
+        err(&o).contains("표 상자가 닫히지 않았다"),
+        "미닫힘 경고가 없음: {}",
+        err(&o)
+    );
+    let open_tbl: Value = serde_json::from_str(
+        fs::read_to_string(d.path("out_open/brackets.jsonl"))
+            .expect("brackets.jsonl")
+            .lines()
+            .next()
+            .expect("표 한 줄"),
+    )
+    .expect("표 JSON");
+    assert_eq!(open_tbl["header"], "과세표준");
+    let open_rows = open_tbl["rows"].as_array().expect("rows").clone();
+    assert_eq!(open_rows.len(), 2);
+    assert_eq!(open_rows[1]["range_text"], "1천만원 초과");
+    assert_eq!(open_rows[1]["base"], 1000000);
+    assert_eq!(open_rows[1]["num"], 1);
+    assert_eq!(open_rows[1]["den"], 5);
+
+    // 음성 대조: 같은 내용의 정상 닫힌 상자는 문제 0건이고 같은 표를 낸다.
+    let laws_c = d.write(
+        "closed.jsonl",
+        &law_with_box("009101", "소득세법", &closed_text),
+    );
+    let oc = cmd(&[
+        "run",
+        "--laws",
+        &laws_c,
+        "--out",
+        &d.s("out_closed"),
+        "--no-lean",
+    ]);
+    assert_no_panic(&oc, "닫힌 상자 대조");
+    assert!(oc.status.success(), "{}", err(&oc));
+    let sc = summary(&oc);
+    assert_eq!(sc["tax"]["tables"], 1, "{sc}");
+    assert_eq!(sc["tax"]["rows"], 2, "{sc}");
+    assert_eq!(
+        sc["tax"]["box_problems"], 0,
+        "닫힌 상자에서 문제를 세면 안 됨: {sc}"
+    );
+    assert!(
+        !err(&oc).contains("표 상자가 닫히지 않았다"),
+        "닫힌 상자에 미닫힘 경고가 나옴: {}",
+        err(&oc)
+    );
+    let closed_tbl: Value = serde_json::from_str(
+        fs::read_to_string(d.path("out_closed/brackets.jsonl"))
+            .expect("brackets.jsonl")
+            .lines()
+            .next()
+            .expect("표 한 줄"),
+    )
+    .expect("표 JSON");
+    assert_eq!(
+        open_rows,
+        closed_tbl["rows"].as_array().expect("rows").clone(),
+        "미닫힘 꼬리 표가 닫힌 표와 같아야 함"
+    );
+}
+
+#[test]
+fn unclosed_box_tail_stops_before_the_next_box_and_never_invents_a_table() {
+    // 미닫힘 조각(표가 아닌 한 줄) 뒤에 정상 닫힌 표. 미닫힘 꼬리가 다음 상자를 삼키거나
+    // 정상 표와 섞이면 안 되고, 표가 아닌 꼬리에서 가짜 표를 만들면 안 된다.
+    let text = "┌미닫힘\n│구분│메모│\n┌──┬──┐\n│과세표준│세율│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n├──┼──┤\n│1천만원 초과│100만원 + (1천만원을 초과하는 금액의 100분의 20)│\n└──┴──┘";
+    let d = Dir::new("unclosed_boundary");
+    let laws = d.write("laws.jsonl", &law_with_box("009101", "소득세법", text));
+    let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
+    assert_no_panic(&o, "미닫힘 꼬리 경계");
+    assert!(o.status.success(), "{}", err(&o));
+    let s = summary(&o);
+    assert_eq!(
+        s["tax"]["box_problems"], 1,
+        "미닫힘 하나만 문제로 세야 함: {s}"
+    );
+    assert_eq!(s["tax"]["tables"], 1, "정상 표 하나만 표로 읽혀야 함: {s}");
+    assert_eq!(s["tax"]["rows"], 2, "정상 표의 두 행만 남아야 함: {s}");
+    let tbl: Value = serde_json::from_str(
+        fs::read_to_string(d.path("out/brackets.jsonl"))
+            .expect("brackets.jsonl")
+            .lines()
+            .next()
+            .expect("표 한 줄"),
+    )
+    .expect("표 JSON");
+    assert_eq!(
+        tbl["header"], "과세표준",
+        "정상 표가 미닫힘 꼬리와 섞임: {tbl}"
+    );
+    assert_eq!(tbl["rows"][0]["range_text"], "1천만원 이하");
+    assert_eq!(tbl["rows"][1]["range_text"], "1천만원 초과");
+
+    // 표와 무관한 미닫힘 조각만 있으면 가짜 표를 만들지 않는다.
+    let laws2 = d.write(
+        "only_fragment.jsonl",
+        &law_with_box("009101", "소득세법", "┌미닫힘\n│구분│메모│\n꼬리 문장"),
+    );
+    let o2 = cmd(&["run", "--laws", &laws2, "--out", &d.s("out2"), "--no-lean"]);
+    assert_no_panic(&o2, "표 아닌 미닫힘 꼬리");
+    assert!(o2.status.success(), "{}", err(&o2));
+    let s2 = summary(&o2);
+    assert_eq!(
+        s2["tax"]["tables"], 0,
+        "표 아닌 꼬리에서 표를 만들면 안 됨: {s2}"
+    );
+    assert_eq!(s2["tax"]["box_problems"], 1, "{s2}");
+
+    // `boxes` 프로브의 기존 계약(#69 선형화 동치)은 그대로다: 닫힌 상자만 돌려준다.
+    let probed: Value =
+        serde_json::from_str(&one_probe("boxes", json!([text]))).expect("boxes JSON");
+    assert_eq!(
+        probed.as_array().map(|a| a.len()),
+        Some(1),
+        "probe boxes 는 닫힌 상자만 내야 함: {probed}"
+    );
+}

@@ -2672,13 +2672,22 @@ fn art_matches(a: &Art, w: &Want) -> bool {
 ///
 /// 항이 하나뿐인 조문은 원문에 항 번호(`①`…)를 매기지 않는다(항 번호 0).
 /// 그 유일한 항을 `제N조제1항`으로 인용하면 조문에 맞는 항이 있는 것이므로
-/// 해소한다. 번호가 있는 단일 항을 다른 번호로 부르거나 제2항 이상을 부르면
-/// 종전대로 맞지 않는다.
+/// 해소한다. 첫 항에만 번호 표지가 없고 뒤 항이 `②`부터 매겨진 조문도
+/// 마찬가지다: 번호 없는 첫 항이 곧 제1항이다. 다만 번호 있는 제1항이 따로
+/// 있거나(앞의 무번호 항은 도입부), 무번호 항이 여럿이거나, 무번호 항이 첫
+/// 항이 아니면 제1항으로 보지 않는다. 번호가 있는 단일 항을 다른 번호로
+/// 부르거나 제2항 이상을 부르면 종전대로 맞지 않는다.
 fn para_no_matches(a: &Art, p: &Para, want: &Code) -> bool {
     if !want.nz() {
         return true;
     }
-    p.no == *want || (*want == Code::S(1) && a.paras.len() == 1 && p.no == Code::S(0))
+    if p.no == *want {
+        return true;
+    }
+    *want == Code::S(1)
+        && p.no == Code::S(0)
+        && a.paras.first().is_some_and(|f| std::ptr::eq(f, p))
+        && a.paras[1..].iter().all(|q| q.no >= Code::S(2))
 }
 
 fn mok_char(mok: &Code) -> R<&'static str> {
@@ -3194,6 +3203,9 @@ impl Checker {
         let _ = opt_flag(r, "same_law")?;
         let _ = opt_flag(r, "bare")?;
         let _ = opt_flag(r, "explicit")?;
+        // 범위 인용(`제1호부터 제5호까지`)의 중간 단위 표시. 생산자(klaw-resolve)가
+        // 끝점 사이를 전개한 레코드에만 붙이며 끝점 자체에는 붙지 않는다.
+        let range_mid = opt_flag(r, "range")?;
         let doubt_opt = opt_str(r, "doubt")?.map(str::to_string);
         // 생산자가 남긴 모호 표시(#846). 값을 읽지 않으면 모호한 인용이 확실한 인용과 구분되지 않는다.
         let amb_opt = match r.get("amb") {
@@ -3394,6 +3406,21 @@ impl Checker {
                 }
             }
         };
+        // 범위 인용의 중간 단위가 삭제된 조·항·호·목이면 결함이 아니다 (#24).
+        // `제1호부터 제5호까지`는 살아있는 호 전체를 가리키는 표기라, 사이에
+        // 삭제 표지(`3. 삭제 <날짜>`)가 남은 호가 있어도 인용 자체는 정상이다.
+        // 끝점은 `range` 표시가 없어 종전대로 검사하므로, 끝점이 없거나 삭제된
+        // 범위 인용은 끝점 결함으로 그대로 드러난다. 중간 단위가 아예 없는
+        // 경우(dangling*)도 번호열 자체가 어긋난 것이라 결함을 유지한다.
+        // 삭제 단위를 실체로 해소한 것은 아니므로 `out.ok`(위임 수신 인정)는
+        // 세우지 않는다.
+        let range_interior_deleted = range_mid
+            && f.as_ref().is_some_and(|f| {
+                matches!(
+                    f.get("kind").and_then(Value::as_str),
+                    Some("deletedArticle" | "deletedPara" | "deletedItem" | "deletedMok")
+                )
+            });
         match f {
             None => {
                 r.insert("status".into(), s("ok"));
@@ -3402,6 +3429,10 @@ impl Checker {
                     r.insert("status_note".into(), s("ok_ambig"));
                 }
                 out.ok = true;
+            }
+            Some(_) if range_interior_deleted => {
+                r.insert("status".into(), s("ok"));
+                r.insert("status_note".into(), s("rangeInteriorDeleted"));
             }
             Some(mut f) => {
                 if let Some(why) = self.doc_unverifiable(r, di, &w)? {
@@ -11097,7 +11128,7 @@ mod tests {
                 {
                     "code": 9000,
                     "deleted": false,
-                    "text": "제9조(무번호 항이 여럿) 단일 항이 아니다.",
+                    "text": "제9조(첫 항 무번호) 뒤 항은 번호가 있다.",
                     "paras": [
                         {"no": 0, "deleted": false, "items": []},
                         {"no": 2, "deleted": false, "items": []}
@@ -11188,10 +11219,170 @@ mod tests {
         assert!(!ok);
         assert_eq!(f.expect("삭제된 단일 항").0, "deletedPara");
 
-        // 음성: 항이 둘이면 번호 없는 항 하나만 있는 단일 항 조문이 아니므로 제1항은 결함이다.
-        let (ok, f) = check(9000, 1, 0, 0);
-        assert!(!ok);
-        assert_eq!(f.expect("무번호 항이 여럿").0, "danglingPara");
+        // 첫 항만 무번호이고 뒤 항이 제2항부터 매겨진 조문도 무번호 첫 항이
+        // 제1항이다 (전용 대조는 아래 issue24_unnumbered_first_para_* 시험).
+        assert_eq!(check(9000, 1, 0, 0), (true, None));
+        assert_eq!(check(9000, 2, 0, 0), (true, None));
+    }
+
+    #[test]
+    fn issue24_unnumbered_first_para_as_para1_and_range_interior_deleted() {
+        // #24 오탐 수정: ① 첫 항만 번호 표지가 없고 뒤 항이 ②부터 매겨진
+        // 조문의 무번호 첫 항은 제1항이다. ② 범위 인용(`range` 표시가 붙은
+        // 중간 단위)의 내부 삭제 조·항·호·목은 결함이 아니지만, 끝점·실체
+        // 인용의 삭제와 중간 단위 부재(dangling)는 결함을 유지한다
+        // (INV-10 양·음성 대조).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24R",
+            "name": "범위삭제시험법",
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 5000,
+                    "deleted": false,
+                    "text": "제5조(첫 항 무번호) 첫 항 본문.",
+                    "paras": [
+                        {"no": 0, "deleted": false, "items": [
+                            {"no": 1000, "text": "1. 호 하나", "subs": []}
+                        ]},
+                        {"no": 2, "deleted": false, "items": []},
+                        {"no": 3, "deleted": true, "items": []},
+                        {"no": 4, "deleted": false, "items": [
+                            {"no": 1000, "text": "1. 살아있는 호", "subs": [
+                                {"no": 1, "text": "가. 살아있는 목"},
+                                {"no": 2, "text": "나. 삭제된 목", "deleted": true},
+                                {"no": 3, "text": "다. 살아있는 목"}
+                            ]},
+                            {"no": 2000, "text": "2. 삭제된 호", "deleted": true, "subs": []},
+                            {"no": 3000, "text": "3. 살아있는 호", "subs": []}
+                        ]}
+                    ]
+                },
+                {
+                    "code": 6000,
+                    "deleted": true,
+                    "text": "제6조 삭제 <2025. 1. 1.>",
+                    "paras": [{"no": 1, "deleted": true, "items": []}]
+                },
+                {
+                    "code": 7000,
+                    "deleted": false,
+                    "text": "제7조(도입부+번호 항) 도입부.",
+                    "paras": [
+                        {"no": 0, "deleted": false, "items": [
+                            {"no": 1000, "text": "1. 도입부 호", "subs": []}
+                        ]},
+                        {"no": 1, "deleted": false, "items": []},
+                        {"no": 2, "deleted": false, "items": []}
+                    ]
+                },
+                {
+                    "code": 8000,
+                    "deleted": false,
+                    "text": "제8조(무번호 항 둘) 본문.",
+                    "paras": [
+                        {"no": 0, "deleted": false, "items": []},
+                        {"no": 0, "deleted": false, "items": []}
+                    ]
+                },
+                {
+                    "code": 9000,
+                    "deleted": false,
+                    "text": "제9조(삭제된 무번호 첫 항) 삭제됨.",
+                    "paras": [
+                        {"no": 0, "deleted": true, "items": []},
+                        {"no": 2, "deleted": false, "items": []}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        // (ok, fault kind, status, status_note)
+        let check = |art: i64, para: i64, item: i64, mok: i64, range: bool| {
+            let mut pairs = vec![
+                ("src", s("L24R")),
+                ("src_name", s("범위삭제시험법")),
+                ("src_art", Value::from(5000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L24R")),
+                ("dst_name", s("범위삭제시험법")),
+                ("dst_art", Value::from(art)),
+                ("dst_para", Value::from(para)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s("인용")),
+            ];
+            if range {
+                pairs.push(("range", Value::Bool(true)));
+            }
+            let mut r = obj(pairs);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            (
+                out.ok,
+                out.fault
+                    .as_ref()
+                    .and_then(|f| f.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                r.get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                r.get("status_note")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        };
+
+        // 양성 ①: 무번호 첫 항을 제1항(호 포함)으로, 번호 항을 그대로 해소한다.
+        assert_eq!(check(5000, 1, 0, 0, false), (true, None, "ok".into(), None));
+        assert_eq!(check(5000, 1, 1000, 0, false), (true, None, "ok".into(), None));
+        assert_eq!(check(5000, 2, 0, 0, false), (true, None, "ok".into(), None));
+        // 음성 ①: 없는 항·호는 그대로 결함이고, 삭제된 제3항 실체 인용도 결함이다.
+        assert_eq!(check(5000, 5, 0, 0, false).1.as_deref(), Some("danglingPara"));
+        assert_eq!(check(5000, 1, 2000, 0, false).1.as_deref(), Some("danglingItem"));
+        assert_eq!(check(5000, 3, 0, 0, false).1.as_deref(), Some("deletedPara"));
+        // 음성 ①: 번호 있는 제1항이 따로 있으면 앞 무번호 항(도입부)의 호를
+        // 제1항 호로 접지 않는다. 무번호 항이 둘이면 제1항으로 보지 않는다.
+        assert_eq!(check(7000, 1, 0, 0, false), (true, None, "ok".into(), None));
+        assert_eq!(check(7000, 1, 1000, 0, false).1.as_deref(), Some("danglingItem"));
+        assert_eq!(check(8000, 1, 0, 0, false).1.as_deref(), Some("danglingPara"));
+        // 삭제된 무번호 첫 항은 제1항으로 보되 deletedPara 로 드러난다.
+        assert_eq!(check(9000, 1, 0, 0, false).1.as_deref(), Some("deletedPara"));
+        assert_eq!(check(9000, 2, 0, 0, false), (true, None, "ok".into(), None));
+
+        // 양성 ②: 범위 중간 단위인 삭제 항·호·목·조는 결함이 아니다.
+        // 실체 해소가 아니므로 ok 플래그(위임 수신)는 서지 않는다.
+        for (art, para, item, mok, label) in [
+            (5000, 3, 0, 0, "범위 중간 삭제 항"),
+            (5000, 4, 2000, 0, "범위 중간 삭제 호"),
+            (5000, 4, 1000, 2, "범위 중간 삭제 목"),
+            (6000, 0, 0, 0, "범위 중간 삭제 조"),
+        ] {
+            let (ok, kind, status, note) = check(art, para, item, mok, true);
+            assert_eq!(
+                (ok, kind, status.as_str(), note.as_deref()),
+                (false, None, "ok", Some("rangeInteriorDeleted")),
+                "{label}"
+            );
+        }
+        // 음성 ②: 같은 삭제 단위라도 범위 표시가 없으면(끝점·실체 인용)
+        // 결함을 유지한다.
+        for (art, para, item, mok, want) in [
+            (5000, 3, 0, 0, "deletedPara"),
+            (5000, 4, 2000, 0, "deletedItem"),
+            (5000, 4, 1000, 2, "deletedMok"),
+            (6000, 0, 0, 0, "deletedArticle"),
+        ] {
+            assert_eq!(check(art, para, item, mok, false).1.as_deref(), Some(want));
+        }
+        // 음성 ②: 범위 중간 단위가 아예 없으면 dangling 결함을 유지한다.
+        assert_eq!(check(5000, 9, 0, 0, true).1.as_deref(), Some("danglingPara"));
+        assert_eq!(check(5000, 4, 9000, 0, true).1.as_deref(), Some("danglingItem"));
+        assert_eq!(check(99000, 0, 0, 0, true).1.as_deref(), Some("danglingArticle"));
     }
 
     #[test]
