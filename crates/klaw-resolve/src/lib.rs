@@ -2047,6 +2047,50 @@ fn strip_rel_toks(s: &str) -> String {
     out
 }
 
+/// 간격 문자열에서 균형 잡힌 괄호 그룹을 공백 하나로 접는다.
+/// 자격 괄호(`(제283조...의 죄만 해당한다)`)가 길어도 열거 간격 판정을 막지 않게 한다.
+/// 짝 없는 닫는 괄호는 남겨 열거로 오인하지 않는다.
+fn strip_balanced_parens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0i32;
+    for c in s.chars() {
+        match c {
+            '(' | '（' => {
+                if depth == 0 {
+                    out.push(' ');
+                }
+                depth += 1;
+            }
+            ')' | '）' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 상대 항·호 인용 앞 간격이 앞 인용의 제외·자격 괄호를 여는 자리인가.
+/// `법 제51조제1항(제4호의2...는 제외한다)`, `법 제21조제1항 각 호(제16호부터...)` 처럼
+/// 괄호 안 호는 괄호 앞 조·항의 호이지 자기 조의 호가 아니다.
+fn gap_opens_qualifier_paren(gap: &str) -> bool {
+    let g = strip_frag_toks(gap);
+    let g = g.trim();
+    let Some(head) = g.strip_suffix(['(', '（']) else {
+        return false;
+    };
+    let head: String = head.chars().filter(|c| !is_space(*c)).collect();
+    matches!(head.as_str(), "" | "각호" | "각목" | "각항" | "호" | "목" | "항")
+}
+
 rx!(
     alias_clause_rx,
     r#"[\(（]\s*이하(?:\s*(?:이\s*(?P<su>조|항|호|목|장|절|관|편|법률|법|영|규칙|조례))?(?:에서|에서는)?)?\s*(?:["“'‘「『](?P<q>[^"”'’」』\n]{1,20})["”'’」』]\s*(?:이)?라|(?P<b>[가-힣A-Za-z0-9ㆍ·]{1,20}?)(?:이라|라))\s*(?:한다|함)"#
@@ -4943,6 +4987,18 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
         let subs_at = |end: usize| -> Vec<[String; 2]> {
             parse_subs(t0.get_or_init(|| T::new(text0)).sl(end, end + 400))
         };
+        // 자격 괄호 안 인용이 바깥 열거 머리(prev_target)를 덮지 않게 괄호 깊이별 상태를 쌓는다.
+        // `「형법」 제286조(...제285조의 죄만 해당한다), 제347조` 에서 제347조는 형법이다.
+        let mut paren_stack: Vec<(
+            i32,
+            Option<usize>,
+            Option<String>,
+            Option<usize>,
+            Vec<(String, usize)>,
+        )> = Vec::new();
+        let mut last_cite_depth: Option<i32> = None;
+        let mut depth_scan_byte = 0usize;
+        let mut depth_scan_val = 0i32;
         for m in cite_iter(text) {
             let mut defaulted = false;
             let mut chained_cite = false;
@@ -4952,6 +5008,42 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             let lawname = m.law;
             let rel = m.rel;
             let (m_start, m_end) = (t.ci(m.start), t.ci(m.end));
+            {
+                let mb = t.byte(m_start);
+                if mb >= depth_scan_byte {
+                    for c in text[depth_scan_byte..mb].chars() {
+                        match c {
+                            '(' | '（' => depth_scan_val += 1,
+                            ')' | '）' => depth_scan_val -= 1,
+                            _ => {}
+                        }
+                    }
+                    depth_scan_byte = mb;
+                }
+                let depth = depth_scan_val;
+                if let Some(ld) = last_cite_depth {
+                    if depth > ld {
+                        paren_stack.push((
+                            ld,
+                            prev_end,
+                            prev_target.clone(),
+                            prev_ref,
+                            prev_parallels.clone(),
+                        ));
+                    } else if depth < ld {
+                        while let Some(frame) = paren_stack.pop() {
+                            if frame.0 == depth {
+                                prev_end = frame.1;
+                                prev_target = frame.2;
+                                prev_ref = frame.3;
+                                prev_parallels = frame.4;
+                                break;
+                            }
+                        }
+                    }
+                }
+                last_cite_depth = Some(depth);
+            }
             // 이 글자 위치 앞에서 이미 끝난 약칭 정의를 차례로 적용한다 (#861: 같은 항 안 재정의도 위치를 따른다).
             while unit_def_cursor < unit_defs.len() && unit_defs[unit_def_cursor].pos <= m_start {
                 let d = unit_defs[unit_def_cursor];
@@ -5209,7 +5301,50 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             } else if let Some(rel) = rel {
                 let _ = rel;
                 let r = rel_norm.clone().unwrap();
-                if matches!(r.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
+                // `위 규칙 제10조`의 위는 앞서 명시한 그 종류의 문서를 가리킨다.
+                // 자기 문서로 보정하면 없는 조라는 오탐이 되므로, 후보가 없으면 억제한다.
+                let wi_prefix = {
+                    let before = t.sl(m_start.saturating_sub(6), m_start);
+                    let b = before.trim_end_matches(is_space);
+                    b.ends_with('위')
+                        && !b[..b.len() - '위'.len_utf8()]
+                            .chars()
+                            .next_back()
+                            .is_some_and(is_hangul)
+                };
+                if wi_prefix
+                    && matches!(
+                        r.as_str(),
+                        "법" | "영" | "규칙" | "조례" | "규정" | "고시" | "훈령" | "예규"
+                            | "지침" | "시행령" | "시행규칙"
+                    )
+                {
+                    let key = match r.as_str() {
+                        "시행령" => "영",
+                        "시행규칙" => "규칙",
+                        other => other,
+                    };
+                    let tg = last_sub.get(key).cloned().or_else(|| {
+                        last_explicit.clone().filter(|le| {
+                            le.ends_with(key)
+                                || (key == "법" && ends_any(le, LAW_ONLY_SUF))
+                        })
+                    });
+                    match tg {
+                        Some(tg) => {
+                            last_explicit = Some(tg.clone());
+                            target = Some(tg);
+                        }
+                        None => {
+                            spans.push(none_span(m_start, m_end));
+                            prev_end = Some(m_end);
+                            prev_target = None;
+                            prev_ref = None;
+                            prev_parallels.clear();
+                            continue;
+                        }
+                    }
+                } else if matches!(r.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
                     // #628: 시행령·시행규칙의 `이 법` 은 모법, 시행규칙의 `이 영` 은 모 시행령을 가리킨다.
                     // #861: 상위 법령 키도 없고 자기 문서가 그 종류도 아니면 자기 조로 단정하지 않고 건너뛴다.
                     let Some(tg) = parent_or_self(par, &r, own) else {
@@ -5415,7 +5550,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                         strip_mok_marker(t.sl(0, m_start))
                     ))
                 } else {
-                    strip_rel_toks(t.sl(prev_end.unwrap(), m_start))
+                    strip_rel_toks(&strip_balanced_parens(t.sl(prev_end.unwrap(), m_start)))
                 };
                 list_gap_rx().is_match(&gap)
                     || (prev_target.is_none() && {
@@ -5440,7 +5575,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                         strip_mok_marker(t.sl(0, m_start))
                     ))
                 } else {
-                    strip_rel_toks(t.sl(prev_end.unwrap(), m_start))
+                    strip_rel_toks(&strip_balanced_parens(t.sl(prev_end.unwrap(), m_start)))
                 };
                 chained_range = is_range_gap(&gap_clean, t.sl(m_end, m_end + 8));
                 if target.is_none() {
@@ -5767,6 +5902,14 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                 } else if target.ends_with("규칙") {
                     last_sub.insert("규칙", target.clone());
                 }
+                for kind in ["조례", "규정", "고시", "훈령", "예규", "지침"] {
+                    if target.ends_with(kind) {
+                        last_sub.insert(kind, target.clone());
+                    }
+                }
+                if ends_any(&target, LAW_ONLY_SUF) {
+                    last_sub.insert("법", target.clone());
+                }
             }
         }
         // 인용 자리를 공백으로 가린 본문 (글자 수는 그대로). 파이썬의 masked_parts 이어 붙이기와 같은 덮어쓰기
@@ -5787,6 +5930,18 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
         for m in relpi::find_iter(&mc) {
             let (m_start, m_end) = (m.start, m.end);
             if not_rel_before_rx().is_match(&mstr(m_start.saturating_sub(8), m_start)) {
+                // 별표·부칙·법률 공포번호 뒤 호(`별표 1 제2호가목, 제4호가목`)의 뒤 열거도
+                // 같은 내부 인용이다. 머리 없는 앵커를 남겨 사슬로 이어진 호까지 억제한다.
+                anchors.push(Anchor {
+                    s: m_start,
+                    e: m_end,
+                    tgt: None,
+                    art: 0,
+                    para: 0,
+                    item: 0,
+                    mok: 0,
+                    unit: 0,
+                });
                 continue;
             }
             let mut prev: Option<usize> = None;
@@ -5809,6 +5964,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                 list_gap_rx().is_match(&gap)
                     || (list_gap_rx().is_match(&strip_frag_toks(&gap))
                         && anchors[p].unit == want_unit)
+                    || gap_opens_qualifier_paren(&gap)
             });
             let mut tgt: Option<String> = Some(own.clone());
             let mut art = code.v;
@@ -5821,7 +5977,11 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             }
             let same0 = same.chars().next();
             let same_gd = matches!(same0, Some('같') | Some('동'));
-            let from_prev = (!same.is_empty() && same_gd && prev.is_some()) || chained;
+            // 머리 없는 앵커(별표 내부 등)는 열거 사슬로 이어질 때만 억제를 전파한다.
+            // `같은 항 제3호`처럼 명시 상대 지시가 있으면 자기 항으로 본다.
+            let prev_none = prev.map_or(false, |p| anchors[p].tgt.is_none());
+            let from_prev =
+                (!same.is_empty() && same_gd && prev.is_some() && !prev_none) || chained;
             if from_prev {
                 let a = &anchors[prev.unwrap()];
                 tgt = a.tgt.clone();
@@ -9843,4 +10003,148 @@ mod tests {
         let e = check_law_identity_key_typos(&typo).unwrap_err();
         assert!(e.contains("context"), "{e}");
     }
+
+    /// findings 오탐 슬라이스 3: 타법 열거·모법 제외 괄호·별표 내부 인용의 머리 귀속.
+    /// 합성 픽스처만 쓴다. 양성(오탐 해소)과 음성(자법 정탐 유지)을 함께 고정한다 (INV-10).
+    #[test]
+    fn enumeration_head_survives_qualification_paren_annex_and_exclusion() {
+        let head = |id: &str, name: &str, arts: &[i64]| LawHead {
+            id: id.into(),
+            kind: "법률".into(),
+            name: name.into(),
+            org: String::new(),
+            context: true,
+            articles: arts
+                .iter()
+                .map(|&code| ArtHead {
+                    code: PInt::small(code),
+                    deleted: false,
+                    future: false,
+                })
+                .collect(),
+            expired: Vec::new(),
+        };
+        let mut ctx = Ctx::default();
+        ctx.add(&head("CRIM", "형법", &[283000, 284000, 285000, 286000, 347000, 349000, 350000, 351000, 355000, 356000]));
+        ctx.add(&head("PAR", "시험산업법", &[51000]));
+        ctx.add(&head("OWN", "시험산업법 시행령", &[3000, 4000, 5000, 6000]));
+        ctx.add(&head("RULE", "민사소송규칙", &[9000, 10000, 13000, 16000]));
+        ctx.add(&head("COST", "민사소송비용규칙", &[4000]));
+        ctx.finish();
+        let para = |t: &str| Para {
+            no: PInt::small(1),
+            text: t.into(),
+            deleted: false,
+            items: vec![Item {
+                no: PInt::small(1000),
+                text: "1. 기준 항목".into(),
+                deleted: false,
+                subs: vec![],
+            }],
+        };
+        let mk_law = |id: &str, name: &str, arts: Vec<(i64, &str)>| Law {
+            id: id.into(),
+            name: name.into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            kind: String::new(),
+            old_version: false,
+            effective: String::new(),
+            doc_date: String::new(),
+            mst: String::new(),
+            prom_date: String::new(),
+            articles: arts
+                .into_iter()
+                .map(|(code, t)| Art {
+                    code: PInt::small(code),
+                    text: String::new(),
+                    deleted: false,
+                    paras: vec![para(t)],
+                    own_name: None,
+                    future: false,
+                })
+                .collect(),
+            expired: Vec::new(),
+        };
+        let law = mk_law(
+            "OWN",
+            "시험산업법 시행령",
+            vec![
+                // 양성 1: 자격 괄호 안 인용 뒤에도 바깥 열거 머리는 형법이다.
+                (3000, "「형법」 제286조(미수범)(제283조제1항, 제284조 및 제285조의 죄만 해당한다), 제347조(사기), 제351조(상습범)(제347조ㆍ제349조 및 제350조의 죄만 해당한다), 제355조(횡령ㆍ배임) 또는 제356조의 죄를 범한 사람"),
+                // 양성 2: 별표 내부 호 열거는 자법 호 인용이 아니다.
+                (4000, "별표 1 제2호가목, 제4호가목 및 제5호에 따른 기준"),
+                // 양성 3: 모법 조항 뒤 제외 괄호 안 호는 모법의 호다.
+                (5000, "법 제51조제1항(제4호의2, 제4호의3 및 제6호는 제외한다)에 따른 수수료"),
+                // 음성: 문장이 끊긴 자법 인용과 자법 제외 괄호는 자법으로 남는다.
+                (6000, "제99조에 따른다. 제3조제1항(제9호는 제외한다)을 적용하고, 별표 1의 기준과 제2호의 사항을 본다."),
+            ],
+        );
+        let out = resolve_one(&law, &ctx);
+        let by_src = |src: i64| -> Vec<(String, i64, i64, i64, i64)> {
+            out.refs
+                .iter()
+                .filter(|r| r.src_art.v == src)
+                .map(|r| (r.dst_name.clone(), r.dst_art, r.dst_para, r.dst_item, r.dst_mok))
+                .collect()
+        };
+        let e3000 = by_src(3000);
+        for art in [286000, 283000, 284000, 285000, 347000, 351000, 349000, 350000, 355000, 356000] {
+            assert!(
+                e3000.iter().any(|r| r.0 == "형법" && r.1 == art),
+                "형법 제{}조 열거 귀속 실패: {e3000:?}",
+                art / 1000
+            );
+        }
+        assert!(
+            !e3000.iter().any(|r| r.0 == "시험산업법시행령"),
+            "형법 열거가 자법으로 오해소됨: {e3000:?}"
+        );
+        let e4000 = by_src(4000);
+        assert!(
+            !e4000.iter().any(|r| [2000, 4000, 5000].contains(&r.3)),
+            "별표 내부 호가 자법 호로 오해소됨: {e4000:?}"
+        );
+        let e5000 = by_src(5000);
+        for item in [4002, 4003, 6000] {
+            assert!(
+                e5000.iter().any(|r| r.0 == "시험산업법" && r.1 == 51000 && r.2 == 1 && r.3 == item),
+                "모법 제외 괄호 호 {item} 귀속 실패: {e5000:?}"
+            );
+        }
+        let e6000 = by_src(6000);
+        assert!(
+            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 99000),
+            "자법 없는 조 정탐이 사라짐: {e6000:?}"
+        );
+        assert!(
+            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 3000 && r.3 == 9000),
+            "자법 제외 괄호 호 정탐이 사라짐: {e6000:?}"
+        );
+        assert!(
+            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 6000 && r.3 == 2000),
+            "별표 언급 뒤 자법 호가 억제됨: {e6000:?}"
+        );
+
+        // 양성 4: `위 규칙`은 앞서 명시한 규칙이지 자기 규칙이 아니다.
+        let cost = mk_law(
+            "COST",
+            "민사소송비용규칙",
+            vec![(4000, "「민사소송규칙」 제9조에 따른 기준에 의한다. 다만, 위 규칙 제10조 내지 제13조 및 제16조제1항에 정한 금액")],
+        );
+        let out = resolve_one(&cost, &ctx);
+        for art in [10000, 13000, 16000] {
+            assert!(
+                out.refs.iter().any(|r| r.dst_name == "민사소송규칙" && r.dst_art == art),
+                "위 규칙 제{}조 귀속 실패: {:?}",
+                art / 1000,
+                out.refs.iter().map(|r| (r.dst_name.clone(), r.dst_art)).collect::<Vec<_>>()
+            );
+        }
+    }
+
 }
