@@ -27,7 +27,7 @@ pollster = "1.0"
 quick-xml = "0.37"
 rayon = "1"
 regex = { version = "1", features = ["unicode-case"] }
-roxmltree = "0.20"
+roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 sha2 = "0.11"
