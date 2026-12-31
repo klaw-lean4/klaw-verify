@@ -265,6 +265,64 @@ fn addendum_owner(text: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// 개정규정 인용 바로 앞이 타법 개정법률 명시인가.
+///
+/// 자법 부칙 시행일 열거가 `법률 제20001호 ○○법 일부개정법률 제22조 및
+/// 제23조의2의 개정규정`처럼 다른 법령의 개정법률을 명시하면 그 조문은
+/// 자법 본문이 아니라 그 개정법률 주인 법령의 조문이다. 머리 주인 귀속
+/// (#24)과 `「타법」` 인용 제외(#559) 어느 쪽에도 걸리지 않는 형태라
+/// 자법 조문으로 오인돼 왔다. 주인 이름이 자법 이름과 같으면(공백·가운뎃점
+/// 차이만 있는 경우 포함) 자법 개정법률이므로 제외하지 않는다.
+fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
+    let mut tail = prefix.trim_end();
+    // `... 일부개정법률 법 제23조의2`처럼 주인 법령을 `법`으로 되받는 형태.
+    if let Some(t) = tail.strip_suffix(" 법") {
+        tail = t.trim_end();
+    }
+    let Some(before) = [
+        "일부개정법률",
+        "전부개정법률",
+        "일부개정령",
+        "전부개정령",
+        "일부개정규칙",
+        "전부개정규칙",
+        "일부개정조례",
+        "전부개정조례",
+    ]
+    .iter()
+    .find_map(|sfx| tail.strip_suffix(sfx)) else {
+        return false;
+    };
+    let before = before.trim_end();
+    // 주인 이름 후보: `법률 제N호` 뒤 구간, 없으면 마지막 절 구간.
+    let cand = match before.rfind("호 ") {
+        Some(p) if before[..p].contains("법률 제") || before[..p].contains("대통령령 제") => {
+            &before[p + "호 ".len()..]
+        }
+        _ => before.rsplit(['.', ',', '\n']).next().unwrap_or(before),
+    }
+    .trim();
+    if cand.is_empty() || cand.chars().count() > 80 {
+        return false;
+    }
+    // 후보가 법령명 꼴로 끝나지 않으면 개정법률 주인 명시로 보지 않는다.
+    if !["법", "령", "규칙", "조례"]
+        .iter()
+        .any(|sfx| cand.ends_with(sfx))
+    {
+        return false;
+    }
+    let strip_marks = |s: &str| -> String {
+        norm(s)
+            .chars()
+            .filter(|c| !matches!(c, 'ㆍ' | '·' | '・' | '「' | '」'))
+            .collect()
+    };
+    let cand_norm = strip_marks(cand);
+    let self_stripped = strip_marks(self_norm);
+    !self_stripped.is_empty() && !cand_norm.contains(&self_stripped)
+}
+
 /// 부칙 한 절 안의 조 경계: (문자 위치, 타법개정 조인가)
 ///
 /// - 제목 있는 조문(`제1조(다른 법률의 개정)`)은 절 안 어디에 있어도 경계다.
@@ -1336,6 +1394,12 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
                     {
                         continue;
                     }
+                }
+                // 바로 앞이 타법 개정법률 명시(`법률 제N호 ○○법 일부개정법률 제X조…의
+                // 개정규정`)이면 그 조문은 자법 본문이 아니다. 주인 이름이 자법과
+                // 같으면 자법 개정법률이라 제외하지 않는다.
+                if explicit_other_amendment_act(prefix, &self_norm) {
+                    continue;
                 }
                 // 한 문장에 시행일이 둘 이상이면 개정규정 뒤에 오는 가장 가까운 시행일을 연결한다 (#559).
                 let dm: Option<&str> = effs
@@ -11634,6 +11698,94 @@ mod tests {
         let old_cache: CachedAddendum =
             serde_json::from_str(r#"{"date_str":"","refs":[],"quotes":[],"dates":[]}"#).unwrap();
         assert!(old_cache.owner.is_none(), "구 캐시는 owner 없이 읽혀야 함");
+    }
+
+    /// 일괄개정 부칙 열거와 타법 개정법률 명시 열거는 자법 조문으로 오인하지 않는다.
+    ///
+    /// 합성 픽스처다. 양성: (1) 머리 주인 법령이 붙은 일괄개정 부칙의 가·나 목
+    /// 열거, (2) 자법 부칙 시행일 열거에서 `법률 제N호 ○○법 일부개정법률
+    /// 제X조…의 개정규정`처럼 타법 개정법률을 명시한 열거는 자법 본문에 그 조가
+    /// 없어도 addendumDangling이 아니다. 음성 대조: 같은 열거에서 개정법률의
+    /// 주인 이름이 자법 이름과 같거나, 주인 표지 없이 자법 부칙이 없는 조의
+    /// 개정규정을 가리키면 결함이 그대로 남는다(INV-10).
+    #[test]
+    fn addendum_bulk_enumeration_and_explicit_other_amendment_act_are_not_own_dangling() {
+        // 양성 1: 일괄개정 부칙 가·나 목 열거(주인 법령 조문 열거).
+        let bulk = concat!(
+            "부칙 <법률 제20002호, 2025. 10. 1.> (주인시험법) ",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 목의 개정규정은 2026년 1월 2일부터 시행한다. ",
+            "가. 제19조제4항, 제23조 및 제30조의 개정규정 ",
+            "나. 제12조제2항 및 제22조의 개정규정(주무장관에 관한 부분으로 한정한다)"
+        );
+        let keys = addendum_fault_keys("대상시험법", bulk);
+        assert!(
+            keys.is_empty(),
+            "일괄개정 부칙 열거를 자법 조문으로 오인하면 안 됨: {keys:?}"
+        );
+
+        // 양성 2: 자법 부칙이 타법 개정법률을 명시해 그 개정규정을 열거한다.
+        let explicit_other = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 호의 사항은 2027년 1월 1일부터 시행한다. ",
+            "1. 법률 제20001호 타법기본법 일부개정법률 제22조 및 제23조의2의 개정규정에 관한 사항 ",
+            "2. 법률 제20001호 타법기본법 일부개정법률 법 제24조의 개정규정에 관한 사항"
+        );
+        let keys = addendum_fault_keys("대상시험법", explicit_other);
+        assert!(
+            keys.is_empty(),
+            "타법 개정법률 명시 열거를 자법 조문으로 오인하면 안 됨: {keys:?}"
+        );
+
+        // 음성 1: 개정법률 주인 이름이 자법과 같으면 자법 본문과 대조한다.
+        let explicit_own = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 법률 제1호 대상시험법 일부개정법률 제19조의 개정규정은 ",
+            "2026년 1월 2일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", explicit_own);
+        assert_eq!(
+            keys,
+            vec!["addendumDangling:19000".to_string()],
+            "자법 개정법률 명시 열거의 없는 조는 결함으로 남아야 함: {keys:?}"
+        );
+
+        // 양성 3: `법률 제N호` 없이 타법 개정법률만 명시해도 자법 조문이 아니다.
+        let explicit_other_bare = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 타법기본법 일부개정법률 제22조의 개정규정에 관한 사항은 ",
+            "2027년 1월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", explicit_other_bare);
+        assert!(
+            keys.is_empty(),
+            "법률 제호 없는 타법 개정법률 명시도 자법 조문이 아님: {keys:?}"
+        );
+
+        // 음성 2: 자법 이름과 가운뎃점만 다른 주인 표기는 자법 개정법률이다.
+        let explicit_own_middot = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 법률 제1호 대상시험법 일부개정법률 제19조의 개정규정은 ",
+            "2026년 1월 2일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상ㆍ시험법", explicit_own_middot);
+        assert_eq!(
+            keys,
+            vec!["addendumDangling:19000".to_string()],
+            "가운뎃점만 다른 자법 이름 표기는 제외하면 안 됨: {keys:?}"
+        );
+
+        // 음성 3: 주인 표지 없는 자법 부칙의 없는 조 개정규정은 그대로 결함이다.
+        let own = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", own);
+        assert_eq!(
+            keys,
+            vec!["addendumDangling:19000".to_string()],
+            "자법 부칙 진짜 dangling은 유지되어야 함: {keys:?}"
+        );
     }
 
     /// #24 후속: 부칙 머리 `( )` 주인명 추출의 오탐 입력을 단위 테이블로 고정한다.
