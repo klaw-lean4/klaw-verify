@@ -6003,8 +6003,8 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         format!("{root_orig}\n[patch.crates-io]\nserde = {{ path = \"../evil-serde\" }}\n"),
         format!("{root_orig}\n[\"patch\".\"crates-io\"]\nserde = {{ path = \"../evil-serde\" }}\n"),
         format!("{root_orig}\n[replace]\n\"serde:1.0.0\" = {{ git = \"https://example.com/serde\", tag = \"v1\" }}\n"),
-        root_orig.replacen("tag = \"v0.1.1\"", "branch = \"develop\"", 1),
-        root_orig.replacen("tag = \"v0.1.1\"", "version = \"0.1\"", 1),
+        root_orig.replacen("tag = \"v1.0.0\"", "branch = \"develop\"", 1),
+        root_orig.replacen("tag = \"v1.0.0\"", "version = \"0.1\"", 1),
         root_orig.replacen("rayon = \"1\"", "rayon = \"*\"", 1),
         root_orig.replacen("overflow-checks = true", "overflow-checks = false", 1),
         root_orig.replacen("debug-assertions = true", "debug-assertions = false", 1),
@@ -6205,13 +6205,13 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         ),
         (
             "pinned git tag tampered",
-            lock_orig.replacen("?tag=v0.1.2#", "?tag=v0.1.9#", 1),
+            lock_orig.replacen("?tag=v1.0.0#", "?tag=v1.0.9#", 1),
         ),
         (
             "pinned git commit truncated",
             lock_orig.replacen(
-                "?tag=v0.1.2#56ebb41eae952d42adcde595e48136a0c34a7a93",
-                "?tag=v0.1.2#56ebb41e",
+                "?tag=v1.0.0#e306db9d48a75a3acb31eee8856f19605e1f319a",
+                "?tag=v1.0.0#e306db9d",
                 1,
             ),
         ),
