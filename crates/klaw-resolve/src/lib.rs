@@ -6301,10 +6301,24 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             // 머리 없는 앵커(별표 내부 등)는 열거 사슬로 이어질 때만 억제를 전파한다.
             // `같은 항 제3호`처럼 명시 상대 지시가 있으면 자기 항으로 본다.
             let prev_none = prev.map_or(false, |p| anchors[p].tgt.is_none());
+            // 머리 없는 앵커가 최신이어도 명시 상대 지시는
+            // 가장 최근의 실체 앵커를 기준으로 풀고, 실체 앵커가 없으면 자기
+            // 조·항으로 본다. 머리 없는 앵커의 para=0을 물려받아 인용이
+            // 침묵 탈락하면 정탐이 가려진다 (INV-05).
+            let prev_real = anchors
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.e <= m_start && a.tgt.is_some())
+                .max_by_key(|(_, a)| a.e)
+                .map(|(k, _)| k);
             let from_prev =
-                (!same.is_empty() && same_gd && prev.is_some() && !prev_none) || chained;
+                (!same.is_empty() && same_gd && prev_real.is_some()) || chained;
             if from_prev {
-                let a = &anchors[prev.unwrap()];
+                let a = if chained {
+                    &anchors[prev.unwrap()]
+                } else {
+                    &anchors[prev_real.unwrap()]
+                };
                 tgt = a.tgt.clone();
                 art = a.art;
             }
@@ -6320,12 +6334,15 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             } else {
                 item = artnum(&num(m.i2).unwrap(), num(m.ib2).as_deref());
                 let prev_para = prev.map(|p| anchors[p].para);
-                if same.ends_with('항') && same_gd && prev.is_some() {
-                    para = prev_para.unwrap();
+                let prev_real_para = prev_real.map(|p| anchors[p].para);
+                if same.ends_with('항') && same_gd {
+                    para = prev_real_para.unwrap_or(pno.v);
                 } else if same.ends_with('항') {
                     para = pno.v;
-                } else if chained || (!same.is_empty() && prev.is_some()) {
+                } else if chained {
                     para = prev_para.unwrap();
+                } else if !same.is_empty() && same_gd {
+                    para = prev_real_para.unwrap_or(pno.v);
                 } else if !same.is_empty() {
                     para = pno.v;
                 } else {
@@ -10544,6 +10561,35 @@ mod tests {
             "민사소송비용규칙",
             vec![(4000, "「민사소송규칙」 제9조에 따른 기준에 의한다. 다만, 위 규칙 제10조 내지 제13조 및 제16조제1항에 정한 금액")],
         );
+        // blk 회귀: 별표 머리 없는 앵커 뒤 명시 상대 지시는 침묵 탈락하지 않는다.
+        let headless = mk_law(
+            "HEADLESS",
+            "시험법",
+            vec![
+                (6000, "별표 1 제2호의 기준에 따르고, 같은 항 제9호의 사항을 본다."),
+                (7000, "별표 1 제2호의 기준에 따르고, 이 조 제9호의 사항을 본다."),
+                (8000, "제3조제2항에 따르고, 별표 1 제2호의 기준과 같은 항 제9호의 사항을 본다."),
+                (9000, "법 제51조제1항(제4호의2의 경우만 해당한다)에 따른 수수료"),
+            ],
+        );
+        let out = resolve_one(&headless, &ctx);
+        let hsrc = |src: i64| -> Vec<(String, i64, i64, i64)> {
+            out.refs
+                .iter()
+                .filter(|r| r.src_art.v == src)
+                .map(|r| (r.dst_name.clone(), r.dst_art, r.dst_para, r.dst_item))
+                .collect()
+        };
+        assert!(hsrc(6000).iter().any(|r| r.1 == 6000 && r.2 == 1 && r.3 == 9000), "같은 항 탈락: {:?}", hsrc(6000));
+        assert!(hsrc(7000).iter().any(|r| r.1 == 7000 && r.2 == 1 && r.3 == 9000), "이 조 탈락: {:?}", hsrc(7000));
+        assert!(hsrc(8000).iter().any(|r| r.1 == 3000 && r.2 == 2 && r.3 == 9000), "실체 앵커 기준 같은 항 탈락: {:?}", hsrc(8000));
+        // validNB 핀: 비제외 자격 괄호 안 호는 모법으로 귀속된다.
+        assert!(hsrc(9000).iter().any(|r| r.1 == 51000 && r.2 == 1 && r.3 == 4002), "자격 괄호 호 귀속 실패: {:?}", hsrc(9000));
+        // validNB 핀: 후보 없는 위 규칙은 자기 규칙으로 되돌리지 않고 억제한다.
+        let nocand = mk_law("NOCAND", "민사소송비용규칙", vec![(4000, "위 규칙 제10조에 따른 금액")]);
+        let out = resolve_one(&nocand, &ctx);
+        assert!(out.refs.is_empty(), "후보 없는 위 규칙이 전개됨: {:?}", out.refs.len());
+
         let out = resolve_one(&cost, &ctx);
         for art in [10000, 13000, 16000] {
             assert!(
