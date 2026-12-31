@@ -24,7 +24,7 @@ num-integer = "0.1"
 num-rational = "0.4"
 num-traits = "0.2"
 pollster = "1.0"
-quick-xml = "0.37"
+quick-xml = "0.42"
 rayon = "1"
 regex = { version = "1", features = ["unicode-case"] }
 roxmltree = "0.21"

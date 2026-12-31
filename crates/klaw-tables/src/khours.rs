@@ -5,6 +5,7 @@ use crate::law::{units, valid_date, valid_ymd8, Law};
 use crate::lean::{artlabel, lean_doc, write_if_changed};
 use crate::py::is_space;
 use crate::re::rx;
+use crate::xmltext::{self, TextRun};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -816,33 +817,86 @@ fn r_exp_ref() -> &'static Regex {
 }
 
 fn xml_identity_score(bytes: &[u8], want_id: &str, want_name_norm: &str) -> u8 {
-    const ID_TAGS: &[&[u8]] = &[
-        "법령ID".as_bytes(),
-        "자치법규ID".as_bytes(),
-        "행정규칙ID".as_bytes(),
-        "법령일련번호".as_bytes(),
-        "자치법규일련번호".as_bytes(),
-        "행정규칙일련번호".as_bytes(),
+    const ID_TAGS: &[&str] = &[
+        "법령ID",
+        "자치법규ID",
+        "행정규칙ID",
+        "법령일련번호",
+        "자치법규일련번호",
+        "행정규칙일련번호",
     ];
-    const NAME_TAGS: &[&[u8]] = &[
-        "법령명_한글".as_bytes(),
-        "법령명한글".as_bytes(),
-        "자치법규명".as_bytes(),
-        "행정규칙명".as_bytes(),
-        "법령명".as_bytes(),
+    const NAME_TAGS: &[&str] = &[
+        "법령명_한글",
+        "법령명한글",
+        "자치법규명",
+        "행정규칙명",
+        "법령명",
     ];
-    const STOP_TAGS: &[&[u8]] = &["조문".as_bytes(), "부칙".as_bytes()];
+    const STOP_TAGS: &[&str] = &["조문", "부칙"];
 
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
+    {
+        let cfg = reader.config_mut();
+        // 0.42 는 텍스트를 엔티티 참조(<GeneralRef>)에서 쪼개므로 이벤트별 trim_text(true) 는
+        // `&amp;` 앞뒤 공백을 지워 0.37 과 달라진다. 원문 덩어리를 복원한 뒤 아래에서 trim 한다.
+        cfg.trim_text(false);
+        // 0.42 기본은 고립된 `&` 에서 읽기를 멈춘다. 0.37 처럼 텍스트로 넘겨 unescape() 에서 걸러 한다.
+        cfg.allow_dangling_amp = true;
+    }
     let mut buf = Vec::new();
     let mut cur_kind: u8 = 0; // 1 = id, 2 = name
     let mut xml_ids: Vec<String> = Vec::new();
     let mut xml_names: Vec<String> = Vec::new();
+    let mut text_run = TextRun::new();
+
+    fn record_identity_text(
+        cur_kind: u8,
+        t: &str,
+        xml_ids: &mut Vec<String>,
+        xml_names: &mut Vec<String>,
+    ) {
+        let s = t.trim();
+        if !s.is_empty() {
+            if cur_kind == 1 {
+                xml_ids.push(s.to_string());
+            } else {
+                xml_names.push(norm(s));
+            }
+        }
+    }
+    fn flush_identity_run(
+        text_run: &mut TextRun,
+        cur_kind: u8,
+        xml_ids: &mut Vec<String>,
+        xml_names: &mut Vec<String>,
+    ) {
+        let Some(raw) = text_run.take() else {
+            return;
+        };
+        if cur_kind != 0 {
+            if let Ok(t) = xmltext::unescape(&raw) {
+                record_identity_text(cur_kind, &t, xml_ids, xml_names);
+            }
+        }
+    }
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(_) => {
+                // 0.37 처럼 오류 직전까지 읽은 텍스트는 반영한다.
+                flush_identity_run(&mut text_run, cur_kind, &mut xml_ids, &mut xml_names);
+                break;
+            }
+        };
+        if text_run.push_event(&ev) {
+            buf.clear();
+            continue;
+        }
+        // 마크업 경계: 직전 텍스트 덩어리(Text + GeneralRef)를 0.37 의 Event::Text 한 건처럼 처리한다.
+        flush_identity_run(&mut text_run, cur_kind, &mut xml_ids, &mut xml_names);
+        match ev {
+            Event::Start(e) => {
                 let n = e.name();
                 if STOP_TAGS.contains(&n.as_ref()) {
                     break;
@@ -854,32 +908,12 @@ fn xml_identity_score(bytes: &[u8], want_id: &str, want_name_norm: &str) -> u8 {
                     cur_kind = 0;
                 }
             }
-            Ok(Event::End(_)) => cur_kind = 0,
-            Ok(Event::Text(e)) if cur_kind != 0 => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim();
-                    if !s.is_empty() {
-                        if cur_kind == 1 {
-                            xml_ids.push(s.to_string());
-                        } else {
-                            xml_names.push(norm(s));
-                        }
-                    }
-                }
+            Event::End(_) => cur_kind = 0,
+            Event::CData(e) if cur_kind != 0 => {
+                let t: &str = e.as_ref();
+                record_identity_text(cur_kind, t, &mut xml_ids, &mut xml_names);
             }
-            Ok(Event::CData(e)) if cur_kind != 0 => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    let s = t.trim();
-                    if !s.is_empty() {
-                        if cur_kind == 1 {
-                            xml_ids.push(s.to_string());
-                        } else {
-                            xml_names.push(norm(s));
-                        }
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -972,32 +1006,76 @@ fn expiries(
         return (out, skips);
     };
     let mut reader = Reader::from_reader(bytes.as_slice());
-    reader.config_mut().trim_text(false);
+    {
+        let cfg = reader.config_mut();
+        cfg.trim_text(false);
+        // 0.42 기본은 고립된 `&` 에서 읽기를 멈춘다. 0.37 처럼 텍스트로 넘겨 unescape() 에서 걸러 한다.
+        cfg.allow_dangling_amp = true;
+    }
     let mut buf = Vec::new();
     let mut in_buchik = 0usize;
     let mut in_prom = false;
     let mut prom = String::new();
     let mut texts: Vec<String> = Vec::new();
+    let mut text_run = TextRun::new();
+
+    fn flush_expiry_run(
+        text_run: &mut TextRun,
+        in_buchik: usize,
+        in_prom: bool,
+        prom: &mut String,
+        texts: &mut Vec<String>,
+    ) {
+        let Some(raw) = text_run.take() else {
+            return;
+        };
+        if in_buchik == 0 {
+            return;
+        }
+        if let Ok(t) = xmltext::unescape(&raw) {
+            if in_prom {
+                prom.push_str(&t);
+            }
+            if !t.is_empty() {
+                texts.push(t);
+            }
+        }
+    }
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(_) => {
+                // 0.37 처럼 오류 직전까지 읽은 텍스트는 반영한다.
+                flush_expiry_run(&mut text_run, in_buchik, in_prom, &mut prom, &mut texts);
+                break;
+            }
+        };
+        // 부칙 밖 텍스트는 쓰지 않는다. 안에서는 Text + GeneralRef 를 마크업 경계까지 모은다.
+        if in_buchik > 0 && text_run.push_event(&ev) {
+            buf.clear();
+            continue;
+        }
+        // 마크업 경계: 직전 텍스트 덩어리(Text + GeneralRef)를 0.37 의 Event::Text 한 건처럼 처리한다.
+        flush_expiry_run(&mut text_run, in_buchik, in_prom, &mut prom, &mut texts);
+        match ev {
+            Event::Start(e) => {
                 let name = e.name();
-                if name.as_ref() == "부칙단위".as_bytes() {
+                if name.as_ref() == "부칙단위" {
                     in_buchik += 1;
                     if in_buchik == 1 {
                         prom.clear();
                         texts.clear();
                     }
-                } else if in_buchik > 0 && name.as_ref() == "부칙공포일".as_bytes() {
+                } else if in_buchik > 0 && name.as_ref() == "부칙공포일" {
                     in_prom = true;
                 }
             }
-            Ok(Event::End(e)) => {
+            Event::End(e) => {
                 let name = e.name();
-                if name.as_ref() == "부칙공포일".as_bytes() {
+                if name.as_ref() == "부칙공포일" {
                     in_prom = false;
-                } else if name.as_ref() == "부칙단위".as_bytes() && in_buchik > 0 {
+                } else if name.as_ref() == "부칙단위" && in_buchik > 0 {
                     in_buchik -= 1;
                     if in_buchik == 0 {
                         let prom_d: String = prom.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -1053,28 +1131,16 @@ fn expiries(
                     }
                 }
             }
-            Ok(Event::Text(e)) if in_buchik > 0 => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.into_owned();
-                    if in_prom {
-                        prom.push_str(&s);
-                    }
-                    if !s.is_empty() {
-                        texts.push(s);
-                    }
+            Event::CData(e) if in_buchik > 0 => {
+                let s: &str = e.as_ref();
+                if in_prom {
+                    prom.push_str(s);
+                }
+                if !s.is_empty() {
+                    texts.push(s.to_string());
                 }
             }
-            Ok(Event::CData(e)) if in_buchik > 0 => {
-                if let Ok(s) = std::str::from_utf8(e.as_ref()) {
-                    if in_prom {
-                        prom.push_str(s);
-                    }
-                    if !s.is_empty() {
-                        texts.push(s.to_string());
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -2243,6 +2309,66 @@ mod tests {
         ));
         assert_eq!(skips.amendment_dates, 3, "앞선 유효 날짜 뒤의 13월 개정일도 1건 센다");
         assert_eq!(skips.total(), 3);
+    }
+
+    #[test]
+    fn inv10_quick_xml_042_identity_score_handles_entities_and_space_boundaries() {
+        // 양성 대조(quick-xml 0.42 이행): 0.42 는 엔티티 참조(&amp; · &#49;)에서 텍스트를
+        // Text/GeneralRef 로 쪼개므로, 덩어리를 이어 해석해야 0.37 `unescape()` 와 같다.
+        // (이벤트마다 따로 trim 하면 "제 &amp; 1호" 가 "제"·"&"·"1호" 로 가른다.)
+        let xml = "<법령><법령ID>  &#49;23  </법령ID><법령명_한글>제 &amp; 1호</법령명_한글><조문/></법령>";
+        assert_eq!(
+            super::xml_identity_score(xml.as_bytes(), "123", &super::norm("제 & 1호")),
+            3,
+            "문자 참조 ID 와 엔티티가 낀 이름이 모두 맞아야 한다"
+        );
+        // 음성 대조: 0.37 처럼 미지 엔티티(&nbsp;)만 있는 이름 태그는 건너뛰므로 ID 만 맞다.
+        let xml_bad = "<법령><법령ID>123</법령ID><법령명_한글>제&nbsp;1호</법령명_한글><조문/></법령>";
+        assert_eq!(
+            super::xml_identity_score(xml_bad.as_bytes(), "123", &super::norm("제 1호")),
+            2,
+            "미지 엔티티 덩어리는 이름으로 채택하지 않는다"
+        );
+        // 음성 대조: 고립된 & 도 0.37 처럼 그 텍스트 덩어리만 건너뛰고 뒤의 태그를 계속 읽는다.
+        // (ID 태그를 뒤에 두어, 0.42 기본 UnclosedReference 로 읽기가 멈추는 회귀를 잡는다.)
+        let xml_amp = "<법령><법령명_한글>제 & 1호</법령명_한글><법령ID>123</법령ID><조문/></법령>";
+        assert_eq!(
+            super::xml_identity_score(xml_amp.as_bytes(), "123", &super::norm("제 1호")),
+            2
+        );
+    }
+
+    #[test]
+    fn inv10_quick_xml_042_expiries_restore_entity_split_text() {
+        // 양성 대조: 엔티티 참조(1&#50;월)로 쪼개진 만료 문구도 0.37 처럼 한 덩어리로 이어 읽는다.
+        // 음성 대조: 미지 엔티티(&nbsp;)가 섞인 덩어리는 0.37 `if let Ok` 처럼 통째로 건너뛴다.
+        let dir = std::env::temp_dir().join(format!("klaw_khours_qx042_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = "<법령><부칙>\
+<부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제1조의 개정규정은 2027년 1&#50;월 31일까지 효력을 가진다. &lt;시행&gt;</부칙내용></부칙단위>\
+<부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제2조의 개정규정은 2027년 12월&nbsp;31일까지 효력을 가진다.</부칙내용></부칙단위>\
+</부칙></법령>";
+        let path = dir.join("law.xml");
+        std::fs::write(&path, xml).unwrap();
+        let law = crate::law::law_of(
+            &format!(
+                r#"{{"id":"QX1","name":"시험법","kind":"법률","file":"{}","context":false,"articles":[]}}"#,
+                path.to_string_lossy()
+            ),
+            false,
+        );
+        let (out, skips) = super::expiries(&law, &std::collections::HashMap::new());
+        assert_eq!(
+            out.get(&(1000, 0)).map(|x| x.0.as_str()),
+            Some("20271231"),
+            "엔티티 참조로 쪼개진 만료일 복원: {out:?}"
+        );
+        assert!(
+            !out.contains_key(&(2000, 0)),
+            "미지 엔티티 덩어리는 건너뛰어야 한다: {out:?}"
+        );
+        assert_eq!(skips.total(), 0, "{skips:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
