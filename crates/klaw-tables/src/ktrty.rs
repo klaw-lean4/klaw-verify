@@ -6,6 +6,7 @@
 //!   표준 출력에 `{"faults": [...], "logs": [...], "treaties": {...}}` JSON 한 줄을 낸다.
 
 use crate::json::J;
+use crate::xmltext::{self, TextRun};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -144,11 +145,18 @@ pub struct Treaty {
 
 fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), String> {
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(false);
+    {
+        let cfg = reader.config_mut();
+        cfg.trim_text(false);
+        // 0.42 는 기본으로 고립된 `&`(UnclosedReference)에서 읽기를 멈춘다. 0.37 은
+        // 텍스트로 넘겨 unescape() 에서 판정했으므로 같은 경로를 타게 둔다.
+        cfg.allow_dangling_amp = true;
+    }
     let mut buf = Vec::new();
     let mut root_tag = String::new();
     let mut stack: Vec<String> = Vec::new();
     let mut texts: HashMap<String, String> = HashMap::new();
+    let mut text_run = TextRun::new();
     let wanted = [
         "조약내용",
         "조약일련번호",
@@ -166,9 +174,27 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
     };
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+        let ev = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(e) => return Err(e.to_string()),
+        };
+        if text_run.push_event(&ev) {
+            buf.clear();
+            continue;
+        }
+        // 마크업 경계: 직전 텍스트 덩어리(Text + GeneralRef)를 0.37 의 Event::Text 한 건처럼 처리한다.
+        // `<조약내용>` 내부에 `<p>`/`<span>` 등 중첩 태그가 있어도 가장 가까운 대상 태그에 누적한다 (#562).
+        if let Some(raw) = text_run.take() {
+            if let Some(cur) = active_wanted(&stack) {
+                let t = xmltext::unescape(&raw)?;
+                if !t.trim().is_empty() {
+                    texts.entry(cur).or_default().push_str(&t);
+                }
+            }
+        }
+        match ev {
+            Event::Start(e) => {
+                let name = e.local_name().into_inner().to_string();
                 if root_tag.is_empty() {
                     root_tag = name.clone();
                 }
@@ -185,8 +211,8 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
                 }
                 stack.push(name);
             }
-            Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+            Event::Empty(e) => {
+                let name = e.local_name().into_inner().to_string();
                 if root_tag.is_empty() {
                     root_tag = name.clone();
                 }
@@ -199,28 +225,18 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
                     }
                 }
             }
-            Ok(Event::End(_)) => {
+            Event::End(_) => {
                 stack.pop();
             }
-            Ok(Event::Text(e)) => {
-                // `<조약내용>` 내부에 `<p>`/`<span>` 등 중첩 태그가 있어도 가장 가까운 대상 태그에 누적한다 (#562).
+            Event::CData(e) => {
                 if let Some(cur) = active_wanted(&stack) {
-                    let t = e.unescape().map_err(|err| err.to_string())?;
+                    let t: &str = e.as_ref();
                     if !t.trim().is_empty() {
-                        texts.entry(cur).or_default().push_str(&t);
+                        texts.entry(cur).or_default().push_str(t);
                     }
                 }
             }
-            Ok(Event::CData(e)) => {
-                if let Some(cur) = active_wanted(&stack) {
-                    let t = String::from_utf8_lossy(e.as_ref());
-                    if !t.trim().is_empty() {
-                        texts.entry(cur).or_default().push_str(&t);
-                    }
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(e.to_string()),
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
@@ -1104,6 +1120,52 @@ mod tests {
                 .ratified,
             ""
         );
+    }
+
+    #[test]
+    fn inv10_quick_xml_042_entity_unescape_matches_037_semantics() {
+        // 양성 대조(quick-xml 0.42 이행): 0.37 `BytesText::unescape()` 와 같은 규칙으로
+        // - 미리 정의된 엔티티(&lt; &gt; &amp; &quot; &apos;)와 10·16진수 문자 참조를 해석하고
+        // - 0.42 가 Text/GeneralRef 로 쪼갠 덩어리를 이어 붙여 엔티티 주변 공백을 보존하며
+        // - 겹쳐 쓴 &amp;lt; 는 한 번만 해석한다("&lt;", "<" 아님).
+        let xml = r#"<TrtyService>
+  <조약일련번호>501</조약일련번호>
+  <조약명_한글>대한민국 &amp; 시험국 &#65;&#x42; &quot;협정&quot; &apos;1&apos;</조약명_한글>
+  <조약번호>5101</조약번호>
+  <발효일자>20250101</발효일자>
+  <조약내용>[본문]
+제1조 목적
+본문 &lt;1&gt; &amp;lt; 유지 &lt; &gt; 공백보존
+제2조 정의
+본문2
+[/본문]</조약내용>
+</TrtyService>"#;
+        let t = parse_treaty_bytes(xml.as_bytes()).unwrap().unwrap();
+        assert_eq!(t.name, "대한민국 & 시험국 AB \"협정\" '1'");
+        assert_eq!(t.id, "501");
+        assert_eq!(t.n, 2, "조문 추출: {:?}", t.arts.keys().collect::<Vec<_>>());
+        assert_eq!(
+            t.arts.get(&1000).map(|s| s.as_str()),
+            Some("본문 <1> &lt; 유지 < > 공백보존"),
+            "엔티티 해석·단일 패스·공백 보존: {:?}",
+            t.arts
+        );
+        // &amp;nbsp; → "&nbsp;" → 공백 치환(기존 후처리 유지)
+        let xml_nbsp = r#"<TrtyService><조약일련번호>502</조약일련번호><조약내용>[본문]제1조 목적
+A &amp;nbsp; B[/본문]</조약내용></TrtyService>"#;
+        let t2 = parse_treaty_bytes(xml_nbsp.as_bytes()).unwrap().unwrap();
+        assert_eq!(t2.arts.get(&1000).map(|s| s.as_str()), Some("A   B"));
+
+        // 음성 대조: 0.37 처럼 미지 엔티티(&nbsp;)·미종결 & 는 대상 태그 안에서 오류다.
+        let bad_entity = r#"<TrtyService><조약명_한글>A&nbsp;B</조약명_한글></TrtyService>"#;
+        assert!(parse_treaty_bytes(bad_entity.as_bytes()).is_err());
+        let dangling = r#"<TrtyService><조약명_한글>A & B</조약명_한글></TrtyService>"#;
+        assert!(parse_treaty_bytes(dangling.as_bytes()).is_err());
+
+        // 음성 대조: 대상 태그 밖의 같은 문자열은 0.37 처럼 해석하지 않고 건너뛴다.
+        let outside = r#"<TrtyService><기타>A&nbsp;B &</기타><조약일련번호>7</조약일련번호></TrtyService>"#;
+        let t3 = parse_treaty_bytes(outside.as_bytes()).unwrap().unwrap();
+        assert_eq!(t3.id, "7");
     }
 
     #[test]

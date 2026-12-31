@@ -37,6 +37,7 @@ mod specs;
 mod subpass_cache;
 #[cfg(test)]
 mod subpass_deps;
+mod xmltext;
 
 use json::J;
 use law::{InputStats, Law, Line};
