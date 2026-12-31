@@ -44,6 +44,11 @@ lazy_rx!(dup_rx, pyre(r"(및|또는|그|이|의|을|를|에|는|은|등)\s+(및|
 lazy_rx!(quote_rx, r#""[^"]*"|“[^”]*”|「[^」]*」|‘[^’]*’|'[^']*'"#.to_string());
 // HEADING (units 의 조문 머리 지우기, count=1). `^` 는 문자열 처음만.
 lazy_rx!(heading_rx, pyre(r"\A\s*제\d+조(?:의\d+)?(?:\([^)]*\))?"));
+// 항 본문에만 남은 호 삭제 표지 (#20 잔여): 호 항목으로 쪼개지지 않은
+// `2. 삭제 <2024. 6. 1.>` 조각. 뒤 경계(다음 호 표지·줄 끝 등)는
+// para_body_deleted_items 가 손으로 본다: `삭제된`·`삭제한다`·
+// `삭제 사항은` 같은 산문은 자리 표지가 아니다.
+lazy_rx!(deleted_item_rx, r"(?:\A|[\s①-⑳])([0-9]{1,4})(?:의([0-9]{1,4}))?\.\s*삭제(?:\s*(?:<[^>\n]*>|\[[^\]\n]*\]|\([^)\n]*\)))*".to_string());
 
 const SIG_DAYS: [i64; 12] = [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const CIRC_NO: [&str; 20] = [
@@ -250,6 +255,51 @@ fn f0(n: &Code) -> String {
     }
 }
 
+/// 항 본문에만 남은 호 삭제 표지의 번호들 (#20 잔여).
+///
+/// 삭제된 호가 호 항목으로 쪼개지지 않고 항 본문에만 `2. 삭제` 로
+/// 남아 있으면 items 번호열에는 그 자리가 없어 itemJump 로 오탐된다.
+/// 표지 뒤가 다음 호 표지(`3.`·`3의2.`)·항 표지·줄 끝·본문 끝일
+/// 때만 자리 표지로 센다. `2의2. 삭제` 는 제2호 자리가 아니므로
+/// 빼고, 산문 속 삭제 언급(`제2호를 삭제한다`, `2. 삭제된 사항`)도
+/// 뒤 경계에서 걸러진다.
+fn para_body_deleted_items(text: &str) -> Vec<Code> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos <= text.len() {
+        let Some(c) = deleted_item_rx().captures_at(text, pos) else { break };
+        let m = c.get(0).unwrap();
+        let rest = text[m.end()..].trim_start_matches([' ', '\t', '\r']);
+        let next_marker = {
+            let digits = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
+            let after_digits = &rest[digits..];
+            let after_sub = if digits > 0 && after_digits.starts_with('의') {
+                let sub = &after_digits['의'.len_utf8()..];
+                let sub_digits = sub.chars().take_while(|ch| ch.is_ascii_digit()).count();
+                if sub_digits > 0 { &sub[sub_digits..] } else { after_digits }
+            } else {
+                after_digits
+            };
+            (digits > 0 && after_sub.starts_with('.'))
+                || rest.chars().next().is_some_and(|ch| ('①'..='⑳').contains(&ch))
+        };
+        let terminated = rest.is_empty()
+            || rest.starts_with('\n')
+            || rest.starts_with([',', ';'])
+            || next_marker;
+        if terminated && c.get(2).is_none() {
+            if let Ok(no) = c[1].parse::<i64>() {
+                if no > 0 {
+                    out.push(Code::S(no));
+                }
+            }
+        }
+        // 거른 조각 뒤에 진짜 표지가 겹쳐 있을 수 있어 한 글자만 전진한다
+        pos = if terminated { m.end() } else { next_pos(text, m.start()) };
+    }
+    out
+}
+
 /// 신호 계산에 쓰는 법령 본문 (compact_law 가 버리기 전에 넘겨준다)
 pub struct SArt<'a> {
     pub code: Code,
@@ -446,7 +496,7 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                 continue;
             }
             // 삭제된 호 번호도 자리 표지라 포함한다(#20).
-            let bases: Vec<Code> = p
+            let mut bases: Vec<Code> = p
                 .items
                 .iter()
                 .filter(|(n, _, _)| n.nz())
@@ -455,6 +505,18 @@ pub fn signal_faults(id: &str, name: &str, arts: &[SArt], add_signals: &Value) -
                     (r == 0).then(|| Code::from_dec(&q))
                 })
                 .collect();
+            // 호 항목으로 쪼개지지 않고 항 본문에만 남은 삭제 표지도
+            // 자리 표지다(#20 잔여). 이미 번호열에 있는 번호는 중복으로
+            // 세지 않고, 현행 번호열 범위 밖 표지는 다른 열거일 수 있어
+            // 빈자리만 메운다.
+            if let Some(max) = bases.iter().max().cloned() {
+                for no in para_body_deleted_items(p.text) {
+                    if no <= max && !bases.contains(&no) {
+                        let at = bases.iter().position(|b| b > &no).unwrap_or(bases.len());
+                        bases.insert(at, no);
+                    }
+                }
+            }
             if let Some((g0, g1)) = first_gap(&bases) {
                 let where_ = artlabel(&a.code) + &if p.no.nz() { format!(" 제{}항", p.no) } else { String::new() };
                 let mut o = base("itemJump");
@@ -548,6 +610,57 @@ mod tests {
         let jump: Vec<_> = out.iter().filter(|s| s["kind"] == "itemJump").collect();
         assert_eq!(jump.len(), 1, "{out:?}");
         assert_eq!(jump[0]["numbers"], serde_json::json!([1, 2, 2, 3]));
+    }
+    /// #20 잔여: 호 삭제 표지가 호 항목으로 쪼개지지 않고 항 본문에만
+    /// 남아 있어도(`1. 첫째 2. 삭제 3. 셋째`, items=[1,3]) 그 번호는
+    /// 자리 표지라 itemJump 로 오탐하면 안 된다.
+    #[test]
+    fn issue_20_para_body_deleted_item_occupies_jump_slot() {
+        let art = |text: &'static str, last_item: i64| SArt {
+            code: Code::S(1000), deleted: false, no_sem: false, text: "",
+            paras: vec![SPara { no: Code::S(1), deleted: false, text, items: vec![
+                (Code::S(1000), String::new(), false),
+                (Code::S(last_item), String::new(), false),
+            ] }],
+        };
+        let jump_numbers = |a: &SArt| {
+            let out = signal_faults("L", "시험법", std::slice::from_ref(a), &Value::Null).unwrap();
+            out.iter().filter(|s| s["kind"] == "itemJump")
+                .map(|s| s["numbers"].clone()).collect::<Vec<_>>()
+        };
+        // 음성: 항 본문의 `2. 삭제` 가 빈자리를 차지한다 (날짜 괄호 유무 모두)
+        assert!(jump_numbers(&art("① 다음 각 호와 같다. 1. 첫째 2. 삭제 <2024. 6. 1.> 3. 셋째", 3000)).is_empty());
+        assert!(jump_numbers(&art("① 다음 각 호와 같다.\n1. 첫째\n2. 삭제\n3. 셋째", 3000)).is_empty());
+        // 음성: 삭제 표지가 이미 호 항목으로도 있으면 중복으로 세지 않는다
+        let mut dup = art("① 1. 첫째 2. 삭제 3. 셋째", 3000);
+        dup.paras[0].items.insert(1, (Code::S(2000), String::new(), true));
+        assert!(jump_numbers(&dup).is_empty());
+        // 음성: 삭제 표지가 여럿이어도 모두 자리를 차지한다
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제 3. 삭제 <2024. 6. 1.> 4. 넷째", 4000)).is_empty());
+        // 음성: 첫 호 삭제 표지가 항 본문에만 있어도 시작 빈자리가 아니다
+        let mut first = art("① 1. 삭제 <2024. 6. 1.> 2. 둘째 3. 셋째", 3000);
+        first.paras[0].items[0] = (Code::S(2000), String::new(), false);
+        assert!(jump_numbers(&first).is_empty());
+        // 양성 대조: 삭제 자리 뒤가 실제로 비면 numbers 에 삭제 번호를 넣어 낸다
+        assert_eq!(
+            jump_numbers(&art("① 1. 첫째 2. 삭제 <2024. 6. 1.> 4. 넷째", 4000)),
+            vec![serde_json::json!([1, 2, 4])]
+        );
+        // 양성 대조: 삭제 표지가 없으면 종전대로 [1,3] 건너뜀이다
+        assert_eq!(
+            jump_numbers(&art("① 다음 각 호와 같다.", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
+        // 양성 대조: 산문 속 삭제 언급은 자리 표지가 아니다
+        assert_eq!(
+            jump_numbers(&art("① 제2호를 삭제한다. 2. 삭제된 사항은 종전 규정에 따른다.", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
+        // 양성 대조: `2의2. 삭제` 는 제2호 자리가 아니다
+        assert_eq!(
+            jump_numbers(&art("① 1. 첫째 2의2. 삭제 3. 셋째", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
     }
     #[test]
     fn basic() {
