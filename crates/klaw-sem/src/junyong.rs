@@ -317,6 +317,14 @@ impl JunyongStats {
     }
 }
 
+/// 준용 간선 중복 제거 키 — 치환쌍을 정렬된 `{앞 값: 뒤 값}` JSON 으로 만든다.
+///
+/// - 앞 값(패턴)만 가운뎃점 변이를 정규화한다(`sub_str` 매칭과 같은 규칙, #19). 뒤 값은 실제 치환이
+///   글자 그대로 출력하므로 정규화하지 않는다 (#633).
+/// - 가드는 뒤 값이 아니라 앞 값 기준이다: 빈 패턴 쌍은 `Subst::new` 처럼 키에서 빠지고, 앞 값이
+///   비어 있지 않으면 뒤 값이 빈 글 `""` 여도 키에 남는다.
+/// - 앞·뒤 값이 없거나 글이 아니면 빈 글 `""` 로 본다(`edges_reported` 는 먼저 `check_subs` 로 거른다).
+/// - 같은 패턴 쌍이 둘이면 `BTreeMap::insert` 가 뒤에 들어온 값으로 덮어쓴다(마지막 쌍이 남는다).
 fn canonical_subs_key(subs: Option<&Value>) -> R<String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(arr) = subs.and_then(|v| v.as_array()) {
@@ -374,6 +382,8 @@ pub fn edges_reported(junyong: &[Value], byid: &HashSet<String>) -> R<(Vec<Value
         dst_mok: i64,
         subs_key: String,
     }
+    // 같은 EdgeKey(`subs_key` 포함) 간선이 겹치면 `BTreeMap::insert` 가 뒤에 들어온 값으로 덮어쓴다 —
+    // 입력 순서상 마지막 간선이 남는다 (#19 후속, issue_19_dedup_keeps_last_edge_on_duplicate_key 로 고정).
     let mut edges: BTreeMap<EdgeKey, &Value> = BTreeMap::new();
     for j in junyong {
         if !(truthy(j.get("subs")) && truthy(j.get("dst"))) {
@@ -1602,6 +1612,42 @@ mod tests {
         assert!(audit_text.contains("\"replaced\": \"시장ㆍ군수\""), "ㆍ 치환 감사 기록 누락: {audit_text}");
         assert!(audit_text.contains("\"replaced\": \"시장·군수\""), "· 치환 감사 기록 누락: {audit_text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #19 후속(qwen #39930 비차단 1·2): `canonical_subs_key` 의 가드는 뒤 값이 아니라 앞 값 기준이고,
+    /// 없거나 글이 아닌 앞·뒤 값의 기본값은 빈 글 `""` 다. 기존 PR 시험은 모두 비어 있지 않은
+    /// 앞·뒤 값만 써서 이 두 분기를 못 잡았다.
+    #[test]
+    fn issue_19_canonical_subs_key_guard_and_default_branches() {
+        let key = |subs: Value| canonical_subs_key(Some(&subs)).unwrap();
+        // 가드(!x.is_empty())가 앞 값 기준임을 고정: 빈 패턴 쌍은 빠지고, 빈 치환문 쌍은 남는다.
+        assert_eq!(key(json!([["", "시장"]])), "{}", "빈 패턴 쌍은 키에서 빠져야 함");
+        assert_eq!(key(json!([["위원장", ""]])), r#"{"위원장":""}"#, "빈 치환문 쌍은 키에 남아야 함");
+        // 앞 값·뒤 값이 null 이면 빈 글로 본다.
+        assert_eq!(key(json!([[null, "시장"]])), "{}", "앞 값 기본값은 빈 글(빈 패턴이라 빠짐)");
+        assert_eq!(key(json!([["위원장", null]])), r#"{"위원장":""}"#, "뒤 값 기본값은 빈 글");
+        // 빈 목록·None.
+        assert_eq!(key(json!([])), "{}");
+        assert_eq!(canonical_subs_key(None).unwrap(), "{}");
+        // 빈 패턴 쌍만 다른 두 간선은 같은 키라 실제로 1건으로 접힌다.
+        let e1 = edge(json!({"subs": [["", "시장"]]}));
+        let e2 = edge(json!({"subs": [["", ""]]}));
+        let folded = edges(&[e1, e2], &byid()).unwrap();
+        assert_eq!(folded.len(), 1, "빈 패턴 쌍만 다른 간선은 같은 키로 접혀야 함: {folded:?}");
+    }
+
+    /// #19 후속(qwen #39930 비차단 3): 같은 dedup 키(`EdgeKey`) 간선 둘이면 `BTreeMap::insert` 가
+    /// 덮어써 입력 순서상 마지막 간선이 남는다. 이 순서 의존을 양방향으로 회귀 고정한다.
+    #[test]
+    fn issue_19_dedup_keeps_last_edge_on_duplicate_key() {
+        let p1 = edge(json!({"subs": [["시ㆍ도지사", "시장"], ["위원장", "시장"]]}));
+        let p2 = edge(json!({"subs": [["위원장", "시장"], ["시·도지사", "시장"]]}));
+        let kept = edges(&[p1.clone(), p2.clone()], &byid()).unwrap();
+        assert_eq!(kept.len(), 1, "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 접혀야 함: {kept:?}");
+        assert_eq!(kept[0], p2, "같은 dedup 키면 입력 순서상 마지막 간선이 남아야 함");
+        let kept_rev = edges(&[p2, p1.clone()], &byid()).unwrap();
+        assert_eq!(kept_rev.len(), 1);
+        assert_eq!(kept_rev[0], p1, "순서를 뒤집으면 마지막이 된 p1 이 남아야 함");
     }
 
     #[test]
