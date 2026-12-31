@@ -2684,6 +2684,10 @@ pub struct RefOut {
     pub recv: Option<(String, String, Code)>,
     /// 준용 간선 `(src, src_art, src_para) → (dst, dst_art, dst_para)` (요청했을 때만)
     pub jun: Option<(Node, Node)>,
+    /// 인용 대상 범위 게이트가 `byname` 에서 조회한 정규화 법령명 목록.
+    /// 간선 캐시 증인(`alt_states`)에 함께 기록해야 법령 추가·삭제·개명으로
+    /// 게이트 판정이 바뀌어도 낡은 캐시를 재사용하지 않는다(과소무효화 금지).
+    pub byname_probes: Vec<String>,
 }
 
 pub fn jun_nodes(r: &Obj) -> R<(Node, Node)> {
@@ -2725,44 +2729,295 @@ pub enum DelegOutcome {
 }
 
 
-/// `제<숫자>조` 토큰이 시작하는 바이트 위치. 없으면 None.
-fn first_article_token(quote: &str) -> Option<usize> {
-    for (i, c) in quote.char_indices() {
-        if c != '제' {
-            continue;
-        }
-        let rest = quote[i + c.len_utf8()..].trim_start();
-        if rest.chars().next().is_some_and(|d| d.is_ascii_digit()) {
-            return Some(i);
+/// `제<숫자>조(의<숫자>)?` 토큰을 `pos`(=`제` 위치)에서 읽는다.
+/// `(조 번호(선행 0 제거), 가지 번호, 토큰 끝 바이트 위치)`.
+fn parse_article_token(quote: &str, pos: usize) -> Option<(String, i64, usize)> {
+    let rest = quote[pos..].strip_prefix('제')?;
+    let rest = rest.trim_start();
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let no = &rest[..digits_len];
+    let after_no = rest[digits_len..].trim_start();
+    let after_jo = after_no.strip_prefix('조')?;
+    let mut end = quote.len() - after_jo.len();
+    let mut branch = 0i64;
+    // `제99조의2` 가지 번호. `제99조의 규정` 처럼 뒤에 숫자가 없으면 가지가 아니다.
+    if let Some(after_ui) = after_jo.trim_start().strip_prefix('의') {
+        let after_ui = after_ui.trim_start();
+        let blen = after_ui.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if blen > 0 {
+            branch = after_ui[..blen].parse().unwrap_or(i64::MAX);
+            end = quote.len() - after_ui[blen..].len();
         }
     }
-    None
+    let no = no.trim_start_matches('0');
+    Some((
+        if no.is_empty() { "0".into() } else { no.into() },
+        branch,
+        end,
+    ))
 }
 
-/// `법 제99조`·`영제99조` 처럼 지시어 바로 뒤에 조 토큰이 오는지 본다.
-/// 지시어 앞은 시작이거나 공백·여는 괄호여야 한다(법령명의 일부인 `법` 제외).
-fn has_deictic_article(quote: &str, words: &[&str]) -> bool {
-    for word in words {
-        for (i, _) in quote.match_indices(word) {
-            let before_ok = i == 0
-                || quote[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_whitespace() || c == '(' || c == '「');
-            if !before_ok {
-                continue;
+/// 첫 `제<숫자>조` 토큰이 시작하는 바이트 위치. 없으면 None.
+/// `제1항` 같은 하위 단위는 조 토큰이 아니다.
+fn first_article_token(quote: &str) -> Option<usize> {
+    quote
+        .match_indices('제')
+        .map(|(i, _)| i)
+        .find(|&i| parse_article_token(quote, i).is_some())
+}
+
+fn skip_spaces(quote: &str, mut pos: usize) -> usize {
+    while pos < quote.len() {
+        let c = quote[pos..].chars().next().unwrap();
+        if !c.is_whitespace() {
+            break;
+        }
+        pos += c.len_utf8();
+    }
+    pos
+}
+
+/// 조 뒤에 붙는 하위 단위(`제1항`·`제2호의3`·`가목`·`본문` 등) 토큰 끝 위치.
+fn parse_subunit_token(quote: &str, pos: usize) -> Option<usize> {
+    let rest = &quote[pos..];
+    for word in ["각호", "각목", "본문", "단서", "전단", "후단"] {
+        if rest.starts_with(word) {
+            return Some(pos + word.len());
+        }
+    }
+    // 목: 가나다…목
+    let mut chars = rest.chars();
+    if let (Some(c), Some('목')) = (chars.next(), chars.next()) {
+        if GANADA.contains(&c.to_string().as_str()) {
+            return Some(pos + c.len_utf8() + '목'.len_utf8());
+        }
+    }
+    let after_je = rest.strip_prefix('제')?.trim_start();
+    let digits_len = after_je.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let after_no = after_je[digits_len..].trim_start();
+    let unit = after_no.chars().next()?;
+    if unit != '항' && unit != '호' {
+        return None;
+    }
+    let mut end = quote.len() - after_no[unit.len_utf8()..].len();
+    if unit == '호' {
+        if let Some(after_ui) = quote[end..].trim_start().strip_prefix('의') {
+            let after_ui = after_ui.trim_start();
+            let blen = after_ui.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if blen > 0 {
+                end = quote.len() - after_ui[blen..].len();
             }
-            let rest = quote[i + word.len()..].trim_start();
-            if let Some(after) = rest.strip_prefix('제') {
-                if after
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .is_some_and(|d| d.is_ascii_digit())
-                {
-                    return true;
+        }
+    }
+    Some(end)
+}
+
+/// 앵커(타법명·지시어) 뒤 조 번호 사슬이 `dst_art` 에 닿는가.
+///
+/// `quote` 는 인용 주변 ±30자 창이라 이웃 인용의 타법명·조 번호가 섞여 있다.
+/// 창 전체를 스캔하면 `제99조 및 「타법」 제1조` 처럼 이웃 인용이 자법
+/// dangling 을 억제하는 누수가 생긴다. 그래서 앵커 바로 뒤에서 시작해
+/// 열거 접속사(`및`·`또는`·`,`·`내지`·`부터 … 까지` 등)로 이어지는 조
+/// 사슬만 따라가고, 그 사슬 안에 `dst_art` 가 있을 때만 닿은 것으로 본다.
+/// `이 법`·자법명 같은 리셋이나 다른 앵커가 끼면 사슬은 거기서 끊긴다
+/// (접속사 뒤에 조/하위 단위 토큰이 오지 않으므로).
+///
+/// `allow_gap_words`: 「타법명」 뒤 `의`·`에 따른`·`(이하 …)` 같은 짧은
+/// 연결 표현을 허용한다. 지시어·괄호 없는 접두는 조 토큰이 바로 와야 한다.
+fn article_chain_reaches(
+    quote: &str,
+    anchor_end: usize,
+    dst_art: &Code,
+    allow_gap_words: bool,
+) -> bool {
+    if !dst_art.nz() {
+        return false;
+    }
+    // 앵커와 첫 조 토큰 사이 간격 검증: 다른 절·앵커가 끼면 사슬이 아니다.
+    let Some(first_rel) = quote[anchor_end..]
+        .match_indices('제')
+        .map(|(i, _)| anchor_end + i)
+        .find(|&i| parse_article_token(quote, i).is_some())
+    else {
+        return false;
+    };
+    let gap = &quote[anchor_end..first_rel];
+    if allow_gap_words {
+        // `(이하 "…"이라 한다)` 같은 괄호 설명은 건너뛴다.
+        let mut cleaned = String::new();
+        let mut depth = 0usize;
+        for c in gap.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => cleaned.push(c),
+                _ => {}
+            }
+        }
+        if depth != 0
+            || !matches!(
+                norm(&cleaned).as_str(),
+                "" | "의" | "에" | "에서" | "에서의" | "에따른" | "에따라" | "에의한"
+                    | "에의하여" | "에의거한" | "의규정" | "중" | "상"
+            )
+        {
+            return false;
+        }
+    } else if !gap.chars().all(|c| c.is_whitespace()) {
+        return false;
+    }
+
+    let (dst_no, dst_branch) = dst_art.divmod1000();
+    let dst_code = dst_art.small().map(i128::from);
+    let code_of = |no: &str, branch: i64| -> Option<i128> {
+        if no.len() > 15 {
+            return None;
+        }
+        no.parse::<i128>().ok().map(|n| n * 1000 + i128::from(branch))
+    };
+
+    // 사슬 항목: 조 토큰 또는 하위 단위 토큰(`제1조 및 제2항 및 제3조`).
+    enum Item {
+        Art(String, i64, usize),
+        Sub(usize),
+    }
+    let parse_item = |pos: usize| -> Option<Item> {
+        if let Some((no, branch, end)) = parse_article_token(quote, pos) {
+            return Some(Item::Art(no, branch, end));
+        }
+        parse_subunit_token(quote, pos).map(Item::Sub)
+    };
+
+    let mut item = match parse_item(first_rel) {
+        Some(it) => it,
+        None => return false,
+    };
+    let mut prev_art: Option<(String, i64)> = None;
+    let mut pending_range = false;
+    loop {
+        let (cur_art, mut pos) = match item {
+            Item::Art(no, branch, end) => (Some((no, branch)), end),
+            Item::Sub(end) => (None, end),
+        };
+        if let Some((no, branch)) = &cur_art {
+            if *no == dst_no && *branch == dst_branch {
+                return true;
+            }
+            if pending_range {
+                if let (Some((pno, pbranch)), Some(dst), Some(lo), Some(hi)) = (
+                    &prev_art,
+                    dst_code,
+                    prev_art.as_ref().and_then(|(n, b)| code_of(n, *b)),
+                    code_of(no, *branch),
+                ) {
+                    let _ = (pno, pbranch);
+                    if lo <= dst && dst <= hi {
+                        return true;
+                    }
                 }
             }
+            prev_art = cur_art.clone();
+            pending_range = false;
+        }
+        // 하위 단위 접미사(`제1조제2항제3호가목`·`본문`)를 건너뛴다.
+        loop {
+            let p = skip_spaces(quote, pos);
+            match parse_subunit_token(quote, p) {
+                Some(end) => pos = end,
+                None => {
+                    pos = p;
+                    break;
+                }
+            }
+        }
+        if quote[pos..].starts_with("까지") {
+            pos = skip_spaces(quote, pos + "까지".len());
+        }
+        // 열거 접속사. 긴 것부터 맞춘다(`이나` 가 `나` 보다 먼저).
+        const CONNECTORS: &[(&str, bool)] = &[
+            ("또는", false),
+            ("이나", false),
+            ("내지", true),
+            ("부터", true),
+            ("에서", true),
+            ("및", false),
+            ("와", false),
+            ("과", false),
+            ("나", false),
+            (",", false),
+            ("·", false),
+            ("ㆍ", false),
+            ("~", true),
+            ("∼", true),
+            ("～", true),
+            ("–", true),
+            ("—", true),
+            ("-", true),
+        ];
+        let Some((conn, is_range)) = CONNECTORS
+            .iter()
+            .find(|(c, _)| quote[pos..].starts_with(c))
+            .map(|(c, r)| (*c, *r))
+        else {
+            return false;
+        };
+        let next_pos = skip_spaces(quote, pos + conn.len());
+        // 접속사 뒤에 조/하위 단위가 바로 오지 않으면 사슬이 끊긴 것이다.
+        // (`「타법」 제1조에 따라 이 법 제99조` 의 `이 법` 리셋이 여기 걸린다.)
+        match parse_item(next_pos) {
+            Some(next) => {
+                pending_range = pending_range || is_range;
+                item = next;
+            }
+            None => return false,
+        }
+    }
+}
+
+/// 자칭 지시어: 인용 대상이 아니라 출처 법령 자신을 가리킨다.
+/// `본법`·`본령`·`이령`·`같은령` 을 빼먹으면 `령` 으로 끝나는 법령명으로
+/// 오판해 자법 dangling 을 억제한다.
+fn is_self_ref_name(norm_name: &str) -> bool {
+    matches!(
+        norm_name,
+        "이법" | "같은법" | "동법" | "본법" | "해당법" | "이영" | "같은영" | "동영" | "본영"
+            | "해당영" | "동령" | "이령"
+            | "같은령" | "본령" | "해당령" | "이규칙" | "같은규칙" | "동규칙" | "본규칙"
+            | "해당규칙" | "이조례" | "같은조례" | "동조례" | "본조례" | "해당조례" | "이법령"
+            | "같은법령" | "본법령"
+    )
+}
+
+/// 법령명처럼 생겼지만 일반어·총칭인 말. `「방법」`·`「관계 법령」`·
+/// `「대통령령」` 같은 표현은 특정 타법을 지목하지 않으므로 억제 근거가 아니다.
+fn is_generic_law_word(norm_name: &str) -> bool {
+    matches!(
+        norm_name,
+        "법" | "령" | "영" | "규칙" | "조례" | "법령" | "법률" | "관계법령" | "관련법령"
+            | "해당법령" | "대통령령" | "총리령" | "부령" | "시행령" | "시행규칙" | "방법"
+            | "수법" | "기법" | "용법" | "문법" | "해법" | "행정규칙" | "자치조례"
+    )
+}
+
+/// 별칭이 해소된 대상의 줄임말인가 (`개인정보법` → `개인정보 보호법`).
+/// 같은 접미사(법/령/규칙/조례)를 갖고 별칭 어간이 대상 어간의 접두이면
+/// 대상 자신을 가리키는 것으로 본다. 알려진 다른 법령명인 경우는 호출자가
+/// 먼저 걸러낸다.
+fn is_alias_of_dst(norm_name: &str, dst_norm: &str) -> bool {
+    for suffix in ["규칙", "조례", "법", "령"] {
+        if let (Some(stem), Some(dst_stem)) = (
+            norm_name.strip_suffix(suffix),
+            dst_norm.strip_suffix(suffix),
+        ) {
+            return stem.chars().count() >= 2
+                && dst_stem.len() > stem.len()
+                && dst_stem.starts_with(stem);
         }
     }
     false
@@ -3021,63 +3276,141 @@ impl Checker {
         Ok(Some(f))
     }
 
-    /// 인용 대상 범위 게이트: `quote` 에 타법명이 명시됐거나 하위법령의 법/영 지시
-    /// 인용인데 대상이 그 법령으로 해소되지 않았으면 자법 dangling 으로 단정하지 않는다.
-    /// 열거 인용(`「타법」 제1조 및 제2조`)의 뒤 항목이나 모법/시행령 지시가 자법으로
-    /// 오해소된 경우를 결함으로 내면 오탐이므로 검증 불가로 돌린다.
-    fn citation_scope_unverifiable(&self, r: &Obj, src: &Law, dst: &Law) -> Option<&'static str> {
+    /// 인용 대상 범위 게이트: 타법명이 명시됐거나 하위법령의 법/영/조례 지시
+    /// 인용인데 대상이 그 법령으로 해소되지 않았으면 자법 dangling 으로
+    /// 단정하지 않는다. 단, 억제는 앵커 뒤 조 번호 사슬이 `dst_art` 에
+    /// 닿을 때만 한다(`article_chain_reaches`). `quote` 창 안 이웃 인용의
+    /// 타법명만 보고 억제하면 진짜 dangling 이 새어 나간다.
+    ///
+    /// `byname` 조회한 정규화 이름은 전부 `probes` 에 기록한다. 간선 캐시
+    /// 증인에 실리지 않으면 법령 추가·삭제·개명으로 판정이 바뀌어도 낡은
+    /// 캐시가 재사용되는 과소무효화가 된다.
+    fn citation_scope_unverifiable(
+        &self,
+        r: &Obj,
+        src: &Law,
+        dst: &Law,
+        dst_art: &Code,
+        probes: &mut Vec<String>,
+    ) -> Option<&'static str> {
         let quote = r.get("quote").and_then(|v| v.as_str())?;
-        if quote.is_empty() {
+        if quote.is_empty() || !dst_art.nz() {
             return None;
         }
         let dst_norm = norm(&dst.name);
-        // 1) 「타법명」 명시 인용: 인용된 이름이 해소된 대상과 다르면 오해소다.
+        let src_norm = norm(&src.name);
+        let probe = |probes: &mut Vec<String>, name: &str| {
+            if !probes.iter().any(|p| p == name) {
+                probes.push(name.to_string());
+            }
+        };
+        // 1) 「타법명」 명시 인용: 이름이 해소된 대상과 다르고, 그 이름 뒤
+        //    조 사슬이 dst_art 에 닿으면 오해소다. 자칭·일반어·총칭·대상
+        //    별칭은 타법 지목이 아니므로 조회 없이 제외한다.
         for qc in add_quoted_law_rx().captures_iter(quote) {
             let qname = norm(qc.get(1).unwrap().as_str());
-            if qname.is_empty() || qname == dst_norm {
+            if qname.is_empty()
+                || qname == dst_norm
+                || is_self_ref_name(&qname)
+                || is_generic_law_word(&qname)
+            {
                 continue;
             }
-            if matches!(
-                qname.as_str(),
-                "이법" | "같은법" | "동법" | "이영" | "같은영" | "동령" | "이규칙" | "같은규칙"
-                    | "이조례" | "같은조례"
-            ) {
-                continue;
-            }
-            let known_other = self
-                .byname
-                .get(&qname)
-                .is_some_and(|&i| self.laws[i].id != dst.id);
-            let law_like = qname.chars().count() >= 2
-                && ["법", "령", "규칙", "조례"]
-                    .iter()
-                    .any(|s| qname.ends_with(s));
-            if known_other || law_like {
+            probe(probes, &qname);
+            let known = self.byname.get(&qname).map(|&i| self.laws[i].id.as_str());
+            let other_explicit = match known {
+                Some(id) => id != dst.id,
+                None => {
+                    !is_alias_of_dst(&qname, &dst_norm)
+                        && qname.chars().count() >= 2
+                        && ["법", "령", "규칙", "조례"]
+                            .iter()
+                            .any(|s| qname.ends_with(s))
+                }
+            };
+            if other_explicit
+                && article_chain_reaches(quote, qc.get(0).unwrap().end(), dst_art, true)
+            {
                 return Some("otherLawExplicit");
             }
         }
-        // 2) 괄호 없는 타법명 접두: 조 토큰 앞부분(전체 또는 마지막 어절)이
-        //    알려진 다른 법령명이면 오해소다.
+        // 2) 괄호 없는 타법명 접두: 첫 조 토큰 앞부분이 알려진 다른
+        //    법령명이고 그 조 사슬이 dst_art 에 닿으면 오해소다.
         if let Some(pos) = first_article_token(quote) {
-            let prefix = quote[..pos].trim_end_matches([' ', '\t', '(', '「']);
-            let last_word = prefix.rsplit([' ', '\t']).next().unwrap_or("");
-            for cand in [norm(prefix), norm(last_word)] {
-                if cand.is_empty() || cand == dst_norm {
-                    continue;
-                }
-                if self
-                    .byname
-                    .get(&cand)
-                    .is_some_and(|&i| self.laws[i].id != dst.id)
+            let prefix_raw = &quote[..pos];
+            // 「…」 인용이 접두에 있으면 1) 이 이미 다뤘다.
+            if !prefix_raw.contains('「') {
+                let prefix = prefix_raw.trim_end_matches([' ', '\t', '(']);
+                let whole = norm(prefix);
+                // 전체 접두가 대상·출처·자칭·일반어이면 마지막 어절을 따로
+                // 검사하지 않는다. `개인정보 보호법` 의 `보호법` 처럼 대상
+                // 이름의 뒷부분이 다른 법령명과 겹쳐도 누수가 되면 안 된다.
+                if !whole.is_empty()
+                    && whole != dst_norm
+                    && whole != src_norm
+                    && !is_self_ref_name(&whole)
+                    && !is_generic_law_word(&whole)
+                    && !is_alias_of_dst(&whole, &dst_norm)
                 {
-                    return Some("otherLawExplicit");
+                    probe(probes, &whole);
+                    match self.byname.get(&whole) {
+                        Some(&i) => {
+                            // 전체 접두가 알려진 법령명이면 그것으로 확정하고
+                            // 마지막 어절은 보지 않는다.
+                            if self.laws[i].id != dst.id
+                                && article_chain_reaches(quote, pos, dst_art, false)
+                            {
+                                return Some("otherLawExplicit");
+                            }
+                        }
+                        None => {
+                            // `…에 따라 나시험법 제99조` 처럼 앞말이 붙은 경우
+                            // 마지막 어절(조사 제거형 포함)을 본다.
+                            let last_word =
+                                prefix.rsplit([' ', '\t']).next().unwrap_or("");
+                            let last_norm = norm(last_word);
+                            let mut cands = vec![last_norm.clone()];
+                            for particle in ["에서", "으로", "의", "에", "을", "를", "은", "는", "로"]
+                            {
+                                if let Some(stripped) = last_norm.strip_suffix(particle) {
+                                    if stripped.chars().count() >= 2 {
+                                        cands.push(stripped.to_string());
+                                    }
+                                    break;
+                                }
+                            }
+                            for cand in cands {
+                                if cand.is_empty()
+                                    || cand == whole
+                                    || cand == dst_norm
+                                    || cand == src_norm
+                                    || is_self_ref_name(&cand)
+                                    || is_generic_law_word(&cand)
+                                    || is_alias_of_dst(&cand, &dst_norm)
+                                {
+                                    continue;
+                                }
+                                probe(probes, &cand);
+                                if self
+                                    .byname
+                                    .get(&cand)
+                                    .is_some_and(|&i| self.laws[i].id != dst.id)
+                                    && article_chain_reaches(quote, pos, dst_art, false)
+                                {
+                                    return Some("otherLawExplicit");
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        // 3) 하위법령의 법/영/조례 지시 인용이 자법으로 해소됐으면 모법령 인용의
-        //    오해소다. 시행령의 `영` 은 자칭일 수 있어 시행규칙에서만 지시로 본다.
+        // 3) 하위법령의 법/영/조례 지시 인용이 자법으로 해소됐으면 모법령
+        //    인용의 오해소다. 시행령의 `영` 은 자칭일 수 있어 시행규칙에서만
+        //    지시로 본다. 지시어 앞은 시작이거나 공백·여는 괄호여야 한다
+        //    (법령명의 일부인 `법` 제외). 지시어 뒤 조 사슬이 dst_art 에
+        //    닿을 때만 억제한다.
         if dst.id == src.id {
-            let src_norm = norm(&src.name);
             let is_rule = src_norm.ends_with("시행규칙");
             let is_decree = src_norm.ends_with("시행령");
             if is_rule || is_decree {
@@ -3086,8 +3419,18 @@ impl Checker {
                 } else {
                     &["법"]
                 };
-                if has_deictic_article(quote, words) {
-                    return Some("parentLawDeictic");
+                for word in words {
+                    for (i, _) in quote.match_indices(word) {
+                        let before_ok = i == 0
+                            || quote[..i].chars().next_back().is_some_and(|c| {
+                                c.is_whitespace() || c == '(' || c == '「'
+                            });
+                        if before_ok
+                            && article_chain_reaches(quote, i + word.len(), dst_art, false)
+                        {
+                            return Some("parentLawDeictic");
+                        }
+                    }
                 }
             }
         }
@@ -3098,7 +3441,14 @@ impl Checker {
     /// 비법령 문서(`doc`)의 종류별 사유에 더해, 생산자가 현행 조로 단정할 수 없다고
     /// 표시한 `doubt` 는 일반 법령 인용에서도 효력이 있다 (#24). 출처 종류만으로
     /// 표시를 버리면 단정할 수 없는 인용이 A등급 결함으로 굳는다.
-    fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> R<Option<String>> {
+    fn doc_unverifiable(
+        &self,
+        r: &Obj,
+        di: usize,
+        w: &Want,
+        dst_art: &Code,
+        probes: &mut Vec<String>,
+    ) -> R<Option<String>> {
         let same_law = opt_flag(r, "same_law")?;
         let bare = opt_flag(r, "bare")?;
         let explicit = opt_flag(r, "explicit")?;
@@ -3111,7 +3461,7 @@ impl Checker {
         };
         let src = &self.laws[si];
         let dst = &self.laws[di];
-        if let Some(why) = self.citation_scope_unverifiable(r, src, dst) {
+        if let Some(why) = self.citation_scope_unverifiable(r, src, dst, dst_art, probes) {
             return Ok(Some(why.into()));
         }
         let Some(k) = src.doc.as_deref() else {
@@ -3215,6 +3565,7 @@ impl Checker {
             ok: false,
             recv: None,
             jun: None,
+            byname_probes: Vec::new(),
         };
         let finish = |r: &mut Obj, mut out: RefOut| -> R<RefOut> {
             // 실재 조·항·호로 해소된 인용(`out.ok`)만 위임 이행 수신으로 인정한다 (#559).
@@ -3460,7 +3811,9 @@ impl Checker {
                 out.ok = true;
             }
             Some(mut f) => {
-                if let Some(why) = self.doc_unverifiable(r, di, &w)? {
+                if let Some(why) =
+                    self.doc_unverifiable(r, di, &w, &dst_art, &mut out.byname_probes)?
+                {
                     let has_doubt = doubt_opt.as_deref().is_some_and(|d| !d.is_empty());
                     let reg_signal = (why == "versionUnknown")
                         .then(|| {
@@ -8314,31 +8667,31 @@ mod tests {
         };
         r.insert("src".into(), Value::String("CGM1".into()));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("versionUnknown")
         );
 
         r.insert("src".into(), Value::String("ACR1".into()));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("oldVersion")
         );
 
         r.insert("src".into(), Value::String("HIST1".into()));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("oldVersion")
         );
 
         r.insert("src".into(), Value::String("ELAW1".into()));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("auxDoc")
         );
 
         r.insert("src".into(), Value::String("DEL1".into()));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("auxDoc")
         );
 
@@ -8346,16 +8699,16 @@ mod tests {
         // #935: 별표 문서 자기 대상 인용은 bare 표시가 없어도 검증 불가다.
         r.insert("bare".into(), Value::Bool(false));
         assert_eq!(
-            ck.doc_unverifiable(&r, 6, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 6, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("bareArticle")
         );
         r.insert("bare".into(), Value::Bool(true));
         assert_eq!(
-            ck.doc_unverifiable(&r, 0, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("bareArticle")
         );
         r.insert("bare".into(), Value::String("false".into()));
-        assert!(ck.doc_unverifiable(&r, 0, &w).is_err());
+        assert!(ck.doc_unverifiable(&r, 0, &w, &Code::ZERO, &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -8643,11 +8996,11 @@ mod tests {
             ("explicit", Value::Bool(true)),
         ]);
         assert_eq!(
-            ck.doc_unverifiable(&r_trty, 1, &w).unwrap().as_deref(),
+            ck.doc_unverifiable(&r_trty, 1, &w, &Code::ZERO, &mut Vec::new()).unwrap().as_deref(),
             Some("gappedArticles")
         );
         r_trty.insert("src".into(), s("TRTY_OK"));
-        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w).unwrap(), None);
+        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w, &Code::ZERO, &mut Vec::new()).unwrap(), None);
 
         let mk_case_ref = |src: &str| {
             obj(vec![
@@ -16064,10 +16417,13 @@ mod tests {
                 mk_law("OTHER", "나시험법"),
                 mk_law("DEC", "가시험법 시행령"),
                 mk_law("RULE", "가시험법 시행규칙"),
+                mk_law("THIRD", "다시험법"),
+                mk_law("PRIV", "개인정보 보호법"),
+                mk_law("BOHO", "보호법"),
             ],
             String::new(),
         );
-        let run = |src: &str, dst: &str, quote: &str| {
+        let run_art = |src: &str, dst: &str, quote: &str, dst_art: i64| {
             let mut r = obj(vec![
                 ("src", s(src)),
                 ("src_name", s(src)),
@@ -16076,7 +16432,7 @@ mod tests {
                 ("src_item", Value::from(0)),
                 ("dst", s(dst)),
                 ("dst_name", s(dst)),
-                ("dst_art", Value::from(99000)),
+                ("dst_art", Value::from(dst_art)),
                 ("dst_para", Value::from(0)),
                 ("dst_item", Value::from(0)),
                 ("quote", s(quote)),
@@ -16092,15 +16448,17 @@ mod tests {
                     .and_then(|f| f.get("kind"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
+                out.byname_probes.clone(),
             )
         };
+        let run = |src: &str, dst: &str, quote: &str| run_art(src, dst, quote, 99000);
         // 양성(오탐 억제): 타법 명시 인용이 자법으로 오해소되면 finding 없음.
         for quote in [
             "「나시험법」 제99조",
             "나시험법 제99조",
             "「나시험법」 제1조 및 제99조",
         ] {
-            let (status, note, kind) = run("SELF", "SELF", quote);
+            let (status, note, kind, _) = run("SELF", "SELF", quote);
             assert_eq!(status.as_deref(), Some("unverifiable"), "{quote}");
             assert_eq!(note.as_deref(), Some("otherLawExplicit"), "{quote}");
             assert_eq!(kind, None, "{quote}");
@@ -16111,7 +16469,7 @@ mod tests {
             ("RULE", "법 제99조"),
             ("RULE", "영 제99조"),
         ] {
-            let (status, note, kind) = run(src, src, quote);
+            let (status, note, kind, _) = run(src, src, quote);
             assert_eq!(status.as_deref(), Some("unverifiable"), "{src} {quote}");
             assert_eq!(note.as_deref(), Some("parentLawDeictic"), "{src} {quote}");
             assert_eq!(kind, None, "{src} {quote}");
@@ -16128,7 +16486,7 @@ mod tests {
             // 타법으로 올바르게 해소됐는데 타법에 없으면 진짜 결함이다.
             ("SELF", "OTHER", "「나시험법」 제99조"),
         ] {
-            let (status, _note, kind) = run(src, dst, quote);
+            let (status, _note, kind, _) = run(src, dst, quote);
             assert_eq!(status.as_deref(), Some("fault"), "{src}->{dst} {quote}");
             assert_eq!(
                 kind.as_deref(),
@@ -16136,5 +16494,135 @@ mod tests {
                 "{src}->{dst} {quote}"
             );
         }
+        // BLK-1 양성 유지: 사슬이 dst_art 에 닿는 열거·범위·하위 단위·연결 표현.
+        for quote in [
+            "「나시험법」 제1조, 제99조",
+            "「나시험법」 제1조 또는 제99조",
+            "「나시험법」 제1조와 제99조",
+            "「나시험법」 제1조제1항 및 제99조",
+            "「나시험법」 제1조 및 제2항 및 제99조",
+            "「나시험법」에 따른 제99조",
+            "「나시험법」(이하 \"나법\"이라 한다) 제99조",
+            // 코퍼스에 없는 타법명도 법령명 꼴이면 명시 인용으로 본다.
+            "「라시험법」 제99조",
+            // 괄호 없는 접두: 앞말이 붙어도 마지막 어절·조사 제거형으로 찾는다.
+            "위 규정에 따라 나시험법 제99조",
+            "나시험법의 제99조",
+        ] {
+            let (status, note, kind, _) = run("SELF", "SELF", quote);
+            assert_eq!(status.as_deref(), Some("unverifiable"), "{quote}");
+            assert_eq!(note.as_deref(), Some("otherLawExplicit"), "{quote}");
+            assert_eq!(kind, None, "{quote}");
+        }
+        // 범위 사슬 안쪽 조도 타법 인용이다.
+        let (status, note, kind, _) =
+            run_art("SELF", "SELF", "「나시험법」 제1조부터 제3조까지", 2000);
+        assert_eq!(status.as_deref(), Some("unverifiable"));
+        assert_eq!(note.as_deref(), Some("otherLawExplicit"));
+        assert_eq!(kind, None);
+        // 가지 번호까지 같아야 사슬이 닿은 것이다.
+        let (status, _, kind, _) = run_art("SELF", "SELF", "「나시험법」 제99조의2", 99002);
+        assert_eq!(status.as_deref(), Some("unverifiable"));
+        assert_eq!(kind, None);
+        // 지시어 사슬·조례 지시(시행규칙)도 억제한다.
+        for (src, quote) in [
+            ("DEC", "법 제1조 및 제99조"),
+            ("RULE", "영 제1조 및 제99조"),
+            ("RULE", "조례 제99조"),
+        ] {
+            let (status, note, kind, _) = run(src, src, quote);
+            assert_eq!(status.as_deref(), Some("unverifiable"), "{src} {quote}");
+            assert_eq!(note.as_deref(), Some("parentLawDeictic"), "{src} {quote}");
+            assert_eq!(kind, None, "{src} {quote}");
+        }
+        // BLK-1 음성: 이웃 인용 누수·리셋·dst_art 불일치·제3법은 fault 유지.
+        for (src, dst, quote) in [
+            ("SELF", "SELF", "제99조 및 「나시험법」 제1조"),
+            ("SELF", "SELF", "「나시험법」 제1조에 따라 이 법 제99조"),
+            ("SELF", "SELF", "「나시험법」 제1조 및 이 법 제99조"),
+            ("SELF", "SELF", "「나시험법」 제1조"),
+            ("SELF", "SELF", "「가시험법」 제99조 및 「나시험법」 제1조"),
+            ("SELF", "OTHER", "「나시험법」 제99조 및 「다시험법」 제1조"),
+            ("SELF", "SELF", "제99조 및 나시험법 제1조"),
+            ("DEC", "DEC", "제99조 및 법 제1조"),
+            ("DEC", "DEC", "법 제1조에 따라 영 제99조"),
+            ("RULE", "RULE", "제99조 및 영 제1조"),
+            // 시행령에서 조례는 모법령 지시가 아니다.
+            ("DEC", "DEC", "조례 제99조"),
+        ] {
+            let (status, _note, kind, _) = run(src, dst, quote);
+            assert_eq!(status.as_deref(), Some("fault"), "{src}->{dst} {quote}");
+            assert_eq!(
+                kind.as_deref(),
+                Some("danglingArticle"),
+                "{src}->{dst} {quote}"
+            );
+        }
+        // dst_art 가 사슬 밖이면 방향이 반대여도 fault 다.
+        for (quote, art) in [
+            ("「나시험법」 제99조", 2000),
+            ("「나시험법」 제99조의2", 99000),
+            ("「나시험법」 제1조부터 제3조까지", 99000),
+        ] {
+            let (status, _note, kind, _) = run_art("SELF", "SELF", quote, art);
+            assert_eq!(status.as_deref(), Some("fault"), "{quote} art={art}");
+            assert_eq!(kind.as_deref(), Some("danglingArticle"), "{quote} art={art}");
+        }
+        // BLK-2 음성: 자칭·일반어·총칭은 타법 지목이 아니다.
+        for (src, dst, quote) in [
+            ("SELF", "SELF", "「본법」 제99조"),
+            ("SELF", "SELF", "「이 법」 제99조"),
+            ("SELF", "SELF", "「같은 법」 제99조"),
+            ("DEC", "DEC", "「본령」 제99조"),
+            ("DEC", "DEC", "「이령」 제99조"),
+            ("DEC", "DEC", "「같은령」 제99조"),
+            ("DEC", "DEC", "「본영」 제99조"),
+            ("RULE", "RULE", "「본규칙」 제99조"),
+            ("SELF", "SELF", "본법 제99조"),
+            ("DEC", "DEC", "본령 제99조"),
+            ("DEC", "DEC", "이령 제99조"),
+            ("SELF", "SELF", "「방법」 제99조"),
+            ("SELF", "SELF", "「규칙」 제99조"),
+            ("SELF", "SELF", "「조례」 제99조"),
+            ("SELF", "SELF", "「법령」 제99조"),
+            ("SELF", "SELF", "「법률」 제99조"),
+            ("SELF", "SELF", "「대통령령」 제99조"),
+            ("SELF", "SELF", "「관계 법령」 제99조"),
+            ("SELF", "SELF", "「시행령」 제99조"),
+            ("SELF", "SELF", "「행정규칙」 제99조"),
+            ("SELF", "SELF", "방법 제99조"),
+            ("SELF", "SELF", "대통령령 제99조"),
+            ("SELF", "SELF", "관계 법령 제99조"),
+            // 별칭은 대상 자신을 가리킨다.
+            ("SELF", "PRIV", "「개인정보법」 제99조"),
+            ("SELF", "PRIV", "개인정보법 제99조"),
+            // 전체 접두가 대상 이름이면 마지막 어절(보호법=다른 법령)을 보지 않는다.
+            ("SELF", "PRIV", "개인정보 보호법 제99조"),
+            ("SELF", "PRIV", "「개인정보 보호법」 제99조"),
+            // 괄호 없는 미지 법령명은 알려진 이름만 억제한다.
+            ("SELF", "SELF", "라시험법 제99조"),
+        ] {
+            let (status, _note, kind, _) = run(src, dst, quote);
+            assert_eq!(status.as_deref(), Some("fault"), "{src}->{dst} {quote}");
+            assert_eq!(
+                kind.as_deref(),
+                Some("danglingArticle"),
+                "{src}->{dst} {quote}"
+            );
+        }
+        // BLK-3: 게이트가 조회한 이름은 전부 프로브로 돌아와야 캐시 증인이 된다.
+        let (_, _, _, probes) = run("SELF", "SELF", "「나시험법」 제99조");
+        assert!(probes.iter().any(|p| p == "나시험법"), "{probes:?}");
+        let (status, _, _, probes) = run("SELF", "SELF", "라시험법 제99조");
+        assert_eq!(status.as_deref(), Some("fault"));
+        assert!(
+            probes.iter().any(|p| p == "라시험법"),
+            "미지 접두 조회가 증인에 없으면 법령 추가 시 과소무효화된다: {probes:?}"
+        );
+        // 조회 없이 제외한 일반어·전체 접두 확정 케이스는 프로브가 없어도 된다.
+        let (_, _, _, probes) = run("SELF", "SELF", "「방법」 제99조");
+        assert!(!probes.iter().any(|p| p == "방법"), "{probes:?}");
+        let (_, _, _, probes) = run("SELF", "PRIV", "개인정보 보호법 제99조");
+        assert!(!probes.iter().any(|p| p == "보호법"), "{probes:?}");
     }
 }

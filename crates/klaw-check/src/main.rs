@@ -1204,7 +1204,10 @@ fn sha256_hex_finish(h: Sha256) -> String {
 struct CachedEdgeRun {
     /// 이 `src` 인용 묶음이 참조한 모든 `dst` 법령 ID 별 `dst_law_structural_sha` 증인 (`#39`).
     dst_states: Vec<(String, Option<String>)>,
-    /// `alts` 대안 법령명(`norm(nm)`)별 `(법령 ID, dst_law_structural_sha)` 증인 (`#39`).
+    /// `alts` 대안 법령명과 인용 대상 범위 게이트가 `byname` 조회한 이름
+    /// (`norm(nm)`)별 `(법령 ID, dst_law_structural_sha)` 증인 (`#39`).
+    /// 게이트 조회 이름을 빼면 법령 추가·삭제·개명으로 판정이 바뀌어도
+    /// 낡은 간선 캐시가 재사용되는 과소무효화가 된다.
     alt_states: Vec<(String, Option<(String, String)>)>,
     refs_out: String,
     ok_out: String,
@@ -1994,6 +1997,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                     &mut r,
                                     need.contains(&(run.start_idx + rel_i)),
                                 )?;
+                                alt_norms.extend(out.byname_probes.iter().cloned());
                                 let dst_after = r
                                     .get("dst")
                                     .and_then(|v| v.as_str())
@@ -2047,6 +2051,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                     &mut r,
                                     need.contains(&(run.start_idx + rel_i)),
                                 )?;
+                                alt_norms.extend(out.byname_probes.iter().cloned());
                                 let dst_after = r
                                     .get("dst")
                                     .and_then(|v| v.as_str())
@@ -3605,6 +3610,133 @@ mod tests {
             assert_eq!((st_post_heal3.edge_law_hits, st_post_heal3.edge_law_misses), (3, 0));
             assert_eq!((st_post_heal3.annex_law_hits, st_post_heal3.annex_law_misses), (1, 0));
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn citation_scope_gate_byname_probe_witness_invalidates_edge_cache() {
+        // BLK-3: 게이트가 byname 조회한 이름(나시험법)이 간선 캐시 증인에
+        // 없으면, 그 법령이 뒤늦게 추가돼 판정이 fault -> unverifiable 로
+        // 바뀌어도 낡은 캐시가 히트하는 과소무효화가 된다.
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_citation_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+        let laws_p = root.join("laws.jsonl");
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+
+        let l_self = r#"{"id":"000501","name":"가시험법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_other = r#"{"id":"000502","name":"나시험법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let l_unrel = r#"{"id":"000503","name":"다시험법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        // 괄호 없는 타법명 접두: 나시험법이 코퍼스에 없으면 알려진 이름이
+        // 아니므로 자법 dangling fault, 있으면 otherLawExplicit 억제다.
+        let ref_line = r#"{"src":"000501","src_name":"가시험법","src_art":1000,"src_para":0,"src_item":0,"dst_name":"가시험법","dst_art":99000,"dst_para":0,"dst_item":0,"dst_mok":0,"quote":"나시험법 제99조","dst":"000501"}"#;
+        fs::write(&refs_p, format!("{ref_line}\n")).unwrap();
+        fs::write(&jidx_p, "").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000501\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: Vec::new(),
+                prec: Vec::new(),
+                expc: Vec::new(),
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+        let assert_zero_diff = |d_cold: &Path, d_inc: &Path, label: &str| {
+            for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+                assert_eq!(
+                    fs::read(d_cold.join(f)).unwrap(),
+                    fs::read(d_inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        // 1) 나시험법 부재: fault 로 캐시 예열 + 무변경 히트.
+        fs::write(&laws_p, format!("{l_self}\n")).unwrap();
+        let (d_warm, a_warm) = mk_args("warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!((st_warm.edge_law_hits, st_warm.edge_law_misses), (0, 1));
+        assert!(
+            fs::read_to_string(d_warm.join("faults.jsonl"))
+                .unwrap()
+                .contains("\"danglingArticle\""),
+            "unknown bare prefix must stay fault before the other law exists"
+        );
+        let (_, a_hit) = mk_args("hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!((st_hit.edge_law_hits, st_hit.edge_law_misses), (1, 0));
+
+        // 2) 양성: 나시험법 추가 -> 프로브 증인 불일치로 미스 + 억제 전환 + 0-Diff.
+        fs::write(&laws_p, format!("{l_self}\n{l_other}\n")).unwrap();
+        let (d_inc, a_inc) = mk_args("added_inc", Some(&cache_dir));
+        let st_inc = run_check(&a_inc).unwrap();
+        assert_eq!(
+            (st_inc.edge_law_hits, st_inc.edge_law_misses),
+            (0, 1),
+            "adding the probed law must invalidate the edge cache"
+        );
+        let refs_inc = fs::read_to_string(d_inc.join("refs.jsonl")).unwrap();
+        assert!(
+            refs_inc.contains("\"unverifiable\"") && refs_inc.contains("\"otherLawExplicit\""),
+            "gate must suppress once the other law exists: {refs_inc}"
+        );
+        let (d_cold, a_cold) = mk_args("added_cold", None);
+        run_check(&a_cold).unwrap();
+        assert_zero_diff(&d_cold, &d_inc, "probed_law_added");
+
+        // 3) 음성: 무관 법령 추가는 히트 유지(과잉무효화 없음).
+        fs::write(&laws_p, format!("{l_self}\n{l_other}\n{l_unrel}\n")).unwrap();
+        let (_, a_unrel) = mk_args("unrel", Some(&cache_dir));
+        let st_unrel = run_check(&a_unrel).unwrap();
+        assert_eq!((st_unrel.edge_law_hits, st_unrel.edge_law_misses), (1, 0));
+
+        // 4) 나시험법 제거 -> 다시 미스 + fault 복귀 + 0-Diff.
+        fs::write(&laws_p, format!("{l_self}\n{l_unrel}\n")).unwrap();
+        let (d_rm_inc, a_rm_inc) = mk_args("removed_inc", Some(&cache_dir));
+        let st_rm = run_check(&a_rm_inc).unwrap();
+        assert_eq!(
+            (st_rm.edge_law_hits, st_rm.edge_law_misses),
+            (0, 1),
+            "removing the probed law must invalidate the edge cache"
+        );
+        assert!(
+            fs::read_to_string(d_rm_inc.join("faults.jsonl"))
+                .unwrap()
+                .contains("\"danglingArticle\""),
+            "fault must return once the other law is removed"
+        );
+        let (d_rm_cold, a_rm_cold) = mk_args("removed_cold", None);
+        run_check(&a_rm_cold).unwrap();
+        assert_zero_diff(&d_rm_cold, &d_rm_inc, "probed_law_removed");
 
         let _ = fs::remove_dir_all(&root);
     }
