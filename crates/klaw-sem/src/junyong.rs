@@ -321,10 +321,12 @@ fn canonical_subs_key(subs: Option<&Value>) -> R<String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(arr) = subs.and_then(|v| v.as_array()) {
         for p in arr {
+            // 앞 값(패턴)은 `sub_str` 이 가운뎃점 변이를 동치로 매칭하므로 정규화하지만,
+            // 뒤 값은 실제 치환이 글자 그대로 출력하므로 정규화하지 않는다 (#19).
             let x = p.get(0).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
-            let y = p.get(1).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            let y = p.get(1).and_then(|v| v.as_str()).unwrap_or("");
             if !x.is_empty() {
-                map.insert(x, y);
+                map.insert(x, y.to_string());
             }
         }
     }
@@ -1539,6 +1541,67 @@ mod tests {
         byid.insert("L2".to_string());
         let selected = edges(&[j1, j2], &byid).unwrap();
         assert_eq!(selected.len(), 2, "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다");
+    }
+
+    /// #19: 간선 dedup 키는 뒤 값(치환문)의 가운뎃점 변이까지 정규화하지만 실제 치환은 뒤 값을
+    /// 글자 그대로 출력한다. 뒤 값만 `ㆍ`/`·`로 다른 두 간선은 서로 다른 규칙을 만들므로 하나로 접히면 안 된다.
+    #[test]
+    fn issue_19_dedup_does_not_collapse_literal_replacement_middle_dot() {
+        let byid: HashSet<String> = ["L1".to_string(), "L2".to_string()].into_iter().collect();
+        // 양성 대조: 앞 값(패턴)의 가운뎃점 변이와 쌍 순서 차이는 매칭 동치이므로 한 간선으로 접힌다.
+        let p1 = edge(json!({"subs": [["시ㆍ도지사", "시장"], ["위원장", "시장"]]}));
+        let p2 = edge(json!({"subs": [["위원장", "시장"], ["시·도지사", "시장"]]}));
+        let same = edges(&[p1, p2], &byid).unwrap();
+        assert_eq!(same.len(), 1, "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 중복 제거되어야 함: {same:?}");
+
+        // 음성 대조: 뒤 값의 가운뎃점 변이는 실제 출력 글이 달라지므로 별개 간선으로 남아야 한다.
+        let d1 = edge(json!({"subs": [["위원장", "시장ㆍ군수"]]}));
+        let d2 = edge(json!({"subs": [["위원장", "시장·군수"]]}));
+        let kept = edges(&[d1, d2], &byid).unwrap();
+        assert_eq!(kept.len(), 2, "뒤 값만 가운뎃점 변이로 다른 간선은 둘 다 보존되어야 함: {kept:?}");
+        let mut repl: Vec<String> = kept
+            .iter()
+            .map(|e| e["subs"][0][1].as_str().unwrap().to_string())
+            .collect();
+        repl.sort();
+        assert_eq!(repl, vec!["시장·군수".to_string(), "시장ㆍ군수".to_string()]);
+    }
+
+    /// #19: 위에서 보존된 두 간선이 실제로 서로 다른 치환 결과를 내는지 전파까지 고정한다.
+    #[test]
+    fn issue_19_propagate_keeps_distinct_replacement_middle_dot_outputs() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_19_dot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        std::fs::write(dir.join("sem").join("L2.jsonl"), format!(
+            "{}\n{}\n",
+            json!({"_meta": true}),
+            json!({
+                "ok": true, "law": "L2", "art": 3000, "para": 1, "item": 0, "mok": 0,
+                "unit": "para", "role": "main", "sent": 1, "readings": 1, "refs": [],
+                "text": "위원장은 지급하여야 한다",
+                "ir": [{"mod": "OBL", "subj": "위원장", "obj": "", "verb": "지급하여야 한다", "conds": [], "args": [], "excs": []}]
+            })
+        )).unwrap();
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
+        let d1 = edge(json!({"subs": [["위원장", "시장ㆍ군수"]]}));
+        let d2 = edge(json!({"subs": [["위원장", "시장·군수"]]}));
+        let selected = edges(&[d1, d2], &byid()).unwrap();
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let moved = propagate(&selected, &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 2, "가운뎃점 변이만 다른 두 치환문이 각각 규범으로 전파되어야 함");
+        let shard_text: String = std::fs::read_dir(dir.join("shards"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(shard_text.contains("시장ㆍ군수은 지급하여야 한다"), "ㆍ 치환문 규범 누락: {shard_text}");
+        assert!(shard_text.contains("시장·군수은 지급하여야 한다"), "· 치환문 규범 누락: {shard_text}");
+        let audit_text = std::fs::read_to_string(dir.join("junyong_audit.jsonl")).unwrap();
+        assert!(audit_text.contains("\"replaced\": \"시장ㆍ군수\""), "ㆍ 치환 감사 기록 누락: {audit_text}");
+        assert!(audit_text.contains("\"replaced\": \"시장·군수\""), "· 치환 감사 기록 누락: {audit_text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
