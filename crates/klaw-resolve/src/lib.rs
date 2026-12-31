@@ -6300,7 +6300,6 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
             let same_gd = matches!(same0, Some('같') | Some('동'));
             // 머리 없는 앵커(별표 내부 등)는 열거 사슬로 이어질 때만 억제를 전파한다.
             // `같은 항 제3호`처럼 명시 상대 지시가 있으면 자기 항으로 본다.
-            let prev_none = prev.map_or(false, |p| anchors[p].tgt.is_none());
             // 머리 없는 앵커가 최신이어도 명시 상대 지시는
             // 가장 최근의 실체 앵커를 기준으로 풀고, 실체 앵커가 없으면 자기
             // 조·항으로 본다. 머리 없는 앵커의 para=0을 물려받아 인용이
