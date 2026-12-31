@@ -2372,6 +2372,79 @@ mod tests {
     }
 
     #[test]
+    fn inv10_quick_xml_042_expiries_dangling_amp_keeps_later_units() {
+        // 양성 대조: 고립된 `&` 가 있는 부칙단위는 그 텍스트 덩어리만 건너뛰고(0.37 `if let Ok`),
+        // 뒤의 부칙단위는 계속 읽어 만료를 얻는다(expiries allow_dangling_amp=true 고정).
+        // 음성 대조: 0.42 기본(UnclosedReference)으로 멈추면 뒤의 부칙단위 만료가 사라진다.
+        let dir =
+            std::env::temp_dir().join(format!("klaw_khours_qx042_amp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = "<법령><부칙>\
+<부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제1조의 개정규정은 2027년 1& 2월 31일까지 효력을 가진다.</부칙내용></부칙단위>\
+<부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제2조의 개정규정은 2028년 6월 30일까지 효력을 가진다.</부칙내용></부칙단위>\
+</부칙></법령>";
+        let path = dir.join("law.xml");
+        std::fs::write(&path, xml).unwrap();
+        let law = crate::law::law_of(
+            &format!(
+                r#"{{"id":"QX1","name":"시험법","kind":"법률","file":"{}","context":false,"articles":[]}}"#,
+                path.to_string_lossy()
+            ),
+            false,
+        );
+        let (out, skips) = super::expiries(&law, &std::collections::HashMap::new());
+        assert!(
+            !out.contains_key(&(1000, 0)),
+            "고립 & 가 있는 부칙단위 텍스트는 건너뛴다: {out:?}"
+        );
+        assert_eq!(
+            out.get(&(2000, 0)).map(|x| x.0.as_str()),
+            Some("20280630"),
+            "고립 & 뒤의 부칙단위도 계속 파싱해야 한다: {out:?}"
+        );
+        assert_eq!(skips.total(), 0, "{skips:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv10_quick_xml_042_identity_trim_false_keeps_space_next_to_entity() {
+        // identity 는 trim_text(false) 로 원문 덩어리를 이어 해석한 뒤 trim 한다(0.37 과 같다).
+        // 이름 쪽은 `norm()` 이 공백을 지워 trim_text(true) 회귀를 가리므로, ID 태그의
+        // 내부 공백 + 엔티티 참조 대조로만 고정할 수 있다: 이벤트별 trim 이면 "12 34" 가 "1234" 가 된다.
+        let xml = "<법령><법령ID>12 &#51;4</법령ID><법령명_한글>시험법</법령명_한글><조문/></법령>";
+        assert_eq!(
+            super::xml_identity_score(xml.as_bytes(), "12 34", &super::norm("시험법")),
+            3,
+            "엔티티 앞 공백을 이벤트별로 지우지 않아야 ID 가 맞는다"
+        );
+        assert_eq!(
+            super::xml_identity_score(xml.as_bytes(), "1234", &super::norm("시험법")),
+            1,
+            "음성 대조: 공백이 지워진 ID 로는 맞지 않는다"
+        );
+    }
+
+    #[test]
+    fn inv10_quick_xml_042_identity_flushes_text_run_before_reader_error() {
+        // 0.37 처럼 읽기 오류(절단된 XML) 직전의 텍스트 덩어리는 판정에 반영한다.
+        // (오류 분기에서 flush 하지 않으면 아래 값은 버려진다.)
+        assert_eq!(
+            super::xml_identity_score("<법령><법령ID>123<".as_bytes(), "123", "시험법"),
+            2,
+            "절단 XML 오류 직전의 ID 텍스트를 반영한다"
+        );
+        assert_eq!(
+            super::xml_identity_score(
+                "<법령><법령명_한글>제 &amp; 1호<".as_bytes(),
+                "123",
+                &super::norm("제 & 1호")
+            ),
+            1,
+            "절단 XML 오류 직전의 엔티티 텍스트 덩어리를 반영한다"
+        );
+    }
+
+    #[test]
     fn expiries_skip_nonexistent_expiry_dates() {
         // lean4#929: 부칙 효력 기한이 없는 날짜면 만료 행을 만들지 않는다.
         let dir = std::env::temp_dir().join(format!("klaw_khours_badexp_{}", std::process::id()));
