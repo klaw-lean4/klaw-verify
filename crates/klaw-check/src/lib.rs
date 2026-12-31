@@ -2724,6 +2724,50 @@ pub enum DelegOutcome {
     Unreceived(Obj),
 }
 
+
+/// `제<숫자>조` 토큰이 시작하는 바이트 위치. 없으면 None.
+fn first_article_token(quote: &str) -> Option<usize> {
+    for (i, c) in quote.char_indices() {
+        if c != '제' {
+            continue;
+        }
+        let rest = quote[i + c.len_utf8()..].trim_start();
+        if rest.chars().next().is_some_and(|d| d.is_ascii_digit()) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// `법 제99조`·`영제99조` 처럼 지시어 바로 뒤에 조 토큰이 오는지 본다.
+/// 지시어 앞은 시작이거나 공백·여는 괄호여야 한다(법령명의 일부인 `법` 제외).
+fn has_deictic_article(quote: &str, words: &[&str]) -> bool {
+    for word in words {
+        for (i, _) in quote.match_indices(word) {
+            let before_ok = i == 0
+                || quote[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || c == '(' || c == '「');
+            if !before_ok {
+                continue;
+            }
+            let rest = quote[i + word.len()..].trim_start();
+            if let Some(after) = rest.strip_prefix('제') {
+                if after
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|d| d.is_ascii_digit())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Checker {
     pub fn new(laws: Vec<Law>, date: String) -> Checker {
         // 동일 ID 중복 법령을 정규화(비문맥 우선, 같은 성격이면 후행 유지)해 이중 계수와 중복 결함을 막는다 (#634).
@@ -2977,6 +3021,79 @@ impl Checker {
         Ok(Some(f))
     }
 
+    /// 인용 대상 범위 게이트: `quote` 에 타법명이 명시됐거나 하위법령의 법/영 지시
+    /// 인용인데 대상이 그 법령으로 해소되지 않았으면 자법 dangling 으로 단정하지 않는다.
+    /// 열거 인용(`「타법」 제1조 및 제2조`)의 뒤 항목이나 모법/시행령 지시가 자법으로
+    /// 오해소된 경우를 결함으로 내면 오탐이므로 검증 불가로 돌린다.
+    fn citation_scope_unverifiable(&self, r: &Obj, src: &Law, dst: &Law) -> Option<&'static str> {
+        let quote = r.get("quote").and_then(|v| v.as_str())?;
+        if quote.is_empty() {
+            return None;
+        }
+        let dst_norm = norm(&dst.name);
+        // 1) 「타법명」 명시 인용: 인용된 이름이 해소된 대상과 다르면 오해소다.
+        for qc in add_quoted_law_rx().captures_iter(quote) {
+            let qname = norm(qc.get(1).unwrap().as_str());
+            if qname.is_empty() || qname == dst_norm {
+                continue;
+            }
+            if matches!(
+                qname.as_str(),
+                "이법" | "같은법" | "동법" | "이영" | "같은영" | "동령" | "이규칙" | "같은규칙"
+                    | "이조례" | "같은조례"
+            ) {
+                continue;
+            }
+            let known_other = self
+                .byname
+                .get(&qname)
+                .is_some_and(|&i| self.laws[i].id != dst.id);
+            let law_like = qname.chars().count() >= 2
+                && ["법", "령", "규칙", "조례"]
+                    .iter()
+                    .any(|s| qname.ends_with(s));
+            if known_other || law_like {
+                return Some("otherLawExplicit");
+            }
+        }
+        // 2) 괄호 없는 타법명 접두: 조 토큰 앞부분(전체 또는 마지막 어절)이
+        //    알려진 다른 법령명이면 오해소다.
+        if let Some(pos) = first_article_token(quote) {
+            let prefix = quote[..pos].trim_end_matches([' ', '\t', '(', '「']);
+            let last_word = prefix.rsplit([' ', '\t']).next().unwrap_or("");
+            for cand in [norm(prefix), norm(last_word)] {
+                if cand.is_empty() || cand == dst_norm {
+                    continue;
+                }
+                if self
+                    .byname
+                    .get(&cand)
+                    .is_some_and(|&i| self.laws[i].id != dst.id)
+                {
+                    return Some("otherLawExplicit");
+                }
+            }
+        }
+        // 3) 하위법령의 법/영/조례 지시 인용이 자법으로 해소됐으면 모법령 인용의
+        //    오해소다. 시행령의 `영` 은 자칭일 수 있어 시행규칙에서만 지시로 본다.
+        if dst.id == src.id {
+            let src_norm = norm(&src.name);
+            let is_rule = src_norm.ends_with("시행규칙");
+            let is_decree = src_norm.ends_with("시행령");
+            if is_rule || is_decree {
+                let words: &[&str] = if is_rule {
+                    &["법", "영", "조례"]
+                } else {
+                    &["법"]
+                };
+                if has_deictic_article(quote, words) {
+                    return Some("parentLawDeictic");
+                }
+            }
+        }
+        None
+    }
+
     /// 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
     /// 비법령 문서(`doc`)의 종류별 사유에 더해, 생산자가 현행 조로 단정할 수 없다고
     /// 표시한 `doubt` 는 일반 법령 인용에서도 효력이 있다 (#24). 출처 종류만으로
@@ -2993,11 +3110,14 @@ impl Checker {
             return Ok(None);
         };
         let src = &self.laws[si];
+        let dst = &self.laws[di];
+        if let Some(why) = self.citation_scope_unverifiable(r, src, dst) {
+            return Ok(Some(why.into()));
+        }
         let Some(k) = src.doc.as_deref() else {
             // 일반 법령: 종류별 사유는 없지만 `doubt` 표시 자체는 그대로 인정한다.
             return Ok(doubt.filter(|d| !d.is_empty()).map(str::to_string));
         };
-        let dst = &self.laws[di];
         if klaw_xml::kdocs::is_case_kind(k) {
             if src.old_version {
                 return Ok(Some("oldVersion".into()));
@@ -15892,6 +16012,128 @@ mod tests {
             assert!(
                 prec(tag, yoji).is_empty(),
                 "{tag}: 소극 절이 섞인 문장은 억제돼야 한다"
+            );
+        }
+    }
+
+    #[test]
+    fn citation_target_scope_gate_other_law_and_parent_deictic() {
+        // 합성 픽스처: 자법·타법·시행령·시행규칙 모두 제1조만 있다.
+        let mk_law = |id: &str, name: &str| {
+            let mut arts = IndexMap::new();
+            arts.insert(
+                Code::S(1000),
+                vec![Art {
+                    deleted: false,
+                    aeff: String::new(),
+                    paras: vec![],
+                    amend: String::new(),
+                    body: String::new(),
+                    note_detc_cases: vec![],
+                }],
+            );
+            Law {
+                id: id.into(),
+                name: name.into(),
+                context: false,
+                leff: "20260101".into(),
+                have: HashSet::new(),
+                annex_unsure: false,
+                annex_known: true,
+                arts,
+                add: None,
+                signals: vec![],
+                periods: vec![],
+                expiries: vec![],
+                base_date: String::new(),
+                doc: None,
+                doc_date: String::new(),
+                reg_date: String::new(),
+                old_version: false,
+                eff_digits: "20260101".into(),
+                kind: String::new(),
+                mst: String::new(),
+                effective_raw: String::new(),
+                doc_date_raw: String::new(),
+                prom_date: String::new(),
+            }
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law("SELF", "가시험법"),
+                mk_law("OTHER", "나시험법"),
+                mk_law("DEC", "가시험법 시행령"),
+                mk_law("RULE", "가시험법 시행규칙"),
+            ],
+            String::new(),
+        );
+        let run = |src: &str, dst: &str, quote: &str| {
+            let mut r = obj(vec![
+                ("src", s(src)),
+                ("src_name", s(src)),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s(dst)),
+                ("dst_name", s(dst)),
+                ("dst_art", Value::from(99000)),
+                ("dst_para", Value::from(0)),
+                ("dst_item", Value::from(0)),
+                ("quote", s(quote)),
+            ]);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            (
+                r.get("status").and_then(|v| v.as_str()).map(str::to_string),
+                r.get("status_note")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                out.fault
+                    .as_ref()
+                    .and_then(|f| f.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            )
+        };
+        // 양성(오탐 억제): 타법 명시 인용이 자법으로 오해소되면 finding 없음.
+        for quote in [
+            "「나시험법」 제99조",
+            "나시험법 제99조",
+            "「나시험법」 제1조 및 제99조",
+        ] {
+            let (status, note, kind) = run("SELF", "SELF", quote);
+            assert_eq!(status.as_deref(), Some("unverifiable"), "{quote}");
+            assert_eq!(note.as_deref(), Some("otherLawExplicit"), "{quote}");
+            assert_eq!(kind, None, "{quote}");
+        }
+        // 양성: 하위법령의 법/영 지시 인용이 자법으로 오해소되면 finding 없음.
+        for (src, quote) in [
+            ("DEC", "법 제99조"),
+            ("RULE", "법 제99조"),
+            ("RULE", "영 제99조"),
+        ] {
+            let (status, note, kind) = run(src, src, quote);
+            assert_eq!(status.as_deref(), Some("unverifiable"), "{src} {quote}");
+            assert_eq!(note.as_deref(), Some("parentLawDeictic"), "{src} {quote}");
+            assert_eq!(kind, None, "{src} {quote}");
+        }
+        // 음성(INV-10): 자법 진짜 dangling 은 finding 유지.
+        for (src, dst, quote) in [
+            ("SELF", "SELF", "제99조"),
+            ("SELF", "SELF", "「가시험법」 제99조"),
+            ("SELF", "SELF", "이 법 제99조"),
+            // 시행령의 `영` 은 자칭이므로 억제하지 않는다.
+            ("DEC", "DEC", "영 제99조"),
+            // 모법으로 올바르게 해소됐는데 모법에 없으면 진짜 결함이다.
+            ("DEC", "SELF", "법 제99조"),
+            // 타법으로 올바르게 해소됐는데 타법에 없으면 진짜 결함이다.
+            ("SELF", "OTHER", "「나시험법」 제99조"),
+        ] {
+            let (status, _note, kind) = run(src, dst, quote);
+            assert_eq!(status.as_deref(), Some("fault"), "{src}->{dst} {quote}");
+            assert_eq!(
+                kind.as_deref(),
+                Some("danglingArticle"),
+                "{src}->{dst} {quote}"
             );
         }
     }
