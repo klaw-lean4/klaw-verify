@@ -271,8 +271,13 @@ fn addendum_owner(text: &str) -> Option<String> {
 /// 제23조의2의 개정규정`처럼 다른 법령의 개정법률을 명시하면 그 조문은
 /// 자법 본문이 아니라 그 개정법률 주인 법령의 조문이다. 머리 주인 귀속
 /// (#24)과 `「타법」` 인용 제외(#559) 어느 쪽에도 걸리지 않는 형태라
-/// 자법 조문으로 오인돼 왔다. 주인 이름이 자법 이름과 같으면(공백·가운뎃점
-/// 차이만 있는 경우 포함) 자법 개정법률이므로 제외하지 않는다.
+/// 자법 조문으로 오인돼 왔다.
+///
+/// 마지막 절(`.`·`,`·줄바꿈 뒤) 안에서만 `법률 제N호`·`대통령령 제N호`를
+/// 찾아 앞선 호의 자법명이 뒤따르는 번호 없는 타법 열거 항목으로 번지지 않게
+/// 한다. `이 법`·`본법` 등 자법 지시어는 제외하지 않으며, 후보가 자법 정규화
+/// 이름을 부분문자열로 포함할 때도 과소 제외(잔여 오탐 감수, `종전의 자법` 등
+/// 수식 구절의 INV-05 결함 은폐 방지) 방향으로 보수 판정한다.
 fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
     let mut tail = prefix.trim_end();
     // `... 일부개정법률 법 제23조의2`처럼 주인 법령을 `법`으로 되받는 형태.
@@ -293,20 +298,20 @@ fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
     .find_map(|sfx| tail.strip_suffix(sfx)) else {
         return false;
     };
-    let before = before.trim_end();
-    // 주인 이름 후보: `법률 제N호` 뒤 구간, 없으면 마지막 절 구간.
-    let cand = match before.rfind("호 ") {
-        Some(p) if before[..p].contains("법률 제") || before[..p].contains("대통령령 제") => {
-            &before[p + "호 ".len()..]
+    // 앞선 호(`1.`·`2.`)의 공포번호가 뒤 항목으로 번지지 않게 마지막 절 안에서만 후보를 뽑는다.
+    let clause = before.rsplit(['.', ',', '\n']).next().unwrap_or(before).trim();
+    let cand = match clause.rfind("호 ") {
+        Some(p) if clause[..p].contains("법률 제") || clause[..p].contains("대통령령 제") => {
+            &clause[p + "호 ".len()..]
         }
-        _ => before.rsplit(['.', ',', '\n']).next().unwrap_or(before),
+        _ => clause,
     }
     .trim();
     if cand.is_empty() || cand.chars().count() > 80 {
         return false;
     }
-    // 후보가 법령명 꼴로 끝나지 않으면 개정법률 주인 명시로 보지 않는다.
-    if !["법", "령", "규칙", "조례"]
+    // 후보가 법령명 꼴(`…에 관한 법률` 포함)로 끝나지 않으면 개정법률 주인 명시로 보지 않는다.
+    if !["법", "법률", "령", "규칙", "조례"]
         .iter()
         .any(|sfx| cand.ends_with(sfx))
     {
@@ -319,6 +324,13 @@ fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
             .collect()
     };
     let cand_norm = strip_marks(cand);
+    // `이 법 일부개정법률` 등 자법 지시어는 타법 명시가 아니다(#559 대칭; `같은 법`은 앞선 타법 지칭이라 유지).
+    if matches!(
+        cand_norm.as_str(),
+        "이법" | "이법률" | "이영" | "이규칙" | "이조례" | "본법" | "본령" | "본규칙" | "본조례"
+    ) {
+        return false;
+    }
     let self_stripped = strip_marks(self_norm);
     !self_stripped.is_empty() && !cand_norm.contains(&self_stripped)
 }
@@ -11976,6 +11988,165 @@ mod tests {
             keys,
             vec!["addendumDangling:19000".to_string()],
             "자법 부칙 진짜 dangling은 유지되어야 함: {keys:?}"
+        );
+
+        // NB1 양성·음성 쌍: `…에 관한 법률` 형태와 모든 개정·법령명 접미사를 허용하고 자법 일치는 거부한다.
+        for (other_name, amend_sfx) in [
+            ("합성계획 및 이용에 관한 법률", "일부개정법률"),
+            ("합성계획 및 이용에 관한 법률", "전부개정법률"),
+            ("타법기본법", "전부개정법률"),
+            ("타법시행령", "일부개정령"),
+            ("타법시행령", "전부개정령"),
+            ("타법시행규칙", "일부개정규칙"),
+            ("타법시행규칙", "전부개정규칙"),
+            ("타법시행조례", "일부개정조례"),
+            ("타법시행조례", "전부개정조례"),
+        ] {
+            let txt = format!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, {other_name} {amend_sfx} 제22조의 개정규정은 2027년 1월 1일부터 시행한다."
+            );
+            let keys = addendum_fault_keys("대상시험법", &txt);
+            assert!(
+                keys.is_empty(),
+                "{other_name} {amend_sfx} 명시는 자법 조문이 아님: {keys:?}"
+            );
+        }
+        let own_beopryul = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 합성계획 및 이용에 관한 법률 일부개정법률 제22조의 개정규정은 ",
+            "2027년 1월 1일부터 시행한다."
+        );
+        assert_eq!(
+            addendum_fault_keys("합성계획 및 이용에 관한 법률", own_beopryul),
+            vec!["addendumDangling:22000".to_string()],
+            "`법률`로 끝나는 자법 개정법률은 제외하면 안 됨"
+        );
+
+        // NB2 음성: 개정 접미사(`일부개정법률` 등)가 없는 무인용 법령명 뒤 인용은 제외하지 않는다.
+        let missing_amend_sfx = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 타법기본법 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        assert_eq!(
+            addendum_fault_keys("대상시험법", missing_amend_sfx),
+            vec!["addendumDangling:19000".to_string()],
+            "개정법률 접미사 없는 인용은 제외하면 안 됨"
+        );
+
+        // NB3 양성·음성 쌍: 후보 길이 80자 상한(공포번호 분리 포함) 경계를 고정한다.
+        let cand_80 = format!("{}법", "가".repeat(79));
+        let decree_80 = format!("{}령", "가".repeat(79));
+        let cand_81 = format!("{}법", "가".repeat(80));
+        assert_eq!(cand_80.chars().count(), 80);
+        assert_eq!(cand_81.chars().count(), 81);
+        for ok_txt in [
+            format!("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, {cand_80} 일부개정법률 제22조의 개정규정은 2027년 1월 1일부터 시행한다."),
+            format!("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 법률 제20001호 {cand_80} 일부개정법률 제22조의 개정규정은 2027년 1월 1일부터 시행한다."),
+            format!("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 대통령령 제30001호 {decree_80} 일부개정령 제22조의 개정규정은 2027년 1월 1일부터 시행한다."),
+        ] {
+            let keys = addendum_fault_keys("대상시험법", &ok_txt);
+            assert!(keys.is_empty(), "80자 후보(공포번호 분리 후)는 타법으로 인정되어야 함: {keys:?}");
+        }
+        for over_txt in [
+            format!("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, {cand_81} 일부개정법률 제19조의 개정규정은 2026년 1월 2일부터 시행한다."),
+            format!("제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 법률 제20001호 {cand_81} 일부개정법률 제19조의 개정규정은 2026년 1월 2일부터 시행한다."),
+        ] {
+            assert_eq!(
+                addendum_fault_keys("대상시험법", &over_txt),
+                vec!["addendumDangling:19000".to_string()],
+                "81자 초과 후보는 제외하면 안 됨"
+            );
+        }
+
+        // NB4 음성: 후보가 빈 문자열이거나 법령명 꼴(`법/법률/령/규칙/조례`)로 끝나지 않으면 제외하지 않는다.
+        for non_statute in [
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 이 규정의 일부개정법률 제19조의 개정규정은 2026년 1월 2일부터 시행한다.",
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 일부개정법률 제19조의 개정규정은 2026년 1월 2일부터 시행한다.",
+        ] {
+            assert_eq!(
+                addendum_fault_keys("대상시험법", non_statute),
+                vec!["addendumDangling:19000".to_string()],
+                "비법령 형태 후보는 제외하면 안 됨: {non_statute}"
+            );
+        }
+
+        // NB5 양성·음성 쌍: 부분문자열 비대칭 방향 고정.
+        // 타법명이 자법명의 진부분문자열이면 타법으로 제외하되, 후보가 자법명을 포함하면(과소 제외·INV-05 보호) 결함을 유지한다.
+        let sub_other = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 대상시험법 일부개정법률 제22조의 개정규정은 2027년 1월 1일부터 시행한다."
+        );
+        assert!(
+            addendum_fault_keys("대상시험특별법", sub_other).is_empty(),
+            "타법명이 자법명의 진부분문자열이면 타법으로 제외되어야 함"
+        );
+        assert_eq!(
+            addendum_fault_keys("시험법", sub_other),
+            vec!["addendumDangling:22000".to_string()],
+            "후보가 자법명을 부분문자열로 포함하면 보수적으로 결함을 유지해야 함"
+        );
+        let qualified_own = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 종전의 대상시험법 일부개정법률 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        assert_eq!(
+            addendum_fault_keys("대상시험법", qualified_own),
+            vec!["addendumDangling:19000".to_string()],
+            "수식어가 붙은 자법 개정법률 구절은 제외하면 안 됨(INV-05)"
+        );
+
+        // NB6 음성·양성 쌍: `이 법`·`본법` 등 자법 지시어는 제외하지 않고, `같은 법`(앞선 타법 지칭)은 제외한다.
+        for (self_ref, amend_sfx) in [
+            ("이 법", "일부개정법률"),
+            ("이 법률", "일부개정법률"),
+            ("이 영", "일부개정령"),
+            ("이 규칙", "일부개정규칙"),
+            ("이 조례", "일부개정조례"),
+            ("본법", "일부개정법률"),
+            ("본령", "일부개정령"),
+            ("본규칙", "일부개정규칙"),
+            ("본조례", "일부개정조례"),
+        ] {
+            let txt = format!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, {self_ref} {amend_sfx} 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+            );
+            assert_eq!(
+                addendum_fault_keys("대상시험법", &txt),
+                vec!["addendumDangling:19000".to_string()],
+                "자법 지시어 `{self_ref}`는 타법 명시로 제외하면 안 됨"
+            );
+        }
+        let same_act_backref = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 같은 법 일부개정법률 제22조의 개정규정은 2027년 1월 1일부터 시행한다."
+        );
+        assert!(
+            addendum_fault_keys("대상시험법", same_act_backref).is_empty(),
+            "`같은 법 일부개정법률` 되받기는 제외 유지되어야 함"
+        );
+
+        // NB7 양성·음성 혼합 열거: 앞 호의 `법률 제N호 자법명`이 뒤따르는 번호 없는 타법 호로 번지지 않는다.
+        let mixed_enum = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 호의 사항은 2027년 1월 1일부터 시행한다. ",
+            "1. 법률 제1호 대상시험법 일부개정법률 제22조의 개정규정에 관한 사항 ",
+            "2. 타법기본법 일부개정법률 제24조의 개정규정에 관한 사항"
+        );
+        assert_eq!(
+            addendum_fault_keys("대상시험법", mixed_enum),
+            vec!["addendumDangling:22000".to_string()],
+            "1호 자법 결함(22000)만 남고 2호 타법(24000)은 제외되어야 함"
+        );
+        let mixed_enum_rev = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 호의 사항은 2027년 1월 1일부터 시행한다. ",
+            "1. 타법기본법 일부개정법률 제22조의 개정규정에 관한 사항 ",
+            "2. 법률 제1호 대상시험법 일부개정법률 제24조의 개정규정에 관한 사항"
+        );
+        assert_eq!(
+            addendum_fault_keys("대상시험법", mixed_enum_rev),
+            vec!["addendumDangling:24000".to_string()],
+            "역순 혼합 열거에서도 2호 자법 결함(24000)만 남아야 함"
         );
     }
 
