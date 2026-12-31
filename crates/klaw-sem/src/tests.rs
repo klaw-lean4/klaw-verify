@@ -872,8 +872,8 @@ fn issue_760_penalty_error_leaves_outputs_untouched() {
     std::fs::write(&rows_out, "옛 행\n").unwrap();
     std::fs::write(&stats_out, "{\"옛\":1}").unwrap();
     let briefs = vec![
-        LawBrief { id: "L1".into(), name: None, kind: None, context: false },
-        LawBrief { id: "L2".into(), name: None, kind: None, context: false },
+        LawBrief { record_id: klaw_spec::RecordId::from_bytes(b"L1"), id: "L1".into(), name: None, kind: None, context: false },
+        LawBrief { record_id: klaw_spec::RecordId::from_bytes(b"L2"), id: "L2".into(), name: None, kind: None, context: false },
     ];
     let r = run_penalty(&briefs, &sem, 8, Some(&rows_out.to_string_lossy()), Some(&stats_out.to_string_lossy()));
     assert!(r.is_err(), "sem 파일 없는 법령은 오류여야 함");
@@ -893,7 +893,7 @@ fn issue_760_penalty_second_rename_failure_rolls_back() {
     let stats_out = d.join("penalty-stats.json");
     std::fs::write(&rows_out, "옛 행\n").unwrap();
     std::fs::create_dir_all(&stats_out).unwrap(); // rename 대상이 디렉터리라 두 번째 교체가 실패
-    let briefs = vec![LawBrief { id: "L1".into(), name: None, kind: None, context: false }];
+    let briefs = vec![LawBrief { record_id: klaw_spec::RecordId::from_bytes(b"L1"), id: "L1".into(), name: None, kind: None, context: false }];
     let r = run_penalty(&briefs, &sem, 8, Some(&rows_out.to_string_lossy()), Some(&stats_out.to_string_lossy()));
     assert!(r.is_err(), "디렉터리로의 rename은 오류여야 함");
     assert_eq!(std::fs::read_to_string(&rows_out).unwrap(), "옛 행\n", "먼저 바꾼 rows는 옛 내용으로 돌아와야 함");
@@ -913,7 +913,7 @@ fn issue_760_penalty_old_read_failure_aborts_before_replace() {
     let stats_out = d.join("penalty-stats.json");
     std::fs::write(&rows_out, "옛 행\n").unwrap();
     std::fs::create_dir_all(&stats_out).unwrap(); // 디렉터리라 옛 내용 읽기가 NotFound 아닌 오류
-    let briefs = vec![LawBrief { id: "L1".into(), name: None, kind: None, context: false }];
+    let briefs = vec![LawBrief { record_id: klaw_spec::RecordId::from_bytes(b"L1"), id: "L1".into(), name: None, kind: None, context: false }];
     let r = run_penalty(&briefs, &sem, 8, Some(&rows_out.to_string_lossy()), Some(&stats_out.to_string_lossy()));
     let err = r.expect_err("옛 내용 읽기 실패는 오류여야 함");
     assert!(err.contains("옛 내용 읽기 실패"), "교체 전 중단 사유가 드러나야 함: {err}");

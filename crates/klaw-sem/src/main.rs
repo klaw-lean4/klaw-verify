@@ -573,13 +573,7 @@ fn is_ctx(l: &Value) -> bool {
 }
 
 fn brief(l: &Value) -> LawBrief {
-    let os = |k: &str| l.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
-    LawBrief {
-        id: klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)),
-        name: os("name"),
-        kind: os("kind"),
-        context: is_ctx(l),
-    }
+    LawBrief::from_value(l, is_ctx(l))
 }
 
 /// 법령 요약. id 가 경로로 쓰이므로 위험한 id 와 중복 id 는 오류다 (#760).
@@ -1260,6 +1254,7 @@ fn scan_laws_single_pass(
                         Ok(SinglePassLineOut::Law(ScannedLawItem {
                             line_scan: klaw_rec::segpack::CachedLawLineScan {
                                 line_sha256: line_sha,
+                                record_id: b.record_id.0,
                                 law_id: b.id,
                                 name: b.name,
                                 kind: b.kind,
@@ -1286,6 +1281,7 @@ fn scan_laws_single_pass(
                 Ok(SinglePassLineOut::Law(mut item)) => {
                     scan.laws += 1;
                     briefs.push(LawBrief {
+                        record_id: klaw_spec::RecordId(item.line_scan.record_id.clone()),
                         id: item.line_scan.law_id.clone(),
                         name: item.line_scan.name.clone(),
                         kind: item.line_scan.kind.clone(),
