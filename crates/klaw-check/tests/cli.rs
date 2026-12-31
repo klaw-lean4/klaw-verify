@@ -1722,6 +1722,60 @@ fn m2s4_expc_cli_cross_verify_cache_roundtrip_prom_date_invalidation_and_guards(
 }
 
 #[test]
+fn issue24_addendum_head_owner_law_attribution_end_to_end() {
+    // #24: 타법개정 부칙 머리에 `(정부조직법)`이 붙으면 개정규정 인용은 그 개정
+    // 법령의 본문 조문이다. 붙어 있는 법령(대상시험법)의 본문에서 찾지 않고,
+    // 입력에 있는 주인 법령(정부조직법) 본문과 대조한다.
+    let c = Case::new("addendum-owner");
+    let laws = c.write(
+        "laws.jsonl",
+        concat!(
+            r#"{"id":"L24TGT","name":"대상시험법","effective":"20260101","addendum_date":"20251001","addendum":"부칙 <법률 제21065호, 2025. 10. 1.> (정부조직법) 제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만, 제19조제4항 및 제23조의 개정규정은 2026년 1월 2일부터 시행한다.","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+            "\n",
+            r#"{"id":"L24GOV","name":"정부조직법","effective":"20260101","articles":[{"code":19000,"text":"제19조(부총리) 부총리."}]}"#,
+            "\n"
+        ),
+    );
+    let empty = c.write("jidx.txt", "");
+    let refs = c.write("refs_neutral.jsonl", REF_EXTERNAL);
+    let deleg = c.write("deleg_neutral.jsonl", DELEG);
+    let args = vec![
+        "--laws".to_string(),
+        laws,
+        "--refs".into(),
+        refs,
+        "--deleg".into(),
+        deleg,
+        "--junyong-idx".into(),
+        empty,
+        "--faults-out".into(),
+        c.s("faults.jsonl"),
+    ];
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let faults = c.read("faults.jsonl");
+    let add: Vec<serde_json::Value> = faults
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["kind"] == "addendumDangling")
+        .collect();
+    assert_eq!(
+        add.len(),
+        1,
+        "주인 법령에 없는 제23조 하나만 결함이어야 함: {faults}"
+    );
+    assert_eq!(add[0]["grade"], "A");
+    assert_eq!(add[0]["law"], "L24TGT");
+    assert_eq!(add[0]["dst"], "L24GOV");
+    assert_eq!(add[0]["dst_name"], "정부조직법");
+    assert_eq!(add[0]["dst_art"], 23000);
+    assert_eq!(
+        add[0]["msg"],
+        "최근 부칙(20251001)이 가리키는 「정부조직법」 제23조의 개정규정이 본문에 없다"
+    );
+}
+
+#[test]
 fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10() {
     let c = Case::new("m2s4_expc_dedup_r2");
     let d1 = c.mkdir("d1");
