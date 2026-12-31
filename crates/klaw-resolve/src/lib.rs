@@ -4552,7 +4552,10 @@ fn push_carry(extra: &mut Vec<Extra>, doubt: Option<&'static str>, bare: bool, s
 /// 지시이므로 전개하지 않는다. 괄호 밖 제외 서술(`제3호를 제외한다`)과,
 /// 제외 서술 뒤에 오는 인용(`(제3호를 제외하고 제4호를 적용한다)`의 제4호),
 /// 중첩 괄호 안의 제외 서술(`(제3호(종전 규정은 제외한다)에 따른다)`)은
-/// 실체 인용으로 남긴다. 괄호를 400자 안에서 찾지 못하면 종전대로 전개한다.
+/// 실체 인용으로 남긴다. 제외를 부정하거나(`제외하지 아니한다`,
+/// `제외 대상이 아니다`) 포함 서술이 먼저 오는 경우
+/// (`(제3호를 포함하고 제4호는 제외한다)`의 제3호)도 실체 인용이다.
+/// 괄호를 400자 안에서 찾지 못하면 종전대로 전개한다.
 fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
     const WIN: usize = 400;
     let lo = m_start.saturating_sub(WIN);
@@ -4582,14 +4585,14 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
     // 같은 괄호의 닫는 자리와, 그 사이 깊이 0 에서의 `제외` 등장 위치.
     let mut depth = 0usize;
     let mut excl_at = None;
-    let mut closed = false;
+    let mut close_at = None;
     let mut i = e;
     while i < chars.len() {
         match chars[i] {
             '(' | '（' => depth += 1,
             ')' | '）' => {
                 if depth == 0 {
-                    closed = true;
+                    close_at = Some(i);
                     break;
                 }
                 depth -= 1;
@@ -4604,19 +4607,115 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
         }
         i += 1;
     }
-    if !closed {
+    let Some(close_at) = close_at else {
         return false;
-    }
+    };
     let Some(excl_at) = excl_at else {
         return false;
     };
-    // 인용 뒤 제외 서술 사이에 적용·준용 서술이나 단서가 끼면, 제외는 다른
-    // 대상을 빼는 별도 절이고 이 인용은 실체 인용이다
-    // (`(제3호를 적용하고 제4호는 제외한다)`의 제3호).
+    // 제외 부정 가드 (#24 blk1): `제외하지 아니한다`, `제외 대상이 아니다`
+    // 처럼 첫 제외 서술 자체가 부정되면 이 인용은 실체 인용이다. 뒤에
+    // 실제 제외가 따로 있어도(`제외하지 아니하고 제4호는 제외한다`) 그
+    // 제외는 뒤 인용의 몫이라 앞 인용을 접지 않는다. 판정은 첫 제외
+    // 바로 뒤 꼬리만 본다(뒤 절의 부정을 끌어오지 않는다).
+    let tail: String = chars[excl_at..close_at]
+        .iter()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    const NEGATED: &[&str] = &[
+        "제외하지아니",
+        "제외하지않",
+        "제외하지는아니",
+        "제외하지는않",
+        "제외하지못",
+        "제외되지아니",
+        "제외되지않",
+        "제외대상이아니",
+        "제외대상은아니",
+        "제외대상에해당하지",
+        "제외대상에해당되지",
+        "제외에해당하지",
+        "제외에해당되지",
+        "제외하는것은아니",
+        "제외하는것이아니",
+        "제외한다고볼수없",
+        "제외한다고할수없",
+        "제외로보지아니",
+        "제외로보지않",
+        "제외로볼수없",
+        "제외할수없",
+    ];
+    if NEGATED.iter().any(|k| tail.starts_with(k)) {
+        return false;
+    }
+    // 인용 뒤 제외 서술 사이에 적용·준용·포함 서술이나 단서가 끼면, 제외는
+    // 다른 대상을 빼는 별도 절이고 이 인용은 실체 인용이다
+    // (`(제3호를 적용하고 제4호는 제외한다)`,
+    // `(제3호를 포함하고 제4호는 제외한다)`의 제3호). `포함되는`·`포함된`
+    // 같은 수식형은 가드에 넣지 않는다.
     let between: String = chars[e..excl_at].iter().collect();
-    !["적용하", "준용하", "다만", "그러나"]
+    !["적용하", "준용하", "포함하", "다만", "그러나"]
         .iter()
         .any(|k| between.contains(k))
+}
+
+/// 제외 앵커와 뒤 상대 인용 사이의 간격이 같은 절 안 사슬인가 (#24 blk2).
+///
+/// 의도 케이스만 잇는다: 괄호 안 `(제3호를 제외하고 제4호 …)` 처럼 제외
+/// 연결형 바로 뒤에 인용이 오거나, `(제3호를 제외한다) 및 제4호` 처럼
+/// 닫는 괄호 바로 뒤 병렬 연결어로 인용이 이어지는 경우다. 제외 대상
+/// 수식구(`제3호에 해당되는 사업자는 제외한다) 및 …`)는 제외 앞이라
+/// 허용한다. 반대로 `각 호(제3호를 제외한다)의 사업자는 다음 각 호 중
+/// 제4호` 처럼 닫는 괄호 뒤에 절 경계가 끼면 앞 법령으로 귀속하지
+/// 않는다. 문장 경계(`.`)를 넘는 사슬도 잇지 않는다(validNB6).
+fn excl_anchor_gap_ok(gap: &str) -> bool {
+    if gap.contains('.') || gap.contains('。') {
+        return false;
+    }
+    let norm: String = gap
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '，')
+        .map(|c| if c == '）' { ')' } else { c })
+        .collect();
+    let Some(at) = norm.rfind("제외") else {
+        return false;
+    };
+    // 제외보다 앞에 닫는 괄호가 있으면, 그 뒤부터 제외까지는 조사뿐이어야
+    // 한다(중첩 괄호 수식). `제외한다)의 사업자는 … 제외…` 처럼 절이
+    // 새로 시작된 뒤의 제외로는 앞 앵커를 잇지 않는다.
+    if let Some(close) = norm[..at].rfind(')') {
+        let after_close = &norm[close + 1..at];
+        if !after_close
+            .chars()
+            .all(|c| matches!(c, '을' | '를' | '은' | '는' | '이' | '가'))
+        {
+            return false;
+        }
+    }
+    matches!(
+        &norm[at + "제외".len()..],
+        "하고"
+            | "하며"
+            | "하여"
+            | "하고는"
+            | "하고서"
+            | "한"
+            | "한뒤"
+            | "한후"
+            | "한뒤에"
+            | "한후에"
+            | "한다)"
+            | "한다)및"
+            | "한다)또는"
+            | "한다)와"
+            | "한다)과"
+            | "한다)그리고"
+            | "함)"
+            | "함)및"
+            | "함)또는"
+            | "함)와"
+            | "함)과"
+    )
 }
 
 /// 직전 인용과 이번 인용 사이의 범위(`부터 … 까지`, `~`) 중간 단위를 전개한다 (#582, #861).
@@ -5915,15 +6014,37 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                             .as_str(),
                         "각호(" | "각목(" | "각항(" | "각호" | "각목" | "각항"
                     )
+                    // `제5조제1항 각 호에 따른 사업자(제3호…)` 처럼 각 호
+                    // 수식구 뒤 괄호 첫머리의 상대 인용도 앞 인용의 대상·
+                    // 조·항을 이어받는다 (#24 blk1). 제외 괄호이면 뒤에서
+                    // 전개만 막고, 부정·포함이면 실체 인용으로 남는다.
+                    // `다음 각 호` 새 열거와 문장 경계, 하위법령 위임
+                    // 수식구는 잇지 않는다.
+                    || {
+                        let norm: String =
+                            gap.chars().filter(|c| !is_space(*c)).collect();
+                        anchors[p].art > 0
+                            && anchors[p].para > 0
+                            && norm.chars().count() <= 40
+                            && (norm.ends_with('(') || norm.ends_with('（'))
+                            && (norm.contains("각호")
+                                || norm.contains("각목")
+                                || norm.contains("각항"))
+                            && !norm.contains("다음")
+                            && !norm.contains('.')
+                            && !norm.contains("대통령령")
+                            && !norm.contains("총리령")
+                            && !norm.contains("부령")
+                    }
                     // 제외 괄호 앵커를 거친 실체 인용 (#24):
                     // `(제3호를 제외하고 제4호를 적용한다)`,
                     // `(제3호를 제외한다) 및 제4호` 의 제4호는 앞 인용의
-                    // 대상·항을 이어받는다. 문장이 끝나면 잇지 않는다.
+                    // 대상·항을 이어받는다. 절·문장 경계를 넘으면 잇지
+                    // 않는다(blk2, validNB6).
                     || (excl_spans.contains(&(anchors[p].s, anchors[p].e))
                         && anchors[p].unit == want_unit
                         && gap.chars().count() <= 60
-                        && gap.contains("제외")
-                        && !gap.contains('.'))
+                        && excl_anchor_gap_ok(&gap))
             });
             let mut tgt: Option<String> = Some(own.clone());
             let mut art = code.v;
