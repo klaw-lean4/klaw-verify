@@ -21,6 +21,11 @@ pub const SEM_FORMAT: &[u8] = b"sem-format-5";
 
 /// 법령 id 는 출력 디렉터리의 파일 이름(`sem/<id>.jsonl`, `sem/_rec/<id>.pkl`)이 된다.
 /// 경로를 벗어나는 id 는 오류로 막는다 (#760).
+/// Windows 파일명 경계도 막는다 (#19): 예약 이름·금지 문자·끝점·앞뒤 공백은
+/// Windows 가 거부하거나 잘라내 다른 id 의 파일과 충돌하고, 긴 id 는
+/// `<id>.jsonl` 이 파일명 255바이트 상한을 넘어 쓰기가 실패한다.
+/// 대소문자 무시 파일시스템에서 `ABC`/`abc` 가 충돌하는 것은 id 집합 수준
+/// 검사가 필요해 여기서 막지 못한다 (잔여).
 pub fn check_law_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("법령 id 가 비어 있습니다".into());
@@ -28,12 +33,36 @@ pub fn check_law_id(id: &str) -> Result<(), String> {
     if id == "." || id == ".." {
         return Err(format!("법령 id 가 경로로 쓰일 수 없습니다: {id:?}"));
     }
+    if id != id.trim() || id.ends_with('.') {
+        return Err(format!("법령 id 에 앞뒤 공백이나 끝점이 있습니다: {id:?}"));
+    }
+    // `<id>.jsonl`(확장자 6바이트)이 파일명 255바이트 상한을 넘지 않게 한다.
+    if id.len() > 249 {
+        return Err(format!(
+            "법령 id 가 너무 깁니다 ({}바이트, 상한 249바이트): {id:?}",
+            id.len()
+        ));
+    }
     for c in id.chars() {
         if c == '/' || c == '\\' || c == '\0' || c.is_control() {
             return Err(format!(
                 "법령 id 에 경로 구분자나 제어 문자가 있습니다: {id:?}"
             ));
         }
+        if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            return Err(format!("법령 id 에 파일명 금지 문자가 있습니다: {id:?}"));
+        }
+    }
+    // Windows 예약 이름은 확장자가 붙어도(`con.txt`) 예약으로 취급된다.
+    let stem = id.split('.').next().unwrap_or(id);
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0');
+    if reserved {
+        return Err(format!("법령 id 가 Windows 예약 이름입니다: {id:?}"));
     }
     Ok(())
 }
@@ -101,4 +130,51 @@ pub fn rules_ver_from_kb_bytes(kb: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<String>()[..16]
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_law_id;
+
+    #[test]
+    fn check_law_id_rejects_windows_filename_boundaries() {
+        // Windows 예약 이름 (대소문자 무시, 확장자 붙은 형태 포함)
+        for id in [
+            "CON", "con.txt", "PRN", "AUX", "NUL", "COM1", "com9.log", "LPT1", "lpt9",
+        ] {
+            assert!(
+                check_law_id(id).is_err(),
+                "reserved name must be rejected: {id:?}"
+            );
+        }
+        // Windows 금지 문자
+        for id in ["a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b"] {
+            assert!(
+                check_law_id(id).is_err(),
+                "forbidden char must be rejected: {id:?}"
+            );
+        }
+        // 끝점·앞뒤 공백 (Windows가 잘라내 다른 파일과 충돌)
+        for id in ["abc.", " abc", "abc "] {
+            assert!(
+                check_law_id(id).is_err(),
+                "trailing dot/space must be rejected: {id:?}"
+            );
+        }
+        // 길이 상한: <id>.jsonl 이 파일명 255바이트를 넘으면 거부 (id 250바이트)
+        assert!(check_law_id(&"a".repeat(250)).is_err());
+        // 기존 거부 유지
+        for id in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(check_law_id(id).is_err(), "must stay rejected: {id:?}");
+        }
+    }
+
+    #[test]
+    fn check_law_id_accepts_real_and_boundary_ids() {
+        for id in ["000001", "B1_LAW", "abc.def", "CONSOLE", "com10", "a b"] {
+            assert!(check_law_id(id).is_ok(), "must be accepted: {id:?}");
+        }
+        // 경계: id 249바이트 + ".jsonl"(6) = 255바이트까지 허용
+        assert!(check_law_id(&"a".repeat(249)).is_ok());
+    }
 }
