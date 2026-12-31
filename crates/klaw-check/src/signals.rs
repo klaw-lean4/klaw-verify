@@ -104,6 +104,13 @@ pub struct Signal {
 /// 여기서는 바이트 수까지 지켜 위치를 그대로 원문에 쓸 수 있게 한다: 인용 글자는 같은 바이트 길이의 공백 아닌 글자
 /// (낱말·'(' 가 아닌 것), 표 줄 글자는 같은 바이트 길이의 파이썬 공백(4바이트 글자는 2바이트 공백 둘)으로.
 /// 같은 어절 찾기에는 공백인지, '(' 인지, 낱말 글자인지만 쓰이므로 결과가 같다.
+///
+/// 전역 영향(#225 nb1 고정): masked()는 text_signals 의 repeatedWord 중복 어절 검사와
+/// para_body_deleted_items 의 삭제 표지 판정이 함께 쓴다. 따라서 quote_rx 가 매치하는
+/// 모든 따옴표 — #225 에서 추가된 『…』 겹낫표 포함 — 의 내부는 두 검사 모두에서 가려진다.
+/// 『…』 안의 중복 어절은 「…」 와 마찬가지로 repeatedWord 로 잡히지 않는다(#217 후속
+/// 일관성). 이 전역 영향은 issue_225_nb1_quote_masking_repeated_word_global_effect 로
+/// 고정한다.
 fn masked(text: &str) -> String {
     let mut tq = String::with_capacity(text.len());
     let mut last = 0;
@@ -779,6 +786,42 @@ mod tests {
             jump_numbers(&art("① 1. 첫째 2. 삭제 〈각주〉 아닌 산문 3. 셋째", 3000)),
             vec![serde_json::json!([1, 3])]
         );
+    }
+    /// #225 nb1: quote_rx 에 『…』 가 추가된 것은 masked() 경유로 전역 영향을 가진다 —
+    /// text_signals 의 repeatedWord 중복 어절 검사도 『…』 내부를 함께 가린다. 이 전역
+    /// 영향과 마스킹의 바이트 보존(인접 텍스트를 삼키지 않음)을 고정한다.
+    #[test]
+    fn issue_225_nb1_quote_masking_repeated_word_global_effect() {
+        // 양성 대조: 따옴표 밖 중복 어절은 종전대로 잡힌다
+        let plain = text_signals("제1조 및 및 그 그");
+        let plain_dups: Vec<_> = plain.iter().filter(|s| s.kind == "repeatedWord").collect();
+        assert_eq!(
+            plain_dups.len(),
+            2,
+            "{:?}",
+            plain.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>()
+        );
+        // 음성: 「…」·『…』 안의 중복 어절은 masked() 가림으로 잡히지 않는다
+        // (『…』 는 #225 에서 quote_rx 에 추가되어 「…」 와 같은 대우를 받는다)
+        for quoted in ["「그 및 및 그」", "『그 및 및 그』"] {
+            let v = text_signals(quoted);
+            assert!(
+                v.iter().all(|s| s.kind != "repeatedWord"),
+                "{quoted}: {:?}",
+                v.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>()
+            );
+        }
+        // 바이트 보존: 겹낫표 뒤 인접 텍스트의 중복 어절은 여전히 잡히고,
+        // 가림이 인접 낱말까지 삼키지 않는다
+        let mixed = text_signals("『그 및 및 그』 및 및");
+        let dups: Vec<_> = mixed.iter().filter(|s| s.kind == "repeatedWord").collect();
+        assert_eq!(
+            dups.len(),
+            1,
+            "{:?}",
+            mixed.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>()
+        );
+        assert!(dups[0].quote.contains("및 및"), "{:?}", dups[0].quote);
     }
     #[test]
     fn basic() {
