@@ -48,6 +48,10 @@ fn is_regular_shard_name(name: &str, prefix: &str) -> bool {
 }
 
 /// 샤드로 보이는 이름인지 본다. 숨김 이름·대문자 접두사/확장자도 샤드 시도로 보고 침묵 제외하지 않는다.
+/// 생산자(`build_shards_manifest_from_dir`)는 확장자가 정확히 `jsonl` 인 파일만 보지만, 소비자는
+/// `.jsonl` 뒤에 꼬리가 붙은 이름(`norm-00.jsonl.bak`·말미 공백)도 샤드 시도로 보아 거부한다.
+/// 이 엄격도는 의도한 fail-closed 다 — 샤드 백업·변형 이름을 침묵으로 건너뛰지 않으며,
+/// 파이프라인 산출물(`_manifest.jsonl.tmp-*`·`.complete`)과는 겹치지 않는다 (#856).
 fn looks_like_shard_name(name: &str, prefix: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     // 선행 점이 몇 개든 숨김 샤드 시도로 본다 (..norm-00.jsonl 침묵 제외 금지).
@@ -69,15 +73,10 @@ fn reject_noncontract_jsonl(dir: &Path) {
         let e = e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let name = e.file_name();
         let Some(n) = name.to_str() else {
-            let bytes: Vec<u8> = name
-                .as_encoded_bytes()
-                .iter()
-                .map(|b| b.to_ascii_lowercase())
-                .collect();
-            if bytes.ends_with(b".jsonl") {
-                panic!("샤드 파일 이름이 UTF-8 이 아니다: {}", e.path().display());
-            }
-            continue;
+            // 생산자(`build_shards_manifest_from_dir`)는 확장자와 무관하게 비UTF-8 항목을 거부한다 (#856).
+            // `.jsonl` 이름만 보던 종전 검사는 `keep\xff` 같은 비JSONL 비UTF-8 이름을 침묵으로
+            // 건너뛰어 생산자 계약과 비대칭이었다.
+            panic!("샤드 항목 이름이 UTF-8 이 아니다: {}", e.path().display());
         };
         if n == "_manifest.jsonl" {
             continue;

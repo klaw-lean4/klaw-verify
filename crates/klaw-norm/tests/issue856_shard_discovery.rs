@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_klaw-norm")
@@ -305,5 +305,124 @@ fn noncontract_jsonl_is_rejected_even_with_manifest() {
     write_manifest(&shards, &[("norm-00.jsonl", b"")]);
     let r = run(&shards, &root.join("out"));
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn non_utf8_entry_in_shard_dir_is_rejected_like_producer() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    // 생산자(`build_shards_manifest_from_dir`)는 확장자와 무관하게 비UTF-8 항목을 거부한다 (#856 후속).
+    // 소비자도 `.jsonl` 이 아닌 비UTF-8 이름(`keep\xff`)을 침묵으로 건너뛰지 않는다.
+    for bad in [&b"keep\xff"[..], &b"\xff\xfe"[..], &b"bad\xff.jsonl"[..]] {
+        let root = tmpdir("nonutf8");
+        let shards = root.join("shards");
+        fs::create_dir_all(&shards).unwrap();
+        fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+        fs::write(shards.join(OsString::from_vec(bad.to_vec())), "JUNK\n").unwrap();
+        // 매니페스트가 정규 집합과 정확히 맞아도 비UTF-8 항목은 거부돼야 한다.
+        write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+        let r = run(&shards, &root.join("out"));
+        let err = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(
+            !r.status.success(),
+            "비UTF-8 항목 {bad:?} 가 거부되지 않았다: {err}"
+        );
+        assert!(err.contains("UTF-8"), "비UTF-8 진단이 아니다: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+    // 양성 대조: UTF-8 비JSONL 파일(`keep.txt`)과 `_` 메타 JSONL 은 생산자 계약대로 허용한다.
+    let root = tmpdir("nonutf8_ok");
+    let shards = root.join("shards");
+    fs::create_dir_all(&shards).unwrap();
+    fs::write(shards.join("norm-00.jsonl"), "").unwrap();
+    fs::write(shards.join("keep.txt"), "KEEP\n").unwrap();
+    write_manifest(&shards, &[("norm-00.jsonl", b"")]);
+    let r = run(&shards, &root.join("out"));
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn in_flight_noncontract_jsonl_injection_is_rejected_at_commit_snapshot() {
+    // #856 후속: 초기 스냅샷·잠금 뒤 재검사가 끝난 실행 중에 계약 밖 JSONL 이 끼어들면
+    // 교체 직전 `snapshot_inputs` 재검사가 거부해야 한다. `snapshot_inputs` 안의
+    // `reject_noncontract_jsonl` 호출만 지우면 이 시험이 성공(rc=0)으로 뒤집힌다 (뮤턴트 M5).
+    let root = tmpdir("inflight");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    fs::create_dir_all(&shards).unwrap();
+    let mut body = String::new();
+    for i in 0..800i64 {
+        let rec = serde_json::json!({
+            "fam": "시험법", "subj": "장관", "act": "허가", "law": "000001", "law_name": "가법",
+            "art": 1000 + i * 1000, "para": 1, "item": 0, "idx": i + 1, "level": 1,
+            "role": "주체", "mod": if i % 2 == 0 { "OBL" } else { "PROH" },
+            "conds": [], "excs": [], "qual": [], "text": "장관은 허가해야 한다.",
+            "obj_raw": "허가", "readings": 1, "ext": false
+        });
+        body.push_str(&rec.to_string());
+        body.push('\n');
+    }
+    fs::write(shards.join("norm-00.jsonl"), body).unwrap();
+    let mut child = Command::new(bin())
+        .args(["check", "--shards"])
+        .arg(&shards)
+        .arg("--out")
+        .arg(&out)
+        .args(["--jobs", "1"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 임시 디렉터리가 보일 때까지 기다린다 = 잠금 뒤 재검사를 지난 시점(교체 전 스냅샷 전).
+    let mut injected = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if let Ok(rd) = fs::read_dir(&out) {
+            if rd.filter_map(|e| e.ok()).any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".klaw-norm-tmp-")
+            }) {
+                fs::write(shards.join("foo-00.jsonl"), "{\"x\":1}\n").unwrap();
+                injected = true;
+                break;
+            }
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+    let res = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&res.stderr).into_owned();
+    assert!(injected, "실행 중 임시 디렉터리 포착 실패: {err}");
+    assert!(
+        !res.status.success(),
+        "실행 중 주입한 계약 밖 JSONL(foo-00.jsonl)이 통과했다"
+    );
+    assert!(
+        err.contains("샤드 계약 밖 JSONL 파일이다"),
+        "계약 밖 JSONL 거부 진단이 아니다: {err}"
+    );
+    assert!(
+        !err.contains("입력 세대가 실행 중에 바뀌었다"),
+        "계약 밖 JSONL 이 세대 변경으로만 드러났다: {err}"
+    );
+    // 교체가 일어나지 않았으므로 커밋된 산출물도, 임시 디렉터리 잔재도 없어야 한다.
+    assert!(
+        !out.join("check_stats.json").exists(),
+        "거부됐는데 check_stats.json 이 커밋됐다"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".klaw-norm-tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "거부 뒤 임시 디렉터리가 남으면 안 된다: {leftovers:?}"
+    );
     let _ = fs::remove_dir_all(&root);
 }
