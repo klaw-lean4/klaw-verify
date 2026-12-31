@@ -2812,6 +2812,17 @@ pub enum DelegOutcome {
     Unreceived(Obj),
 }
 
+/// `danglingPara` 결함 메시지 문구를 한 곳에서만 정의한다(#216 검증 validNB-2).
+/// `format!` 은 리터럴 형식 문자열만 받으므로 플레이스홀더를 치환해 렌더한다.
+const DANGLING_PARA_MSG_FMT: &str = "{al}에는 제{para}항이 없다 (항 {mx}개)";
+
+fn dangling_para_msg(al: &str, para: &Code, mx: usize) -> String {
+    DANGLING_PARA_MSG_FMT
+        .replace("{al}", al)
+        .replace("{para}", &para.to_string())
+        .replace("{mx}", &mx.to_string())
+}
+
 impl Checker {
     pub fn new(laws: Vec<Law>, date: String) -> Checker {
         // 동일 ID 중복 법령을 정규화(비문맥 우선, 같은 성격이면 후행 유지)해 이중 계수와 중복 결함을 막는다 (#634).
@@ -3340,7 +3351,7 @@ impl Checker {
                         "A",
                         "danglingPara",
                         vec![],
-                        format!("{al}에는 제{para}항이 없다 (항 {mx}개)"),
+                        dangling_para_msg(&al, para, mx),
                     ))
                 } else if para.nz() && ps.iter().all(|p| p.deleted) {
                     Some(fault(
@@ -11739,10 +11750,12 @@ mod tests {
         let (ok, f) = check(8000, 1, 1000, 0);
         assert!(!ok);
         assert_eq!(f.expect("삭제 항·호").1, "deletedPara");
-        // 없는 제2항은 danglingPara.
+        // 없는 제2항은 danglingPara — 메시지는 상수 문구 전체를 그대로 단정한다.
         let (ok, f) = check(7000, 2, 0, 0);
         assert!(!ok);
-        assert_eq!(f.expect("없는 제2항").1, "danglingPara");
+        let (_, kind, msg) = f.expect("없는 제2항");
+        assert_eq!(kind, "danglingPara");
+        assert_eq!(msg, "제7조에는 제2항이 없다 (항 1개)", "{msg}");
 
         // 대조: 항이 아예 없는 본문 조문(paras: [])은 조 단위 인용이 해소되고
         // 제1항 인용은 danglingPara 다 — "항 전부 삭제"와 구분한다.
@@ -11751,7 +11764,80 @@ mod tests {
         assert!(!ok);
         let (_, kind, msg) = f.expect("항 0개 조문 제1항");
         assert_eq!(kind, "danglingPara");
-        assert!(msg.contains("제1항이 없다 (항 0개)"), "{msg}");
+        assert_eq!(
+            msg,
+            format!("{}에는 제1항이 없다 (항 0개)", artlabel(&Code::S(9500)))
+        );
+    }
+
+    #[test]
+    fn issue24_dangling_article_absent_and_empty_arm_pinned() {
+        // #216 검증 validNB-1 후속: danglingArticle 두 분기 — 조문 코드가 법령 조문 표에
+        // 아예 없는 분기(arts == None)와 표에 있으나 사본이 0개인 분기(arts == Some(&[])) —
+        // 를 직접 고정한다. #216 의 기존 시험은 deletedArticle/deletedPara/danglingPara 만
+        // 단정했고 이 두 분기는 직접 겨냥되지 않았다(INV-10 양·음성 대조).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24B",
+            "name": "없는조문시험법",
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 1000,
+                    "deleted": false,
+                    "text": "제1조(목적) 살아있는 조문.",
+                    "paras": [{"no": 1, "deleted": false, "items": []}]
+                }
+            ]
+        }))
+        .unwrap();
+        let mut law = compact_law(law_in, "20260101", false).unwrap();
+        // compact_law 는 조문마다 사본을 하나 이상 넣으므로 빈 Vec 항목은 산출되지
+        // 않지만, 적재·캐시 경로의 같은 모양을 match 분기에서 직접 고정한다.
+        law.arts.insert(Code::S(9000), Vec::new());
+        let ck = Checker::new(vec![law], "20260101".into());
+        type Fault = (String, String, String); // grade, kind, msg
+        let check = |art: i64| -> (bool, Option<Fault>) {
+            let mut r = obj(vec![
+                ("src", s("L24B")),
+                ("src_name", s("없는조문시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L24B")),
+                ("dst_name", s("없는조문시험법")),
+                ("dst_art", Value::from(art)),
+                ("dst_para", Value::from(0)),
+                ("dst_item", Value::from(0)),
+                ("dst_mok", Value::from(0)),
+                ("quote", s("제1조")),
+            ]);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            let f = out.fault.map(|f| {
+                let field =
+                    |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (field("grade"), field("kind"), field("msg"))
+            });
+            (out.ok, f)
+        };
+
+        // 양성 대조: 살아있는 제1조 인용은 해소된다.
+        assert_eq!(check(1000), (true, None));
+
+        // 음성 대조: 두 danglingArticle 분기 모두 등급 A·kind danglingArticle·같은 메시지다.
+        for (art, al, label) in [
+            (9000, "제9조", "표에 있으나 사본 0개(빈 Vec)"),
+            (77000, "제77조", "표에 아예 없는 조문"),
+        ] {
+            let (ok, f) = check(art);
+            assert!(!ok, "{label}: 없는 조문은 해소되면 안 됨");
+            let (grade, kind, msg) = f.expect(label);
+            assert_eq!(
+                (grade.as_str(), kind.as_str()),
+                ("A", "danglingArticle"),
+                "{label}: msg={msg}"
+            );
+            assert_eq!(msg, format!("「없는조문시험법」 {al}는 없다"), "{label}");
+        }
     }
 
     #[test]
