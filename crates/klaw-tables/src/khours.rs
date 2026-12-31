@@ -2407,6 +2407,43 @@ mod tests {
     }
 
     #[test]
+    fn inv10_quick_xml_042_expiries_trim_false_keeps_space_next_to_entity() {
+        // expiries 도 trim_text(false) 로 원문 덩어리를 이어 해석한다(0.37 과 같다).
+        // 엔티티 참조 앞뒤 공백이 토큰 경계로 쓰이므로, 이벤트별 trim_text(true) 면
+        // `제1조제1항 &#48143; 제2항` 이 `제1조제1항및제2항` 으로 붙어 `및 ` 경계 조건이
+        // 깨지고 제2항 만료가 조용히 사라진다. 양성 대조: 공백이 남으면 제1항·제2항
+        // 만료가 모두 나와야 한다.
+        let dir =
+            std::env::temp_dir().join(format!("klaw_khours_qx042_trim_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = "<법령><부칙>\
+<부칙단위><부칙공포일>20260101</부칙공포일><부칙내용>제1조제1항 &#48143; 제2항의 개정규정은 2028년 6월 30일까지 효력을 가진다.</부칙내용></부칙단위>\
+</부칙></법령>";
+        let path = dir.join("law.xml");
+        std::fs::write(&path, xml).unwrap();
+        let law = crate::law::law_of(
+            &format!(
+                r#"{{"id":"QX1","name":"시험법","kind":"법률","file":"{}","context":false,"articles":[]}}"#,
+                path.to_string_lossy()
+            ),
+            false,
+        );
+        let (out, skips) = super::expiries(&law, &std::collections::HashMap::new());
+        assert_eq!(
+            out.get(&(1000, 1)).map(|x| x.0.as_str()),
+            Some("20280630"),
+            "제1항 만료는 그대로 나와야 한다: {out:?}"
+        );
+        assert_eq!(
+            out.get(&(1000, 2)).map(|x| x.0.as_str()),
+            Some("20280630"),
+            "엔티티(&#48143;) 앞뒤 공백이 `및 ` 경계를 지켜 제2항 만료를 얻어야 한다: {out:?}"
+        );
+        assert_eq!(skips.total(), 0, "{skips:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inv10_quick_xml_042_identity_trim_false_keeps_space_next_to_entity() {
         // identity 는 trim_text(false) 로 원문 덩어리를 이어 해석한 뒤 trim 한다(0.37 과 같다).
         // 이름 쪽은 `norm()` 이 공백을 지워 trim_text(true) 회귀를 가리므로, ID 태그의
