@@ -13839,6 +13839,15 @@ mod tests {
         // 양성 대조: 산문 속 삭제 언급은 자리 표지가 아니다
         let prose = mk("① 제2호를 삭제한다.", 3000);
         assert_eq!(jump_numbers(&prose), vec![serde_json::json!([1, 3])], "{:?}", prose.signals);
+        // #217 검증 후속: 따옴표 안의 다른 열거 `2. 삭제` 는 자리 표지가 아니다
+        let quoted = mk("① 1. 첫째 「별표 1. 가 2. 삭제 3. 나」 3. 셋째", 3000);
+        assert_eq!(jump_numbers(&quoted), vec![serde_json::json!([1, 3])], "{:?}", quoted.signals);
+        // 음성: 쉼표·본문 끝 종료는 자리 표지다
+        assert!(jump_numbers(&mk("① 1. 첫째 2. 삭제, 3. 셋째", 3000)).is_empty());
+        assert!(jump_numbers(&mk("① 다음 각 호와 같다. 1. 첫째 2. 삭제", 3000)).is_empty());
+        // 양성 대조: 현행 번호열 범위 밖(최댓값 초과) 삭제 표지는 무시하고 실제 빈자리를 낸다
+        let out_of_range = mk("① 다음 각 호와 같다. 1. 첫째 5. 삭제 3. 셋째", 3000);
+        assert_eq!(jump_numbers(&out_of_range), vec![serde_json::json!([1, 3])], "{:?}", out_of_range.signals);
     }
 
     /// #839: last_amend_date·art_body_key 가 삭제된 항·호·목 본문을 합치지 않는다.
