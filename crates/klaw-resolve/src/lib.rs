@@ -4246,6 +4246,11 @@ pub struct Annex {
 
 /// 법령 하나의 결과. junyong 은 refs 의 자리(파이썬에서는 같은 dict 객체).
 pub struct LawOut {
+    /// 원본 법령의 klaw-spec 정규 타입 `RecordId` 해시 참조 (#2).
+    /// 소비자가 줄 위치가 아니라 정체성·판본으로 결과를 원본 법령에 대조할 수 있게
+    /// `resolve_one_inner` 단일 생성 지점에서 원본 `Law::record_id` 로 채운다.
+    /// 직렬화 산출물에는 싣지 않으므로 기존 출력 바이트는 바뀌지 않는다.
+    pub record_id: klaw_spec::RecordId,
     pub refs: Vec<Ref>,
     pub deleg: Vec<Deleg>,
     pub junyong: Vec<usize>,
@@ -6303,6 +6308,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
         });
     }
     LawOut {
+        record_id: l.record_id(),
         refs: mk.refs,
         deleg,
         junyong,
@@ -9691,6 +9697,46 @@ mod tests {
                 "LawHead {key} 비문자열·비참거짓은 오류다"
             );
         }
+    }
+
+    /// #2: `LawOut` 정체성 칸은 원본 `Law` 의 `RecordId` 를 그대로 싣는다(INV-10 양성/음성 대조).
+    /// 양성: 본문만 다른 같은 정체성은 같은 KAT 해시를 받고 `resolve_one_tracked` 도 같다.
+    /// 음성: `prom_date` 판본만 다르면 결과 정체성이 갈린다(줄 위치·본문에 결합하지 않는다).
+    #[test]
+    fn law_out_record_id_binds_source_law_identity() {
+        // PInt 는 RawValue 역직렬화라 from_value 가 아닌 실제 입력 모양(from_str)으로 읽는다.
+        let mk = |v: serde_json::Value| -> Law {
+            serde_json::from_str(&v.to_string()).expect("law")
+        };
+        let ctx = Ctx::default();
+        let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률",
+            "articles": [{"code": 1000, "text": "제1조(목적) 이 법은 시험을 목적으로 한다.", "paras": []}]});
+        let law = mk(base.clone());
+        let out = resolve_one(&law, &ctx);
+        assert_eq!(out.record_id, law.record_id(), "LawOut은 원본 Law의 RecordId를 싣는다");
+        assert_eq!(
+            out.record_id.0,
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            "LawOut 정체성은 klaw-num KAT와 같은 해시여야 한다"
+        );
+        let (tracked, _witness) = resolve_one_tracked(&law, &ctx);
+        assert_eq!(tracked.record_id, out.record_id, "tracked 경로도 같은 정체성을 싣는다");
+        // 양성 대조: 조 본문만 바뀌어도 결과 정체성은 유지된다.
+        let mut body = base.clone();
+        body["articles"][0]["text"] = serde_json::json!("제1조(목적) 전혀 다른 본문이다.");
+        assert_eq!(
+            resolve_one(&mk(body), &ctx).record_id,
+            out.record_id,
+            "본문 변경은 LawOut 정체성을 바꾸지 않는다"
+        );
+        // 음성 대조: 같은 id라도 판본(prom_date)이 다르면 결과 정체성이 갈린다.
+        let mut edition = base.clone();
+        edition["prom_date"] = serde_json::json!("20250101");
+        assert_ne!(
+            resolve_one(&mk(edition), &ctx).record_id,
+            out.record_id,
+            "prom_date 판본 변경은 LawOut 정체성을 가른다"
+        );
     }
 
     /// #2 BLK-1: `klaw-xml` 실제 출력 모양 그대로인 행정규칙 두 판본의 충돌 방지(INV-10 양성/음성 대조).
