@@ -657,7 +657,7 @@ version = "0.1.0"
 dependencies = [
  "fancy-regex 0.22.0",
  "indexmap",
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "klaw-xml",
  "libc",
  "rayon",
@@ -702,7 +702,7 @@ dependencies = [
 name = "klaw-impact"
 version = "0.1.0"
 dependencies = [
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "klaw-xml",
  "regex",
  "serde",
@@ -744,7 +744,7 @@ name = "klaw-num"
 version = "0.1.0"
 dependencies = [
  "fancy-regex 0.22.0",
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "klaw-xml",
  "num-bigint 0.5.1",
  "num-integer",
@@ -780,7 +780,7 @@ dependencies = [
 name = "klaw-resolve"
 version = "0.1.0"
 dependencies = [
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "klaw-xml",
  "libc",
  "rayon",
@@ -813,17 +813,28 @@ name = "klaw-spec"
 version = "0.1.0"
 source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1#c07e904f0aca61ba3abcc10c0460aa32d9babd3f"
 dependencies = [
- "schemars",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
  "sha2 0.10.9",
 ]
 
 [[package]]
+name = "klaw-spec"
+version = "0.1.0"
+source = "git+https://github.com/klaw-lean4/klaw-spec.git?tag=v1.0.0#e306db9d48a75a3acb31eee8856f19605e1f319a"
+dependencies = [
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "klaw-tables"
 version = "0.1.0"
 dependencies = [
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "klaw-xml",
  "num-bigint 0.5.1",
  "num-integer",
@@ -841,12 +852,12 @@ dependencies = [
 [[package]]
 name = "klaw-xml"
 version = "0.1.0"
-source = "git+https://github.com/klaw-lean4/klaw-ingest?tag=v0.1.2#56ebb41eae952d42adcde595e48136a0c34a7a93"
+source = "git+https://github.com/klaw-lean4/klaw-ingest?rev=6f0e2ff1d0dd52f99fecc26d14a0a2cb4123ebd1#6f0e2ff1d0dd52f99fecc26d14a0a2cb4123ebd1"
 dependencies = [
  "encoding_rs",
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v1.0.0)",
  "md-5",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "rayon",
  "regex",
  "roxmltree",
@@ -867,7 +878,7 @@ source = "git+https://github.com/klaw-lean4/klaw-parser?tag=v0.1.1#7f109db365134
 dependencies = [
  "fancy-regex 0.14.0",
  "hashbrown 0.15.5",
- "klaw-spec",
+ "klaw-spec 0.1.0 (git+https://github.com/klaw-lean4/klaw-spec.git?tag=v0.1.1)",
  "ksem-earley",
  "num-bigint 0.4.8",
  "num-rational",
@@ -1272,9 +1283,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -1345,6 +1356,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "ref-cast"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
+dependencies = [
+ "ref-cast-impl",
+]
+
+[[package]]
+name = "ref-cast-impl"
+version = "1.0.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1430,7 +1461,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
 dependencies = [
  "dyn-clone",
- "schemars_derive",
+ "schemars_derive 0.8.22",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "schemars"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
+dependencies = [
+ "dyn-clone",
+ "ref-cast",
+ "schemars_derive 1.2.3",
  "serde",
  "serde_json",
 ]
@@ -1443,8 +1487,20 @@ checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals",
+ "serde_derive_internals 0.29.1",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals 0.30.0",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1492,6 +1548,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
