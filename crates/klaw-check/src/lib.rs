@@ -11083,6 +11083,148 @@ mod tests {
     }
 
     #[test]
+    fn issue24_deleted_para_item_mok_citation_stays_deleted_para() {
+        // #24 후속: 항 번호 없는 단일 항 조문의 제1항 인용 해소(#206)가 삭제된 항의
+        // 호·목 인용까지 해소로 접지 않는지 고정한다. 삭제된 항(무번호 단일 항·번호
+        // 항)은 호·목을 함께 인용해도 등급 A deletedPara 로 남고(status=fault),
+        // 살아있는 항 아래의 삭제된 호·목만 deletedItem·deletedMok 으로 드러난다
+        // (INV-10 양·음성 대조).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24D",
+            "name": "삭제항호목시험법",
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 5000,
+                    "deleted": false,
+                    "text": "제5조(번호 없는 단일 항) 살아있는 무번호 단일 항.",
+                    "paras": [{
+                        "no": 0,
+                        "deleted": false,
+                        "items": [
+                            {
+                                "no": 1000,
+                                "text": "1. 살아있는 호",
+                                "subs": [
+                                    {"no": 1, "text": "가. 살아있는 목"},
+                                    {"no": 2, "text": "나. 삭제된 목", "deleted": true}
+                                ]
+                            },
+                            {
+                                "no": 2000,
+                                "text": "2. 삭제된 호",
+                                "deleted": true,
+                                "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                            }
+                        ]
+                    }]
+                },
+                {
+                    "code": 8000,
+                    "deleted": false,
+                    "text": "제8조(삭제된 무번호 단일 항) 삭제된 항 아래 살아있는 호·목.",
+                    "paras": [{
+                        "no": 0,
+                        "deleted": true,
+                        "items": [
+                            {
+                                "no": 1000,
+                                "text": "1. 살아있는 호",
+                                "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                            },
+                            {"no": 2000, "text": "2. 살아있는 호 둘", "subs": []}
+                        ]
+                    }]
+                },
+                {
+                    "code": 9000,
+                    "deleted": false,
+                    "text": "제9조(삭제된 번호 항) 제1항이 삭제된 조문.",
+                    "paras": [{
+                        "no": 1,
+                        "deleted": true,
+                        "items": [{
+                            "no": 1000,
+                            "text": "1. 살아있는 호",
+                            "subs": [{"no": 1, "text": "가. 살아있는 목"}]
+                        }]
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        type Fault = (String, String, String); // grade, kind, msg
+        let check = |art: i64, para: i64, item: i64, mok: i64| -> (bool, Option<Fault>) {
+            let mut r = obj(vec![
+                ("src", s("L24D")),
+                ("src_name", s("삭제항호목시험법")),
+                ("src_art", Value::from(5000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L24D")),
+                ("dst_name", s("삭제항호목시험법")),
+                ("dst_art", Value::from(art)),
+                ("dst_para", Value::from(para)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s("제5조제1항")),
+            ]);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            let f = out.fault.map(|f| {
+                let field = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                (field("grade"), field("kind"), field("msg"))
+            });
+            (out.ok, f)
+        };
+
+        // 양성 대조: 살아있는 무번호 단일 항은 제1항·호·목 인용이 해소된다.
+        assert_eq!(check(5000, 1, 0, 0), (true, None));
+        assert_eq!(check(5000, 1, 1000, 0), (true, None));
+        assert_eq!(check(5000, 1, 1000, 1), (true, None));
+
+        // 음성 대조: 살아있는 항 아래의 삭제된 목·호는 종전대로 deletedMok·deletedItem.
+        let (ok, f) = check(5000, 1, 1000, 2);
+        assert!(!ok);
+        let (grade, kind, _) = f.expect("삭제된 목");
+        assert_eq!((grade.as_str(), kind.as_str()), ("A", "deletedMok"));
+        let (ok, f) = check(5000, 1, 2000, 0);
+        assert!(!ok);
+        let (grade, kind, _) = f.expect("삭제된 호");
+        assert_eq!((grade.as_str(), kind.as_str()), ("A", "deletedItem"));
+        // 삭제된 호에 목을 붙여도 deletedItem 이 먼저다.
+        let (ok, f) = check(5000, 1, 2000, 1);
+        assert!(!ok);
+        let (grade, kind, _) = f.expect("삭제된 호+목");
+        assert_eq!((grade.as_str(), kind.as_str()), ("A", "deletedItem"));
+
+        // 핵심 고정: 삭제된 항의 호·목 인용은 해소되지 않고 등급 A deletedPara 로 남는다.
+        for (art, para, item, mok, label) in [
+            (8000, 1, 0, 0, "삭제 무번호 단일 항만"),
+            (8000, 1, 1000, 0, "삭제 무번호 단일 항·호"),
+            (8000, 1, 1000, 1, "삭제 무번호 단일 항·호·목"),
+            (8000, 1, 2000, 0, "삭제 무번호 단일 항·둘째 호"),
+            (9000, 1, 0, 0, "삭제된 제1항만"),
+            (9000, 1, 1000, 0, "삭제된 제1항·호"),
+            (9000, 1, 1000, 1, "삭제된 제1항·호·목"),
+        ] {
+            let (ok, f) = check(art, para, item, mok);
+            assert!(!ok, "{label}: 삭제된 항은 해소되면 안 됨");
+            let (grade, kind, msg) = f.expect(label);
+            assert_eq!(
+                (grade.as_str(), kind.as_str()),
+                ("A", "deletedPara"),
+                "{label}: msg={msg}"
+            );
+            assert!(
+                msg.contains(&format!("제{}조 제1항은 삭제되었다", art / 1000)),
+                "{label}: msg={msg}"
+            );
+        }
+    }
+
+    #[test]
     fn check_basis_date_wrapped_err_and_duplicate_law_dedup() {
         // 1) 기준일 유효 달력 검증
         assert_eq!(parse_basis_date("").unwrap(), "");
