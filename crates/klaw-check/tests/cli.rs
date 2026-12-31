@@ -1846,3 +1846,81 @@ fn m2s4_expc_cli_cross_dir_dedup_basename_and_decided_distinct_inv03_inv06_inv10
         c.read("cold_faults.jsonl")
     );
 }
+
+// ------------------------------------------------------------ #24 단일 항 제1항 인용
+
+#[test]
+fn issue24_unnumbered_single_para_cited_as_para1_resolves_in_cli() {
+    // #24: 항 번호가 매겨지지 않은 단일 항 조문(항 번호 0 하나)을 제1항으로 인용한
+    // 인용은 해소되고(refs-out status=ok, 결함 없음), 제2항·없는 호는 종전대로
+    // danglingPara·danglingItem 으로 남는다 (INV-10 양·음성 대조).
+    let c = Case::new("issue24_dangling_para_cli");
+    let laws = c.write(
+        "laws.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"단일항시험법","effective":"20260101","articles":["#,
+            r#"{"code":5000,"text":"제5조(번호 없는 단일 항) 용어의 뜻은 다음과 같다.","paras":[{"no":0,"deleted":false,"items":[{"no":1000,"text":"1. 호 하나","subs":[]}]}]},"#,
+            r#"{"code":6000,"text":"제6조(두 항) 항 둘.","paras":[{"no":1,"deleted":false,"items":[]},{"no":2,"deleted":false,"items":[]}]}]}"#,
+            "\n"
+        ),
+    );
+    let ref_line = |art: i64, para: i64, item: i64, q: &str| -> String {
+        format!(
+            r#"{{"src":"L1","src_name":"단일항시험법","src_art":5000,"src_para":0,"src_item":0,"dst":"L1","dst_art":{art},"dst_para":{para},"dst_item":{item},"quote":"{q}"}}"#
+        )
+    };
+    let refs = c.write(
+        "refs.jsonl",
+        &format!(
+            "{}\n{}\n{}\n{}\n",
+            ref_line(5000, 1, 0, "제5조제1항"),
+            ref_line(5000, 1, 1000, "제5조제1항제1호"),
+            ref_line(5000, 2, 0, "제5조제2항"),
+            ref_line(5000, 1, 2000, "제5조제1항제2호"),
+        ),
+    );
+    let deleg = c.write("deleg.jsonl", DELEG);
+    let jidx = c.write("jidx.txt", "");
+    let mut args = vec!["--laws".to_string(), laws];
+    arg(&mut args, "--refs", &refs);
+    arg(&mut args, "--deleg", &deleg);
+    arg(&mut args, "--junyong-idx", &jidx);
+    arg(&mut args, "--refs-out", &c.s("refs_out.jsonl"));
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+
+    let refs_out: Vec<serde_json::Value> = c
+        .read("refs_out.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let statuses: Vec<&str> = refs_out
+        .iter()
+        .map(|v| v["status"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec!["ok", "ok", "fault", "fault"],
+        "refs_out={}",
+        c.read("refs_out.jsonl")
+    );
+
+    let faults: Vec<serde_json::Value> = c
+        .read("faults.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = faults
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["danglingPara", "danglingItem"],
+        "faults={}",
+        c.read("faults.jsonl")
+    );
+    assert_eq!(faults[0]["dst_para"], 2);
+    assert_eq!(faults[1]["dst_item"], 2000);
+}

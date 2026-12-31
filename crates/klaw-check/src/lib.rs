@@ -2547,7 +2547,11 @@ fn art_matches(a: &Art, w: &Want) -> bool {
     if w.para.nz() {
         let mut any = false;
         let mut all_del = true;
-        for p in a.paras.iter().filter(|p| p.no == w.para) {
+        for p in a
+            .paras
+            .iter()
+            .filter(|p| para_no_matches(a, p, &w.para))
+        {
             any = true;
             all_del &= p.deleted;
         }
@@ -2558,7 +2562,7 @@ fn art_matches(a: &Art, w: &Want) -> bool {
     let pool = || {
         a.paras
             .iter()
-            .filter(|p| !p.deleted && (!w.para.nz() || p.no == w.para))
+            .filter(|p| !p.deleted && para_no_matches(a, p, &w.para))
     };
     if w.item.nz() && !pool().any(|p| p.items.iter().any(|i| !i.deleted && i.no == w.item)) {
         return false;
@@ -2575,6 +2579,19 @@ fn art_matches(a: &Art, w: &Want) -> bool {
         return false;
     }
     true
+}
+
+/// 인용한 항 번호가 이 항에 맞는가 (#24).
+///
+/// 항이 하나뿐인 조문은 원문에 항 번호(`①`…)를 매기지 않는다(항 번호 0).
+/// 그 유일한 항을 `제N조제1항`으로 인용하면 조문에 맞는 항이 있는 것이므로
+/// 해소한다. 번호가 있는 단일 항을 다른 번호로 부르거나 제2항 이상을 부르면
+/// 종전대로 맞지 않는다.
+fn para_no_matches(a: &Art, p: &Para, want: &Code) -> bool {
+    if !want.nz() {
+        return true;
+    }
+    p.no == *want || (*want == Code::S(1) && a.paras.len() == 1 && p.no == Code::S(0))
 }
 
 fn mok_char(mok: &Code) -> R<&'static str> {
@@ -3190,8 +3207,7 @@ impl Checker {
                 let live: Vec<&Art> = arts.iter().filter(|a| !a.deleted).collect();
                 let ps: Vec<&Para> = live
                     .iter()
-                    .flat_map(|a| a.paras.iter())
-                    .filter(|p| !para.nz() || p.no == *para)
+                    .flat_map(|a| a.paras.iter().filter(|p| para_no_matches(a, p, para)))
                     .collect();
                 let ps_live: Vec<&Para> = ps.iter().copied().filter(|p| !p.deleted).collect();
                 let at_para = if para.nz() {
@@ -10915,6 +10931,155 @@ mod tests {
         let mut r_live_mok = mk_ref(2000, 2, "제1조제1항제2호나목");
         let o3 = ck.check_ref(&mut r_live_mok, false).unwrap();
         assert!(o3.ok && o3.fault.is_none());
+    }
+
+    #[test]
+    fn issue24_unnumbered_single_para_as_para1_resolves() {
+        // #24: 항 번호가 매겨지지 않은 단일 항 조문(항 번호 0 하나)을 제1항으로
+        // 인용하면 조문에 그 항이 있으므로 해소한다. 번호가 있는 단일 항을 다른
+        // 번호로 부르거나, 없는 호·목을 붙이거나, 삭제된 항을 부르는 경우는
+        // 종전대로 결함이다 (INV-10 양·음성 대조).
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L24P",
+            "name": "단일항시험법",
+            "effective": "20260101",
+            "articles": [
+                {
+                    "code": 5000,
+                    "deleted": false,
+                    "text": "제5조(번호 없는 단일 항) 이 법에서 사용하는 용어의 뜻은 다음과 같다.",
+                    "paras": [{
+                        "no": 0,
+                        "deleted": false,
+                        "items": [
+                            {
+                                "no": 1000,
+                                "text": "1. 호 하나",
+                                "subs": [{"no": 1, "text": "가. 목 하나"}]
+                            },
+                            {"no": 2000, "text": "2. 호 둘", "subs": []}
+                        ]
+                    }]
+                },
+                {
+                    "code": 6000,
+                    "deleted": false,
+                    "text": "제6조(번호 있는 단일 항) 번호 있는 항 하나.",
+                    "paras": [{"no": 2, "deleted": false, "items": []}]
+                },
+                {
+                    "code": 7000,
+                    "deleted": false,
+                    "text": "제7조(두 항) 항 둘.",
+                    "paras": [
+                        {"no": 1, "deleted": false, "items": []},
+                        {"no": 2, "deleted": false, "items": []}
+                    ]
+                },
+                {
+                    "code": 8000,
+                    "deleted": false,
+                    "text": "제8조(삭제된 무번호 단일 항) 삭제됨.",
+                    "paras": [{"no": 0, "deleted": true, "items": []}]
+                },
+                {
+                    "code": 9000,
+                    "deleted": false,
+                    "text": "제9조(무번호 항이 여럿) 단일 항이 아니다.",
+                    "paras": [
+                        {"no": 0, "deleted": false, "items": []},
+                        {"no": 2, "deleted": false, "items": []}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |art: i64, para: i64, item: i64, mok: i64| -> Obj {
+            obj(vec![
+                ("src", s("L24P")),
+                ("src_name", s("단일항시험법")),
+                ("src_art", Value::from(5000)),
+                ("src_para", Value::from(0)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L24P")),
+                ("dst_name", s("단일항시험법")),
+                ("dst_art", Value::from(art)),
+                ("dst_para", Value::from(para)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s("제5조제1항")),
+            ])
+        };
+        let check = |art: i64, para: i64, item: i64, mok: i64| -> (bool, Option<(String, String)>) {
+            let mut r = mk_ref(art, para, item, mok);
+            let out = ck.check_ref(&mut r, false).unwrap();
+            let f = out.fault.map(|f| {
+                (
+                    f.get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    f.get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            });
+            (out.ok, f)
+        };
+
+        // 양성: 번호 없는 단일 항을 제1항으로 인용(항만·호·호+목)하면 해소된다.
+        for (item, mok, label) in [
+            (0, 0, "항만"),
+            (1000, 0, "호"),
+            (1000, 1, "호·목"),
+            (2000, 0, "둘째 호"),
+        ] {
+            let (ok, f) = check(5000, 1, item, mok);
+            assert!(
+                ok && f.is_none(),
+                "{label} 인용이 해소되어야 함: ok={ok}, fault={f:?}"
+            );
+        }
+
+        // 음성: 제2항은 그 조문에 없다 → danglingPara 유지.
+        let (ok, f) = check(5000, 2, 0, 0);
+        assert!(!ok);
+        let (kind, msg) = f.expect("제2항은 결함이어야 함");
+        assert_eq!(kind, "danglingPara");
+        assert!(msg.contains("제2항이 없다 (항 1개)"), "{msg}");
+
+        // 음성: 제1항에 없는 호·목을 붙이면 해소로 접히지 않는다.
+        let (ok, f) = check(5000, 1, 3000, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("없는 호").0, "danglingItem");
+        let (ok, f) = check(5000, 1, 1000, 2);
+        assert!(!ok);
+        assert_eq!(f.expect("없는 목").0, "danglingMok");
+
+        // 음성: 번호가 있는 단일 항(제2항 하나)을 제1항으로 부르면 danglingPara 유지.
+        let (ok, f) = check(6000, 1, 0, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("번호 있는 단일 항").0, "danglingPara");
+
+        // 대조: 번호가 있는 항이 여럿인 조의 제1항·제2항 해소와 제3항 결함은 그대로다.
+        assert_eq!(check(7000, 1, 0, 0), (true, None));
+        assert_eq!(check(7000, 2, 0, 0), (true, None));
+        let (ok, f) = check(7000, 3, 0, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("제3항").0, "danglingPara");
+
+        // 삭제된 번호 없는 단일 항을 제1항으로 부르면 삭제 결함으로 드러난다.
+        let (ok, f) = check(8000, 1, 0, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("삭제된 단일 항").0, "deletedPara");
+
+        // 음성: 항이 둘이면 번호 없는 항 하나만 있는 단일 항 조문이 아니므로 제1항은 결함이다.
+        let (ok, f) = check(9000, 1, 0, 0);
+        assert!(!ok);
+        assert_eq!(f.expect("무번호 항이 여럿").0, "danglingPara");
     }
 
     #[test]
