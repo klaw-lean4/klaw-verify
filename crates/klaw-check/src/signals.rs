@@ -259,11 +259,20 @@ fn f0(n: &Code) -> String {
 ///
 /// 삭제된 호가 호 항목으로 쪼개지지 않고 항 본문에만 `2. 삭제` 로
 /// 남아 있으면 items 번호열에는 그 자리가 없어 itemJump 로 오탐된다.
-/// 표지 뒤가 다음 호 표지(`3.`·`3의2.`)·항 표지·줄 끝·본문 끝일
-/// 때만 자리 표지로 센다. `2의2. 삭제` 는 제2호 자리가 아니므로
-/// 빼고, 산문 속 삭제 언급(`제2호를 삭제한다`, `2. 삭제된 사항`)도
-/// 뒤 경계에서 걸러진다.
+/// 표지 뒤가 다음 호 표지(`3.`·`3의2.`)·원문자 항 표지(`①`..`⑳`)·`,`·`;`·
+/// 줄 끝·본문 끝일 때만 자리 표지로 센다. `2의2. 삭제` 는 제2호 자리가
+/// 아니므로 빼고, 산문 속 삭제 언급(`제2호를 삭제한다`, `2. 삭제된 사항`)도
+/// 뒤 경계에서 걸러진다. `0. 삭제` 는 자리 표지가 아니고, 따옴표로 인용한
+/// 다른 열거(`「별표 1. 가 2. 삭제 3. 나」`) 안의 표지는 따옴표를 가려
+/// 무시한다(#217 후속). 다만 따옴표 없이 다른 법령 별표의 열거를 인용한
+/// 산문(`「갑법」 별표 1. … 2. 삭제 3. … 의 예에 따른다`)은 여전히 자리
+/// 표지로 볼 수 있다(남은 한계).
 fn para_body_deleted_items(text: &str) -> Vec<Code> {
+    // 인용문 안의 `N. 삭제` 는 인용된 다른 열거라 자리 표지가 아니다.
+    // text_signals 의 중복 어절 검사와 같은 따옴표 가림(masked)을 쓴다:
+    // 글자 수와 바이트 경계가 그대로라 위치 계산도 원문과 같다.
+    let masked_text = masked(text);
+    let text = masked_text.as_str();
     let mut out = Vec::new();
     let mut pos = 0;
     while pos <= text.len() {
@@ -661,6 +670,61 @@ mod tests {
             jump_numbers(&art("① 1. 첫째 2의2. 삭제 3. 셋째", 3000)),
             vec![serde_json::json!([1, 3])]
         );
+    }
+    /// #20 잔여 후속(#217 검증 validNB): 항 본문 삭제 표지의 범위 가드·종료
+    /// 경계·따옴표 가림을 각각 고정한다.
+    /// - 현행 호 번호열 최댓값을 넘는 표지는 다른 열거일 수 있어 무시한다.
+    /// - `,`·`;`·원문자 항 표지(①..⑳)·본문 끝·`[...]`/`(...)` 날짜 꼬리 뒤는
+    ///   종료로 보고, `0. 삭제` 는 자리 표지로 세지 않는다.
+    /// - 따옴표(`「…」`) 안의 다른 열거는 자리 표지로 세지 않는다(따옴표 가림).
+    #[test]
+    fn issue_20_para_body_deleted_item_bounds_terminators_and_quotes() {
+        let art = |text: &'static str, last_item: i64| SArt {
+            code: Code::S(1000), deleted: false, no_sem: false, text: "",
+            paras: vec![SPara { no: Code::S(1), deleted: false, text, items: vec![
+                (Code::S(1000), String::new(), false),
+                (Code::S(last_item), String::new(), false),
+            ] }],
+        };
+        let jump_numbers = |a: &SArt| {
+            let out = signal_faults("L", "시험법", std::slice::from_ref(a), &Value::Null).unwrap();
+            out.iter().filter(|s| s["kind"] == "itemJump")
+                .map(|s| s["numbers"].clone()).collect::<Vec<_>>()
+        };
+        // 범위 가드: 현행 호 번호열 최댓값(3)을 넘는 `5. 삭제` 는 다른 열거일 수 있어 무시한다
+        assert_eq!(
+            jump_numbers(&art("① 다음 각 호와 같다. 1. 첫째 5. 삭제 3. 셋째", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
+        // 범위 가드 양성 대조: 최댓값 안의 `2. 삭제` 는 빈자리를 메운다
+        assert!(jump_numbers(&art("① 다음 각 호와 같다. 1. 첫째 2. 삭제 3. 셋째", 3000)).is_empty());
+        // 종료 경계: `,` 와 `;`
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제, 3. 셋째", 3000)).is_empty());
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제; 3. 셋째", 3000)).is_empty());
+        // 종료 경계: 다음 원문자 항 표지(①..⑳)
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제 ② 다음 항", 3000)).is_empty());
+        // 종료 경계: 본문 끝
+        assert!(jump_numbers(&art("① 다음 각 호와 같다. 1. 첫째 2. 삭제", 3000)).is_empty());
+        // 날짜 꼬리 `[...]`·`(...)` 뒤의 다음 호 표지까지 종료로 본다
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제 [2024. 6. 1.] 3. 셋째", 3000)).is_empty());
+        assert!(jump_numbers(&art("① 1. 첫째 2. 삭제 (2024. 6. 1.) 3. 셋째", 3000)).is_empty());
+        // `0. 삭제` 는 자리 표지가 아니다(제0호 없음): numbers 에 0 을 넣지 않는다
+        assert_eq!(
+            jump_numbers(&art("① 1. 첫째 0. 삭제 3. 셋째", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
+        // 따옴표 안의 다른 열거(`「별표 1. 가 2. 삭제 3. 나」`)는 자리 표지로 세지 않는다
+        assert_eq!(
+            jump_numbers(&art("① 1. 첫째 「별표 1. 가 2. 삭제 3. 나」 3. 셋째", 3000)),
+            vec![serde_json::json!([1, 3])]
+        );
+        // 양성 대조: 같은 열거가 따옴표 밖에 있으면 종전대로 빈자리를 메운다
+        assert!(jump_numbers(&art("① 1. 첫째 별표 1. 가 2. 삭제 3. 나 3. 셋째", 3000)).is_empty());
+        // 따옴표 가림이 뒤의 진짜 표지까지 지우지 않는다: 앞 인용문 뒤의 `2. 삭제` 는 자리를 메운다
+        assert!(jump_numbers(&art("① 1. 첫째 「가」 2. 삭제 3. 셋째", 3000)).is_empty());
+        // 남은 한계(고정): 따옴표 없이 다른 법령 별표 열거를 인용한 산문의 `2. 삭제` 는
+        // 여전히 자리 표지로 본다(P4-인용, #217 검증 기록)
+        assert!(jump_numbers(&art("① 다음 각 호와 같다. 1. 첫째 3. 셋째. 이 경우 「갑법」 별표 1. 정상 2. 삭제 3. 정상 의 예에 따른다", 3000)).is_empty());
     }
     #[test]
     fn basic() {
