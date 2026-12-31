@@ -299,7 +299,7 @@ fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
         return false;
     };
     // 앞선 호(`1.`·`2.`)의 공포번호가 뒤 항목으로 번지지 않게 마지막 절 안에서만 후보를 뽑는다.
-    let clause = before.rsplit(['.', ',', '\n']).next().unwrap_or(before).trim();
+    let clause = before.rsplit(['.', ',', ';', '\n']).next().unwrap_or(before).trim();
     let cand = match clause.rfind("호 ") {
         Some(p) if clause[..p].contains("법률 제") || clause[..p].contains("대통령령 제") => {
             &clause[p + "호 ".len()..]
@@ -324,10 +324,13 @@ fn explicit_other_amendment_act(prefix: &str, self_norm: &str) -> bool {
             .collect()
     };
     let cand_norm = strip_marks(cand);
-    // `이 법 일부개정법률` 등 자법 지시어는 타법 명시가 아니다(#559 대칭; `같은 법`은 앞선 타법 지칭이라 유지).
+    // `이 법 일부개정법률`·`본 법률`·`이 법령`·`이 대통령령` 등 자법 지시어는
+    // 타법 명시가 아니다(#559 대칭; `같은 법`은 앞선 타법 지칭이라 유지).
+    // `norm` 은 공백만 지우므로 "본 법률" 과 "본법률" 은 같은 key 로 모인다.
     if matches!(
         cand_norm.as_str(),
-        "이법" | "이법률" | "이영" | "이규칙" | "이조례" | "본법" | "본령" | "본규칙" | "본조례"
+        "이법" | "이법률" | "이법령" | "이영" | "이규칙" | "이조례" | "이대통령령"
+            | "본법" | "본법률" | "본령" | "본규칙" | "본조례"
     ) {
         return false;
     }
@@ -12359,6 +12362,98 @@ mod tests {
             addendum_fault_keys("대상시험법", mixed_enum_rev),
             vec!["addendumDangling:24000".to_string()],
             "역순 혼합 열거에서도 2호 자법 결함(24000)만 남아야 함"
+        );
+    }
+
+    /// #226 validNB2 후속: 목록 밖 자법 지시어와 세미콜론 무번호 열거를
+    /// INV-10 양성/음성 쌍으로 고정한다.
+    ///
+    /// 자법 지시어 목록(`이법`·`본법` 등) 밖에 있는 `본 법률`·`본법률`·`이 법령`·
+    /// `이 대통령령` 은 법 형태 가드만 통과해 타법으로 오인되었고, 그 결과 자법
+    /// dangling 이 은폐되었다. 또 절 분리 문자에 `;` 가 없어 세미콜론 무번호 열거의
+    /// 뒷 항목이 앞 항목의 공포번호(`법률 제1호`)에 오염되어 타법 제외가 누락되었다.
+    #[test]
+    fn addendum_self_designators_and_semicolon_enumeration_are_not_other_acts() {
+        // 음성 1: 목록 밖 자법 지시어는 자법 개정법률로 대조되어
+        // 없는 조가 결함으로 남아야 한다(타법으로 오인하면 dangling 이 은폐된다).
+        for designator in ["본 법률", "본법률", "이 법령", "이 대통령령"] {
+            let txt = format!(
+                "제1조(시행일) 이 법은 공포한 날부터 시행한다. \
+                 다만, {designator} 일부개정법률 제19조의 개정규정은 \
+                 2026년 1월 2일부터 시행한다."
+            );
+            let keys = addendum_fault_keys("대상시험법", &txt);
+            assert_eq!(
+                keys,
+                vec!["addendumDangling:19000".to_string()],
+                "{designator} 지시어를 타법으로 오인하면 자법 dangling 이 은폐된다: {keys:?}"
+            );
+        }
+
+        // 양성 1: 자법 지시어가 아닌 실제 타법명은 계속 타법으로 제외된다.
+        let other_act = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 타법기본법 일부개정법률 제19조의 개정규정은 2027년 1월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", other_act);
+        assert!(
+            keys.is_empty(),
+            "실제 타법명은 자법으로 대조하면 안 됨: {keys:?}"
+        );
+
+        // 음성 2: 개정령 꼬리와 결합한 자법 지시어도 자법이다.
+        let own_decree = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 이 대통령령 일부개정령 제19조의 개정규정은 2026년 1월 2일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", own_decree);
+        assert_eq!(
+            keys,
+            vec!["addendumDangling:19000".to_string()],
+            "자법 지시어+일부개정령 조합이 타법으로 오인됐다: {keys:?}"
+        );
+
+        // 양성 2: 개정령 꼬리의 실제 타법은 계속 제외된다.
+        let other_decree = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 타법시행령 일부개정령 제19조의 개정규정은 2027년 1월 1일부터 시행한다."
+        );
+        let keys = addendum_fault_keys("대상시험법", other_decree);
+        assert!(
+            keys.is_empty(),
+            "타법 시행령 조합이 자법으로 오인됐다: {keys:?}"
+        );
+
+        // 양성 3: 세미콜론 무번호 열거의 타법 항목은 앞 항목 공포번호에 오염되지
+        // 않고 제외된다(자법 항목의 없는 조만 남는다).
+        let mixed_semi = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 호의 사항은 2027년 1월 1일부터 시행한다. ",
+            "1. 법률 제1호 대상시험법 일부개정법률 제22조의 개정규정에 관한 사항; ",
+            "타법기본법 일부개정법률 제24조의 개정규정에 관한 사항"
+        );
+        let keys = addendum_fault_keys("대상시험법", mixed_semi);
+        assert_eq!(
+            keys,
+            vec!["addendumDangling:22000".to_string()],
+            "세미콜론 뒷 항목의 타법 제외가 누락됐다: {keys:?}"
+        );
+
+        // 음성 3: 같은 세미콜론 열거에서 뒷 항목이 자법이므로 결함이 유지된다.
+        let own_semi = concat!(
+            "제1조(시행일) 이 법은 공포한 날부터 시행한다. ",
+            "다만, 다음 각 호의 사항은 2026년 1월 2일부터 시행한다. ",
+            "1. 법률 제1호 대상시험법 일부개정법률 제22조의 개정규정에 관한 사항; ",
+            "대상시험법 일부개정법률 제24조의 개정규정에 관한 사항"
+        );
+        let keys = addendum_fault_keys("대상시험법", own_semi);
+        assert_eq!(
+            keys,
+            vec![
+                "addendumDangling:22000".to_string(),
+                "addendumDangling:24000".to_string()
+            ],
+            "세미콜론 뒷 항목의 자법 대조가 사라졌다: {keys:?}"
         );
     }
 
