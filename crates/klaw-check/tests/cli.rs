@@ -185,6 +185,28 @@ fn with_stats(mut args: Vec<String>, c: &Case) -> Vec<String> {
     args
 }
 
+/// "한 번만 읽는다(예: <경로>)" 경고에서 접힌 파일 경로를 뽑아낸다.
+/// 접힌 쪽이 별칭이어야 정규 파일 이름이 산출물에 오염되지 않는다(#24, INV-06).
+fn folded_sample(err: &str, label: &str) -> String {
+    let line = err
+        .lines()
+        .find(|l| l.contains("한 번만 읽는다"))
+        .unwrap_or_else(|| panic!("{label}: 접힌 파일 경고가 없다: {err}"));
+    line.split("(예: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{label}: 예시 경로가 없다: {line}"))
+        .trim_end_matches(')')
+        .to_string()
+}
+
+fn file_name(p: &str) -> String {
+    std::path::Path::new(p)
+        .file_name()
+        .unwrap_or_else(|| panic!("경로가 아니다: {p}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
 // ------------------------------------------------------------ 1. 출력 = 입력
 
 #[test]
@@ -1509,6 +1531,238 @@ fn detc_symlink_alias_sorted_first_keeps_real_filename_for_case_fallback() {
     let o2 = c.run(&args_warm);
     assert_eq!(code(&o2), 0, "{}", stderr(&o2));
     assert_eq!(c.read("faults_warm.jsonl"), faults);
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_alias_only_directory_first_does_not_pollute_case_and_is_order_symmetric() {
+    // validNB-1 후속(교차 디렉터리): 별칭만 있는 디렉터리를 먼저 주어도 대표가 정규
+    // 파일로 남아 basename 폴백(`case`)과 캐시 키(`base_nm`)가 별칭 이름으로 오염되지
+    // 않는다. 디렉터리 순서를 바꿔도 종료 코드·통계·결함 산출물이 같다(INV-06, INV-10, #24).
+    let c = Case::new("detc_cross_alias_first");
+    let real_dir = c.mkdir("real");
+    let real = Path::new(&real_dir).join("2024헌가77.xml");
+    std::fs::write(
+        &real,
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    let alias_dir = c.mkdir("alias");
+    std::os::unix::fs::symlink(&real, Path::new(&alias_dir).join("00_alias.xml")).unwrap();
+    let cache_dir = c.mkdir("cache");
+    let run_order = |tag: &str, order: &str| -> (i32, String, String, serde_json::Value) {
+        let mut args = with_stats(c.base(), &c);
+        let i = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[i + 1] = c.s(&format!("faults_{tag}.jsonl"));
+        arg(&mut args, "--detc", order);
+        arg(&mut args, "--snapshot", "20260101");
+        arg(&mut args, "--cache-dir", &cache_dir);
+        let o = c.run(&args);
+        let st: serde_json::Value = serde_json::from_str(c.read("s.json").trim()).unwrap();
+        (
+            code(&o),
+            stderr(&o),
+            c.read(&format!("faults_{tag}.jsonl")),
+            st,
+        )
+    };
+    let (rc_a, err_a, f_a, st_a) = run_order("ad", &format!("{alias_dir},{real_dir}"));
+    let (rc_b, err_b, f_b, st_b) = run_order("da", &format!("{real_dir},{alias_dir}"));
+    assert_eq!(rc_a, 0, "{err_a}");
+    assert_eq!(rc_b, 0, "{err_b}");
+    for st in [st_a, st_b] {
+        assert_eq!(st["detc_seen"], 1, "{st}");
+        assert_eq!(st["detc_dup_files"], 1, "{st}");
+        assert_eq!(st["detc_faults"], 1, "{st}");
+    }
+    assert_eq!(f_a, f_b, "디렉터리 순서가 결함 산출물을 바꾸면 안 된다");
+    let lines: Vec<serde_json::Value> = f_a
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{f_a}");
+    assert_eq!(
+        lines[0]["case"], "2024헌가77.xml",
+        "별칭 전용 디렉터리가 대표를 접어 별칭 이름으로 오염시켰다: {f_a}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_alias_only_directory_is_not_a_zero_seen_error_in_either_order() {
+    // INV-03 × INV-10: 별칭만 있는 디렉터리는 그 디렉터리에서 읽은 건수가 0이어도
+    // 0건 오류가 아니다(접힌 대상이 읽힌다). 접힌 대상이 읽기 실패면 두 순서 모두
+    // rc=2 여야 한다. 전역 대표 선택과 함께 0건 가드가 나열 순서에 좌우되지 않는다.
+    let c = Case::new("detc_cross_alias_zero");
+    let good_dir = c.mkdir("g");
+    let bad_dir = c.mkdir("b");
+    std::fs::write(Path::new(&good_dir).join("ok.xml"), DETC_OK).unwrap();
+    std::fs::write(
+        Path::new(&bad_dir).join("bad.xml"),
+        "<결정례><사건번호>2024헌가9</사건번호></결정례>",
+    )
+    .unwrap();
+    // (a) 읽힌 파일로만 접힌 별칭 전용 디렉터리: 두 순서 모두 rc=0, 한 번만 읽는다.
+    let alias_dir = c.mkdir("a");
+    std::os::unix::fs::symlink(
+        Path::new(&good_dir).join("ok.xml"),
+        Path::new(&alias_dir).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [
+        format!("{alias_dir},{good_dir}"),
+        format!("{good_dir},{alias_dir}"),
+    ] {
+        let mut args = with_stats(c.base(), &c);
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        let o = c.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c);
+        assert!(st.contains("\"detc_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"detc_dup_files\": 1"), "{order}: {st}");
+    }
+
+    // (b) 읽지 못한 파일로만 접힌 별칭 전용 디렉터리: 두 순서 모두 rc=2.
+    let c2 = Case::new("detc_cross_alias_zero_bad");
+    let g2 = c2.mkdir("g2");
+    let b2 = c2.mkdir("b2");
+    std::fs::write(Path::new(&g2).join("ok.xml"), DETC_OK).unwrap();
+    std::fs::write(
+        Path::new(&b2).join("bad.xml"),
+        "<결정례><사건번호>2024헌가9</사건번호></결정례>",
+    )
+    .unwrap();
+    let a2 = c2.mkdir("a2");
+    std::os::unix::fs::symlink(
+        Path::new(&b2).join("bad.xml"),
+        Path::new(&a2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [
+        format!("{a2},{g2},{b2}"),
+        format!("{b2},{g2},{a2}"),
+        format!("{g2},{b2},{a2}"),
+    ] {
+        let mut args = with_stats(c2.base(), &c2);
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        let o = c2.run(&args);
+        assert_eq!(code(&o), 2, "{order}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--detc: 읽은 헌재결정례가 0건"),
+            "{order}: {}",
+            stderr(&o)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prec_and_expc_alias_only_directory_first_is_order_symmetric() {
+    // validNB-1 후속(교차 디렉터리): --prec·--expc 에서 별칭만 있는 디렉터리를 먼저
+    // 줘도 대표가 정규 파일로 남아 결함 산출물과 통계가 디렉터리 순서에 좌우되지
+    // 않는다(INV-06, INV-10, #24).
+    let prec_ok = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>";
+    let prec_bad = "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>";
+    let expc_ok =
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
+    let expc_bad =
+        "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있음</질의요지></ExpcService>";
+
+    // (a) --prec: 정규 파일 디렉터리 + 별칭 전용 디렉터리(별칭 먼저).
+    let c = Case::new("prec_cross_alias_first");
+    let real_dir = c.mkdir("real");
+    std::fs::write(Path::new(&real_dir).join("ok.xml"), prec_ok).unwrap();
+    std::fs::write(Path::new(&real_dir).join("bad.xml"), prec_bad).unwrap();
+    let alias_dir = c.mkdir("alias");
+    std::os::unix::fs::symlink(
+        Path::new(&real_dir).join("ok.xml"),
+        Path::new(&alias_dir).join("00_alias.xml"),
+    )
+    .unwrap();
+    let cache_dir = c.mkdir("cache");
+    let run_order = |tag: &str, order: &str| -> (i32, String, String, serde_json::Value) {
+        let mut args = with_stats(c.base(), &c);
+        let i = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[i + 1] = c.s(&format!("faults_{tag}.jsonl"));
+        arg(&mut args, "--prec", order);
+        arg(&mut args, "--cache-dir", &cache_dir);
+        let o = c.run(&args);
+        let st: serde_json::Value = serde_json::from_str(c.read("s.json").trim()).unwrap();
+        (
+            code(&o),
+            stderr(&o),
+            c.read(&format!("faults_{tag}.jsonl")),
+            st,
+        )
+    };
+    let (rc_a, err_a, f_a, st_a) = run_order("ad", &format!("{alias_dir},{real_dir}"));
+    let (rc_b, err_b, f_b, st_b) = run_order("da", &format!("{real_dir},{alias_dir}"));
+    assert_eq!(rc_a, 0, "{err_a}");
+    assert_eq!(rc_b, 0, "{err_b}");
+    for st in [st_a, st_b] {
+        assert_eq!(st["prec_seen"], 1, "{st}");
+        assert_eq!(st["prec_unreadable"], 1, "{st}");
+        assert_eq!(st["prec_dup_files"], 1, "{st}");
+    }
+    assert_eq!(f_a, f_b, "디렉터리 순서가 결함 산출물을 바꾸면 안 된다");
+    // 접힌 쪽은 별칭이어야 한다(정규 파일이 대표). 접힌 쪽이 바뀌면 캐시 키의 base_nm
+    // 까지 별칭으로 오염된다(#24).
+    let s_a = folded_sample(&err_a, "--prec 별칭 먼저");
+    let s_b = folded_sample(&err_b, "--prec 정규 먼저");
+    assert_eq!(s_a, s_b, "--prec 접힌 파일 예시가 디렉터리 순서에 따라 바뀌면 안 된다");
+    assert_eq!(
+        file_name(&s_a),
+        "00_alias.xml",
+        "--prec 대표가 별칭으로 오염됐다(접힌 쪽 {s_a}): {err_a}"
+    );
+
+    // (b) --expc: 같은 교차 디렉터리 배치.
+    let c2 = Case::new("expc_cross_alias_first");
+    let r2 = c2.mkdir("real");
+    std::fs::write(Path::new(&r2).join("ok.xml"), expc_ok).unwrap();
+    std::fs::write(Path::new(&r2).join("bad.xml"), expc_bad).unwrap();
+    let a2 = c2.mkdir("alias");
+    std::os::unix::fs::symlink(
+        Path::new(&r2).join("ok.xml"),
+        Path::new(&a2).join("00_alias.xml"),
+    )
+    .unwrap();
+    let cache2 = c2.mkdir("cache");
+    let run_order2 = |tag: &str, order: &str| -> (i32, String, String, serde_json::Value) {
+        let mut args = with_stats(c2.base(), &c2);
+        let i = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[i + 1] = c2.s(&format!("faults_{tag}.jsonl"));
+        arg(&mut args, "--expc", order);
+        arg(&mut args, "--cache-dir", &cache2);
+        let o = c2.run(&args);
+        let st: serde_json::Value = serde_json::from_str(c2.read("s.json").trim()).unwrap();
+        (
+            code(&o),
+            stderr(&o),
+            c2.read(&format!("faults_{tag}.jsonl")),
+            st,
+        )
+    };
+    let (rc_a2, err_a2, f_a2, st_a2) = run_order2("ad", &format!("{a2},{r2}"));
+    let (rc_b2, err_b2, f_b2, st_b2) = run_order2("da", &format!("{r2},{a2}"));
+    assert_eq!(rc_a2, 0, "{err_a2}");
+    assert_eq!(rc_b2, 0, "{err_b2}");
+    for st in [st_a2, st_b2] {
+        assert_eq!(st["expc_seen"], 1, "{st}");
+        assert_eq!(st["expc_unreadable"], 1, "{st}");
+        assert_eq!(st["expc_dup_files"], 1, "{st}");
+    }
+    assert_eq!(f_a2, f_b2, "디렉터리 순서가 결함 산출물을 바꾸면 안 된다");
+    let s_a2 = folded_sample(&err_a2, "--expc 별칭 먼저");
+    let s_b2 = folded_sample(&err_b2, "--expc 정규 먼저");
+    assert_eq!(s_a2, s_b2, "--expc 접힌 파일 예시가 디렉터리 순서에 따라 바뀌면 안 된다");
+    assert_eq!(
+        file_name(&s_a2),
+        "00_alias.xml",
+        "--expc 대표가 별칭으로 오염됐다(접힌 쪽 {s_a2}): {err_a2}"
+    );
 }
 
 #[cfg(unix)]
