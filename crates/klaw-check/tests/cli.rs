@@ -1176,6 +1176,139 @@ fn detc_broken_symlink_xml_is_counted_unreadable() {
     assert!(s.contains("\"detc_unreadable\": 1"), "{s}");
 }
 
+#[cfg(unix)]
+#[test]
+fn detc_link_duplicates_are_read_once_and_distinct_files_are_not_deduped() {
+    // #24 (§5 잔여): 같은 파일을 가리키는 심볼릭 링크·하드 링크가 여럿이면 같은 결정례를
+    // 여러 번 세고 결함도 중복으로 낸다. 파일 신원으로 접어 한 번만 읽고, 내용이 같아도
+    // 서로 다른 파일은 각각 센다(INV-10 양성/음성).
+    let c = Case::new("detc_link_dup");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    // 가시험법 제1조를 위헌으로 선언하는 결정례 1건 -> 결함 1건.
+    let body = "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>";
+    std::fs::write(d.join("a.xml"), body).unwrap();
+    std::os::unix::fs::symlink(d.join("a.xml"), d.join("link.xml")).unwrap();
+    std::fs::hard_link(d.join("a.xml"), d.join("hard.xml")).unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_faults\": 1"), "{s}");
+    assert!(s.contains("\"detc_dup_files\": 2"), "{s}");
+    assert!(s.contains("\"detc_unreadable\": 0"), "{s}");
+    let faults = c.read("faults.jsonl");
+    let n = faults
+        .lines()
+        .filter(|l| l.contains("unconstitutional"))
+        .count();
+    assert_eq!(n, 1, "링크 중복이 결함을 두 번 내면 안 된다: {faults}");
+    assert!(
+        stderr(&o).contains("같은 파일을 가리키는 링크가 2번"),
+        "{}",
+        stderr(&o)
+    );
+
+    // 음성 대조: 내용이 같아도 서로 다른 파일(다른 신원)은 접지 않는다.
+    let c2 = Case::new("detc_same_content_two_files");
+    let dir2 = c2.mkdir("d");
+    let d2 = Path::new(&dir2);
+    std::fs::write(d2.join("a.xml"), body).unwrap();
+    std::fs::write(d2.join("b.xml"), body).unwrap();
+    let mut args2 = with_stats(c2.base(), &c2);
+    arg(&mut args2, "--detc", &dir2);
+    arg(&mut args2, "--snapshot", "20260101");
+    let o2 = c2.run(&args2);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    let s2 = stats(&c2);
+    assert!(s2.contains("\"detc_seen\": 2"), "{s2}");
+    assert!(s2.contains("\"detc_faults\": 2"), "{s2}");
+    assert!(s2.contains("\"detc_dup_files\": 0"), "{s2}");
+}
+
+#[cfg(unix)]
+#[test]
+fn prec_and_expc_link_duplicates_are_counted_once() {
+    // #24 (§5 잔여): 판례·유권해석 디렉터리에도 같은 파일 링크 접기를 적용한다.
+    let c = Case::new("prec_expc_link_dup");
+    let pdir = c.mkdir("p");
+    let pd = Path::new(&pdir);
+    let prec_body = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>";
+    std::fs::write(pd.join("p.xml"), prec_body).unwrap();
+    std::os::unix::fs::symlink(pd.join("p.xml"), pd.join("p_link.xml")).unwrap();
+    std::fs::hard_link(pd.join("p.xml"), pd.join("p_hard.xml")).unwrap();
+    let mut pargs = with_stats(c.base(), &c);
+    arg(&mut pargs, "--prec", &pdir);
+    let o = c.run(&pargs);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let pst = stats(&c);
+    assert!(pst.contains("\"prec_seen\": 1"), "{pst}");
+    assert!(pst.contains("\"prec_dup_files\": 2"), "{pst}");
+    assert!(pst.contains("\"prec_unreadable\": 0"), "{pst}");
+
+    let edir = c.mkdir("e");
+    let ed = Path::new(&edir);
+    let expc_body =
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
+    std::fs::write(ed.join("e.xml"), expc_body).unwrap();
+    std::os::unix::fs::symlink(ed.join("e.xml"), ed.join("e_link.xml")).unwrap();
+    let mut eargs = with_stats(c.base(), &c);
+    arg(&mut eargs, "--expc", &edir);
+    let o2 = c.run(&eargs);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    let est = stats(&c);
+    assert!(est.contains("\"expc_seen\": 1"), "{est}");
+    assert!(est.contains("\"expc_dup_files\": 1"), "{est}");
+    assert!(est.contains("\"expc_unreadable\": 0"), "{est}");
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_second_directory_of_links_is_not_zero_seen_and_broken_link_only_is_an_error() {
+    // 압 디렉터리에서 읽은 파일로 전부 접히는 링크 전용 디렉터리는 0건 오류가 아니다(INV-03).
+    let c = Case::new("detc_link_dirs");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    std::fs::write(Path::new(&d1).join("a.xml"), DETC_OK).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&d1).join("a.xml"),
+        Path::new(&d2).join("alias.xml"),
+    )
+    .unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &format!("{d1},{d2}"));
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_dup_files\": 1"), "{s}");
+
+    // 음성 대조: 끊긴 링크만 있는 디렉터리는 신원이 없어 접히지 않고 읽기 실패로 0건 오류다.
+    let c2 = Case::new("detc_broken_link_only");
+    let b1 = c2.mkdir("b1");
+    let b2 = c2.mkdir("b2");
+    std::fs::write(Path::new(&b1).join("a.xml"), DETC_OK).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&b2).join("missing.xml"),
+        Path::new(&b2).join("broken.xml"),
+    )
+    .unwrap();
+    let mut args2 = with_stats(c2.base(), &c2);
+    arg(&mut args2, "--detc", &format!("{b1},{b2}"));
+    arg(&mut args2, "--snapshot", "20260101");
+    let o2 = c2.run(&args2);
+    assert_eq!(code(&o2), 2, "{}", stderr(&o2));
+    assert!(
+        stderr(&o2).contains("--detc: 읽은 헌재결정례가 0건"),
+        "{}",
+        stderr(&o2)
+    );
+}
+
 
 // ------------------------------------------------------------ #846 계약 회귀
 
