@@ -2455,6 +2455,184 @@ fn issue24_unnumbered_single_para_cited_as_para1_resolves_in_cli() {
     assert_eq!(faults[1]["dst_item"], 2000);
 }
 
+#[test]
+fn prec_expc_seen_false_warm_hit_restores_skip_reasons_and_counts_symmetry_24_248() {
+    // #24/#248 후속(대칭 슬라이스, INV-03 / INV-06 / INV-10): `--detc` 의 seen=false 웜 캐시
+    // 히트는 #248·#249 가 고정했지만 `--prec`(main.rs:2668-2677)와 `--expc`(main.rs:2802-2812)
+    // 의 같은 분기는 미피복이었다. 두 kind 각각에 대해
+    // (1) 콜드와 웜 히트의 표준 오류가 바이트까지 같고 세 조기 반환 사유(파싱 실패·비UTF-8·필드 없음)가
+    //     모두 보존되며 `(까닭 없음)` 이 없고, prec_unreadable/expc_unreadable 이 콜드와 같으며
+    //     faults/stats 산출물이 0-Diff 임을 양성으로,
+    // (2) 무관 법령 1건 추가에도 진단·카운트가 변하지 않음(음성 대조, 과잉 무효화 없음),
+    // (3) fieldless 1건을 읽을 수 있게 고치면 그 항목만 재검사되고 남은 seen=false 사유는
+    //     웜 히트로 그대로 복원됨(양성 대조)을 단언한다.
+    // `skip: entry.skip` -> `skip: None` 뮤테이션이면 웜 표준 오류가 `(까닭 없음)` 로 퇴화해 실패한다.
+    let run_kind = |label: &str,
+                    flag: &str,
+                    ok_name: &str,
+                    ok_xml: &str,
+                    fieldless_name: &str,
+                    fieldless_xml: &str,
+                    fixed_xml: &str,
+                    fieldless_reason: &str,
+                    pack_magic: &[u8; 8]| {
+        let kind = flag.trim_start_matches("--");
+        let c = Case::new(label);
+        let data = c.mkdir("data");
+        let cache_dir = c.mkdir("cache");
+        let d = Path::new(&data);
+        std::fs::write(d.join(ok_name), ok_xml).unwrap();
+        std::fs::write(d.join("bad_xml.xml"), "<NotXML").unwrap();
+        std::fs::write(d.join("binary.xml"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
+        std::fs::write(d.join(fieldless_name), fieldless_xml).unwrap();
+
+        let base_args = c.base();
+        let li = base_args.iter().position(|x| x == "--laws").unwrap();
+        let laws_path = base_args[li + 1].clone();
+        let run_tag = |tag: &str, use_cache: bool| -> Output {
+            let mut args = base_args.clone();
+            let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+            args[fi + 1] = c.s(&format!("faults_{tag}.jsonl"));
+            arg(&mut args, "--stats-out", &c.s(&format!("stats_{tag}.json")));
+            arg(&mut args, flag, &data);
+            if use_cache {
+                arg(&mut args, "--cache-dir", &cache_dir);
+            }
+            let o = c.run(&args);
+            assert_eq!(code(&o), 0, "{kind}/{tag}: {}", stderr(&o));
+            o
+        };
+        let counts = |tag: &str| -> (u64, u64) {
+            let v: serde_json::Value =
+                serde_json::from_str(c.read(&format!("stats_{tag}.json")).trim()).unwrap();
+            (
+                v[format!("{kind}_seen")].as_u64().unwrap(),
+                v[format!("{kind}_unreadable")].as_u64().unwrap(),
+            )
+        };
+
+        // 콜드 기준선: seen 1 + unreadable 3(비UTF-8 · XML 파싱 실패 · 필드 없음).
+        let cold = run_tag("cold", false);
+        let cold_err = stderr(&cold);
+        assert_eq!(counts("cold"), (1, 3), "{kind}: {cold_err}");
+        for needle in [
+            "bad_xml.xml (XML 파싱 실패".to_string(),
+            "binary.xml (비UTF-8 파일)".to_string(),
+            format!("{fieldless_name} ({fieldless_reason})"),
+        ] {
+            assert!(
+                cold_err.contains(&needle),
+                "{kind} cold stderr missing {needle:?}: {cold_err}"
+            );
+        }
+        assert!(!cold_err.contains("까닭 없음"), "{kind}: {cold_err}");
+
+        // 1차 웜(캐시 생성): seen=false 3건도 캐시 팩으로 저장되어야 한다.
+        let _ = run_tag("warm1", true);
+        let vdir = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("check_v_"))
+            })
+            .expect("check_v_* 캐시 디렉터리");
+        let packs = collect_packs_under(&vdir.join(kind).join("env1"));
+        assert_eq!(
+            packs.len(),
+            4,
+            "{kind}: seen=false 3건 포함 4개 캐시 팩: {packs:?}"
+        );
+        for p in &packs {
+            assert_eq!(
+                &std::fs::read(p).unwrap()[..8],
+                pack_magic,
+                "{kind}: {}",
+                p.display()
+            );
+        }
+
+        // 양성: 2차 웜은 전건 히트이되 콜드와 같은 사유·카운트·산출물을 복원해야 한다.
+        let warm = run_tag("warm", true);
+        let warm_err = stderr(&warm);
+        assert_eq!(
+            warm_err, cold_err,
+            "{kind}: 웜 히트가 콜드의 건너뜀 사유를 그대로 복원해야 한다"
+        );
+        assert!(!warm_err.contains("까닭 없음"), "{kind}: {warm_err}");
+        assert_eq!(
+            c.read("stats_cold.json"),
+            c.read("stats_warm.json"),
+            "{kind}: 웜 히트 stats 가 콜드와 바이트 동일해야 한다"
+        );
+        assert_eq!(
+            c.read("faults_cold.jsonl"),
+            c.read("faults_warm.jsonl"),
+            "{kind}: 웜 히트 faults 가 콜드와 바이트 동일해야 한다"
+        );
+        assert_eq!(counts("warm"), (1, 3), "{kind}: {warm_err}");
+
+        // 음성 대조(INV-10): 무관 법령 1건을 추가해도 진단·카운트는 그대로다.
+        let law_unrelated = r#"{"id":"L9","name":"무관법","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 무관하다."}]}"#;
+        std::fs::write(&laws_path, format!("{LAW}{law_unrelated}\n")).unwrap();
+        let neg = run_tag("neg", true);
+        assert_eq!(
+            stderr(&neg),
+            cold_err,
+            "{kind}: 무관 법령 변경이 건너뜀 사유를 바꾸면 안 된다"
+        );
+        assert_eq!(counts("neg"), (1, 3), "{kind}");
+
+        // 양성 대조(INV-10): fieldless 1건을 고치면 그 항목만 재검사되고 나머지 두 사유는
+        // 캐시 히트로 그대로 복원된다.
+        std::fs::write(d.join(fieldless_name), fixed_xml).unwrap();
+        let fixed = run_tag("fixed", true);
+        let fixed_err = stderr(&fixed);
+        assert_eq!(counts("fixed"), (2, 2), "{kind}: {fixed_err}");
+        assert!(
+            fixed_err.contains("bad_xml.xml (XML 파싱 실패"),
+            "{kind}: {fixed_err}"
+        );
+        assert!(
+            fixed_err.contains("binary.xml (비UTF-8 파일)"),
+            "{kind}: {fixed_err}"
+        );
+        assert!(!fixed_err.contains(fieldless_name), "{kind}: {fixed_err}");
+        assert!(!fixed_err.contains("까닭 없음"), "{kind}: {fixed_err}");
+        let warm2 = run_tag("warm2", true);
+        assert_eq!(
+            stderr(&warm2),
+            fixed_err,
+            "{kind}: 부분 무효화 뒤 웜 히트도 남은 사유를 보존해야 한다"
+        );
+        assert_eq!(counts("warm2"), (2, 2), "{kind}");
+    };
+
+    run_kind(
+        "prec_warm_skip_reasons",
+        "--prec",
+        "ok.xml",
+        "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>",
+        "fieldless.xml",
+        "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>",
+        "<PrecService><사건번호>2024다3</사건번호><법원명>대법원</법원명><판결요지>고친 요지를 적는다.</판결요지></PrecService>",
+        "주문·판결요지·판시사항·전문·판례내용 없음",
+        b"KLWCP01\0",
+    );
+    run_kind(
+        "expc_warm_skip_reasons",
+        "--expc",
+        "ok.xml",
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>",
+        "fieldless.xml",
+        "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있음</질의요지></ExpcService>",
+        "<ExpcService><안건번호>24-0003</안건번호><회답>고친 회답 본문이다.</회답></ExpcService>",
+        "회답·이유 없음",
+        b"KLWCX01\0",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn cross_dir_symlink_alias_first_keeps_regular_file_representative_and_cache_key_across_orders() {
