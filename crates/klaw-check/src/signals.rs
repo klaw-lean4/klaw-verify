@@ -109,8 +109,9 @@ pub struct Signal {
 /// para_body_deleted_items 의 삭제 표지 판정이 함께 쓴다. 따라서 quote_rx 가 매치하는
 /// 모든 따옴표 — #225 에서 추가된 『…』 겹낫표 포함 — 의 내부는 두 검사 모두에서 가려진다.
 /// 『…』 안의 중복 어절은 「…」 와 마찬가지로 repeatedWord 로 잡히지 않는다(#217 후속
-/// 일관성). 이 전역 영향은 issue_225_nb1_quote_masking_repeated_word_global_effect 로
-/// 고정한다.
+/// 일관성). 이 전역 영향은 두 시험이 나눠 고정한다 — repeatedWord 쪽 가림은
+/// issue_225_nb1_quote_masking_repeated_word_global_effect, para_body_deleted_items 쪽
+/// 『…』 가림은 issue_20_para_body_deleted_item_branch_markers_circle_cap_and_quote_tails.
 fn masked(text: &str) -> String {
     let mut tq = String::with_capacity(text.len());
     let mut last = 0;
