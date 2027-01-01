@@ -186,7 +186,9 @@ mod tests {
     // U+0001·U+0007 같은 제어 문자는 trim 대상이 아니다).
     #[test]
     fn check_law_id_rejects_interior_control_chars() {
-        for id in ["a\u{0}b", "a\u{1}b", "a\u{7}b", "a\u{1f}b", "a\u{7f}b", "a\u{85}b"] {
+        for id in [
+            "a\u{0}b", "a\u{1}b", "a\u{7}b", "a\u{1f}b", "a\u{7f}b", "a\u{85}b",
+        ] {
             let e = check_law_id(id).expect_err("제어 문자가 있는 id 는 거부해야 한다");
             assert!(e.contains("제어 문자"), "{id:?}: {e}");
         }
