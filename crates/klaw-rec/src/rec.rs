@@ -3664,6 +3664,7 @@ mod tests {
             "kind": "대통령령",
             "articles": parent_quote_arts
         });
+        assert_eq!(law_ctx(&subord_citing, None, None).unwrap().level, 2);
         assert_eq!(
             law_ctx(&subord_citing, None, None).unwrap().fam,
             "임기시험법",
