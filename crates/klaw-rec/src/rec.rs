@@ -403,17 +403,22 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
         .unwrap_or_else(|| level_of(kind.as_str(), Some(name)));
     let id = py_str(req(l, "id")?);
     let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
+    let has_org = truthy(l.get("org"));
     let mut fam = if truthy(l.get("fam")) {
         py_str(req(l, "fam")?)
     } else {
         let base_fam = family_key(name);
-        if (2..=4).contains(&level) && base_fam == norm(name) {
+        if ordinance_parent_candidate(level, kind.as_str().unwrap_or(""), name, has_org) {
+            // 자치법규는 인용 사슬에서 모법 법령군을 얻어 `모법fam@지자체명` 으로 붙인다 (verify#3 M1).
+            // 사슬이 없으면 종전처럼 자기 법령군 이름을 유지한다.
+            infer_nonstandard_fam_from_chain(chain.as_ref()).unwrap_or(base_fam)
+        } else if (2..=4).contains(&level) && base_fam == norm(name) {
             infer_nonstandard_fam(arts, chain.as_ref()).unwrap_or(base_fam)
         } else {
             base_fam
         }
     };
-    if truthy(l.get("org")) && !fam.contains('@') {
+    if has_org && !fam.contains('@') {
         fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
     }
     let expired = parse_expired(l.get("expired"))?;
@@ -439,6 +444,13 @@ pub fn is_autonomous_law(kind: &str, name: &str) -> bool {
         || kd.contains("교육규칙")
         || nm.ends_with("조례")
         || (kd == "규칙" && starts_with_local_gov_name(nm))
+}
+
+/// 자치법규(조례·자치규칙)에 인용 사슬의 모법 법령군을 붙일 후보인가 (verify#3 M1 후속).
+/// 지자체 기관(`org`)이 있는 자치법규만 대상이다: 행정규칙(`@부처`)·국가기관 규칙은
+/// 자치법규가 아니므로 격리를 유지하고, `fam` 이 명시된 기록은 `law_ctx` 쪽에서 먼저 처리한다.
+fn ordinance_parent_candidate(level: i64, kind: &str, name: &str, has_org: bool) -> bool {
+    level >= 5 && has_org && is_autonomous_law(kind, name)
 }
 
 /// 비정형 하위법령(`공무원보수규정`, 고시 등)의 상위 모법 법령군을 위임 사슬 또는 제1조 유일 모법에서 추론한다 (#579).
@@ -1038,15 +1050,23 @@ impl PrecomputedLawCtx {
             None
         };
         let base_fam = family_key(name);
-        let needs_nonstandard_infer =
-            explicit_fam.is_none() && (2..=4).contains(&level) && base_fam == norm(name);
-        let arts_inferred_fam = if needs_nonstandard_infer {
-            infer_nonstandard_fam(arts, None)
+        let org_suffix = if truthy(l.get("org")) {
+            Some(as_s(req(l, "org")?)?.to_string())
         } else {
             None
         };
-        let org_suffix = if truthy(l.get("org")) {
-            Some(as_s(req(l, "org")?)?.to_string())
+        let nonstandard_infer = (2..=4).contains(&level) && base_fam == norm(name);
+        let ordinance_parent_infer = ordinance_parent_candidate(
+            level,
+            kind.as_str().unwrap_or(""),
+            name,
+            org_suffix.is_some(),
+        );
+        let needs_nonstandard_infer =
+            explicit_fam.is_none() && (nonstandard_infer || ordinance_parent_infer);
+        // 자치법규는 인용 사슬의 모법만 쓴다(본문 인용 추론 폴백 없음): 사슬이 없으면 base_fam.
+        let arts_inferred_fam = if explicit_fam.is_none() && nonstandard_infer {
+            infer_nonstandard_fam(arts, None)
         } else {
             None
         };
@@ -3527,4 +3547,89 @@ mod tests {
         assert!(urecs.defs[0].get("ordinance").is_none(), "일반 규칙 def 에 표지가 붙으면 안 된다: {:?}", urecs.defs);
         assert!(urecs.dls[0].get("ordinance").is_none(), "일반 규칙 dl 에 표지가 붙으면 안 된다: {:?}", urecs.dls);
     }
+
+    #[test]
+    fn ordinance_parent_fam_attachment_from_chain_m1() {
+        // verify#3 M1 후속: 자치법규(조례·자치규칙)의 fam 은 자기 이름 그대로여서
+        // fam 격리 해제(#88/#92)만으로는 국가법령 가족에 닿지 못한다. 인용 사슬
+        // (`--chains`)의 모법을 가족 열쇠로 접어 `모법fam@지자체명` 으로 붙인다.
+        let ord = json!({
+            "id": "ORD_M1",
+            "name": "서울특별시 임기시험 조례",
+            "kind": "조례",
+            "org": "서울특별시",
+            "articles": [{"code": 3000, "title": "", "text": "", "paras": []}]
+        });
+        let mut chains = serde_json::Map::new();
+        chains.insert(
+            "ORD_M1".into(),
+            json!(["임기시험법", "서울특별시 임기시험 조례"]),
+        );
+        // 양성: 사슬의 모법 가족에 지자체 접미가 붙는다.
+        let ctx = law_ctx(&ord, Some(&chains), None).unwrap();
+        assert_eq!(
+            ctx.fam, "임기시험법@서울특별시",
+            "모법 fam 부착: {}",
+            ctx.fam
+        );
+        // 양성(중간 시행령·헌법 건너뜀): 가족 열쇠가 같은 모법 가족으로 접힌다.
+        let mut mid = serde_json::Map::new();
+        mid.insert(
+            "ORD_M1".into(),
+            json!([
+                "대한민국헌법",
+                "임기시험법",
+                "임기시험법 시행령",
+                "서울특별시 임기시험 조례"
+            ]),
+        );
+        assert_eq!(
+            law_ctx(&ord, Some(&mid), None).unwrap().fam,
+            "임기시험법@서울특별시"
+        );
+        // INV-10 음성: 사슬이 없으면 종전 자기 법령군 이름을 유지한다.
+        assert_eq!(
+            law_ctx(&ord, None, None).unwrap().fam,
+            "서울특별시임기시험조례@서울특별시"
+        );
+        // INV-10 음성: 명시 fam 은 사슬보다 우선한다.
+        let mut explicit = ord.clone();
+        explicit["fam"] = json!("지정법");
+        assert_eq!(
+            law_ctx(&explicit, Some(&chains), None).unwrap().fam,
+            "지정법@서울특별시"
+        );
+        // INV-10 음성: 지자체 기관이 없는 조례는 부착하지 않는다(기관 접미 격리 보호).
+        let mut no_org = ord.clone();
+        no_org.as_object_mut().unwrap().remove("org");
+        assert_eq!(
+            law_ctx(&no_org, Some(&chains), None).unwrap().fam,
+            "서울특별시임기시험조례"
+        );
+        // INV-10 음성: 자치법규가 아닌 level 6 국가기관 규칙은 부착하지 않는다.
+        let national_rule = json!({
+            "id": "ORD_M1",
+            "name": "해군사관학교운영규칙",
+            "kind": "규칙",
+            "level": 6,
+            "org": "국방부",
+            "articles": []
+        });
+        assert_eq!(
+            law_ctx(&national_rule, Some(&chains), None).unwrap().fam,
+            "해군사관학교운영규칙@국방부"
+        );
+        // 캐시 서명 대조: PrecomputedLawCtx::eval_ctx_sig 와 recpkl::ctx_sig 가
+        // 사슬 유무 모두에서 바이트 동치여야 한다(부착 규칙이 두 경로에서 같다).
+        let pre = PrecomputedLawCtx::from_law(&ord).unwrap();
+        for ch in [None, Some(&chains)] {
+            assert_eq!(
+                pre.eval_ctx_sig(ch, None),
+                crate::recpkl::ctx_sig(&ord, ch, None).unwrap(),
+                "조례 모법 부착 ctx 서명 대조 (chain={})",
+                ch.is_some()
+            );
+        }
+    }
+
 }

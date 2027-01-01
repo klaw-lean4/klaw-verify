@@ -1803,3 +1803,111 @@ fn ordinance_bare_law_reservation_producer_consumer_nb182() {
 
     let _ = fs::remove_dir_all(&root);
 }
+#[test]
+fn parent_law_fam_attachment_from_chain_pairs_national_and_ordinance_m1() {
+    // verify#3 M1 후속: 실제 데이터에서는 조례 fam 이 자기 이름(`조례명@지자체`)이라
+    // fam 격리 해제(#88/#92)만으로는 국가법령 가족 그룹에 닿지 못한다. 생산자
+    // klaw-rec 가 인용 사슬(`--chains`)의 모법을 붙여 `모법fam@지자체` 로 내면
+    // 국가법령↔조례가 한 그룹에서 충돌 검사된다. INV-10 양성·음성 대조.
+    let root = tmpdir("parentfam");
+    let mk_law = |id: &str, name: &str, kind: &str, org: Option<&str>, art: i64| {
+        let mut o = json!({
+            "id": id, "name": name, "kind": kind,
+            "articles": [{"code": art, "title": "", "text": "", "deleted": false, "paras": []}]
+        });
+        if let Some(org) = org {
+            o["org"] = json!(org);
+        }
+        o
+    };
+    let sem_row = |law: &str, art: i64, modal: &str| {
+        json!({
+            "law": law, "art": art, "para": 1, "item": 0, "mok": 0,
+            "sent": 1, "unit": "para", "role": "main", "ok": true,
+            "text": "시험 규정.", "refs": [], "readings": 1,
+            "ir": [{
+                "mod": modal, "subj": "장관", "obj": "허가", "verb": "허가하",
+                "conds": [], "excs": [], "args": []
+            }]
+        })
+    };
+    let national = mk_law("N0001", "임기시험법", "법률", None, 1000);
+    let ordinance = mk_law(
+        "O0001",
+        "서울특별시 임기시험 조례",
+        "조례",
+        Some("서울특별시"),
+        3000,
+    );
+    let nat_rows = vec![sem_row("N0001", 1000, "OBL")];
+    let ord_rows = vec![sem_row("O0001", 3000, "PROH")];
+
+    let run_case = |name: &str,
+                    parent: Option<&str>|
+     -> (
+        Value,
+        PathBuf,
+        Vec<(&'static str, u32, Vec<u8>)>,
+        Vec<(&'static str, u32, Vec<u8>)>,
+    ) {
+        let mut chains = serde_json::Map::new();
+        if let Some(parent) = parent {
+            chains.insert("O0001".into(), json!([parent, "서울특별시 임기시험 조례"]));
+        }
+        let ch_opt = if parent.is_some() {
+            Some(&chains)
+        } else {
+            None
+        };
+        let (_, nat_recs) =
+            klaw_rec::process_rows(&national, &nat_rows, ch_opt, None, None).unwrap();
+        let (_, ord_recs) =
+            klaw_rec::process_rows(&ordinance, &ord_rows, ch_opt, None, None).unwrap();
+        assert_eq!(nat_recs.norms[0]["fam"], "임기시험법", "국가법령 fam");
+        let nl = klaw_rec::shard_lines(&nat_recs).unwrap();
+        let ol = klaw_rec::shard_lines(&ord_recs).unwrap();
+        let shards = root.join(format!("{name}_shards"));
+        let out = root.join(format!("{name}_out"));
+        write_lines(&shards, &nl);
+        write_lines(&shards, &ol);
+        run(&shards, &out, true);
+        (stats(&out), out, nl, ol)
+    };
+
+    // 1) 양성: 사슬 모법 부착 → 같은 가족 샤드에서 국가-자치 충돌 1건.
+    let (st_pos, out_pos, nl, ol) = run_case("pos", Some("임기시험법"));
+    assert_eq!(
+        ol[0].1, nl[0].1,
+        "부착된 조례가 국가법령과 같은 norm 샤드로 모인다"
+    );
+    assert_eq!(st_pos["conflicts"], 1, "국가↔조례 충돌 1건: {st_pos}");
+    let conf = fs::read_to_string(out_pos.join("conflicts.jsonl")).unwrap();
+    let rows: Vec<Value> = conf
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows[0]["scope"], "국가-자치 충돌", "scope 분기: {conf}");
+    let counts = st_pos["conflict_counts"].as_object().unwrap();
+    assert_eq!(counts.len(), 1, "충돌 등급·종류·범위 한 가지: {st_pos}");
+    let (ckey, cval) = counts.iter().next().unwrap();
+    assert!(ckey.ends_with("/국가-자치 충돌"), "scope 분류: {ckey}");
+    assert_eq!(
+        cval, 1,
+        "조례 기록의 fam 이 국가법령 가족으로 부착돼야 성립: {st_pos}"
+    );
+
+    // 2) INV-10 음성: 사슬이 없으면 조례는 자기 fam 에 남아 비교되지 않는다.
+    let (st_no_chain, _, _, _) = run_case("nochain", None);
+    assert_eq!(
+        st_no_chain["conflicts"], 0,
+        "사슬 없는 조례는 국가법령과 안 견준다: {st_no_chain}"
+    );
+
+    // 3) INV-10 음성: 다른 모법 가족에 붙으면 임기시험법과 안 견준다(사슬 내용이 부착을 좌우).
+    let (st_other, _, _, _) = run_case("otherparent", Some("다른시험법"));
+    assert_eq!(
+        st_other["conflicts"], 0,
+        "다른 모법 가족 부착 시 무충돌: {st_other}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
