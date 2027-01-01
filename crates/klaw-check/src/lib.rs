@@ -3454,20 +3454,10 @@ impl Checker {
                                 format!("{al}{at_para} {} {g}목은 삭제되었다", itemlabel(item)),
                             ))
                         } else {
-                            Some(fault(
-                                "M",
-                                "copySplit",
-                                vec![],
-                                copy_split_msg(&al),
-                            ))
+                            Some(fault("M", "copySplit", vec![], copy_split_msg(&al)))
                         }
                     } else {
-                        Some(fault(
-                            "M",
-                            "copySplit",
-                            vec![],
-                            copy_split_msg(&al),
-                        ))
+                        Some(fault("M", "copySplit", vec![], copy_split_msg(&al)))
                     }
                 } else if mok.nz() {
                     let g = mok_char(mok)?;
@@ -3478,12 +3468,7 @@ impl Checker {
                         format!("{al}{at_para}에는 호 없이 {g}목이 없다"),
                     ))
                 } else {
-                    Some(fault(
-                        "M",
-                        "copySplit",
-                        vec![],
-                        copy_split_msg(&al),
-                    ))
+                    Some(fault("M", "copySplit", vec![], copy_split_msg(&al)))
                 }
             }
         };
