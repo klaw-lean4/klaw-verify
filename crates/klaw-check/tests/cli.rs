@@ -2700,3 +2700,153 @@ fn cross_dir_symlink_alias_first_keeps_regular_file_representative_and_cache_key
         serde_json::from_str(c_only_sym.read("faults.jsonl").trim()).unwrap();
     assert_eq!(only_row["case"], "00_listed_sym.xml");
 }
+
+#[cfg(unix)]
+#[test]
+fn cross_dir_hardlink_only_and_symlink_only_ties_are_order_symmetric() {
+    // #246 validNB1 (INV-06, INV-09, INV-10): 신원이 같은 후보가 모두 정규 파일(하드 링크)이거나
+    // 모두 심볼릭 링크(대상 정규 파일은 입력 밖)면 정규-우선만으로는 대표가 갈려 디렉터리 나열
+    // 순서가 basename 폴백과 캐시 키를 바꿨다. 이제 basename·경로 사전순으로 대표를 고르므로
+    // 두 순서의 결함 바이트·캐시 키가 같고, 사전순으로 작은 이름이 대표가 된다.
+    let find_check_v_dir = |cache_root: &str| -> PathBuf {
+        std::fs::read_dir(cache_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("check_v_"))
+            })
+            .expect("check_v_<HASH> dir")
+    };
+    let body = "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>";
+
+    // 1) 하드 링크만: d_a/zz_hard.xml 과 d_b/aa_hard.xml 은 같은 inode 이고 사건번호 태그가 없다.
+    let c_hard = Case::new("cross_dir_hardlink_only_tie");
+    let h_a = c_hard.mkdir("d_a");
+    let h_b = c_hard.mkdir("d_b");
+    let cache_hard = c_hard.mkdir("cache");
+    std::fs::write(Path::new(&h_a).join("zz_hard.xml"), body).unwrap();
+    std::fs::hard_link(
+        Path::new(&h_a).join("zz_hard.xml"),
+        Path::new(&h_b).join("aa_hard.xml"),
+    )
+    .unwrap();
+    for (tag, order) in [
+        ("a_first", format!("{h_a},{h_b}")),
+        ("b_first", format!("{h_b},{h_a}")),
+    ] {
+        let mut args = with_stats(c_hard.base(), &c_hard);
+        let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[fi + 1] = c_hard.s(&format!("faults_{tag}.jsonl"));
+        let si = args.iter().position(|x| x == "--stats-out").unwrap();
+        args[si + 1] = c_hard.s(&format!("stats_{tag}.json"));
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        arg(&mut args, "--cache-dir", &cache_hard);
+        let o = c_hard.run(&args);
+        assert_eq!(code(&o), 0, "{tag} ({order}): {}", stderr(&o));
+    }
+    let f_hard_a = c_hard.read("faults_a_first.jsonl");
+    let f_hard_b = c_hard.read("faults_b_first.jsonl");
+    assert_eq!(
+        f_hard_a, f_hard_b,
+        "하드 링크만인 신원의 결함 바이트가 디렉터리 순서에 따라 달라지면 안 된다"
+    );
+    assert_eq!(
+        c_hard.read("stats_a_first.json"),
+        c_hard.read("stats_b_first.json")
+    );
+    let hard_row: serde_json::Value = serde_json::from_str(f_hard_a.trim()).unwrap();
+    assert_eq!(
+        hard_row["case"], "aa_hard.xml",
+        "사전순으로 작은 basename 이 대표여야 한다: {f_hard_a}"
+    );
+    let hard_st: serde_json::Value =
+        serde_json::from_str(c_hard.read("stats_a_first.json").trim()).unwrap();
+    assert_eq!(hard_st["detc_seen"], 1);
+    assert_eq!(hard_st["detc_dup_files"], 1);
+    assert_eq!(hard_st["detc_faults"], 1);
+    let hard_vdir = find_check_v_dir(&cache_hard);
+    assert_eq!(
+        collect_packs_under(&hard_vdir.join("detc").join("env1")).len(),
+        1,
+        "두 순서가 같은 대표 basename 캐시 키 하나를 공유해야 한다"
+    );
+
+    // 2) 심볼릭 링크만: 대상 정규 파일 디렉터리는 입력에 없고 두 디렉터리에 이름만 다른 링크가 있다.
+    let c_sym = Case::new("cross_dir_symlink_only_tie");
+    let s_a = c_sym.mkdir("d_a");
+    let s_b = c_sym.mkdir("d_b");
+    let s_target_dir = c_sym.mkdir("unlisted");
+    let cache_sym = c_sym.mkdir("cache");
+    let target = Path::new(&s_target_dir).join("target.xml");
+    std::fs::write(&target, body).unwrap();
+    std::os::unix::fs::symlink(&target, Path::new(&s_a).join("zz_sym.xml")).unwrap();
+    std::os::unix::fs::symlink(&target, Path::new(&s_b).join("aa_sym.xml")).unwrap();
+    for (tag, order) in [
+        ("a_first", format!("{s_a},{s_b}")),
+        ("b_first", format!("{s_b},{s_a}")),
+    ] {
+        let mut args = with_stats(c_sym.base(), &c_sym);
+        let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[fi + 1] = c_sym.s(&format!("faults_{tag}.jsonl"));
+        let si = args.iter().position(|x| x == "--stats-out").unwrap();
+        args[si + 1] = c_sym.s(&format!("stats_{tag}.json"));
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        arg(&mut args, "--cache-dir", &cache_sym);
+        let o = c_sym.run(&args);
+        assert_eq!(code(&o), 0, "{tag} ({order}): {}", stderr(&o));
+    }
+    let f_sym_a = c_sym.read("faults_a_first.jsonl");
+    let f_sym_b = c_sym.read("faults_b_first.jsonl");
+    assert_eq!(
+        f_sym_a, f_sym_b,
+        "심볼릭 링크만인 신원의 결함 바이트가 디렉터리 순서에 따라 달라지면 안 된다"
+    );
+    assert_eq!(
+        c_sym.read("stats_a_first.json"),
+        c_sym.read("stats_b_first.json")
+    );
+    let sym_row: serde_json::Value = serde_json::from_str(f_sym_a.trim()).unwrap();
+    assert_eq!(
+        sym_row["case"], "aa_sym.xml",
+        "사전순으로 작은 basename 이 대표여야 한다: {f_sym_a}"
+    );
+    let sym_st: serde_json::Value =
+        serde_json::from_str(c_sym.read("stats_a_first.json").trim()).unwrap();
+    assert_eq!(sym_st["detc_seen"], 1);
+    assert_eq!(sym_st["detc_dup_files"], 1);
+    assert_eq!(sym_st["detc_faults"], 1);
+    let sym_vdir = find_check_v_dir(&cache_sym);
+    assert_eq!(
+        collect_packs_under(&sym_vdir.join("detc").join("env1")).len(),
+        1,
+        "두 순서가 같은 대표 basename 캐시 키 하나를 공유해야 한다"
+    );
+
+    // 3) 음성 대조(INV-10): basename 이 같아도 내용이 달라 신원이 다른 두 파일은 접히지 않는다.
+    let c_neg = Case::new("cross_dir_same_basename_distinct_identity");
+    let n_a = c_neg.mkdir("d_a");
+    let n_b = c_neg.mkdir("d_b");
+    std::fs::write(
+        Path::new(&n_a).join("same.xml"),
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    std::fs::write(
+        Path::new(&n_b).join("same.xml"),
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제2조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    let mut neg_args = with_stats(c_neg.base(), &c_neg);
+    arg(&mut neg_args, "--detc", &format!("{n_a},{n_b}"));
+    arg(&mut neg_args, "--snapshot", "20260101");
+    let o_neg = c_neg.run(&neg_args);
+    assert_eq!(code(&o_neg), 0, "{}", stderr(&o_neg));
+    let neg_st: serde_json::Value = serde_json::from_str(c_neg.read("s.json").trim()).unwrap();
+    assert_eq!(neg_st["detc_seen"], 2, "{}", neg_st);
+    assert_eq!(neg_st["detc_dup_files"], 0, "{}", neg_st);
+    assert_eq!(neg_st["detc_faults"], 2, "{}", neg_st);
+}
