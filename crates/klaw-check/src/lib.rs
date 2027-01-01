@@ -2812,15 +2812,65 @@ pub enum DelegOutcome {
     Unreceived(Obj),
 }
 
-/// `danglingPara` 결함 메시지 문구를 한 곳에서만 정의한다(#216 검증 validNB-2).
+/// 결함 메시지 문구를 한 곳에서만 정의한다(#216 검증 validNB-2, #232 검증 validNB-1).
 /// `format!` 은 리터럴 형식 문자열만 받으므로 플레이스홀더를 치환해 렌더한다.
 const DANGLING_PARA_MSG_FMT: &str = "{al}에는 제{para}항이 없다 (항 {mx}개)";
+/// `danglingArticle` 문구. 조문이 아예 없는 경우(None)와 빈 벡터인 경우(empty)가
+/// 같은 문자열을 공유하므로 한 곳에서만 정의한다(#232 검증 validNB-1).
+const DANGLING_ARTICLE_MSG_FMT: &str = "「{dname}」 {al}는 없다";
+/// `copySplit` 문구. 항·호·목 분기의 세 site 가 같은 문자열을 공유한다(#232 validNB-1).
+const COPY_SPLIT_MSG_FMT: &str =
+    "{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다";
+
+/// `FMT` 의 `{key}` 플레이스홀더를 한 번만 치환한다.
+/// 치환값 안에 다른 플레이스홀더가 섞여 있어도 재치환되지 않는다 — 사슬식
+/// `replace` 의 연쇄 치환 함정을 구조적으로 차단한다(#232 검증 반례 프로브).
+fn fill_msg(fmt: &str, vals: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut rest = fmt;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        match rest.find('}') {
+            Some(j) => match vals.iter().find(|(k, _)| *k == &rest[..j]) {
+                Some((_, v)) => {
+                    out.push_str(v);
+                    rest = &rest[j + 1..];
+                }
+                // 알 수 없는 플레이스홀더는 그대로 둔다(연쇄 치환 없음).
+                None => out.push('{'),
+            },
+            // 닫는 중괄호가 없으면 남은 문자열을 그대로 붙인다.
+            None => {
+                out.push('{');
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
 
 fn dangling_para_msg(al: &str, para: &Code, mx: usize) -> String {
-    DANGLING_PARA_MSG_FMT
-        .replace("{al}", al)
-        .replace("{para}", &para.to_string())
-        .replace("{mx}", &mx.to_string())
+    fill_msg(
+        DANGLING_PARA_MSG_FMT,
+        &[
+            ("al", al.to_string()),
+            ("para", para.to_string()),
+            ("mx", mx.to_string()),
+        ],
+    )
+}
+
+fn dangling_article_msg(dname: &str, al: &str) -> String {
+    fill_msg(
+        DANGLING_ARTICLE_MSG_FMT,
+        &[("dname", dname.to_string()), ("al", al.to_string())],
+    )
+}
+
+fn copy_split_msg(al: &str) -> String {
+    fill_msg(COPY_SPLIT_MSG_FMT, &[("al", al.to_string())])
 }
 
 impl Checker {
@@ -3312,13 +3362,13 @@ impl Checker {
                 "A",
                 "danglingArticle",
                 vec![],
-                format!("「{dname}」 {al}는 없다"),
+                dangling_article_msg(&dname, &al),
             )),
             Some(arts) if arts.is_empty() => Some(fault(
                 "A",
                 "danglingArticle",
                 vec![],
-                format!("「{dname}」 {al}는 없다"),
+                dangling_article_msg(&dname, &al),
             )),
             // 조 자체가 삭제된 조문(deleted: true)은 조·항 단위 인용 모두 등급 A deletedArticle 이다.
             // 조문은 살아 있고 항만 전부 삭제된 조문(deleted: false, 모든 Para.deleted)은
@@ -3408,7 +3458,7 @@ impl Checker {
                                 "M",
                                 "copySplit",
                                 vec![],
-                                format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                                copy_split_msg(&al),
                             ))
                         }
                     } else {
@@ -3416,7 +3466,7 @@ impl Checker {
                             "M",
                             "copySplit",
                             vec![],
-                            format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                            copy_split_msg(&al),
                         ))
                     }
                 } else if mok.nz() {
@@ -3432,7 +3482,7 @@ impl Checker {
                         "M",
                         "copySplit",
                         vec![],
-                        format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                        copy_split_msg(&al),
                     ))
                 }
             }
@@ -11838,6 +11888,59 @@ mod tests {
             );
             assert_eq!(msg, format!("「없는조문시험법」 {al}는 없다"), "{label}");
         }
+    }
+
+    #[test]
+    fn issue232_fault_message_constants_single_source_pinned() {
+        // #232 검증 validNB-1 후속: 결함 메시지 문구를 상수 한 곳에서만 렌더링한다.
+        // copySplit 3분기는 check_ref 로 도달할 수 없다 — 인용 단위가 살아있는 사본이
+        // 하나라도 있으면 art_matches 가 먼저 true 를 돌려주고(None 으로 해소), 사본이
+        // 전부 삭제됐으면 deletedArticle/danglingItem 이 먼저 잡는다. 그래서 통합
+        // 경로가 아니라 순수함수 단위로 문구를 고정한다(INV-10 양·음성 대조).
+        //
+        // 양성 대조: 세 헬퍼가 상수를 정확히 채워 렌더한다.
+        assert_eq!(
+            dangling_article_msg("법령", "제3조"),
+            "「법령」 제3조는 없다"
+        );
+        assert_eq!(
+            dangling_para_msg("법령", &Code::S(2), 1),
+            "법령에는 제2항이 없다 (항 1개)"
+        );
+        assert_eq!(
+            copy_split_msg("제3조"),
+            "제3조의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"
+        );
+
+        // 음성 대조: 문구 상수가 소스에 한 번만 등장한다. 호출부가 리터럴을 재인라인
+        // 하면 이 단정이 깨진다 — "두 번째 사이트가 조용히 갈라진다"는 회귀를 막는다.
+        const SRC: &str = include_str!("lib.rs");
+        for lit in [
+            DANGLING_PARA_MSG_FMT,
+            DANGLING_ARTICLE_MSG_FMT,
+            COPY_SPLIT_MSG_FMT,
+        ] {
+            assert_eq!(
+                SRC.matches(lit).count(),
+                1,
+                "문구 상수가 한 곳이 아니다(재인라인 회귀): {lit}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue232_fill_msg_single_pass_no_cascade() {
+        // #232 검증 반례 프로브: 치환값 안에 다른 플레이스홀더가 있어도 2차 치환하지
+        // 않는다. 사슬식 replace 는 값의 "{b}" 를 이어서 "X" 로 바꿔버린다.
+        let filled = fill_msg(
+            "{a}|{b}",
+            &[("a", "{b}".to_string()), ("b", "X".to_string())],
+        );
+        assert_eq!(filled, "{b}|X");
+        // 알 수 없는 키·닫는 중괄호 없음·플레이스홀더 없음은 그대로 남긴다.
+        assert_eq!(fill_msg("{z}", &[("a", "X".to_string())]), "{z}");
+        assert_eq!(fill_msg("a{b", &[("b", "X".to_string())]), "a{b");
+        assert_eq!(fill_msg("no placeholder", &[]), "no placeholder");
     }
 
     #[test]
