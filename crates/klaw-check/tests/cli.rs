@@ -2454,3 +2454,249 @@ fn issue24_unnumbered_single_para_cited_as_para1_resolves_in_cli() {
     assert_eq!(faults[0]["dst_para"], 2);
     assert_eq!(faults[1]["dst_item"], 2000);
 }
+
+#[cfg(unix)]
+#[test]
+fn cross_dir_symlink_alias_first_keeps_regular_file_representative_and_cache_key_across_orders() {
+    // validNB-1' (PR #244 R2 후속, INV-06 / INV-09 / INV-10):
+    // 심볼릭 링크 별칭만 담긴 디렉터리가 정규 파일 디렉터리보다 앞에 나열돼도(--detc/--prec/--expc d_alias,d_real),
+    // 같은 kind 의 전 디렉터리 후보를 모아 정규 파일 경로를 대표로 선택해야 한다.
+    // 따라서 사건·안건번호 태그가 없는 XML 의 basename 폴백(`case`), 다중 파일 출력 순서, 증분 캐시 키가
+    // `d_alias,d_real` 과 `d_real,d_alias` 두 순서에서 바이트 단위로 완전히 일치하고 캐시 팩도 중복 생성되지 않는다.
+
+    let find_check_v_dir = |cache_root: &str| -> PathBuf {
+        std::fs::read_dir(cache_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("check_v_"))
+            })
+            .expect("check_v_<HASH> dir")
+    };
+
+    // 1) --detc: 별칭 디렉터리 안의 링크 이름 사전순(00_alias_77 < 99_alias_10)이
+    //    정규 파일 사전순(2024헌가10 < 2024헌가77)과 반대여도 두 순서의 결함 바이트와 캐시 키가 동일해야 한다.
+    let c_detc = Case::new("cross_dir_alias_detc");
+    let d_alias = c_detc.mkdir("d_alias");
+    let d_real = c_detc.mkdir("d_real");
+    let detc_cache = c_detc.mkdir("detc_cache");
+    let real_10 = Path::new(&d_real).join("2024헌가10.xml");
+    let real_77 = Path::new(&d_real).join("2024헌가77.xml");
+    std::fs::write(
+        &real_10,
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제2조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    std::fs::write(
+        &real_77,
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real_77, Path::new(&d_alias).join("00_alias_77.xml")).unwrap();
+    std::os::unix::fs::symlink(&real_10, Path::new(&d_alias).join("99_alias_10.xml")).unwrap();
+
+    for (tag, order) in [
+        ("alias_first", format!("{d_alias},{d_real}")),
+        ("real_first", format!("{d_real},{d_alias}")),
+    ] {
+        let mut args = with_stats(c_detc.base(), &c_detc);
+        let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[fi + 1] = c_detc.s(&format!("faults_{tag}.jsonl"));
+        let si = args.iter().position(|x| x == "--stats-out").unwrap();
+        args[si + 1] = c_detc.s(&format!("stats_{tag}.json"));
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        arg(&mut args, "--cache-dir", &detc_cache);
+        let o = c_detc.run(&args);
+        assert_eq!(code(&o), 0, "{tag} ({order}): {}", stderr(&o));
+    }
+    let f_detc_af = c_detc.read("faults_alias_first.jsonl");
+    let f_detc_rf = c_detc.read("faults_real_first.jsonl");
+    assert_eq!(
+        f_detc_af, f_detc_rf,
+        "--detc 디렉터리 순서에 따라 결함 산출물 바이트가 달라지면 안 된다"
+    );
+    assert_eq!(
+        c_detc.read("stats_alias_first.json"),
+        c_detc.read("stats_real_first.json")
+    );
+    let detc_rows: Vec<serde_json::Value> = f_detc_af
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(detc_rows.len(), 2, "{f_detc_af}");
+    assert_eq!(detc_rows[0]["case"], "2024헌가10.xml", "{f_detc_af}");
+    assert_eq!(detc_rows[1]["case"], "2024헌가77.xml", "{f_detc_af}");
+    let detc_st: serde_json::Value =
+        serde_json::from_str(c_detc.read("stats_alias_first.json").trim()).unwrap();
+    assert_eq!(detc_st["detc_seen"], 2);
+    assert_eq!(detc_st["detc_dup_files"], 2);
+    assert_eq!(detc_st["detc_faults"], 2);
+    let detc_vdir = find_check_v_dir(&detc_cache);
+    assert_eq!(
+        collect_packs_under(&detc_vdir.join("detc").join("env1")).len(),
+        2,
+        "두 디렉터리 순서가 같은 정규 basename 캐시 키(2개)를 공유해야 한다"
+    );
+
+    // 2) --prec: `<사건번호>` 없는 판례 XML 에 대해 alias-first / real-first 양방향 대칭 및 캐시 키 단일화 검증.
+    let c_prec = Case::new("cross_dir_alias_prec");
+    let laws_prec = c_prec.write(
+        "laws_prec.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","kind":"법률","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"text":"제1조(목적) 목적이다."},{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+            "\n",
+            r#"{"id":"D1","name":"가시험법 시행령","kind":"대통령령","effective":"20260101","base_date":"20240101","articles":[{"code":5000,"text":"제5조(한도) 초과 부담을 부과한다."}]}"#,
+            "\n"
+        ),
+    );
+    let p_alias = c_prec.mkdir("p_alias");
+    let p_real = c_prec.mkdir("p_real");
+    let prec_cache = c_prec.mkdir("prec_cache");
+    let prec_real_file = Path::new(&p_real).join("2025두7777.xml");
+    std::fs::write(
+        &prec_real_file,
+        r#"<PrecService><법원명>대법원</법원명><선고일자>2025. 8. 15.</선고일자>
+        <판결요지>가시험법 시행령 제5조는 모법인 가시험법 제2조의 위임범위를 일탈하여 무효이다.</판결요지></PrecService>"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &prec_real_file,
+        Path::new(&p_alias).join("00_prec_alias.xml"),
+    )
+    .unwrap();
+
+    for (tag, order) in [
+        ("alias_first", format!("{p_alias},{p_real}")),
+        ("real_first", format!("{p_real},{p_alias}")),
+    ] {
+        let mut args = with_stats(c_prec.base(), &c_prec);
+        let li = args.iter().position(|x| x == "--laws").unwrap();
+        args[li + 1] = laws_prec.clone();
+        let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[fi + 1] = c_prec.s(&format!("faults_{tag}.jsonl"));
+        let si = args.iter().position(|x| x == "--stats-out").unwrap();
+        args[si + 1] = c_prec.s(&format!("stats_{tag}.json"));
+        arg(&mut args, "--prec", &order);
+        arg(&mut args, "--cache-dir", &prec_cache);
+        let o = c_prec.run(&args);
+        assert_eq!(code(&o), 0, "{tag} ({order}): {}", stderr(&o));
+    }
+    let f_prec_af = c_prec.read("faults_alias_first.jsonl");
+    assert_eq!(f_prec_af, c_prec.read("faults_real_first.jsonl"));
+    assert_eq!(
+        c_prec.read("stats_alias_first.json"),
+        c_prec.read("stats_real_first.json")
+    );
+    let prec_row: serde_json::Value = serde_json::from_str(f_prec_af.trim()).unwrap();
+    assert_eq!(prec_row["case"], "2025두7777.xml", "{f_prec_af}");
+    let prec_st: serde_json::Value =
+        serde_json::from_str(c_prec.read("stats_alias_first.json").trim()).unwrap();
+    assert_eq!(prec_st["prec_seen"], 1);
+    assert_eq!(prec_st["prec_dup_files"], 1);
+    assert_eq!(prec_st["prec_faults"], 1);
+    let prec_vdir = find_check_v_dir(&prec_cache);
+    assert_eq!(
+        collect_packs_under(&prec_vdir.join("prec").join("env1")).len(),
+        1,
+        "--prec 두 디렉터리 순서가 같은 정규 basename 캐시 키(1개)를 공유해야 한다"
+    );
+
+    // 3) --expc: `<안건번호>` 등 번호 태그 없는 유권해석 XML 에 대해 alias-first / real-first 대칭 및 캐시 키 단일화 검증.
+    let c_expc = Case::new("cross_dir_alias_expc");
+    let laws_expc = c_expc.write(
+        "laws_expc.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+            "\n",
+            r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":5000,"text":"제5조(제한) 법령 위임 없는 제한."}]}"#,
+            "\n"
+        ),
+    );
+    let refs_expc = c_expc.write("refs_expc.jsonl", REF_EXTERNAL);
+    let e_alias = c_expc.mkdir("e_alias");
+    let e_real = c_expc.mkdir("e_real");
+    let expc_cache = c_expc.mkdir("expc_cache");
+    let expc_real_file = Path::new(&e_real).join("25-0888.xml");
+    std::fs::write(
+        &expc_real_file,
+        r#"<ExpcService><해석일자>20250601</해석일자><해석기관명>법제처</해석기관명>
+        <회답>「가시험 고시」 제5조는 「가시험법」 제1조의 위임범위를 벗어나 효력이 없습니다.</회답></ExpcService>"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &expc_real_file,
+        Path::new(&e_alias).join("00_expc_alias.xml"),
+    )
+    .unwrap();
+
+    for (tag, order) in [
+        ("alias_first", format!("{e_alias},{e_real}")),
+        ("real_first", format!("{e_real},{e_alias}")),
+    ] {
+        let mut args = with_stats(c_expc.base(), &c_expc);
+        let li = args.iter().position(|x| x == "--laws").unwrap();
+        args[li + 1] = laws_expc.clone();
+        let ri = args.iter().position(|x| x == "--refs").unwrap();
+        args[ri + 1] = refs_expc.clone();
+        let fi = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[fi + 1] = c_expc.s(&format!("faults_{tag}.jsonl"));
+        let si = args.iter().position(|x| x == "--stats-out").unwrap();
+        args[si + 1] = c_expc.s(&format!("stats_{tag}.json"));
+        arg(&mut args, "--expc", &order);
+        arg(&mut args, "--snapshot", "20261218");
+        arg(&mut args, "--cache-dir", &expc_cache);
+        let o = c_expc.run(&args);
+        assert_eq!(code(&o), 0, "{tag} ({order}): {}", stderr(&o));
+    }
+    let f_expc_af = c_expc.read("faults_alias_first.jsonl");
+    assert_eq!(f_expc_af, c_expc.read("faults_real_first.jsonl"));
+    assert_eq!(
+        c_expc.read("stats_alias_first.json"),
+        c_expc.read("stats_real_first.json")
+    );
+    let expc_row: serde_json::Value = serde_json::from_str(f_expc_af.trim()).unwrap();
+    assert_eq!(expc_row["case"], "25-0888.xml", "{f_expc_af}");
+    let expc_st: serde_json::Value =
+        serde_json::from_str(c_expc.read("stats_alias_first.json").trim()).unwrap();
+    assert_eq!(expc_st["expc_seen"], 1);
+    assert_eq!(expc_st["expc_dup_files"], 1);
+    assert_eq!(expc_st["expc_faults"], 1);
+    let expc_vdir = find_check_v_dir(&expc_cache);
+    assert_eq!(
+        collect_packs_under(&expc_vdir.join("expc").join("env1")).len(),
+        1,
+        "--expc 두 디렉터리 순서가 같은 정규 basename 캐시 키(1개)를 공유해야 한다"
+    );
+
+    // 4) 음성 대조(INV-10): 나열된 입력 디렉터리 집합에 심볼릭 링크만 있고 대상 정규 파일 디렉터리는
+    //    입력에 포함되지 않았으면, 나열된 심볼릭 링크 경로 자체를 1건으로 읽고(dup=0) 그 링크 basename 을 쓴다.
+    let c_only_sym = Case::new("cross_dir_only_symlink_listed");
+    let d_unlisted = c_only_sym.mkdir("unlisted_target");
+    let d_listed = c_only_sym.mkdir("listed_only_sym");
+    let unlisted_real = Path::new(&d_unlisted).join("2024헌가77.xml");
+    std::fs::write(
+        &unlisted_real,
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &unlisted_real,
+        Path::new(&d_listed).join("00_listed_sym.xml"),
+    )
+    .unwrap();
+    let mut only_args = with_stats(c_only_sym.base(), &c_only_sym);
+    arg(&mut only_args, "--detc", &d_listed);
+    arg(&mut only_args, "--snapshot", "20260101");
+    let o_only = c_only_sym.run(&only_args);
+    assert_eq!(code(&o_only), 0, "{}", stderr(&o_only));
+    let only_st: serde_json::Value =
+        serde_json::from_str(c_only_sym.read("s.json").trim()).unwrap();
+    assert_eq!(only_st["detc_seen"], 1);
+    assert_eq!(only_st["detc_dup_files"], 0);
+    let only_row: serde_json::Value =
+        serde_json::from_str(c_only_sym.read("faults.jsonl").trim()).unwrap();
+    assert_eq!(only_row["case"], "00_listed_sym.xml");
+}

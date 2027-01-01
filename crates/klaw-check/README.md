@@ -72,8 +72,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   하나도 없는 판례 XML, 회답·이유가 하나도 없는 유권해석 XML 은 읽은 것으로 세지 않고 각각 `detc_unreadable`·`prec_unreadable`·`expc_unreadable` 로 셉니다(#24, INV-03).
   같은 파일을 가리키는 심볼릭 링크·하드 링크가 여럿이면 파일 신원(unix `dev`+`ino`, 그 밖의 플랫폼은 정규 경로)으로 접어 한 번만 읽고,
   접은 링크 수를 `detc_dup_files`·`prec_dup_files`·`expc_dup_files` 로 세며 표준 오류에 경고를 남깁니다(#24). 내용이 같아도
-  서로 다른 파일은 접지 않습니다. 같은 신원에 심볼릭 링크 별칭과 정규 파일이 함께 있으면 정규 파일을 대표로 읽어, `<사건번호>` 태그가
-  없는 파일의 `basename` 폴백·캐시 키가 별칭 이름에 흔들리지 않습니다.
+  서로 다른 파일은 접지 않습니다. 같은 종류(`--detc`·`--prec`·`--expc`)의 여러 디렉터리에 걸쳐 같은 신원에 심볼릭 링크 별칭과 정규 파일이 함께 있으면 디렉터리 나열 순서와 무관하게 정규 파일을 대표로 읽어, 사건·안건 번호 태그가 없는 파일의 `basename` 폴백·출력 순서·캐시 키가 별칭 이름에 흔들리지 않습니다.
 
 ### 경계 규칙 (#766)
 
