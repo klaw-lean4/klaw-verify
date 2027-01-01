@@ -4706,6 +4706,22 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
         .any(|k| between.contains(k))
 }
 
+/// 조사 자리로 볼 수 있는 형태소 (#230 validNB3): 한 글자 조사와 복수
+/// 글자 조사(`만으로는`·`에서는`·`까지`·`조차`)를 모두 인정한다.
+const PARTICLE_FORMS: &[&str] = &[
+    "을", "를", "은", "는", "이", "가", "에", "도", "만",
+    "만으로는", "에서는", "까지", "조차",
+];
+
+/// 간격 전체가 조사 사슬인가. 백트래킹으로 한 글자·복수 글자 조합을 확인
+/// 하고, 빈 문자열은 거부한다(조사 없는 간격).
+fn particle_chain_all(s: &str) -> bool {
+    PARTICLE_FORMS.iter().any(|p| {
+        s.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || particle_chain_all(rest))
+    })
+}
+
 /// 제외 부정·포함 앵커와 뒤 상대 인용 사이의 간격이 같은 절 안 사슬인가 (#24 blk2).
 ///
 /// `(제3호를 제외하지 아니하고 제4호를 적용한다)`, `(제3호를 포함하고
@@ -4715,7 +4731,11 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
 /// 경계(`… 사업자는 다음 각 호 중 제4호`)·문장 경계(`.`)는 넘지 않는다.
 /// 보조사 `도`·`만`(`제3호도 제외하지 아니하고`)과 짧은 주어 수식
 /// `의 규정`+조사(`제3호의 규정은 제외하지 아니하고`)도 조사 자리로 본다
-/// (#220 validNB).
+/// (#220 validNB). 잔여 복수 조사 형태 `만으로는`·`까지`·`조차`·`에서는`
+/// (`제3호만으로는 제외하지 아니하고`)도 조사 자리로 본다(#230 validNB3).
+/// `의 규정` 접두는 한 번만 걷는다: 반복 수식 `의 규정의 규정은`은 사슬을
+/// 잇지 않는다(#230 validNB2).
+
 fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
     if gap.contains('.') || gap.contains('。') {
         return false;
@@ -4727,13 +4747,7 @@ fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
         .collect();
     let particle_only = |before: &str| {
         let b = before.strip_prefix("의규정").unwrap_or(before);
-        !b.is_empty()
-            && b.chars().all(|c| {
-                matches!(
-                    c,
-                    '을' | '를' | '은' | '는' | '이' | '가' | '에' | '도' | '만'
-                )
-            })
+        particle_chain_all(b)
     };
     // 포함 연결형: `제3호를 포함하고`·`제3호를 포함하며` 뒤 인용.
     if let Some(at) = norm.rfind("포함") {
