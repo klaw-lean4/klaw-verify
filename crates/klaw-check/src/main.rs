@@ -4682,31 +4682,44 @@ mod tests {
             )
         };
 
+        // #251 validNB-2: ((prec_hits, prec_misses), (expc_hits, expc_misses)) 4-tuple 로
+        // 한 번에 단언해 양쪽 kind 가 동시에 깨질 때도 앞선 assert 패닉이 뒤쪽 kind 진단을
+        // 가리지 않게 한다.
+        let stats_4 =
+            |st: &CheckCacheStats| ((st.prec_hits, st.prec_misses), (st.expc_hits, st.expc_misses));
+
         // 콜드: kind 별 4건 전부 미스(1건 읽음 + 3건 건너뜀).
-        let (_, _, _, a) = mk_args(None);
+        let (faults_path, _, _, a) = mk_args(None);
         let st_cold = run_check(&a).unwrap();
-        assert_eq!((st_cold.prec_hits, st_cold.prec_misses), (0, 4));
-        assert_eq!((st_cold.expc_hits, st_cold.expc_misses), (0, 4));
+        assert_eq!(
+            stats_4(&st_cold),
+            ((0, 4), (0, 4)),
+            "cold run must miss all 4 prec and 4 expc entries"
+        );
+        let cold_faults = fs::read(&faults_path).unwrap();
 
         // 웜1: 캐시 생성, 여전히 전부 미스.
         let (_, _, _, a) = mk_args(Some(root.join("cache")));
         let st_w1 = run_check(&a).unwrap();
-        assert_eq!((st_w1.prec_hits, st_w1.prec_misses), (0, 4));
-        assert_eq!((st_w1.expc_hits, st_w1.expc_misses), (0, 4));
+        assert_eq!(
+            stats_4(&st_w1),
+            ((0, 4), (0, 4)),
+            "initial cache-populating run must miss all 4 prec and 4 expc entries"
+        );
 
         // 웜2: 8건 전부 히트 — M5 뮤테이션 아래에서는 seen=false 6건이
-        // 재파싱 폴스루로 미스되어 (1, 3) 이 된다.
-        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        // 재파싱 폴스루로 미스되어 ((1, 3), (1, 3)) 이 동시에 드러난다.
+        let (faults_hit_path, _, _, a) = mk_args(Some(root.join("cache")));
         let st_hit = run_check(&a).unwrap();
         assert_eq!(
-            (st_hit.prec_hits, st_hit.prec_misses),
-            (4, 0),
-            "warm prec hits must include seen=false entries (M5 guard)"
+            stats_4(&st_hit),
+            ((4, 0), (4, 0)),
+            "warm prec/expc hits must include seen=false entries simultaneously (M5 4-tuple guard)"
         );
         assert_eq!(
-            (st_hit.expc_hits, st_hit.expc_misses),
-            (4, 0),
-            "warm expc hits must include seen=false entries (M5 guard)"
+            fs::read(&faults_hit_path).unwrap(),
+            cold_faults,
+            "warm cache hit must preserve cold faults.jsonl byte parity"
         );
 
         // 음성 대조 (INV-10): 무관 법령 추가는 어떤 파일도 재검사하지 않는다.
@@ -4717,25 +4730,51 @@ mod tests {
         .unwrap();
         let (_, _, _, a) = mk_args(Some(root.join("cache")));
         let st_neg = run_check(&a).unwrap();
-        assert_eq!((st_neg.prec_hits, st_neg.prec_misses), (4, 0));
-        assert_eq!((st_neg.expc_hits, st_neg.expc_misses), (4, 0));
+        assert_eq!(
+            stats_4(&st_neg),
+            ((4, 0), (4, 0)),
+            "appending an unrelated law must not invalidate prec or expc cache entries"
+        );
 
-        // 양성 대조 (INV-10): 필드리스 1건이 읽을 수 있게 바뀌면 그 항목만
-        // 미스·재검사되고 나머지 seen=false 3건은 그대로 히트한다.
+        // 양성 대조 4a (#251 validNB-1 교차격리): prec 의 fieldless.xml 만 먼저 고치면
+        // prec 만 (3, 1) 로 재검사되고, 같은 파일명을 가진 expc/fieldless.xml 을 포함한
+        // expc 4건은 전부 (4, 0) 웜 히트를 유지해야 한다.
         fs::write(
             prec_dir.join("fieldless.xml"),
             "<PrecService><사건번호>2024다3</사건번호><법원명>대법원</법원명><판결요지>고친 요지를 적는다.</판결요지></PrecService>",
         )
         .unwrap();
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_fix_prec = run_check(&a).unwrap();
+        assert_eq!(
+            stats_4(&st_fix_prec),
+            ((3, 1), (4, 0)),
+            "rewriting only prec/fieldless.xml must re-check prec (3, 1) while keeping expc isolated at (4, 0)"
+        );
+
+        // 양성 대조 4b (#251 validNB-1 역방향 교차격리 + 갱신 캐시 재적중): 이어서 expc 의
+        // fieldless.xml 만 고치면 직전 단계에서 갱신된 prec 4건은 (4, 0) 으로 히트하고
+        // expc 만 (3, 1) 로 재검사되며, 직후 재실행(4c)에서는 양쪽 모두 ((4, 0), (4, 0)) 으로 수렴한다.
         fs::write(
             expc_dir.join("fieldless.xml"),
             "<ExpcService><안건번호>24-0003</안건번호><회답>고친 회답 본문이다.</회답></ExpcService>",
         )
         .unwrap();
         let (_, _, _, a) = mk_args(Some(root.join("cache")));
-        let st_fix = run_check(&a).unwrap();
-        assert_eq!((st_fix.prec_hits, st_fix.prec_misses), (3, 1));
-        assert_eq!((st_fix.expc_hits, st_fix.expc_misses), (3, 1));
+        let st_fix_expc = run_check(&a).unwrap();
+        assert_eq!(
+            stats_4(&st_fix_expc),
+            ((4, 0), (3, 1)),
+            "rewriting only expc/fieldless.xml must keep refreshed prec at (4, 0) while re-checking expc (3, 1)"
+        );
+
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_post = run_check(&a).unwrap();
+        assert_eq!(
+            stats_4(&st_post),
+            ((4, 0), (4, 0)),
+            "subsequent warm run must hit all refreshed prec and expc entries"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
