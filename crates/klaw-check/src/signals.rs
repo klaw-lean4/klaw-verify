@@ -824,6 +824,74 @@ mod tests {
         );
         assert!(dups[0].quote.contains("및 및"), "{:?}", dups[0].quote);
     }
+    /// #235 후속: masked() doc 이 적은 대로 quote_rx 가 매치하는 모든 따옴표 — 겹낫표
+    /// `『…』`·`「…」` 뿐 아니라 ASCII `"…"`, 굽은 `“…”`·`‘…’`, 홑 `'…'` — 의 내부는
+    /// 두 검사(repeatedWord·para_body_deleted_items) 모두에서 가려진다. #235 검증까지
+    /// 「…」·『…』 두 형태만 고정되어 있어 나머지 4종은 quote_rx 에서 지워도 전체 스위트가
+    /// 통과했다(뮤테이션 생존) — 네 형태를 양쪽 검사에서 각각 고정한다.
+    #[test]
+    fn issue_235_quote_rx_all_forms_masked_in_both_checks() {
+        let art = |text: &'static str, last_item: i64| SArt {
+            code: Code::S(1000),
+            deleted: false,
+            no_sem: false,
+            text: "",
+            paras: vec![SPara {
+                no: Code::S(1),
+                deleted: false,
+                text,
+                items: vec![
+                    (Code::S(1000), String::new(), false),
+                    (Code::S(last_item), String::new(), false),
+                ],
+            }],
+        };
+        let jump_numbers = |a: &SArt| {
+            let out = signal_faults("L", "시험법", std::slice::from_ref(a), &Value::Null).unwrap();
+            out.iter()
+                .filter(|s| s["kind"] == "itemJump")
+                .map(|s| s["numbers"].clone())
+                .collect::<Vec<_>>()
+        };
+        // repeatedWord 쪽: 따옴표 6종 안의 중복 어절은 masked() 가림으로 잡히지 않는다
+        for quoted in [
+            "\"그 및 및 그\"",
+            "“그 및 및 그”",
+            "‘그 및 및 그’",
+            "'그 및 및 그'",
+            "「그 및 및 그」",
+            "『그 및 및 그』",
+        ] {
+            let v = text_signals(quoted);
+            assert!(
+                v.iter().all(|s| s.kind != "repeatedWord"),
+                "{quoted}: {:?}",
+                v.iter().map(|s| (s.kind, &s.quote)).collect::<Vec<_>>()
+            );
+        }
+        // 양성 대조: 따옴표 밖 중복 어절은 종전대로 잡힌다
+        assert!(text_signals("그 및 및 그")
+            .iter()
+            .any(|s| s.kind == "repeatedWord"));
+        // para_body_deleted_items 쪽: 따옴표 6종 안의 다른 열거 `2. 삭제` 도 가려 자리 표지로
+        // 세지 않는다
+        for text in [
+            "① 1. 첫째 \"별표 1. 가 2. 삭제 3. 나\" 3. 셋째",
+            "① 1. 첫째 “별표 1. 가 2. 삭제 3. 나” 3. 셋째",
+            "① 1. 첫째 ‘별표 1. 가 2. 삭제 3. 나’ 3. 셋째",
+            "① 1. 첫째 '별표 1. 가 2. 삭제 3. 나' 3. 셋째",
+            "① 1. 첫째 「별표 1. 가 2. 삭제 3. 나」 3. 셋째",
+            "① 1. 첫째 『별표 1. 가 2. 삭제 3. 나』 3. 셋째",
+        ] {
+            assert_eq!(
+                jump_numbers(&art(text, 3000)),
+                vec![serde_json::json!([1, 3])],
+                "{text}"
+            );
+        }
+        // 양성 대조: 같은 열거가 따옴표 밖에 있으면 종전대로 빈자리를 메운다
+        assert!(jump_numbers(&art("① 1. 첫째 별표 1. 가 2. 삭제 3. 나 3. 셋째", 3000)).is_empty());
+    }
     #[test]
     fn basic() {
         let v = text_signals("제3조제2항제1호제4조 및 및 2023년 2월 29일 2024. 2. 30. (그 그 것)");
