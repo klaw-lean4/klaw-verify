@@ -177,4 +177,51 @@ mod tests {
         // 경계: id 249바이트 + ".jsonl"(6) = 255바이트까지 허용
         assert!(check_law_id(&"a".repeat(249)).is_ok());
     }
+
+    // -- #231 validNB③: 생존 뮤테이션 4종을 테스트로 고정한다. ----------------
+    // 아래 각 테스트는 해당 뮤테이션을 하나만 되돌렸을 때 반드시 실패해야 한다.
+
+    // M08 `|| c.is_control()` 제거 — 제어 문자 음성이 사라진다.
+    // 제어 문자는 id 중간에 넣는다(앞뒤 공백은 `id != id.trim()` 가 먼저 잡지만
+    // U+0001·U+0007 같은 제어 문자는 trim 대상이 아니다).
+    #[test]
+    fn check_law_id_rejects_interior_control_chars() {
+        for id in ["a\u{0}b", "a\u{1}b", "a\u{7}b", "a\u{1f}b", "a\u{7f}b", "a\u{85}b"] {
+            let e = check_law_id(id).expect_err("제어 문자가 있는 id 는 거부해야 한다");
+            assert!(e.contains("제어 문자"), "{id:?}: {e}");
+        }
+    }
+
+    // M11 `!= b'0'` 제거 — COM0·LPT0 까지 예약 이름으로 오인해 거부한다.
+    #[test]
+    fn check_law_id_allows_com0_and_lpt0() {
+        for id in ["COM0", "com0", "LPT0", "lpt0", "CoM0"] {
+            check_law_id(id).unwrap_or_else(|e| panic!("{id:?} 는 허용이어야 한다: {e}"));
+        }
+    }
+
+    // M12 `is_ascii_digit()` -> true — COMx·LPTx (4바이트) 까지 거부한다.
+    #[test]
+    fn check_law_id_allows_com_lpt_with_non_digit_tail() {
+        for id in ["COMP", "comp", "LPTX", "COM_", "LPT-"] {
+            check_law_id(id).unwrap_or_else(|e| panic!("{id:?} 는 허용이어야 한다: {e}"));
+        }
+    }
+
+    // M15 `len()` -> `chars().count()` — 바이트 상한이 문자 수 상한으로 바뀌어도
+    // ASCII 경계 테스트(249/250)는 모두 통과한다. 비ASCII 경계로 고정한다.
+    #[test]
+    fn check_law_id_length_limit_counts_bytes_not_chars() {
+        // "가" 는 3바이트: 83자 = 249바이트(허용), 84자 = 252바이트(거부).
+        let at_limit = "가".repeat(83);
+        assert_eq!(at_limit.len(), 249);
+        check_law_id(&at_limit).unwrap_or_else(|e| panic!("249바이트는 허용이어야 한다: {e}"));
+        let over = "가".repeat(84);
+        assert_eq!(over.len(), 252);
+        let e = check_law_id(&over).expect_err("252바이트는 249바이트 상한을 넘는다");
+        assert!(e.contains("249바이트"), "{e}");
+        // 이모지(4바이트)로 다른 코드포인트 폭에서도 같은 경계를 확인한다.
+        check_law_id(&"😀".repeat(62)).unwrap_or_else(|e| panic!("248바이트는 허용: {e}"));
+        check_law_id(&"😀".repeat(63)).expect_err("252바이트는 거부해야 한다");
+    }
 }
