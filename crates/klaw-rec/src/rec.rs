@@ -3667,7 +3667,7 @@ mod tests {
         assert_eq!(
             law_ctx(&subord_citing, None, None).unwrap().fam,
             "임기시험법",
-            "비정형 하위법령(level 3) 양성 대조: 동일 제1조 본문에서 모법 추론 성립"
+            "비정형 하위법령(level 2(대통령령)) 양성 대조: 동일 제1조 본문에서 모법 추론 성립"
         );
         match PrecomputedLawCtx::from_law(&subord_citing).unwrap() {
             PrecomputedLawCtx::Statute {
