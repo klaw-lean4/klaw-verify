@@ -59,7 +59,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - `--refs-out`: `check` 가 고친 뒤의 `refs`(뒤 단계 `emit` 등이 `status` 를 본다).
 - `--ok-out`: `ok` 목록(= `status == "ok"` 인 refs, 차례 그대로).
 - `--stats-out`: `{"laws","refs","refs_external","refs_ok","refs_fault","refs_unverifiable","refs_ambig","junyong",
-  "check_faults","detc_seen","detc_faults","detc_unreadable","detc_skipped","prec_seen","prec_faults","prec_unreadable","prec_skipped","expc_seen","expc_faults","expc_unreadable","expc_skipped","junyong_idx_dups","detc_dup_dirs","prec_dup_dirs","expc_dup_dirs",
+  "check_faults","detc_seen","detc_faults","detc_unreadable","detc_skipped","prec_seen","prec_faults","prec_unreadable","prec_skipped","expc_seen","expc_faults","expc_unreadable","expc_skipped","junyong_idx_dups","detc_dup_dirs","prec_dup_dirs","expc_dup_dirs","detc_dup_files","prec_dup_files","expc_dup_files",
   "laws_duplicate_ids","laws_duplicate_names","deleg"}`.
   `refs_ok`·`refs_ambig` 은 `status == "ok"` 인 인용과 그중 `status_note: "ok_ambig"` 인 인용 수이고, `refs_fault`·`refs_unverifiable`·
   `refs_external` 은 나머지 상태별 수입니다. `check_faults` 는 `--faults-out` 에 쓴 모든 결함 줄 수(헌재결정례 결함 포함)입니다.
@@ -70,6 +70,10 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   `detc_seen` 이 `detc_check` 의 두 번째 반환값이고, `detc_unreadable`(읽지 못한 파일)·`detc_skipped`(숨김·대문자 확장자 등)은
   침묵으로 사라지지 않도록 따로 셉니다 (#766). 주문·전문이 하나도 없는 결정례 XML, 판결 내용 섹션(주문·판결요지·판시사항·전문·판례내용)이
   하나도 없는 판례 XML, 회답·이유가 하나도 없는 유권해석 XML 은 읽은 것으로 세지 않고 각각 `detc_unreadable`·`prec_unreadable`·`expc_unreadable` 로 셉니다(#24, INV-03).
+  같은 파일을 가리키는 심볼릭 링크·하드 링크가 여럿이면 파일 신원(unix `dev`+`ino`, 그 밖의 플랫폼은 정규 경로)으로 접어 한 번만 읽고,
+  접은 링크 수를 `detc_dup_files`·`prec_dup_files`·`expc_dup_files` 로 세며 표준 오류에 경고를 남깁니다(#24). 내용이 같아도
+  서로 다른 파일은 접지 않습니다. 같은 신원에 심볼릭 링크 별칭과 정규 파일이 함께 있으면 정규 파일을 대표로 읽어, `<사건번호>` 태그가
+  없는 파일의 `basename` 폴백·캐시 키가 별칭 이름에 흔들리지 않습니다.
 
 ### 경계 규칙 (#766)
 
@@ -79,6 +83,9 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
   실패하면 옛 산출물 백업을 되돌리므로 이전 실행의 결함 파일·통계가 새 산출물과 섞이지 않습니다(강제 종료 시 백업이 남을 수 있음).
 - **빈 입력은 성공이 아니다.** 법령이 0건이면 오류로 멈춥니다. 필수 입력 `--refs`·`--deleg` 가 0건이어도 인용·위임 검사 전체의 공허 통과라 오류로 멈추고, `--detc`·`--prec`·`--expc` 를 명시했는데 디렉터리별 읽은 건수가 0건(빈 디렉터리·`.xml` 아닌 파일만·전건 읽기 실패 또는 내용 섹션 없음)이어도 오류로 멈춥니다(#24). 준용 인덱스(`--junyong-idx`)와 단독 준용 목록(`--junyong`)은 `refs` 의 부분집합이라 0건이 유효합니다. 없는 `--detc`·`--prec`·`--expc` 디렉터리, 읽지 못한 파일은 오류 또는
   `*_unreadable`·`*_skipped` 로 드러내고, 같은 디렉터리나 부모·자식 디렉터리를 함께 주면 한 번만 봅니다.
+  같은 파일을 가리키는 심볼릭 링크·하드 링크가 여럿이어도 한 번만 읽고 `*_dup_files` 로 셉니다(링크만 담긴 디렉터리는
+  그 링크가 실제로 유효하게 읽은 파일을 가리킬 때만 0건 오류로 보지 않으며, 읽지 못한 파일·내용 없는 파일로만 접히면
+  디렉터리 순서와 무관하게 0건 오류다. 끊긴 링크는 신원이 없어 접지 않고 읽기 실패로 셉니다).
   `.xml` 이름의 FIFO 등 일반 파일이 아닌 항목은 읽지 않고 건너뜁니다. `--detc` 의 빈 항목과 `--detc` 없는 `--snapshot`,
   빈 `--snapshot`, 달력 날짜가 아닌 `--snapshot`/`--date` 는 거부합니다. 모든 입력 줄에서 같은 객체의 중복 키를 거부합니다.
 - **인자**: 같은 옵션을 두 번 주거나 `--laws-wrapped` 와 `--laws-plain` 을 함께 주면 거부하고, 옵션 값이 `--` 로 시작하면 값이

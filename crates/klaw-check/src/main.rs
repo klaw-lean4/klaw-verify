@@ -1359,6 +1359,102 @@ fn canon_output(p: &Path, what: &str) -> R<PathBuf> {
     Ok(dir.join(name))
 }
 
+// ------------------------------------------------------------ 같은 파일 링크 접기
+
+/// 같은 파일을 가리키는 링크를 한 번만 읽기 위한 파일 신원 (#24).
+/// unix 는 `(dev, ino)` 라 심볼릭 링크·하드 링크가 모두 같은 신원으로 접힌다.
+/// 그 밖의 플랫폼은 std 만으로 inode 신원을 얻을 수 없어 정규 경로로 접는다
+/// (심볼릭 링크만 접히고 하드 링크는 서로 다른 파일로 남는다).
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = PathBuf;
+
+fn file_identity(p: &str) -> Option<FileIdentity> {
+    // 끊긴 링크·읽기 실패·비정규 파일은 신원이 없다: 접지 않고 그대로 넘겨 읽기 실패로 세게 한다.
+    let md = fs::metadata(p).ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        fs::canonicalize(p).ok()
+    }
+}
+
+/// 경로 자신이 심볼릭 링크인지 본다(끊긴 링크도 링크다; 메타데이터를 못 읽으면 링크로 보지 않는다).
+fn is_symlink_path(p: &str) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// `dedupe_xml_files` 반환: `(남긴 파일과 그 신원, 접은 수, 접은 예시, 이번 목록에서 접힌 신원)`.
+type DedupedXml = (
+    Vec<(String, Option<FileIdentity>)>,
+    usize,
+    Vec<String>,
+    Vec<FileIdentity>,
+);
+
+/// 정렬된 XML 파일 목록에서 이미 본 신원(앞 디렉터리의 파일 포함)의 파일을 접는다 (#24).
+/// 같은 신원의 후보 중에서는 심볼릭 링크 별칭보다 정규 파일을 대표로 남겨, `<사건번호>`
+/// 태그가 없는 파일의 `basename` 폴백과 캐시 키가 `00_alias.xml` 같은 별칭 이름에
+/// 흔들리지 않게 한다 (validNB-1).
+/// `seen` 은 신원 → 그 파일을 유효하게 읽었는지(`o.seen`)의 지도다. 접을 때는 신원이
+/// 이미 있는지만 보고, 유효 여부는 각 파일을 평가한 뒤에 기록한다.
+#[allow(clippy::clone_on_copy)] // 비-unix FileIdentity(PathBuf)는 복제가 필요하다.
+fn dedupe_xml_files(files: Vec<String>, seen: &mut HashMap<FileIdentity, bool>) -> DedupedXml {
+    let ids: Vec<Option<FileIdentity>> = files.iter().map(|f| file_identity(f)).collect();
+    // 신원별 대표 색인: 처음 만난 경로, 단 뒤에 정규 파일이 나오면 그것으로 바꾼다.
+    let mut is_rep = vec![false; files.len()];
+    {
+        let mut rep: HashMap<&FileIdentity, usize> = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            let Some(id) = id else { continue };
+            match rep.get(id).copied() {
+                None => {
+                    rep.insert(id, i);
+                }
+                Some(j) if is_symlink_path(&files[j]) && !is_symlink_path(&files[i]) => {
+                    rep.insert(id, i);
+                }
+                _ => {}
+            }
+        }
+        for &j in rep.values() {
+            is_rep[j] = true;
+        }
+    }
+    let mut kept = Vec::with_capacity(files.len());
+    let mut dups = 0usize;
+    let mut samples = Vec::new();
+    let mut dup_ids = Vec::new();
+    for (i, (f, id)) in files.into_iter().zip(ids).enumerate() {
+        let Some(id) = id else {
+            kept.push((f, None));
+            continue;
+        };
+        if !is_rep[i] || seen.contains_key(&id) {
+            dups += 1;
+            if samples.len() < 8 {
+                samples.push(f);
+            }
+            dup_ids.push(id);
+            continue;
+        }
+        seen.insert(id.clone(), false);
+        kept.push((f, Some(id)));
+    }
+    (kept, dups, samples, dup_ids)
+}
+
 // ------------------------------------------------------------ 본체
 
 fn run() -> R<()> {
@@ -2289,6 +2385,9 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut unreadable = 0usize;
     let mut skipped = 0usize;
     let mut skip_samples: Vec<String> = Vec::new();
+    let mut detc_dup_files = 0usize;
+    let mut detc_dup_file_samples: Vec<String> = Vec::new();
+    let mut detc_file_ids: HashMap<FileIdentity, bool> = HashMap::new();
     let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
     for d in &detc_dirs {
         let (seen0, unreadable0, skipped0) = (seen, unreadable, skipped);
@@ -2302,10 +2401,20 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 skip_samples.push(s.clone());
             }
         }
-        for chunk in g.files.chunks(256) {
+        // 같은 파일을 가리키는 심볼릭 링크·하드 링크는 같은 결정례를 여러 번 세고
+        // 결함도 중복으로 낸다: 파일 신원으로 접어 한 번만 읽는다 (#24).
+        let (files, dup_here, dup_samples, dup_ids_here) =
+            dedupe_xml_files(g.files, &mut detc_file_ids);
+        detc_dup_files += dup_here;
+        for s in dup_samples {
+            if detc_dup_file_samples.len() < 8 {
+                detc_dup_file_samples.push(s);
+            }
+        }
+        for chunk in files.chunks(256) {
             let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, String, CachedDetcEntry)>)>> = chunk
                 .par_iter()
-                .map(|f| {
+                .map(|(f, _)| {
                     if let Some(cdir) = detc_cache.as_deref() {
                         // FIFO 등을 읽으면 무기한 멈출 수 있다: detc_file 과 같은 가드를 먼저 건다 (#766).
                         let skip_out = |skip: String| {
@@ -2358,8 +2467,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     Ok((detc_file(&ck, f, &snapshot)?, false, None))
                 })
                 .collect();
-            for (g, f) in got.into_iter().zip(chunk) {
+            for (g, (f, id)) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some(id) = id {
+                    detc_file_ids.insert(*id, o.seen);
+                }
                 if let Some((dst, key, entry)) = store_job {
                     write_cache_envelope_json_tier_b(
                         &dst,
@@ -2397,7 +2509,15 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         // 읽기 실패를 모두 명시 오류로 멈추고, 서로소 디렉터리를 함께 줘도 다른
         // 디렉터리의 seen 합산에 가려지지 않게 디렉터리별로 본다(INV-03, #24).
         // 일부만 못 읽은 경우는 아래 경고로 남긴다.
-        if seen == seen0 {
+        // 링크만 있어 앞 디렉터리(또는 이 디렉터리의 다른 경로)에서 이미 유효하게 읽은
+        // 파일로 접힌 디렉터리는 읽은 건수가 늘지 않는 것이 당연하다. 다만 접힌 대상이
+        // 읽기 실패·내용 없음이었으면 링크만 가진 디렉터리도 0건 오류로 멈춘다
+        // (INV-03, 디렉터리 순서 무관 INV-06, #24).
+        let dup_seen_here = dup_ids_here
+            .iter()
+            .filter(|id| detc_file_ids.get(*id) == Some(&true))
+            .count();
+        if (seen - seen0) + dup_seen_here == 0 {
             return Err(format!(
                 "--detc: 읽은 헌재결정례가 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 결정례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
                 unreadable - unreadable0,
@@ -2405,6 +2525,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 d.display()
             ));
         }
+    }
+    if detc_dup_files > 0 {
+        eprintln!(
+            "klaw-check: 경고: --detc 에 같은 파일을 가리키는 링크가 {detc_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
+            detc_dup_file_samples.join(" / ")
+        );
     }
     if unreadable > 0 || skipped > 0 {
         eprintln!(
@@ -2420,6 +2546,9 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut prec_unreadable = 0usize;
     let mut prec_skipped = 0usize;
     let mut prec_skip_samples: Vec<String> = Vec::new();
+    let mut prec_dup_files = 0usize;
+    let mut prec_dup_file_samples: Vec<String> = Vec::new();
+    let mut prec_file_ids: HashMap<FileIdentity, bool> = HashMap::new();
     let prec_cache = bucket_dir.as_ref().map(|b| b.join("prec"));
     for d in &prec_dirs {
         let (prec_seen0, prec_unreadable0, prec_skipped0) =
@@ -2434,11 +2563,20 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 prec_skip_samples.push(s.clone());
             }
         }
-        for chunk in g.files.chunks(256) {
+        // 같은 파일을 가리키는 링크는 한 번만 읽는다 (#24).
+        let (files, dup_here, dup_samples, dup_ids_here) =
+            dedupe_xml_files(g.files, &mut prec_file_ids);
+        prec_dup_files += dup_here;
+        for s in dup_samples {
+            if prec_dup_file_samples.len() < 8 {
+                prec_dup_file_samples.push(s);
+            }
+        }
+        for chunk in files.chunks(256) {
             let got: Vec<R<(PrecFileOut, bool, Option<(PathBuf, String, CachedPrecEntry)>)>> =
                 chunk
                     .par_iter()
-                    .map(|f| {
+                    .map(|(f, _)| {
                         if let Some(cdir) = prec_cache.as_deref() {
                             let skip_out = |skip: String| {
                                 Ok((
@@ -2504,8 +2642,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                         Ok((prec_file(&ck, f)?, false, None))
                     })
                     .collect();
-            for (g, f) in got.into_iter().zip(chunk) {
+            for (g, (f, id)) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some(id) = id {
+                    prec_file_ids.insert(*id, o.seen);
+                }
                 if let Some((dst, key, entry)) = store_job {
                     write_cache_envelope_json_tier_b(&dst, PREC_ENVELOPE_MAGIC, &key, &entry);
                 }
@@ -2538,7 +2679,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         // 읽기 실패(판결 내용 섹션 없음 포함)를 모두 명시 오류로 멈추고, 서로소
         // 디렉터리를 함께 줘도 다른 디렉터리의 prec_seen 합산에 가려지지 않게
         // 디렉터리별로 본다(INV-03, #24). 일부만 못 읽은 경우는 아래 경고로 남긴다.
-        if prec_seen == prec_seen0 {
+        // 링크만 있어 이미 유효하게 읽은 파일로 접힌 디렉터리는 0건 오류가 아니지만,
+        // 접힌 대상이 읽기 실패·내용 없음이면 링크만 가진 디렉터리도 오류다(순서 무관 INV-06).
+        let dup_seen_here = dup_ids_here
+            .iter()
+            .filter(|id| prec_file_ids.get(*id) == Some(&true))
+            .count();
+        if (prec_seen - prec_seen0) + dup_seen_here == 0 {
             return Err(format!(
                 "--prec: 읽은 대법원판례가 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 판례가 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
                 prec_unreadable - prec_unreadable0,
@@ -2546,6 +2693,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 d.display()
             ));
         }
+    }
+    if prec_dup_files > 0 {
+        eprintln!(
+            "klaw-check: 경고: --prec 에 같은 파일을 가리키는 링크가 {prec_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
+            prec_dup_file_samples.join(" / ")
+        );
     }
     if prec_unreadable > 0 || prec_skipped > 0 {
         eprintln!(
@@ -2561,6 +2714,9 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let mut expc_unreadable = 0usize;
     let mut expc_skipped = 0usize;
     let mut expc_skip_samples: Vec<String> = Vec::new();
+    let mut expc_dup_files = 0usize;
+    let mut expc_dup_file_samples: Vec<String> = Vec::new();
+    let mut expc_file_ids: HashMap<FileIdentity, bool> = HashMap::new();
     let mut expc_emitted_keys: HashSet<ExpcEmittedKey> = HashSet::new();
     let expc_cache = bucket_dir.as_ref().map(|b| b.join("expc"));
     for d in &expc_dirs {
@@ -2576,11 +2732,20 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 expc_skip_samples.push(s.clone());
             }
         }
-        for chunk in g.files.chunks(256) {
+        // 같은 파일을 가리키는 링크는 한 번만 읽는다 (#24).
+        let (files, dup_here, dup_samples, dup_ids_here) =
+            dedupe_xml_files(g.files, &mut expc_file_ids);
+        expc_dup_files += dup_here;
+        for s in dup_samples {
+            if expc_dup_file_samples.len() < 8 {
+                expc_dup_file_samples.push(s);
+            }
+        }
+        for chunk in files.chunks(256) {
             let got: Vec<R<(ExpcFileOut, bool, Option<(PathBuf, String, CachedExpcEntry)>)>> =
                 chunk
                     .par_iter()
-                    .map(|f| {
+                    .map(|(f, _)| {
                         if let Some(cdir) = expc_cache.as_deref() {
                             let skip_out = |skip: String| {
                                 Ok((
@@ -2649,8 +2814,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                         Ok((expc_file(&ck, f)?, false, None))
                     })
                     .collect();
-            for (g, f) in got.into_iter().zip(chunk) {
+            for (g, (f, id)) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
+                if let Some(id) = id {
+                    expc_file_ids.insert(*id, o.seen);
+                }
                 if let Some((dst, key, entry)) = store_job {
                     write_cache_envelope_json_tier_b(&dst, EXPC_ENVELOPE_MAGIC, &key, &entry);
                 }
@@ -2731,7 +2899,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         // 전건 읽기 실패(회답·이유 없음 포함)를 모두 명시 오류로 멈추고, 서로소
         // 디렉터리를 함께 줘도 다른 디렉터리의 expc_seen 합산에 가려지지 않게
         // 디렉터리별로 본다(INV-03, #24). 일부만 못 읽은 경우는 아래 경고로 남긴다.
-        if expc_seen == expc_seen0 {
+        // 링크만 있어 이미 유효하게 읽은 파일로 접힌 디렉터리는 0건 오류가 아니지만,
+        // 접힌 대상이 읽기 실패·내용 없음이면 링크만 가진 디렉터리도 오류다(순서 무관 INV-06).
+        let dup_seen_here = dup_ids_here
+            .iter()
+            .filter(|id| expc_file_ids.get(*id) == Some(&true))
+            .count();
+        if (expc_seen - expc_seen0) + dup_seen_here == 0 {
             return Err(format!(
                 "--expc: 읽은 유권해석이 0건이다(읽지 못함 {}건, 건너뜀 {}건) — 대조할 유권해석이 없는 것인지 입력 디렉터리가 잘못됐거나 절단된 것인지 구분되지 않는다: {}",
                 expc_unreadable - expc_unreadable0,
@@ -2739,6 +2913,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                 d.display()
             ));
         }
+    }
+    if expc_dup_files > 0 {
+        eprintln!(
+            "klaw-check: 경고: --expc 에 같은 파일을 가리키는 링크가 {expc_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
+            expc_dup_file_samples.join(" / ")
+        );
     }
     if expc_unreadable > 0 || expc_skipped > 0 {
         eprintln!(
@@ -2754,7 +2934,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         "{{\"rows\": {deleg_rows}, \"decree\": {deleg_decree}, \"received\": {deleg_received}, \"unreceived\": {deleg_unreceived}, \"no_child\": {deleg_no_child}, \"child_context\": {deleg_child_ctx}, \"other\": {deleg_other}}}"
     );
     let stats = format!(
-        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"prec_seen\": {prec_seen}, \"prec_faults\": {nprec}, \"prec_unreadable\": {prec_unreadable}, \"prec_skipped\": {prec_skipped}, \"expc_seen\": {expc_seen}, \"expc_faults\": {nexpc}, \"expc_unreadable\": {expc_unreadable}, \"expc_skipped\": {expc_skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"prec_dup_dirs\": {prec_dup_dirs}, \"expc_dup_dirs\": {expc_dup_dirs}, \"laws_duplicate_ids\": {}, \"laws_duplicate_names\": {}, \"deleg\": {deleg_stats}}}\n",
+        "{{\"laws\": {nlaws}, \"refs\": {nrefs}, \"refs_external\": {next}, \"refs_ok\": {nok}, \"refs_fault\": {nref_fault}, \"refs_unverifiable\": {nref_unver}, \"refs_ambig\": {nref_ambig}, \"junyong\": {njun}, \"check_faults\": {ncheck}, \"detc_seen\": {seen}, \"detc_faults\": {ndetc}, \"detc_unreadable\": {unreadable}, \"detc_skipped\": {skipped}, \"prec_seen\": {prec_seen}, \"prec_faults\": {nprec}, \"prec_unreadable\": {prec_unreadable}, \"prec_skipped\": {prec_skipped}, \"expc_seen\": {expc_seen}, \"expc_faults\": {nexpc}, \"expc_unreadable\": {expc_unreadable}, \"expc_skipped\": {expc_skipped}, \"junyong_idx_dups\": {jidx_dups}, \"detc_dup_dirs\": {detc_dup_dirs}, \"prec_dup_dirs\": {prec_dup_dirs}, \"expc_dup_dirs\": {expc_dup_dirs}, \"detc_dup_files\": {detc_dup_files}, \"prec_dup_files\": {prec_dup_files}, \"expc_dup_files\": {expc_dup_files}, \"laws_duplicate_ids\": {}, \"laws_duplicate_names\": {}, \"deleg\": {deleg_stats}}}\n",
         ck.dup_ids.len(),
         ck.dup_names.len()
     );

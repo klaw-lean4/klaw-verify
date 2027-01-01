@@ -1176,6 +1176,482 @@ fn detc_broken_symlink_xml_is_counted_unreadable() {
     assert!(s.contains("\"detc_unreadable\": 1"), "{s}");
 }
 
+#[cfg(unix)]
+#[test]
+fn detc_link_duplicates_are_read_once_and_distinct_files_are_not_deduped() {
+    // #24 (§5 잔여): 같은 파일을 가리키는 심볼릭 링크·하드 링크가 여럿이면 같은 결정례를
+    // 여러 번 세고 결함도 중복으로 낸다. 파일 신원으로 접어 한 번만 읽고, 내용이 같아도
+    // 서로 다른 파일은 각각 센다(INV-10 양성/음성).
+    let c = Case::new("detc_link_dup");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    // 가시험법 제1조를 위헌으로 선언하는 결정례 1건 -> 결함 1건.
+    let body = "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>";
+    std::fs::write(d.join("a.xml"), body).unwrap();
+    std::os::unix::fs::symlink(d.join("a.xml"), d.join("link.xml")).unwrap();
+    std::fs::hard_link(d.join("a.xml"), d.join("hard.xml")).unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_faults\": 1"), "{s}");
+    assert!(s.contains("\"detc_dup_files\": 2"), "{s}");
+    assert!(s.contains("\"detc_unreadable\": 0"), "{s}");
+    let faults = c.read("faults.jsonl");
+    let n = faults
+        .lines()
+        .filter(|l| l.contains("unconstitutional"))
+        .count();
+    assert_eq!(n, 1, "링크 중복이 결함을 두 번 내면 안 된다: {faults}");
+    assert!(
+        stderr(&o).contains("같은 파일을 가리키는 링크가 2번"),
+        "{}",
+        stderr(&o)
+    );
+
+    // 음성 대조: 내용이 같아도 서로 다른 파일(다른 신원)은 접지 않는다.
+    let c2 = Case::new("detc_same_content_two_files");
+    let dir2 = c2.mkdir("d");
+    let d2 = Path::new(&dir2);
+    std::fs::write(d2.join("a.xml"), body).unwrap();
+    std::fs::write(d2.join("b.xml"), body).unwrap();
+    let mut args2 = with_stats(c2.base(), &c2);
+    arg(&mut args2, "--detc", &dir2);
+    arg(&mut args2, "--snapshot", "20260101");
+    let o2 = c2.run(&args2);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    let s2 = stats(&c2);
+    assert!(s2.contains("\"detc_seen\": 2"), "{s2}");
+    assert!(s2.contains("\"detc_faults\": 2"), "{s2}");
+    assert!(s2.contains("\"detc_dup_files\": 0"), "{s2}");
+}
+
+#[cfg(unix)]
+#[test]
+fn prec_and_expc_link_duplicates_are_counted_once() {
+    // #24 (§5 잔여): 판례·유권해석 디렉터리에도 같은 파일 링크 접기를 적용한다.
+    // 실제 결함이 나는 픽스처로 읽은 건수·결함 수가 링크 수만큼 늘지 않는지까지 단언한다 (validNB-2).
+    let c = Case::new("prec_expc_link_dup");
+    let laws_prec = c.write(
+        "laws_prec.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","kind":"법률","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"text":"제1조(목적) 목적이다."},{"code":2000,"text":"제2조(위임) 대통령령으로 정한다."}]}"#,
+            "\n",
+            r#"{"id":"D1","name":"가시험법 시행령","kind":"대통령령","effective":"20260101","base_date":"20240101","articles":[{"code":5000,"text":"제5조(한도) 초과 부담을 부과한다."},{"code":6000,"text":"제6조(절차) 개정 조항이다. <개정 2026. 2. 1.>"}]}"#,
+            "\n"
+        ),
+    );
+    let pdir = c.mkdir("p");
+    let pd = Path::new(&pdir);
+    let prec_body = r#"<PrecService><사건번호>2025두7777</사건번호><선고일자>2025. 8. 15.</선고일자>
+        <판결요지>가시험법 시행령 제5조 및 같은 영 제6조 절차 규정은 모법인 가시험법 제2조의 위임범위를 일탈하여 무효이다.</판결요지></PrecService>"#;
+    std::fs::write(pd.join("p.xml"), prec_body).unwrap();
+    std::os::unix::fs::symlink(pd.join("p.xml"), pd.join("p_link.xml")).unwrap();
+    std::fs::hard_link(pd.join("p.xml"), pd.join("p_hard.xml")).unwrap();
+    let mut pargs = with_stats(c.base(), &c);
+    let pl = pargs.iter().position(|x| x == "--laws").unwrap();
+    pargs[pl + 1] = laws_prec;
+    arg(&mut pargs, "--prec", &pdir);
+    let o = c.run(&pargs);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let pst: serde_json::Value = serde_json::from_str(c.read("s.json").trim()).unwrap();
+    assert_eq!(pst["prec_seen"], 1, "{pst}");
+    assert_eq!(
+        pst["prec_faults"], 2,
+        "링크 중복이 결함을 여러 번 내면 안 된다: {pst}"
+    );
+    assert_eq!(pst["prec_dup_files"], 2, "{pst}");
+    assert_eq!(pst["prec_unreadable"], 0, "{pst}");
+
+    let laws_expc = c.write(
+        "laws_expc.jsonl",
+        concat!(
+            r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+            "\n",
+            r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":5000,"text":"제5조(제한) 법령 위임 없는 제한."}]}"#,
+            "\n",
+            r#"{"id":"A2","name":"나시험 훈령","kind":"훈령","doc":"admrul","effective":"","prom_date":"20240210","articles":[{"code":3000,"text":"제3조(거부) 내부 지침 거부 사유를 적용한다. <개정 2026. 3. 1.>"}]}"#,
+            "\n"
+        ),
+    );
+    let edir = c.mkdir("e");
+    let ed = Path::new(&edir);
+    let expc_body = r#"<ExpcService>
+        <안건번호>25-0888</안건번호>
+        <해석일자>20250601</해석일자>
+        <해석기관명>법제처</해석기관명>
+        <회답>「가시험 고시」 제5조는 「가시험법」 제1조의 위임범위를 벗어나 효력이 없습니다.</회답>
+    </ExpcService>"#;
+    std::fs::write(ed.join("e.xml"), expc_body).unwrap();
+    std::os::unix::fs::symlink(ed.join("e.xml"), ed.join("e_link.xml")).unwrap();
+    std::fs::hard_link(ed.join("e.xml"), ed.join("e_hard.xml")).unwrap();
+    let mut eargs = with_stats(c.base(), &c);
+    let el = eargs.iter().position(|x| x == "--laws").unwrap();
+    eargs[el + 1] = laws_expc;
+    let er = eargs.iter().position(|x| x == "--refs").unwrap();
+    eargs[er + 1] = c.write("refs_expc.jsonl", REF_EXTERNAL);
+    arg(&mut eargs, "--expc", &edir);
+    arg(&mut eargs, "--snapshot", "20261218");
+    let o2 = c.run(&eargs);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    let est: serde_json::Value = serde_json::from_str(c.read("s.json").trim()).unwrap();
+    assert_eq!(est["expc_seen"], 1, "{est}");
+    assert_eq!(
+        est["expc_faults"], 1,
+        "링크 중복이 결함을 여러 번 내면 안 된다: {est}"
+    );
+    assert_eq!(est["expc_dup_files"], 2, "{est}");
+    assert_eq!(est["expc_unreadable"], 0, "{est}");
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_second_directory_of_links_is_not_zero_seen_and_broken_link_only_is_an_error() {
+    // 압 디렉터리에서 읽은 파일로 전부 접히는 링크 전용 디렉터리는 0건 오류가 아니다(INV-03).
+    let c = Case::new("detc_link_dirs");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    std::fs::write(Path::new(&d1).join("a.xml"), DETC_OK).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&d1).join("a.xml"),
+        Path::new(&d2).join("alias.xml"),
+    )
+    .unwrap();
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &format!("{d1},{d2}"));
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_dup_files\": 1"), "{s}");
+
+    // 음성 대조: 끊긴 링크만 있는 디렉터리는 신원이 없어 접히지 않고 읽기 실패로 0건 오류다.
+    let c2 = Case::new("detc_broken_link_only");
+    let b1 = c2.mkdir("b1");
+    let b2 = c2.mkdir("b2");
+    std::fs::write(Path::new(&b1).join("a.xml"), DETC_OK).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&b2).join("missing.xml"),
+        Path::new(&b2).join("broken.xml"),
+    )
+    .unwrap();
+    let mut args2 = with_stats(c2.base(), &c2);
+    arg(&mut args2, "--detc", &format!("{b1},{b2}"));
+    arg(&mut args2, "--snapshot", "20260101");
+    let o2 = c2.run(&args2);
+    assert_eq!(code(&o2), 2, "{}", stderr(&o2));
+    assert!(
+        stderr(&o2).contains("--detc: 읽은 헌재결정례가 0건"),
+        "{}",
+        stderr(&o2)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_link_only_directory_to_unreadable_file_fails_in_both_orders() {
+    // BLK-1 반례 A (INV-03, INV-06): 링크 전용 디렉터리가 앞 디렉터리의 '읽지 못한' 파일로만
+    // 접히면 그 디렉터리의 읽은 결정례는 0건이다. 디렉터리 순서를 바꿔도 rc=2 로 멈춰야 한다.
+    let c = Case::new("detc_invalid_link_only");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    std::fs::write(Path::new(&d1).join("good.xml"), DETC_OK).unwrap();
+    std::fs::write(
+        Path::new(&d1).join("bad.xml"),
+        "<결정례><사건번호>2024헌가9</사건번호></결정례>",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&d1).join("bad.xml"),
+        Path::new(&d2).join("only_bad_link.xml"),
+    )
+    .unwrap();
+    std::fs::hard_link(
+        Path::new(&d1).join("bad.xml"),
+        Path::new(&d2).join("only_bad_hard.xml"),
+    )
+    .unwrap();
+    for order in [format!("{d1},{d2}"), format!("{d2},{d1}")] {
+        let mut args = with_stats(c.base(), &c);
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        let o = c.run(&args);
+        assert_eq!(code(&o), 2, "{order}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--detc: 읽은 헌재결정례가 0건"),
+            "{order}: {}",
+            stderr(&o)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_valid_and_mixed_link_directories_are_order_symmetric() {
+    // BLK-1 반례 B 와 INV-06·INV-10: 디렉터리 나열 순서를 바꿔도 종료 코드·통계·결함
+    // 산출물이 같아야 한다. 유효 링크만 담긴 디렉터리와 유효 링크 + 신규 불량 파일이 섞인
+    // 디렉터리 모두 rc=0 이고, 유효한 결정례는 한 번만 읽힌다.
+    let unconstit = "<결정례><사건번호>2024헌가1</사건번호><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>";
+    let c = Case::new("detc_link_order");
+    let d1 = c.mkdir("d1");
+    let d2 = c.mkdir("d2");
+    std::fs::write(Path::new(&d1).join("good.xml"), unconstit).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&d1).join("good.xml"),
+        Path::new(&d2).join("valid_link.xml"),
+    )
+    .unwrap();
+    std::fs::write(
+        Path::new(&d2).join("new_bad.xml"),
+        "<결정례><사건번호>2024헌가2</사건번호></결정례>",
+    )
+    .unwrap();
+    let run_order = |tag: &str, order: &str| -> (i32, String, String, serde_json::Value) {
+        let mut args = with_stats(c.base(), &c);
+        let i = args.iter().position(|x| x == "--faults-out").unwrap();
+        args[i + 1] = c.s(&format!("faults_{tag}.jsonl"));
+        arg(&mut args, "--detc", order);
+        arg(&mut args, "--snapshot", "20260101");
+        let o = c.run(&args);
+        let st: serde_json::Value = serde_json::from_str(c.read("s.json").trim()).unwrap();
+        (
+            code(&o),
+            stderr(&o),
+            c.read(&format!("faults_{tag}.jsonl")),
+            st,
+        )
+    };
+    let (rc_ab, err_ab, f_ab, st_ab) = run_order("ab", &format!("{d1},{d2}"));
+    let (rc_ba, err_ba, f_ba, st_ba) = run_order("ba", &format!("{d2},{d1}"));
+    assert_eq!(rc_ab, 0, "{err_ab}");
+    assert_eq!(rc_ba, 0, "{err_ba}");
+    assert_eq!(st_ab["detc_seen"], 1, "{st_ab}");
+    assert_eq!(st_ba["detc_seen"], 1, "{st_ba}");
+    assert_eq!(st_ab["detc_unreadable"], 1, "{st_ab}");
+    assert_eq!(st_ba["detc_unreadable"], 1, "{st_ba}");
+    assert_eq!(st_ab["detc_faults"], 1, "{st_ab}");
+    assert_eq!(st_ba["detc_faults"], 1, "{st_ba}");
+    assert_eq!(st_ab["check_faults"], 1, "{st_ab}");
+    assert_eq!(st_ba["check_faults"], 1, "{st_ba}");
+    assert_eq!(f_ab, f_ba, "디렉터리 순서가 결함 산출물을 바꾸면 안 된다");
+    assert!(f_ab.contains("2024헌가1"), "{f_ab}");
+
+    // 음성 대조: 유효 링크만 담긴 두 번째 디렉터리(신규 불량 없음)도 두 순서 모두 rc=0.
+    let c2 = Case::new("detc_valid_link_only");
+    let v1 = c2.mkdir("v1");
+    let v2 = c2.mkdir("v2");
+    std::fs::write(Path::new(&v1).join("good.xml"), unconstit).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&v1).join("good.xml"),
+        Path::new(&v2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [format!("{v1},{v2}"), format!("{v2},{v1}")] {
+        let mut args = with_stats(c2.base(), &c2);
+        arg(&mut args, "--detc", &order);
+        arg(&mut args, "--snapshot", "20260101");
+        let o = c2.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c2);
+        assert!(st.contains("\"detc_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"detc_dup_files\": 1"), "{order}: {st}");
+        assert!(st.contains("\"detc_faults\": 1"), "{order}: {st}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_symlink_alias_sorted_first_keeps_real_filename_for_case_fallback() {
+    // validNB-1: `<사건번호>` 태그가 없는 결정례에서 basename 폴백(`case`)과 캐시 키(`base_nm`)가
+    // 사전순으로 먼저 오는 심볼릭 링크 별칭(00_alias.xml)에 오염되면 안 된다.
+    let c = Case::new("detc_alias_case_fallback");
+    let d = c.mkdir("d");
+    let real = Path::new(&d).join("2024헌가77.xml");
+    std::fs::write(
+        &real,
+        "<결정례><종국일자>20250115</종국일자><주문>가시험법 제1조는 헌법에 위반된다.</주문></결정례>",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real, Path::new(&d).join("00_alias.xml")).unwrap();
+    std::os::unix::fs::symlink(&real, Path::new(&d).join("zz_alias.xml")).unwrap();
+    let cache_dir = c.mkdir("cache");
+    let mut args_cold = with_stats(c.base(), &c);
+    let i = args_cold.iter().position(|x| x == "--faults-out").unwrap();
+    args_cold[i + 1] = c.s("faults_cold.jsonl");
+    arg(&mut args_cold, "--detc", &d);
+    arg(&mut args_cold, "--snapshot", "20260101");
+    arg(&mut args_cold, "--cache-dir", &cache_dir);
+    let o = c.run(&args_cold);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let st = stats(&c);
+    assert!(st.contains("\"detc_seen\": 1"), "{st}");
+    assert!(st.contains("\"detc_dup_files\": 2"), "{st}");
+    assert!(st.contains("\"detc_faults\": 1"), "{st}");
+    let faults = c.read("faults_cold.jsonl");
+    let lines: Vec<serde_json::Value> = faults
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{faults}");
+    assert_eq!(
+        lines[0]["case"], "2024헌가77.xml",
+        "별칭 이름이 사건번호 폴백을 오염시켰다: {faults}"
+    );
+
+    // 웜 캐시도 같은 결과(캐시 키가 별칭이 아닌 실제 파일명 기준으로 안정).
+    let mut args_warm = args_cold.clone();
+    let i = args_warm.iter().position(|x| x == "--faults-out").unwrap();
+    args_warm[i + 1] = c.s("faults_warm.jsonl");
+    let o2 = c.run(&args_warm);
+    assert_eq!(code(&o2), 0, "{}", stderr(&o2));
+    assert_eq!(c.read("faults_warm.jsonl"), faults);
+}
+
+#[cfg(unix)]
+#[test]
+fn prec_and_expc_link_only_and_mixed_directories_are_order_symmetric() {
+    // validNB-2: --prec·--expc 도 링크 전용 디렉터리 0건 가드가 (a) 유효 파일로 접히면
+    // 순서 무관 rc=0, (b) 읽지 못한 파일로만 접히면 순서 무관 rc=2, (c) 유효 링크 +
+    // 신규 불량 파일 혼합이면 순서 무관 rc=0 이어야 한다.
+    let prec_ok = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>";
+    let prec_bad = "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>";
+    let expc_ok =
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
+    let expc_bad =
+        "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있음</질의요지></ExpcService>";
+
+    // (a) --prec 유효 링크 전용 디렉터리
+    let c = Case::new("prec_links");
+    let v1 = c.mkdir("v1");
+    let v2 = c.mkdir("v2");
+    std::fs::write(Path::new(&v1).join("ok.xml"), prec_ok).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&v1).join("ok.xml"),
+        Path::new(&v2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [format!("{v1},{v2}"), format!("{v2},{v1}")] {
+        let mut args = with_stats(c.base(), &c);
+        arg(&mut args, "--prec", &order);
+        let o = c.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c);
+        assert!(st.contains("\"prec_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"prec_dup_files\": 1"), "{order}: {st}");
+    }
+    // (b) --prec 앞 디렉터리에 유효한 판례가 있어도, 링크 전용 디렉터리가 읽지 못한 파일로만
+    //      접히면 그 디렉터리의 0건은 오류다(앞 디렉터리의 seen 에 가려지면 안 된다).
+    let c2 = Case::new("prec_bad_links");
+    let b1 = c2.mkdir("b1");
+    let b2 = c2.mkdir("b2");
+    std::fs::write(Path::new(&b1).join("ok.xml"), prec_ok).unwrap();
+    std::fs::write(Path::new(&b1).join("bad.xml"), prec_bad).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&b1).join("bad.xml"),
+        Path::new(&b2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [format!("{b1},{b2}"), format!("{b2},{b1}")] {
+        let mut args = with_stats(c2.base(), &c2);
+        arg(&mut args, "--prec", &order);
+        let o = c2.run(&args);
+        assert_eq!(code(&o), 2, "{order}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--prec: 읽은 대법원판례가 0건"),
+            "{order}: {}",
+            stderr(&o)
+        );
+    }
+    // (c) --prec 유효 링크 + 신규 불량 파일 혼합
+    let c3 = Case::new("prec_mixed_links");
+    let m1 = c3.mkdir("m1");
+    let m2 = c3.mkdir("m2");
+    std::fs::write(Path::new(&m1).join("ok.xml"), prec_ok).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&m1).join("ok.xml"),
+        Path::new(&m2).join("valid_link.xml"),
+    )
+    .unwrap();
+    std::fs::write(Path::new(&m2).join("new_bad.xml"), prec_bad).unwrap();
+    for order in [format!("{m1},{m2}"), format!("{m2},{m1}")] {
+        let mut args = with_stats(c3.base(), &c3);
+        arg(&mut args, "--prec", &order);
+        let o = c3.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c3);
+        assert!(st.contains("\"prec_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"prec_unreadable\": 1"), "{order}: {st}");
+        assert!(st.contains("\"prec_dup_files\": 1"), "{order}: {st}");
+    }
+
+    // (a') --expc 유효 링크 전용 디렉터리
+    let c4 = Case::new("expc_links");
+    let ev1 = c4.mkdir("ev1");
+    let ev2 = c4.mkdir("ev2");
+    std::fs::write(Path::new(&ev1).join("ok.xml"), expc_ok).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&ev1).join("ok.xml"),
+        Path::new(&ev2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [format!("{ev1},{ev2}"), format!("{ev2},{ev1}")] {
+        let mut args = with_stats(c4.base(), &c4);
+        arg(&mut args, "--expc", &order);
+        let o = c4.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c4);
+        assert!(st.contains("\"expc_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"expc_dup_files\": 1"), "{order}: {st}");
+    }
+    // (b') --expc 앞 디렉터리에 유효한 유권해석이 있어도, 링크 전용 디렉터리가 읽지 못한
+    //       파일로만 접히면 그 디렉터리의 0건은 오류다.
+    let c5 = Case::new("expc_bad_links");
+    let eb1 = c5.mkdir("eb1");
+    let eb2 = c5.mkdir("eb2");
+    std::fs::write(Path::new(&eb1).join("ok.xml"), expc_ok).unwrap();
+    std::fs::write(Path::new(&eb1).join("bad.xml"), expc_bad).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&eb1).join("bad.xml"),
+        Path::new(&eb2).join("alias.xml"),
+    )
+    .unwrap();
+    for order in [format!("{eb1},{eb2}"), format!("{eb2},{eb1}")] {
+        let mut args = with_stats(c5.base(), &c5);
+        arg(&mut args, "--expc", &order);
+        let o = c5.run(&args);
+        assert_eq!(code(&o), 2, "{order}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--expc: 읽은 유권해석이 0건"),
+            "{order}: {}",
+            stderr(&o)
+        );
+    }
+    // (c') --expc 유효 링크 + 신규 불량 파일 혼합
+    let c6 = Case::new("expc_mixed_links");
+    let em1 = c6.mkdir("em1");
+    let em2 = c6.mkdir("em2");
+    std::fs::write(Path::new(&em1).join("ok.xml"), expc_ok).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(&em1).join("ok.xml"),
+        Path::new(&em2).join("valid_link.xml"),
+    )
+    .unwrap();
+    std::fs::write(Path::new(&em2).join("new_bad.xml"), expc_bad).unwrap();
+    for order in [format!("{em1},{em2}"), format!("{em2},{em1}")] {
+        let mut args = with_stats(c6.base(), &c6);
+        arg(&mut args, "--expc", &order);
+        let o = c6.run(&args);
+        assert_eq!(code(&o), 0, "{order}: {}", stderr(&o));
+        let st = stats(&c6);
+        assert!(st.contains("\"expc_seen\": 1"), "{order}: {st}");
+        assert!(st.contains("\"expc_unreadable\": 1"), "{order}: {st}");
+        assert!(st.contains("\"expc_dup_files\": 1"), "{order}: {st}");
+    }
+}
 
 // ------------------------------------------------------------ #846 계약 회귀
 
