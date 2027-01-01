@@ -4590,6 +4590,156 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // #250 validNB-1 (PR #249 R2 적대검증 후속, INV-10): --prec/--expc 의 seen=false
+    // 웜 캐시 히트 분기에 in-process 단언이 0건이었다 — stats.json 은 prec_hits/expc_hits
+    // 를 직렬화하지 않아 M5 뮤테이션 `entry.witness.is_valid(&ck)` → `entry.read && ...`
+    // 이 전체 스위트에서 SURVIVED 했다(웜 히트와 재파싱 폴스루를 stderr/faults.jsonl 로
+    // 구분 못 함). detc 의 동일 뮤테이션은 위 `(st_hit.detc_hits, st_hit.detc_misses)
+    // == (4, 0)` 단언으로 KILLED 된다. 이 시험은 prec/expc 에 같은 관측을 고정한다:
+    // 웜 히트 (4, 0), 필드리스 1건 수정 후 (3, 1). M5 아래에서는 seen=false 6건이
+    // 재파싱 폴스루로 미스되어 (1, 3) 이 된다.
+    #[test]
+    fn inv10_prec_expc_seen_false_warm_hit_pins_prec_expc_hits_and_misses() {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-check-inv10-prec-expc-seen-false-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let prec_dir = root.join("prec");
+        let expc_dir = root.join("expc");
+        fs::create_dir_all(&prec_dir).unwrap();
+        fs::create_dir_all(&expc_dir).unwrap();
+        // CLI 시험 #24.248과 같은 픽스처: kind 별 seen 1건 + skip 3건
+        // (XML 파손, 비UTF-8, 필드리스) — skip 3건이 모두 seen=false 캐시 항목이다.
+        fs::write(
+            prec_dir.join("ok.xml"),
+            "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>",
+        )
+        .unwrap();
+        fs::write(prec_dir.join("bad_xml.xml"), "<NotXML").unwrap();
+        fs::write(prec_dir.join("binary.xml"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
+        fs::write(
+            prec_dir.join("fieldless.xml"),
+            "<PrecService><사건번호>2024다1</사건번호><법원명>대법원</법원명></PrecService>",
+        )
+        .unwrap();
+        fs::write(
+            expc_dir.join("ok.xml"),
+            "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>",
+        )
+        .unwrap();
+        fs::write(expc_dir.join("bad_xml.xml"), "<NotXML").unwrap();
+        fs::write(expc_dir.join("binary.xml"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
+        fs::write(
+            expc_dir.join("fieldless.xml"),
+            "<ExpcService><안건번호>24-0001</안건번호><질의요지>질의만 있음</질의요지></ExpcService>",
+        )
+        .unwrap();
+        let law0 = r#"{"id":"000100","name":"가시험법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"가시험법은 별지 기준에 따른다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let law_unrelated = r#"{"id":"000900","name":"무관법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"무관 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        fs::write(root.join("laws.jsonl"), format!("{law0}\n")).unwrap();
+        // 필수 입력 0건 오류(#24)를 피하는 중립 행: 외부 인용이라 법령 집합 교체와 무관하다.
+        fs::write(
+            root.join("refs.jsonl"),
+            "{\"src\":\"000100\",\"src_name\":\"가시험법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"외부법령\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"외부법령 제1조\",\"dst\":null}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("deleg.jsonl"),
+            "{\"law\":\"000100\",\"law_name\":\"가시험법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n",
+        )
+        .unwrap();
+        fs::write(root.join("jidx.txt"), "").unwrap();
+
+        let mk_args = |cache: Option<PathBuf>| {
+            (
+                root.join("faults.jsonl"),
+                root.join("refs.jsonl"),
+                root.join("ok.jsonl"),
+                Args {
+                    laws: root.join("laws.jsonl"),
+                    laws_wrapped: Some(false),
+                    refs: root.join("refs.jsonl"),
+                    deleg: root.join("deleg.jsonl"),
+                    junyong_idx: Some(root.join("jidx.txt")),
+                    junyong: None,
+                    annex: None,
+                    date: "20261214".into(),
+                    detc: vec![],
+                    prec: vec![prec_dir.clone()],
+                    expc: vec![expc_dir.clone()],
+                    snapshot: "20261214".into(),
+                    faults_out: root.join("faults.jsonl"),
+                    refs_out: Some(root.join("refs_out.jsonl")),
+                    ok_out: Some(root.join("ok.jsonl")),
+                    stats_out: Some(root.join("stats.json")),
+                    cache_dir: cache,
+                    jobs: 1,
+                },
+            )
+        };
+
+        // 콜드: kind 별 4건 전부 미스(1건 읽음 + 3건 건너뜀).
+        let (_, _, _, a) = mk_args(None);
+        let st_cold = run_check(&a).unwrap();
+        assert_eq!((st_cold.prec_hits, st_cold.prec_misses), (0, 4));
+        assert_eq!((st_cold.expc_hits, st_cold.expc_misses), (0, 4));
+
+        // 웜1: 캐시 생성, 여전히 전부 미스.
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_w1 = run_check(&a).unwrap();
+        assert_eq!((st_w1.prec_hits, st_w1.prec_misses), (0, 4));
+        assert_eq!((st_w1.expc_hits, st_w1.expc_misses), (0, 4));
+
+        // 웜2: 8건 전부 히트 — M5 뮤테이션 아래에서는 seen=false 6건이
+        // 재파싱 폴스루로 미스되어 (1, 3) 이 된다.
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_hit = run_check(&a).unwrap();
+        assert_eq!(
+            (st_hit.prec_hits, st_hit.prec_misses),
+            (4, 0),
+            "warm prec hits must include seen=false entries (M5 guard)"
+        );
+        assert_eq!(
+            (st_hit.expc_hits, st_hit.expc_misses),
+            (4, 0),
+            "warm expc hits must include seen=false entries (M5 guard)"
+        );
+
+        // 음성 대조 (INV-10): 무관 법령 추가는 어떤 파일도 재검사하지 않는다.
+        fs::write(
+            root.join("laws.jsonl"),
+            format!("{law0}\n{law_unrelated}\n"),
+        )
+        .unwrap();
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_neg = run_check(&a).unwrap();
+        assert_eq!((st_neg.prec_hits, st_neg.prec_misses), (4, 0));
+        assert_eq!((st_neg.expc_hits, st_neg.expc_misses), (4, 0));
+
+        // 양성 대조 (INV-10): 필드리스 1건이 읽을 수 있게 바뀌면 그 항목만
+        // 미스·재검사되고 나머지 seen=false 3건은 그대로 히트한다.
+        fs::write(
+            prec_dir.join("fieldless.xml"),
+            "<PrecService><사건번호>2024다3</사건번호><법원명>대법원</법원명><판결요지>고친 요지를 적는다.</판결요지></PrecService>",
+        )
+        .unwrap();
+        fs::write(
+            expc_dir.join("fieldless.xml"),
+            "<ExpcService><안건번호>24-0003</안건번호><회답>고친 회답 본문이다.</회답></ExpcService>",
+        )
+        .unwrap();
+        let (_, _, _, a) = mk_args(Some(root.join("cache")));
+        let st_fix = run_check(&a).unwrap();
+        assert_eq!((st_fix.prec_hits, st_fix.prec_misses), (3, 1));
+        assert_eq!((st_fix.expc_hits, st_fix.expc_misses), (3, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn streaming_envelope_reader_evicts_all_five_corruption_branches_68() {
         let dir = std::env::temp_dir().join(format!(
