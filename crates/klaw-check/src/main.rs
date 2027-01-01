@@ -4441,6 +4441,155 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+#[test]
+    fn inv10_detc_seen_false_cache_hit_keeps_unreadable_and_is_content_addressed() {
+        // #41002 (qwen #41000 C3 후속): 읽지 못한 결정례(seen=false)의 캐시 히트 경로 미피복 보강.
+        //
+        // lib.rs 의 seen=false 조기 반환 3종(비 UTF-8 · XML 구문 오류 · 주문·전문 없음)은
+        // DetcWitnessAcc::finish() 가 빈 증인을 그대로 반환하므로 main.rs 의 store_job 이
+        // 남고, 캐시에는 read=false 로 기록된다. 따라서 웜 실행은 히트하면서도
+        // seen/unreadable 을 콜드와 동일하게 복원해야 하며(양성), 한 편으로
+        // seen=false 항목은 내용주소에 속아 무관 입력 변경이 detc 재검사를
+        // 유발하지 않아야 한다(음성, INV-10).
+        let root = std::env::temp_dir().join(format!(
+            "klaw_check_seenfalse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cache_dir = root.join("cache");
+        let detc_dir = root.join("detc");
+        fs::create_dir_all(&detc_dir).unwrap();
+
+        let law0 = r#"{"id":"000100","name":"기본법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 본문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let law_unrelated = r#"{"id":"000900","name":"무관법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 무관 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
+        let laws_p = root.join("laws.jsonl");
+        fs::write(&laws_p, format!("{law0}\n")).unwrap();
+
+        // seen=true 1건 + seen=false 3건(조기 반환 3종 각 1건).
+        let ok_xml = "<결정례><사건번호>2024헌가_1</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>";
+        let fieldless_xml = "<결정례><사건번호>2024헌바_2</사건번호><종국일자>20250115</종국일자></결정례>";
+        fs::write(detc_dir.join("ok.xml"), ok_xml).unwrap();
+        fs::write(detc_dir.join("bad_xml.xml"), "<NotXML").unwrap();
+        fs::write(detc_dir.join("binary.xml"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
+        fs::write(detc_dir.join("fieldless.xml"), fieldless_xml).unwrap();
+
+        let refs_p = root.join("refs.jsonl");
+        let deleg_p = root.join("deleg.jsonl");
+        let jidx_p = root.join("jidx.txt");
+        // 필수 입력 0건 오류(#24)를 피하는 중립 행: 외부 인용이라 법령 집합 교체와 무관하다.
+        fs::write(&refs_p, "{\"src\":\"000100\",\"src_name\":\"기본법\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"외부법령\",\"dst_art\":1000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"외부법령 제1조\",\"dst\":null}\n").unwrap();
+        fs::write(&deleg_p, "{\"law\":\"000100\",\"law_name\":\"기본법\",\"art\":1000,\"para\":0,\"to\":\"총리령\",\"quote\":\"총리령으로 정한다\"}\n").unwrap();
+        fs::write(&jidx_p, "").unwrap();
+
+        let mk_args = |tag: &str, cdir: Option<&Path>| -> (PathBuf, Args) {
+            let d = root.join(tag);
+            fs::create_dir_all(&d).unwrap();
+            let a = Args {
+                laws: laws_p.clone(),
+                laws_wrapped: Some(false),
+                refs: refs_p.clone(),
+                deleg: deleg_p.clone(),
+                junyong_idx: Some(jidx_p.clone()),
+                junyong: None,
+                annex: None,
+                date: "20261214".into(),
+                detc: vec![detc_dir.clone()],
+                prec: Vec::new(),
+                expc: Vec::new(),
+                snapshot: "20261214".into(),
+                faults_out: d.join("faults.jsonl"),
+                refs_out: Some(d.join("refs.jsonl")),
+                ok_out: Some(d.join("ok.jsonl")),
+                stats_out: Some(d.join("stats.json")),
+                cache_dir: cdir.map(Path::to_path_buf),
+                jobs: 2,
+            };
+            (d, a)
+        };
+        let detc_counts = |d: &Path| -> (u64, u64) {
+            let v: Value = serde_json::from_str(&fs::read_to_string(d.join("stats.json")).unwrap()).unwrap();
+            (
+                v["detc_seen"].as_u64().unwrap(),
+                v["detc_unreadable"].as_u64().unwrap(),
+            )
+        };
+        let assert_zero_diff = |d_cold: &Path, d_inc: &Path, label: &str| {
+            for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
+                assert_eq!(
+                    fs::read(d_cold.join(f)).unwrap(),
+                    fs::read(d_inc.join(f)).unwrap(),
+                    "0-Diff mismatch ({label}) on {f}"
+                );
+            }
+        };
+
+        // 콜드 기준선: seen 1 · unreadable 3, 캐시 미사용이므로 전부 미스다.
+        let (d_cold, a_cold) = mk_args("cold", None);
+        let st_cold = run_check(&a_cold).unwrap();
+        assert_eq!((st_cold.detc_hits, st_cold.detc_misses), (0, 4));
+        assert_eq!(detc_counts(&d_cold), (1, 3));
+
+        // 1차 웜: 캐시 생성. seen=false 3건도 read=false 로 저장되어야 한다.
+        let (_, a_warm) = mk_args("warm", Some(&cache_dir));
+        let st_warm = run_check(&a_warm).unwrap();
+        assert_eq!((st_warm.detc_hits, st_warm.detc_misses), (0, 4));
+
+        // 양성: 2차 웜은 4건 전부 히트이되, seen=false 히트가 unreadable 을
+        // 삼키지 않고 콜드와 같은 seen/unreadable 로 복원하며 산출물 0-Diff 다.
+        let (d_hit, a_hit) = mk_args("hit", Some(&cache_dir));
+        let st_hit = run_check(&a_hit).unwrap();
+        assert_eq!(
+            (st_hit.detc_hits, st_hit.detc_misses),
+            (4, 0),
+            "seen=false detc entries must be cache hits on a warm run"
+        );
+        assert_eq!(detc_counts(&d_hit), (1, 3));
+        assert_zero_diff(&d_cold, &d_hit, "seen_false_hit");
+
+        // 음성 대조 (INV-10): 무관 법령 1건을 추가해도 detc 재검사는 0회다.
+        fs::write(&laws_p, format!("{law0}\n{law_unrelated}\n")).unwrap();
+        let (d_neg, a_neg) = mk_args("neg", Some(&cache_dir));
+        let st_neg = run_check(&a_neg).unwrap();
+        assert_eq!(
+            (st_neg.detc_hits, st_neg.detc_misses),
+            (4, 0),
+            "an unrelated law change must not re-check any detc file"
+        );
+        assert_eq!(detc_counts(&d_neg), (1, 3));
+        assert_eq!(
+            fs::read(d_cold.join("faults.jsonl")).unwrap(),
+            fs::read(d_neg.join("faults.jsonl")).unwrap(),
+            "0-Diff mismatch (unrelated_law) on faults.jsonl"
+        );
+
+        // 양성 대조 (INV-10): seen=false 1건(fieldless)이 읽을 수 있게 바뀌면
+        // 그 항목만 미스·재검사되고 나머지 seen=false 2건은 그대로 히트한다.
+        fs::write(
+            detc_dir.join("fieldless.xml"),
+            "<결정례><사건번호>2024헌바_2</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 적합하다.</주문></결정례>",
+        )
+        .unwrap();
+        let (d_pos, a_pos) = mk_args("pos", Some(&cache_dir));
+        let st_pos = run_check(&a_pos).unwrap();
+        assert_eq!(
+            (st_pos.detc_hits, st_pos.detc_misses),
+            (3, 1),
+            "only the changed seen=false detc file must be re-checked"
+        );
+        assert_eq!(
+            detc_counts(&d_pos),
+            (2, 2),
+            "the rebuilt entry must replace the stale read=false verdict"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn streaming_envelope_reader_evicts_all_five_corruption_branches_68() {
         let dir = std::env::temp_dir().join(format!(
