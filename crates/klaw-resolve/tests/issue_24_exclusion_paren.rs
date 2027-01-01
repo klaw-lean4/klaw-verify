@@ -444,3 +444,43 @@ fn neg_incl_anchor_remaining_particle_forms_chain() {
     assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
     assert!(!has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
 }
+
+#[test]
+fn neg_incl_anchor_multi_particle_chain_recursion() {
+    // #237 validNB1: `particle_chain_all` 의 재귀를 고정한다. 종전 시험
+    // (`neg_incl_anchor_remaining_particle_forms_chain`)의 간격은
+    // `만으로는`·`까지`·`조차`·`에서는` 모두 `PARTICLE_FORMS` 한 원소로
+    // 끝나는 단일 간격이라 재귀가 두 번 이상 발동한 사례가 없었다. 그래서
+    // 간격을 한 글자 조사와 완전 일치시키는 뮤테이션이 전체 스위트를
+    // 통과했다. 아래 간격은 두 개 이상의 조사 형태가 이어진 것이므로
+    // 재귀 없이는 제4호가 조용히 소실된다.
+    for form in [
+        "까지도",
+        "조차도",
+        "만은",
+        "까지만",
+        "에서는까지",
+        "에서는까지도",
+    ] {
+        let t = format!(
+            "「갑법」 제5조제1항 각 호(제3호{form} 제외하지 아니하고 제4호를 적용한다)에 따른다."
+        );
+        assert!(has(&t, 5000, 1, 3000, 0), "{form}: {:?}", targets(&t));
+        assert!(has(&t, 5000, 1, 4000, 0), "{form}: {:?}", targets(&t));
+    }
+
+    // `의 규정` 접두를 한 번 걷은 뒤에도 남은 간격은 재귀로 확인해야 한다.
+    let t = "「갑법」 제5조제1항 각 호(제3호의 규정까지도 제외하지 아니하고 제4호를 적용한다)에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+
+    // 양성: 포함 연결형 앵커에서도 같다.
+    let t = "「갑법」 제5조제1항 각 호(제3호조차도 포함하고 제4호를 적용한다)에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+
+    // 음성 대조: 조사 형태가 아닌 글자가 끼면(`에서만`의 `서`) 사슬이 아니다.
+    let t = "「갑법」 제5조제1항 각 호(제3호에서만 제외하지 아니하고 제4호를 적용한다)에 따른다.";
+    assert!(has(t, 5000, 1, 3000, 0), "{:?}", targets(t));
+    assert!(!has(t, 5000, 1, 4000, 0), "{:?}", targets(t));
+}
