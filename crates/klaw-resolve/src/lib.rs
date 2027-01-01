@@ -4735,7 +4735,6 @@ fn particle_chain_all(s: &str) -> bool {
 /// (`제3호만으로는 제외하지 아니하고`)도 조사 자리로 본다(#230 validNB3).
 /// `의 규정` 접두는 한 번만 걷는다: 반복 수식 `의 규정의 규정은`은 사슬을
 /// 잇지 않는다(#230 validNB2).
-
 fn neg_incl_anchor_gap_ok(gap: &str) -> bool {
     if gap.contains('.') || gap.contains('。') {
         return false;
