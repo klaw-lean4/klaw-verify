@@ -1417,12 +1417,23 @@ fn record_file_id_seen(map: &mut HashMap<FileIdentity, bool>, id: &FileIdentity,
     map.insert(id.clone(), seen);
 }
 
+/// 신원별 대표 선택의 결정적 우선순위: 정규 파일이 심볼릭 링크보다 먼저, 같은 종류면
+/// `basename`·경로 사전순으로 작은 쪽이 먼저다. 디렉터리 나열 순서와 무관하다 (#246 validNB1).
+fn xml_rep_sort_key(path: &str, is_sym: bool) -> (bool, &str, &str) {
+    let base = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    (is_sym, base, path)
+}
+
 /// 같은 종류(`--detc`·`--prec`·`--expc`)의 모든 입력 디렉터리에서 XML 후보를 먼저 모은 뒤
 /// 전 디렉터리에 걸쳐 신원별 대표를 고르고 중복 링크를 접는다 (#24, validNB-1').
 ///
 /// 심볼릭 링크 별칭 전용 디렉터리가 정규 파일 디렉터리보다 앞에 나열돼도
-/// 어느 디렉터리에든 정규 파일 경로가 있으면 그 정규 파일 경로가 대표가 되므로,
-/// 사건·안건 번호 태그가 없는 파일의 `basename` 폴백, 출력 순서, 증분 캐시 키가
+/// 어느 디렉터리에든 정규 파일 경로가 있으면 그 정규 파일이 대표가 되고, 같은 신원 후보가
+/// 모두 정규 파일(하드 링크)이거나 모두 심볼릭 링크면 `basename`·경로 사전순으로 대표를 고른다.
+/// 따라서 사건·안건 번호 태그가 없는 파일의 `basename` 폴백, 출력 순서, 증분 캐시 키는
 /// 디렉터리 나열 순서에 흔들리지 않는다 (INV-06, INV-09).
 #[allow(clippy::clone_on_copy)]
 fn prepare_xml_kind_dirs<'a>(dirs: &'a [PathBuf], flag: &str) -> R<PreparedXmlKind<'a>> {
@@ -1454,20 +1465,27 @@ fn prepare_xml_kind_dirs<'a>(dirs: &'a [PathBuf], flag: &str) -> R<PreparedXmlKi
         })
         .collect();
 
-    // 신원별 전역 대표 (디렉터리 색인, 파일 색인): 처음 만난 경로를 두되,
-    // 앞선 대표가 심볼릭 링크였고 뒤에 정규 파일이 나오면 정규 파일로 바꾼다.
+    // 신원별 전역 대표 (디렉터리 색인, 파일 색인): 정규 파일을 심볼릭 링크보다 앞세우고,
+    // 같은 종류끼리(하드 링크만·심볼릭 링크만)는 basename·경로 사전순으로 고른다 —
+    // 어느 디렉터리를 먼저 나열해도 같은 대표가 선택된다.
     let mut rep: HashMap<FileIdentity, (usize, usize)> = HashMap::new();
     for (di, meta) in dir_meta.iter().enumerate() {
         for (fi, (id_opt, is_sym)) in meta.iter().enumerate() {
             let Some(id) = id_opt else { continue };
+            let cand_key = xml_rep_sort_key(&raw_dirs[di].1[fi], *is_sym);
             match rep.get(id).copied() {
                 None => {
                     rep.insert(id.clone(), (di, fi));
                 }
-                Some((prev_di, prev_fi)) if dir_meta[prev_di][prev_fi].1 && !*is_sym => {
-                    rep.insert(id.clone(), (di, fi));
+                Some((prev_di, prev_fi)) => {
+                    let prev_key = xml_rep_sort_key(
+                        &raw_dirs[prev_di].1[prev_fi],
+                        dir_meta[prev_di][prev_fi].1,
+                    );
+                    if cand_key < prev_key {
+                        rep.insert(id.clone(), (di, fi));
+                    }
                 }
-                _ => {}
             }
         }
     }
