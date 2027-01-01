@@ -1909,5 +1909,86 @@ fn parent_law_fam_attachment_from_chain_pairs_national_and_ordinance_m1() {
         st_other["conflicts"], 0,
         "다른 모법 가족 부착 시 무충돌: {st_other}"
     );
+
+    // 4) INV-10 음성(#253 validNB-1): 조례 제1조 본문이 「임기시험법」을 직접 위임·약칭 인용해도
+    // 사슬이 없으면 본문 추론 폴백 없이 자기 fam(`서울특별시임기시험조례@서울특별시`)을 유지해 무충돌이어야 한다.
+    let ordinance_citing = json!({
+        "id": "O0001",
+        "name": "서울특별시 임기시험 조례",
+        "kind": "조례",
+        "org": "서울특별시",
+        "articles": [
+            {
+                "code": 1000,
+                "title": "제1조(목적)",
+                "text": "이 조례는 「임기시험법」(이하 \"법\"이라 한다) 제10조에서 위임된 사항을 규정한다.",
+                "deleted": false,
+                "paras": []
+            },
+            {"code": 3000, "title": "", "text": "", "deleted": false, "paras": []}
+        ]
+    });
+    let run_custom =
+        |name: &str, ord_doc: &Value, chain_slice: Option<&[&str]>| -> (Value, String) {
+            let mut chains = serde_json::Map::new();
+            if let Some(items) = chain_slice {
+                chains.insert("O0001".into(), json!(items));
+            }
+            let ch_opt = if chain_slice.is_some() {
+                Some(&chains)
+            } else {
+                None
+            };
+            let (_, nat_recs) =
+                klaw_rec::process_rows(&national, &nat_rows, ch_opt, None, None).unwrap();
+            let (_, ord_recs) =
+                klaw_rec::process_rows(ord_doc, &ord_rows, ch_opt, None, None).unwrap();
+            let ord_fam = ord_recs.norms[0]["fam"].as_str().unwrap().to_string();
+            let nl = klaw_rec::shard_lines(&nat_recs).unwrap();
+            let ol = klaw_rec::shard_lines(&ord_recs).unwrap();
+            let shards = root.join(format!("{name}_shards"));
+            let out = root.join(format!("{name}_out"));
+            write_lines(&shards, &nl);
+            write_lines(&shards, &ol);
+            run(&shards, &out, true);
+            (stats(&out), ord_fam)
+        };
+    let (st_citing_nochain, fam_citing_nochain) =
+        run_custom("citing_nochain", &ordinance_citing, None);
+    assert_eq!(
+        fam_citing_nochain, "서울특별시임기시험조례@서울특별시",
+        "사슬 없는 본문 인용 조례는 자기 fam 유지"
+    );
+    assert_eq!(
+        st_citing_nochain["conflicts"], 0,
+        "사슬 없는 본문 인용 조례는 국가법령과 충돌 비교되지 않는다: {st_citing_nochain}"
+    );
+
+    // 5) 다중 조상 root 선택 핀(#253 validNB-2): pre-self 가 아닌 첫 비헌법 최상위 조상(root) 가족에 붙는다.
+    let (st_root_match, fam_root_match) = run_custom(
+        "multi_root_match",
+        &ordinance_citing,
+        Some(&[
+            "대한민국헌법",
+            "임기시험법",
+            "하위위임시험법",
+            "서울특별시 임기시험 조례",
+        ]),
+    );
+    assert_eq!(fam_root_match, "임기시험법@서울특별시");
+    assert_eq!(
+        st_root_match["conflicts"], 1,
+        "최상위 비헌법 조상이 임기시험법이면 국가-자치 충돌 1건: {st_root_match}"
+    );
+    let (st_root_other, fam_root_other) = run_custom(
+        "multi_root_other",
+        &ordinance_citing,
+        Some(&["다른시험법", "임기시험법", "서울특별시 임기시험 조례"]),
+    );
+    assert_eq!(fam_root_other, "다른시험법@서울특별시");
+    assert_eq!(
+        st_root_other["conflicts"], 0,
+        "pre-self 가 임기시험법이어도 최상위 조상이 다른시험법이면 무충돌: {st_root_other}"
+    );
     let _ = fs::remove_dir_all(&root);
 }

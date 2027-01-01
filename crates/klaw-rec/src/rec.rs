@@ -409,8 +409,8 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
     } else {
         let base_fam = family_key(name);
         if ordinance_parent_candidate(level, kind.as_str().unwrap_or(""), name, has_org) {
-            // 자치법규는 인용 사슬에서 모법 법령군을 얻어 `모법fam@지자체명` 으로 붙인다 (verify#3 M1).
-            // 사슬이 없으면 종전처럼 자기 법령군 이름을 유지한다.
+            // 자치법규는 인용 사슬의 첫 비헌법 최상위 조상(root) 모법 법령군을 얻어 `모법fam@지자체명` 으로 붙인다 (verify#3 M1).
+            // 사슬이 없으면 본문 인용 추론 폴백 없이 종전처럼 자기 법령군 이름을 유지한다.
             infer_nonstandard_fam_from_chain(chain.as_ref()).unwrap_or(base_fam)
         } else if (2..=4).contains(&level) && base_fam == norm(name) {
             infer_nonstandard_fam(arts, chain.as_ref()).unwrap_or(base_fam)
@@ -958,6 +958,8 @@ fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String
     }
 }
 
+/// 인용·위임 사슬(`arr[..arr.len() - 1]`)에서 자기 직전 원소(pre-self)가 아니라
+/// 헌법을 제외한 첫 번째 최상위 조상(root) 법령의 법령군 열쇠(`family_key`)를 반환한다.
 fn infer_nonstandard_fam_from_chain(chain: Option<&Value>) -> Option<String> {
     if let Some(Value::Array(arr)) = chain {
         if arr.len() >= 2 {
@@ -3619,16 +3621,126 @@ mod tests {
             law_ctx(&national_rule, Some(&chains), None).unwrap().fam,
             "해군사관학교운영규칙@국방부"
         );
+        // 양성(다중 조상 root 선택 핀, #253 validNB-2): 자기 직전 원소(pre-self)가 아니라
+        // 헌법을 건너뛴 첫 비헌법 최상위 조상(root)의 법령군 열쇠를 취한다.
+        let mut multi_anc = serde_json::Map::new();
+        multi_anc.insert(
+            "ORD_M1".into(),
+            json!(["다른시험법", "임기시험법", "서울특별시 임기시험 조례"]),
+        );
+        assert_eq!(
+            law_ctx(&ord, Some(&multi_anc), None).unwrap().fam,
+            "다른시험법@서울특별시",
+            "다중 조상 사슬에서는 pre-self 가 아닌 첫 비헌법 최상위 조상 가족을 선택한다"
+        );
+        let mut const_multi_anc = serde_json::Map::new();
+        const_multi_anc.insert(
+            "ORD_M1".into(),
+            json!([
+                "대한민국헌법",
+                "다른시험법",
+                "임기시험법",
+                "임기시험법 시행령",
+                "서울특별시 임기시험 조례"
+            ]),
+        );
+        assert_eq!(
+            law_ctx(&ord, Some(&const_multi_anc), None).unwrap().fam,
+            "다른시험법@서울특별시"
+        );
+
+        // INV-10 양성/음성 대조(#253 validNB-1): 제1조 본문이 모법(`「임기시험법」`)을 위임·약칭 인용하더라도,
+        // 비정형 하위법령(level 2..=4)은 본문 추론 폴백이 작동하지만 자치법규는 `arts_inferred_fam = None` 으로
+        // 본문 인용 추론을 금지하고 사슬이 없을 때 자기 법령군 이름을 유지해야 한다.
+        let parent_quote_arts = json!([{
+            "code": 1000,
+            "title": "제1조(목적)",
+            "text": "이 규정은 「임기시험법」(이하 \"법\"이라 한다) 제10조에서 위임된 사항을 규정한다.",
+            "paras": []
+        }]);
+        let subord_citing = json!({
+            "id": "SUB_M1",
+            "name": "임기시험운영규정",
+            "kind": "대통령령",
+            "articles": parent_quote_arts
+        });
+        assert_eq!(
+            law_ctx(&subord_citing, None, None).unwrap().fam,
+            "임기시험법",
+            "비정형 하위법령(level 3) 양성 대조: 동일 제1조 본문에서 모법 추론 성립"
+        );
+        match PrecomputedLawCtx::from_law(&subord_citing).unwrap() {
+            PrecomputedLawCtx::Statute {
+                needs_nonstandard_infer,
+                arts_inferred_fam,
+                ..
+            } => {
+                assert!(needs_nonstandard_infer);
+                assert_eq!(arts_inferred_fam.as_deref(), Some("임기시험법"));
+            }
+            other => panic!("Statute 기대: {other:?}"),
+        }
+
+        let ord_citing = json!({
+            "id": "ORD_M1",
+            "name": "서울특별시 임기시험 조례",
+            "kind": "조례",
+            "org": "서울특별시",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "제1조(목적)",
+                    "text": "이 조례는 「임기시험법」(이하 \"법\"이라 한다) 제10조에서 위임된 사항을 규정한다.",
+                    "paras": []
+                },
+                {"code": 3000, "title": "", "text": "", "paras": []}
+            ]
+        });
+        assert_eq!(
+            law_ctx(&ord_citing, None, None).unwrap().fam,
+            "서울특별시임기시험조례@서울특별시",
+            "사슬 없는 조례는 제1조가 모법을 인용해도 자기 법령군 이름을 유지한다"
+        );
+        assert_eq!(
+            law_ctx(&ord_citing, Some(&chains), None).unwrap().fam,
+            "임기시험법@서울특별시"
+        );
+        let pre_citing = PrecomputedLawCtx::from_law(&ord_citing).unwrap();
+        match &pre_citing {
+            PrecomputedLawCtx::Statute {
+                needs_nonstandard_infer,
+                arts_inferred_fam,
+                ..
+            } => {
+                assert!(
+                    *needs_nonstandard_infer,
+                    "조례 후보는 사슬 추론 경로가 켜져 있어야 한다"
+                );
+                assert_eq!(
+                    *arts_inferred_fam, None,
+                    "자치법규는 본문 인용 추론 폴백 금지(arts_inferred_fam = None)"
+                );
+            }
+            other => panic!("Statute 기대: {other:?}"),
+        }
+
         // 캐시 서명 대조: PrecomputedLawCtx::eval_ctx_sig 와 recpkl::ctx_sig 가
-        // 사슬 유무 모두에서 바이트 동치여야 한다(부착 규칙이 두 경로에서 같다).
+        // 본문 모법 인용 조례·다중 조상 사슬·사슬 유무 모두에서 바이트 동치여야 한다.
         let pre = PrecomputedLawCtx::from_law(&ord).unwrap();
-        for ch in [None, Some(&chains)] {
-            assert_eq!(
-                pre.eval_ctx_sig(ch, None),
-                crate::recpkl::ctx_sig(&ord, ch, None).unwrap(),
-                "조례 모법 부착 ctx 서명 대조 (chain={})",
-                ch.is_some()
-            );
+        for (doc, pre_ctx) in [(&ord, &pre), (&ord_citing, &pre_citing)] {
+            for ch in [
+                None,
+                Some(&chains),
+                Some(&multi_anc),
+                Some(&const_multi_anc),
+            ] {
+                assert_eq!(
+                    pre_ctx.eval_ctx_sig(ch, None),
+                    crate::recpkl::ctx_sig(doc, ch, None).unwrap(),
+                    "조례 모법 부착 ctx 서명 대조 (chain={})",
+                    ch.is_some()
+                );
+            }
         }
     }
 
