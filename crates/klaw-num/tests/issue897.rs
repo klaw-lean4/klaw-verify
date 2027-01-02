@@ -48,7 +48,11 @@ fn run(args: &[&str], stdin: &str) -> Out {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+    c.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let o = c.wait_with_output().unwrap();
     Out {
         code: o.status.code(),
@@ -62,7 +66,11 @@ fn pct(n: &str) -> Frac {
 }
 
 fn fine_law(id: &str, name: &str, kind: &str, context: bool, articles: Vec<Article>) -> Law {
-    let mut codes: Vec<i64> = articles.iter().filter(|a| !a.deleted).map(|a| a.code).collect();
+    let mut codes: Vec<i64> = articles
+        .iter()
+        .filter(|a| !a.deleted)
+        .map(|a| a.code)
+        .collect();
     codes.sort();
     codes.dedup();
     Law {
@@ -82,17 +90,35 @@ fn fine_law(id: &str, name: &str, kind: &str, context: bool, articles: Vec<Artic
 /// 1. `천분의·백분의·십분의·만분의` 단독 분모 비율을 value·caps_for 가 읽는다.
 #[test]
 fn issue897_1_kcap_reads_word_denominator_rates() {
-    assert_eq!(kcap::value("천분의 5"), Some(("rate", Frac::new(bi(1), bi(200)))));
-    assert_eq!(kcap::value("백분의 20"), Some(("rate", Frac::new(bi(1), bi(5)))));
-    assert_eq!(kcap::value("십분의 1"), Some(("rate", Frac::new(bi(1), bi(10)))));
-    assert_eq!(kcap::value("만분의 1"), Some(("rate", Frac::new(bi(1), bi(10_000)))));
-    assert_eq!(kcap::value("1000분의 5"), Some(("rate", Frac::new(bi(1), bi(200)))));
+    assert_eq!(
+        kcap::value("천분의 5"),
+        Some(("rate", Frac::new(bi(1), bi(200))))
+    );
+    assert_eq!(
+        kcap::value("백분의 20"),
+        Some(("rate", Frac::new(bi(1), bi(5))))
+    );
+    assert_eq!(
+        kcap::value("십분의 1"),
+        Some(("rate", Frac::new(bi(1), bi(10))))
+    );
+    assert_eq!(
+        kcap::value("만분의 1"),
+        Some(("rate", Frac::new(bi(1), bi(10_000))))
+    );
+    assert_eq!(
+        kcap::value("1000분의 5"),
+        Some(("rate", Frac::new(bi(1), bi(200))))
+    );
 
     let text = "요율은 천분의 5 이하의 범위에서 대통령령으로 정하는 요율로 한다.";
     let caps = kcap::caps_for(text, "요율", &mut CapsCache);
     assert_eq!(caps.len(), 1, "천분의 비율 한도가 사라짐: {caps:?}");
     assert_eq!(caps[0].kind, "rate");
-    assert_eq!(caps[0].bounds, vec![(true, false, Frac::new(bi(1), bi(200)))]);
+    assert_eq!(
+        caps[0].bounds,
+        vec![(true, false, Frac::new(bi(1), bi(200)))]
+    );
 
     let named = "기준은 백분의 20 이하의 범위에서 대통령령으로 정한다.";
     assert_eq!(
@@ -120,7 +146,11 @@ fn item_parent(head_text: &str, items: Vec<&str>) -> Law {
                 items: items
                     .into_iter()
                     .enumerate()
-                    .map(|(i, t)| Item { no: (i as i64 + 1) * 1000, text: t.into(), ..Default::default() })
+                    .map(|(i, t)| Item {
+                        no: (i as i64 + 1) * 1000,
+                        text: t.into(),
+                        ..Default::default()
+                    })
                     .collect(),
                 ..Default::default()
             }],
@@ -161,7 +191,13 @@ fn item_dec(items: Vec<&str>) -> Law {
 #[test]
 fn issue897_2_item_caps_accept_non_range_forms() {
     let head = "다음 각 호의 어느 하나에서 정한 범위에서 대통령령으로 정하는 한도";
-    let parent = item_parent(head, vec!["1. 소형: 500만원 이하", "2. 중형: 100만원 이상 500만원 이하"]);
+    let parent = item_parent(
+        head,
+        vec![
+            "1. 소형: 500만원 이하",
+            "2. 중형: 100만원 이상 500만원 이하",
+        ],
+    );
     let dec = item_dec(vec!["1. 소형: 300만원", "2. 중형: 300만원"]);
     let (pairs, why) = kcap::scan(&[parent, dec], 1).unwrap();
     assert!(
@@ -169,14 +205,35 @@ fn issue897_2_item_caps_accept_non_range_forms() {
         "호별 한도 형태를 읽지 못함: why={why:?}"
     );
     // 1호: 상한만(짝 1건), 2호: 하한·상한(짝 2건)
-    assert_eq!(pairs.len(), 3, "pairs={:?} why={why:?}", pairs.iter().map(|p| (&p.law_loc, p.ok)).collect::<Vec<_>>());
+    assert_eq!(
+        pairs.len(),
+        3,
+        "pairs={:?} why={why:?}",
+        pairs.iter().map(|p| (&p.law_loc, p.ok)).collect::<Vec<_>>()
+    );
     let p1: Vec<_> = pairs.iter().filter(|p| p.law_loc == "제3조제1호").collect();
-    assert_eq!(p1.len(), 1, "제1호 상한 짝: {:?}", pairs.iter().map(|p| &p.law_loc).collect::<Vec<_>>());
+    assert_eq!(
+        p1.len(),
+        1,
+        "제1호 상한 짝: {:?}",
+        pairs.iter().map(|p| &p.law_loc).collect::<Vec<_>>()
+    );
     assert!(p1[0].upper && p1[0].ok && p1[0].cap == Frac::from_i64(5_000_000));
     let p2: Vec<_> = pairs.iter().filter(|p| p.law_loc == "제3조제2호").collect();
-    assert_eq!(p2.len(), 2, "제2호 구간 짝: {:?}", p2.iter().map(|p| (p.upper, p.cap.to_str())).collect::<Vec<_>>());
-    assert!(p2.iter().any(|p| !p.upper && p.cap == Frac::from_i64(1_000_000)));
-    assert!(p2.iter().any(|p| p.upper && p.cap == Frac::from_i64(5_000_000)));
+    assert_eq!(
+        p2.len(),
+        2,
+        "제2호 구간 짝: {:?}",
+        p2.iter()
+            .map(|p| (p.upper, p.cap.to_str()))
+            .collect::<Vec<_>>()
+    );
+    assert!(p2
+        .iter()
+        .any(|p| !p.upper && p.cap == Frac::from_i64(1_000_000)));
+    assert!(p2
+        .iter()
+        .any(|p| p.upper && p.cap == Frac::from_i64(5_000_000)));
 }
 
 /// 2. 호별 한도 단서(`다만`)가 사유에 남는다(시행령 쪽 proviso 표시와 대칭).
@@ -189,7 +246,12 @@ fn issue897_2_item_caps_records_proviso() {
     );
     let dec = item_dec(vec!["1. 소형: 450만원"]);
     let (pairs, why) = kcap::scan(&[parent, dec], 1).unwrap();
-    assert_eq!(pairs.len(), 2, "pairs={:?} why={why:?}", pairs.iter().map(|p| (&p.law_loc, p.ok)).collect::<Vec<_>>());
+    assert_eq!(
+        pairs.len(),
+        2,
+        "pairs={:?} why={why:?}",
+        pairs.iter().map(|p| (&p.law_loc, p.ok)).collect::<Vec<_>>()
+    );
     assert!(
         why.iter().any(|(k, _)| k == "proviso"),
         "호별 한도 단서가 사유에 남지 않음: {why:?}"
@@ -206,7 +268,10 @@ fn issue897_3_caps_named_second_subject_in_sentence() {
     assert_eq!(rate.len(), 1, "뒤쪽 주어 비율의 한도가 사라짐: {rate:?}");
     assert_eq!(rate[0].bounds, vec![(true, false, pct("20"))]);
     let base = kcap::caps_named(text, "기준", &mut CapsCache);
-    assert!(base.is_empty(), "앞쪽 주어 기준이 뒤쪽 한도를 가져감: {base:?}");
+    assert!(
+        base.is_empty(),
+        "앞쪽 주어 기준이 뒤쪽 한도를 가져감: {base:?}"
+    );
 }
 
 // ---------------------------------------------------------------- 4. kfine 과태료 상한
@@ -229,7 +294,9 @@ fn issue897_4_fine_caps_strict_and_not_exceeding_forms() {
         "기준 금액 미만이 상한으로 수집됨"
     );
     assert_eq!(
-        kfine::fine_caps("매출액 1천만원을 초과하지 아니하는 사업자는 500만원 이하의 과태료를 부과한다."),
+        kfine::fine_caps(
+            "매출액 1천만원을 초과하지 아니하는 사업자는 500만원 이하의 과태료를 부과한다."
+        ),
         vec![bi(5_000_000)],
         "기준 금액 초과하지 아니하는이 상한으로 수집됨"
     );
@@ -241,7 +308,9 @@ fn issue897_4_article_range_end_paragraph_is_kept() {
     let codes = vec![10_000, 11_000, 12_000];
     let cites = kfine::parent_cites_ex("법 제10조제1항부터 제12조제2항까지에 따른 과태료", &codes);
     assert!(
-        cites.iter().any(|(c, p, bad)| *c == 12_000 && *p == Some(vec![2]) && !*bad),
+        cites
+            .iter()
+            .any(|(c, p, bad)| *c == 12_000 && *p == Some(vec![2]) && !*bad),
         "범위 끝 조의 항 번호가 사라짐: {cites:?}"
     );
     assert!(
@@ -280,7 +349,11 @@ fn issue897_4_article_range_end_paragraph_is_kept() {
         .collect();
     assert!(!recs.is_empty(), "과태료 레코드가 없음");
     let r = &recs[0];
-    assert_eq!(r["cap"], json!(20_000_000), "범위 끝 조의 항 상한이 아니라 조 전체 상한을 씀: {r:?}");
+    assert_eq!(
+        r["cap"],
+        json!(20_000_000),
+        "범위 끝 조의 항 상한이 아니라 조 전체 상한을 씀: {r:?}"
+    );
     // 해석할 수 없는 끝 항(`제0항`)은 조용히 조 전체로 접지 않고 표시한다.
     let bad = kfine::parent_cites_ex("법 제10조부터 제12조제0항까지", &codes);
     assert!(
@@ -295,7 +368,15 @@ fn issue897_4_article_range_end_paragraph_is_kept() {
 #[test]
 fn issue897_5_two_word_operand_kept() {
     let ps = karith::phrases("기준 금액에 100분의 20을 곱한 금액", &[]);
-    assert_eq!(ps.len(), 1, "{}", ps.iter().map(|c| c.text.clone()).collect::<Vec<_>>().join("|"));
+    assert_eq!(
+        ps.len(),
+        1,
+        "{}",
+        ps.iter()
+            .map(|c| c.text.clone())
+            .collect::<Vec<_>>()
+            .join("|")
+    );
     assert_eq!(
         ps[0].expr,
         E::Bin(
@@ -307,7 +388,15 @@ fn issue897_5_two_word_operand_kept() {
     );
 
     let ps = karith::phrases("기준 금액에서 100만원을 뺀 금액", &[]);
-    assert_eq!(ps.len(), 1, "{}", ps.iter().map(|c| c.text.clone()).collect::<Vec<_>>().join("|"));
+    assert_eq!(
+        ps.len(),
+        1,
+        "{}",
+        ps.iter()
+            .map(|c| c.text.clone())
+            .collect::<Vec<_>>()
+            .join("|")
+    );
     assert_eq!(
         ps[0].expr,
         E::Bin(
@@ -319,7 +408,15 @@ fn issue897_5_two_word_operand_kept() {
     );
 
     let ps = karith::phrases("기준 금액을 100만원으로 나눈 금액", &[]);
-    assert_eq!(ps.len(), 1, "{}", ps.iter().map(|c| c.text.clone()).collect::<Vec<_>>().join("|"));
+    assert_eq!(
+        ps.len(),
+        1,
+        "{}",
+        ps.iter()
+            .map(|c| c.text.clone())
+            .collect::<Vec<_>>()
+            .join("|")
+    );
     assert_eq!(
         ps[0].expr,
         E::Bin(
@@ -337,11 +434,21 @@ fn issue897_5_number_first_minmax_phrases() {
     let num = E::Num(bi(1_000_000), bi(1), "won");
     let ps = karith::phrases("100만원과 산출금액 중 적은 금액", &[]);
     assert_eq!(ps.len(), 1, "숫자 먼저 최소가 사라짐");
-    assert_eq!(ps[0].expr, E::Bin("min", Box::new(num.clone()), Box::new(E::Var("산출금액".into()))));
+    assert_eq!(
+        ps[0].expr,
+        E::Bin(
+            "min",
+            Box::new(num.clone()),
+            Box::new(E::Var("산출금액".into()))
+        )
+    );
 
     let ps = karith::phrases("100만원과 산출금액 중 큰 금액", &[]);
     assert_eq!(ps.len(), 1, "숫자 먼저 최대가 사라짐");
-    assert_eq!(ps[0].expr, E::Bin("max", Box::new(num), Box::new(E::Var("산출금액".into()))));
+    assert_eq!(
+        ps[0].expr,
+        E::Bin("max", Box::new(num), Box::new(E::Var("산출금액".into())))
+    );
 }
 
 // ---------------------------------------------------------------- 6. laws
@@ -366,7 +473,10 @@ fn issue897_6_annex_kind_and_code_range_checked() {
     }
     for (kind, code) in [(1, 1000), (2, 1002)] {
         let j = law(kind, code);
-        assert!(catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_ok(), "정상 별표 거부: {kind} {code}");
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_ok(),
+            "정상 별표 거부: {kind} {code}"
+        );
     }
 }
 
@@ -386,8 +496,16 @@ fn issue897_6_deleted_para_items_not_counted_as_dup() {
         "annexes": []
     });
     let l = Law::from_value(&j);
-    assert!(l.dup_paras.is_empty(), "삭제 항 사본이 항 중복으로 기록됨: {:?}", l.dup_paras);
-    assert!(l.dup_items.is_empty(), "삭제 항 사본 안 호 중복이 기록됨: {:?}", l.dup_items);
+    assert!(
+        l.dup_paras.is_empty(),
+        "삭제 항 사본이 항 중복으로 기록됨: {:?}",
+        l.dup_paras
+    );
+    assert!(
+        l.dup_items.is_empty(),
+        "삭제 항 사본 안 호 중복이 기록됨: {:?}",
+        l.dup_items
+    );
 }
 
 /// 6. 비문맥 법령의 `articles` 가 비면 caps 가 빈 성공으로 끝나지 않고 기존 Caps.lean 도 지우지 않는다.
@@ -410,10 +528,22 @@ fn issue897_6_empty_articles_non_context_is_error() {
     std::fs::create_dir_all(&lean).unwrap();
     write(&lean.join("Caps.lean"), "옛 한도\n");
     let o = run(
-        &["caps", "--laws", p.to_str().unwrap(), "--out", out.to_str().unwrap()],
+        &[
+            "caps",
+            "--laws",
+            p.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
         "",
     );
-    assert_ne!(o.code, Some(0), "조문이 빈 비문맥 법령이 caps 에서 성공함: {} {:?}", o.stdout, o.stderr);
+    assert_ne!(
+        o.code,
+        Some(0),
+        "조문이 빈 비문맥 법령이 caps 에서 성공함: {} {:?}",
+        o.stdout,
+        o.stderr
+    );
     assert_eq!(
         std::fs::read_to_string(lean.join("Caps.lean")).unwrap(),
         "옛 한도\n",
@@ -435,8 +565,14 @@ fn issue897_6_fine_text_shape_validated() {
     };
     let normal_paras = json!([{"no": 1, "text": "", "deleted": false, "items": []}]);
     for (what, ft) in [
-        ("all 누락", json!({"paras": [[1, "100만원 이하의 과태료를 부과한다."]]})),
-        ("paras 여분 원소", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[1, "본문", "여분"]]})),
+        (
+            "all 누락",
+            json!({"paras": [[1, "100만원 이하의 과태료를 부과한다."]]}),
+        ),
+        (
+            "paras 여분 원소",
+            json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[1, "본문", "여분"]]}),
+        ),
     ] {
         let j = law(ft, normal_paras.clone());
         assert!(
@@ -445,8 +581,14 @@ fn issue897_6_fine_text_shape_validated() {
         );
     }
     for (what, ft) in [
-        ("항 번호 음수", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[-1, "본문"]]})),
-        ("의사 항 없는 0", json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[0, "본문"]]})),
+        (
+            "항 번호 음수",
+            json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[-1, "본문"]]}),
+        ),
+        (
+            "의사 항 없는 0",
+            json!({"all": "100만원 이하의 과태료를 부과한다.", "paras": [[0, "본문"]]}),
+        ),
     ] {
         let j = law(ft, normal_paras.clone());
         let l = Law::from_value(&j);
@@ -462,7 +604,10 @@ fn issue897_6_fine_text_shape_validated() {
         json!({"all": "1. 100만원 이하의 과태료를 부과한다.", "paras": [[0, "1. 100만원 이하의 과태료를 부과한다."]]}),
         pseudo_paras,
     );
-    assert!(catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_ok(), "정상 의사 항 fine_text 거부");
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| Law::from_value(&j))).is_ok(),
+        "정상 의사 항 fine_text 거부"
+    );
 }
 
 // ---------------------------------------------------------------- 7. read_laws·Frac·call
@@ -484,7 +629,13 @@ fn issue897_7_law_without_id_and_null_err_is_not_wrapper() {
     });
     write(&p, &format!("{good}\n{bad}\n"));
     let o = run(&["fines", "--laws", p.to_str().unwrap()], "");
-    assert_ne!(o.code, Some(0), "id 없는 법령 dict 가 조용히 건너뛰어져 성공함: {} {:?}", o.stdout, o.stderr);
+    assert_ne!(
+        o.code,
+        Some(0),
+        "id 없는 법령 dict 가 조용히 건너뛰어져 성공함: {} {:?}",
+        o.stdout,
+        o.stderr
+    );
 }
 
 /// 7. 비정규 구간 이중 반올림: 최소 비정규수의 절반보다 조금 큰 값이 0 이 되지 않는다.
@@ -505,10 +656,21 @@ fn issue897_7_subnormal_to_f64_single_rounding() {
 /// 7. 지수 앞자리 0 이 값 상한 판정을 막지 않는다.
 #[test]
 fn issue897_7_frac_parse_exponent_leading_zeros() {
-    assert_eq!(Frac::parse("1e00000001"), Some(Frac::from_i64(10)), "1e00000001 이 거부됨");
+    assert_eq!(
+        Frac::parse("1e00000001"),
+        Some(Frac::from_i64(10)),
+        "1e00000001 이 거부됨"
+    );
     let p100000 = Frac::int(num_traits::pow(BigInt::from(10), 100_000usize));
-    assert_eq!(Frac::parse("1e00000100000"), Some(p100000), "상한과 같은 지수가 거부됨");
-    assert!(Frac::parse("1e000100001").is_none(), "상한을 넘는 지수가 통과함");
+    assert_eq!(
+        Frac::parse("1e00000100000"),
+        Some(p100000),
+        "상한과 같은 지수가 거부됨"
+    );
+    assert!(
+        Frac::parse("1e000100001").is_none(),
+        "상한을 넘는 지수가 통과함"
+    );
 }
 
 /// 7. `call` 은 입력이 열려 있어도 줄마다 응답을 내보낸다(스트리밍 교착 없음).
@@ -541,7 +703,9 @@ fn issue897_7_call_streams_before_eof() {
             }
         }
     });
-    stdin.write_all("{\"fn\":\"karith.krw\",\"args\":[\"1만\"]}\n".as_bytes()).unwrap();
+    stdin
+        .write_all("{\"fn\":\"karith.krw\",\"args\":[\"1만\"]}\n".as_bytes())
+        .unwrap();
     stdin.flush().unwrap();
     let first = match rx.recv_timeout(Duration::from_secs(5)) {
         Ok(l) => l,
@@ -553,7 +717,9 @@ fn issue897_7_call_streams_before_eof() {
         }
     };
     assert!(first.starts_with("{\"ok\""), "첫 응답: {first:?}");
-    stdin.write_all("{\"fn\":\"karith.krw\",\"args\":[\"2만\"]}\n".as_bytes()).unwrap();
+    stdin
+        .write_all("{\"fn\":\"karith.krw\",\"args\":[\"2만\"]}\n".as_bytes())
+        .unwrap();
     stdin.flush().unwrap();
     let second = match rx.recv_timeout(Duration::from_secs(5)) {
         Ok(l) => l,
@@ -576,9 +742,17 @@ fn issue897_7_call_streams_before_eof() {
 /// 8. `level_of` 의 종류 코드(유니코드 10진 숫자)·이름 접미사 앞뒤 공백 경계.
 #[test]
 fn issue897_8_level_of_code_and_name_suffix_boundaries() {
-    assert_eq!(laws::level_of(Some("C０００１"), "서울특별시 조례"), 6, "전각 숫자 코드는 원문 C0001 이 아니라 조례(5)가 아님 (#20 생산자 계산)");
+    assert_eq!(
+        laws::level_of(Some("C０００１"), "서울특별시 조례"),
+        6,
+        "전각 숫자 코드는 원문 C0001 이 아니라 조례(5)가 아님 (#20 생산자 계산)"
+    );
     assert_eq!(laws::level_of(Some("C０００２"), "서울특별시 규칙"), 6);
-    assert_eq!(laws::level_of(None, "시험법 시행령 "), 2, "끝 공백 때문에 시행령이 아님");
+    assert_eq!(
+        laws::level_of(None, "시험법 시행령 "),
+        2,
+        "끝 공백 때문에 시행령이 아님"
+    );
     assert_eq!(laws::level_of(Some(""), "시험법 시행규칙\n"), 3);
     assert_eq!(laws::level_of(Some(" 법률 "), "민법"), 1);
 }
@@ -590,14 +764,21 @@ fn issue897_8_row_text_joins_multiline_cell_with_space() {
     let tl = Lines::new(t);
     let pos = t.find("신고를").unwrap();
     let row = kfine::row_text(&tl, pos);
-    assert!(row.contains("신고를 하지 않은 자"), "여러 줄 칸이 공백 없이 붙음: {row:?}");
+    assert!(
+        row.contains("신고를 하지 않은 자"),
+        "여러 줄 칸이 공백 없이 붙음: {row:?}"
+    );
 }
 
 /// 8. `values` 기준 이름 대조가 한 글자 기준명을 긴 이름 끝에서 오인하지 않는다.
 #[test]
 fn issue897_8_values_short_base_not_misread() {
     let r = kcap::values("율의 100분의 20", "비율", &[], None).unwrap();
-    assert_eq!(r, Err("baseMismatch"), "한 글자 기준명 율이 비율 끝에서 통과함");
+    assert_eq!(
+        r,
+        Err("baseMismatch"),
+        "한 글자 기준명 율이 비율 끝에서 통과함"
+    );
     let r = kcap::values("금액의 100분의 20", "기준금액", &[], None).unwrap();
     assert!(r.is_ok(), "기존 두 글자 접미사 일치를 깨뜨림: {r:?}");
 }

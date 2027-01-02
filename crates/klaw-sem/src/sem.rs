@@ -2726,7 +2726,10 @@ pub fn shard_lines(
             let fam = g(d, "fam")?;
             out.push((
                 "dl",
-                klaw_rec::shard_of(&klaw_rec::fam_shard_base_ordinance(&fam, klaw_rec::record_ordinance(d))),
+                klaw_rec::shard_of(&klaw_rec::fam_shard_base_ordinance(
+                    &fam,
+                    klaw_rec::record_ordinance(d),
+                )),
                 pyjson::line(d, style),
             ));
         }
@@ -3243,13 +3246,7 @@ fn work_inner_with_ctx(
     match &cache_state {
         SemCacheState::Exact(res) => {
             match (
-                klaw_rec::process_rows_with_knp_sig(
-                    law,
-                    res,
-                    env.chains,
-                    env.knp,
-                    env.ord_deleg,
-                ),
+                klaw_rec::process_rows_with_knp_sig(law, res, env.chains, env.knp, env.ord_deleg),
                 crate::manifest::hash_sem_file(&id, &path),
                 klaw_rec::segpack::SemFileStamp::from_path(&path),
             ) {
@@ -4117,9 +4114,8 @@ pub fn sweep_stale_tmp(sem_dir: &Path, min_age: std::time::Duration) -> StaleTmp
 
         #[cfg(target_os = "linux")]
         let open_inodes = {
-            let mut targets = std::collections::HashSet::with_capacity(
-                candidates.len() + stale_leases.len(),
-            );
+            let mut targets =
+                std::collections::HashSet::with_capacity(candidates.len() + stale_leases.len());
             for (_, _, key, _) in &candidates {
                 targets.insert(*key);
             }
@@ -4129,16 +4125,14 @@ pub fn sweep_stale_tmp(sem_dir: &Path, min_age: std::time::Duration) -> StaleTmp
             collect_open_inodes_for_targets(&targets)
         };
         #[cfg(not(target_os = "linux"))]
-        let open_inodes: std::collections::HashSet<(u64, u64)> =
-            std::collections::HashSet::new();
+        let open_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
 
         let mut removed = 0usize;
         let mut flock_fail_closed = 0usize;
         let mut surviving_pids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for (p, pid_s, (dev, ino), mtime) in candidates {
-            if open_inodes.contains(&(dev, ino))
-                || pid_blocks_stale_cleanup_without_open_fd(&pid_s)
+            if open_inodes.contains(&(dev, ino)) || pid_blocks_stale_cleanup_without_open_fd(&pid_s)
             {
                 surviving_pids.insert(pid_s);
                 continue;
@@ -4369,7 +4363,9 @@ mod tests {
             };
             klaw_rec::rec::Records {
                 norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
-                qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+                qtys: vec![
+                    json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"}),
+                ],
                 defs: vec![def],
                 typing: vec![],
                 dls: vec![dl],
@@ -4377,16 +4373,30 @@ mod tests {
                 local_reserve: indexmap::IndexMap::new(),
             }
         };
-        let a = shard_lines(&rec("임기시험법", false), Style::Std).unwrap().0;
-        let b = shard_lines(&rec("임기시험법@서울특별시", true), Style::Std).unwrap().0;
+        let a = shard_lines(&rec("임기시험법", false), Style::Std)
+            .unwrap()
+            .0;
+        let b = shard_lines(&rec("임기시험법@서울특별시", true), Style::Std)
+            .unwrap()
+            .0;
         assert_eq!(a.len(), 4, "norm+qty+def+dl");
         assert_eq!(a[0].1, b[0].1, "norm 샤드 번호가 같아야 한다");
         assert_eq!(a[1].1, b[1].1, "qty 샤드 번호가 같아야 한다");
         assert_eq!(a[2].1, b[2].1, "def 샤드 번호가 같아야 한다");
         assert_eq!(a[3].1, b[3].1, "dl 샤드 번호가 같아야 한다");
-        let admin = shard_lines(&rec("임기시험법@재외동포청", false), Style::Std).unwrap().0;
-        assert_eq!(admin[2].1, klaw_rec::shard_of("임기시험법@재외동포청|공직자"), "행정규칙 def 는 원본 fam 샤드");
-        assert_eq!(admin[3].1, klaw_rec::shard_of("임기시험법@재외동포청"), "행정규칙 dl 은 원본 fam 샤드");
+        let admin = shard_lines(&rec("임기시험법@재외동포청", false), Style::Std)
+            .unwrap()
+            .0;
+        assert_eq!(
+            admin[2].1,
+            klaw_rec::shard_of("임기시험법@재외동포청|공직자"),
+            "행정규칙 def 는 원본 fam 샤드"
+        );
+        assert_eq!(
+            admin[3].1,
+            klaw_rec::shard_of("임기시험법@재외동포청"),
+            "행정규칙 dl 은 원본 fam 샤드"
+        );
         assert_ne!(admin[2].1, a[2].1);
         assert_ne!(admin[3].1, a[3].1);
     }
@@ -5045,8 +5055,8 @@ mod tests {
     #[test]
     fn issue_19_false_spelling_flags_are_not_true() {
         for v in [
-            "false", "False", "FALSE", " false ", "0", "0.0", "no", "No", "off", "null",
-            "None", "none", "",
+            "false", "False", "FALSE", " false ", "0", "0.0", "no", "No", "off", "null", "None",
+            "none", "",
         ] {
             assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
         }
@@ -5067,10 +5077,16 @@ mod tests {
             })
         };
         let rows = sem_law(&mk(json!("false"))).expect("sem_law no_sem=false");
-        assert!(!rows.is_empty(), "`no_sem: \"false\"` 조문이 분석에서 빠지면 안 됨");
+        assert!(
+            !rows.is_empty(),
+            "`no_sem: \"false\"` 조문이 분석에서 빠지면 안 됨"
+        );
         assert!(!volatile(&mk(json!("false"))));
         let rows = sem_law(&mk(json!("true"))).expect("sem_law no_sem=true");
-        assert!(rows.is_empty(), "`no_sem: \"true\"` 조문은 분석에서 빠져야 함");
+        assert!(
+            rows.is_empty(),
+            "`no_sem: \"true\"` 조문은 분석에서 빠져야 함"
+        );
     }
 
     /// #19 잔여: `future`는 조에서만 봐서 항·호·목의 미래 규범이 분석 행으로
@@ -5097,15 +5113,31 @@ mod tests {
         });
         assert!(volatile(&law), "하위 단위 future 법령은 volatile이어야 함");
         let rows = sem_law(&law).expect("sem_law subunit future");
-        let coords: Vec<(i64, i64, i64)> = rows.iter().map(|r| (
-            r["para"].as_i64().unwrap(), r["item"].as_i64().unwrap(), r["mok"].as_i64().unwrap()
-        )).collect();
+        let coords: Vec<(i64, i64, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["para"].as_i64().unwrap(),
+                    r["item"].as_i64().unwrap(),
+                    r["mok"].as_i64().unwrap(),
+                )
+            })
+            .collect();
         assert!(coords.contains(&(1, 0, 0)), "현행 항 행 유지: {coords:?}");
         assert!(coords.contains(&(1, 1, 0)), "현행 호 행 유지: {coords:?}");
-        assert!(coords.contains(&(1, 3, 2)), "future:\"false\" 목 행 유지: {coords:?}");
-        assert!(!coords.iter().any(|c| c.0 == 2), "미래 항 행 누수: {coords:?}");
+        assert!(
+            coords.contains(&(1, 3, 2)),
+            "future:\"false\" 목 행 유지: {coords:?}"
+        );
+        assert!(
+            !coords.iter().any(|c| c.0 == 2),
+            "미래 항 행 누수: {coords:?}"
+        );
         assert!(!coords.contains(&(1, 2, 0)), "미래 호 행 누수: {coords:?}");
-        assert!(!coords.contains(&(1, 2, 1)), "미래 호의 목 행 누수: {coords:?}");
+        assert!(
+            !coords.contains(&(1, 2, 1)),
+            "미래 호의 목 행 누수: {coords:?}"
+        );
         assert!(!coords.contains(&(1, 3, 1)), "미래 목 행 누수: {coords:?}");
         let law2 = json!({
             "id": "F19S2", "sha256": "x",
@@ -5159,7 +5191,11 @@ mod tests {
         ] {
             assert!(volatile(l), "{label} future 법령은 volatile이어야 함");
             let (_, arts_meta, _, _) = sem_law_incremental(l, None).unwrap();
-            assert_eq!(arts_meta[0][4], json!(true), "{label} arts_meta fut 표지 누락");
+            assert_eq!(
+                arts_meta[0][4],
+                json!(true),
+                "{label} arts_meta fut 표지 누락"
+            );
         }
 
         // 거짓 표기("false"·"0"·"no")만 있는 법령은 volatile도 arts_meta fut도 거짓이어야 한다.
@@ -5190,7 +5226,9 @@ mod tests {
         .unwrap();
         let new_snap = ksem_front::RuleTableSnapshot::from_json_pair(
             None,
-            Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#),
+            Some(
+                r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#,
+            ),
         )
         .unwrap();
         let flt = ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap);
@@ -5260,20 +5298,29 @@ mod tests {
         });
         let rows = sem_law(&law).expect("sem_law article future");
         let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
-        assert!(arts.iter().all(|&a| a == 2000), "미래 시행 조문 행이 새면 안 됨: {arts:?}");
+        assert!(
+            arts.iter().all(|&a| a == 2000),
+            "미래 시행 조문 행이 새면 안 됨: {arts:?}"
+        );
         assert!(!rows.is_empty(), "현행 조문 행은 남아야 함");
         // 양성 대조: 조 단위 future 를 거짓 표기로 바꾸면 현행으로 분석된다.
         for off in [json!(false), json!("false"), json!("no")] {
             law["articles"][0]["future"] = off;
             let rows = sem_law(&law).expect("sem_law article false future");
             let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
-            assert!(arts.contains(&1000), "조 단위 future 거짓 표기는 현행으로 분석돼야 함: {arts:?}");
+            assert!(
+                arts.contains(&1000),
+                "조 단위 future 거짓 표기는 현행으로 분석돼야 함: {arts:?}"
+            );
         }
         // 참 표기 문자열은 다시 제외된다.
         law["articles"][0]["future"] = json!("true");
         let rows = sem_law(&law).expect("sem_law article true future");
         let arts: Vec<i64> = rows.iter().map(|r| r["art"].as_i64().unwrap()).collect();
-        assert!(!arts.contains(&1000), "조 단위 future: \"true\" 조문은 제외돼야 함: {arts:?}");
+        assert!(
+            !arts.contains(&1000),
+            "조 단위 future: \"true\" 조문은 제외돼야 함: {arts:?}"
+        );
     }
 
     #[test]
@@ -5287,7 +5334,9 @@ mod tests {
         .unwrap();
         let new_snap = ksem_front::RuleTableSnapshot::from_json_pair(
             None,
-            Some(r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#),
+            Some(
+                r#"{"version":1,"nouns":[],"substitutions":[{"find":"특례점검","to":"정기점검"}]}"#,
+            ),
         )
         .unwrap();
         let flt = ksem_front::DeltaRuleFilter::between(&old_snap, &new_snap);
@@ -5353,7 +5402,11 @@ mod tests {
             chains: None,
             knp: None,
             ord_deleg: None,
-            rec: Some(RecOut { dir: &rec_dir, ver: &rec_ver, todo: &todo }),
+            rec: Some(RecOut {
+                dir: &rec_dir,
+                ver: &rec_ver,
+                todo: &todo,
+            }),
             compute_penalty: false,
         };
         let wv = worker(&volatile_law, &env);
@@ -5816,7 +5869,12 @@ mod tests {
     fn staged_batch_matches_immediate_write_and_syncs_before_rename() {
         let (now, later) = (staged_dir("now"), staged_dir("later"));
         let laws: Vec<Value> = (0..5)
-            .map(|i| staged_law(&format!("S{i:03}"), "제1조(목적) 시장은 계획을 수립하여야 한다."))
+            .map(|i| {
+                staged_law(
+                    &format!("S{i:03}"),
+                    "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                )
+            })
             .collect();
         let direct: Vec<WorkOut> = laws.iter().map(|l| worker(l, &staged_env(&now))).collect();
         let mut outs: Vec<(WorkOut, Option<StagedSem>)> = laws
@@ -5893,10 +5951,16 @@ mod tests {
             assert_eq!(w.err.is_none(), ok, "{id}");
             assert_eq!(w.sem_stamp.is_some(), ok, "{id}");
         }
-        assert!(tmp_names(&dir).is_empty(), "실패한 임시 파일도 남지 않아야 한다");
+        assert!(
+            tmp_names(&dir).is_empty(),
+            "실패한 임시 파일도 남지 않아야 한다"
+        );
 
         // 확정하지 않고 버린 임시 파일도 남지 않는다.
-        let (_, st) = worker_staged(&staged_law("F004", "제1조(목적) 이 법은 목적을 정한다."), &staged_env(&dir));
+        let (_, st) = worker_staged(
+            &staged_law("F004", "제1조(목적) 이 법은 목적을 정한다."),
+            &staged_env(&dir),
+        );
         assert_eq!(tmp_names(&dir).len(), 1);
         drop(st);
         assert!(tmp_names(&dir).is_empty() && !dir.join("F004.jsonl").exists());
@@ -5906,11 +5970,20 @@ mod tests {
     #[test]
     fn stale_tmp_sweep_removes_only_old_law_tmp_files() {
         let dir = staged_dir("sweep");
-        for n in ["A1.jsonl.tmp-12-3", "A1.jsonl", "_manifest.jsonl", "A2.jsonl.tmp-x-3"] {
+        for n in [
+            "A1.jsonl.tmp-12-3",
+            "A1.jsonl",
+            "_manifest.jsonl",
+            "A2.jsonl.tmp-x-3",
+        ] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
         let hour = std::time::Duration::from_secs(3600);
-        assert_eq!(sweep_stale_tmp(&dir, hour).removed, 0, "방금 쓴 파일은 다른 실행의 것일 수 있다");
+        assert_eq!(
+            sweep_stale_tmp(&dir, hour).removed,
+            0,
+            "방금 쓴 파일은 다른 실행의 것일 수 있다"
+        );
         assert_eq!(sweep_stale_tmp(&dir, std::time::Duration::ZERO).removed, 1);
         assert!(!dir.join("A1.jsonl.tmp-12-3").exists());
         for n in ["A1.jsonl", "_manifest.jsonl", "A2.jsonl.tmp-x-3"] {
@@ -5931,7 +6004,8 @@ mod tests {
     /// - P9: `rename` 직전 `flock(LOCK_UN)` 해제 상태에서도 열린 FD가 남아 있으면 post-lock `/proc/*/fd` 재검증으로 보존(`NotFound == 0`),
     /// - P10: `flock` 미지원(`EOPNOTSUPP`/주입) 환경에서 `sweep_stale_tmp` fail-closed `no-op` (`removed == 0`, `flock_fail_closed >= 1` 로 가시화) 및 작성자 `rename` 정상 성공.
     #[test]
-    fn inv10_stale_tmp_sweep_preserves_flock_open_fd_staged_batch_and_reaps_reused_or_zombie_orphans() {
+    fn inv10_stale_tmp_sweep_preserves_flock_open_fd_staged_batch_and_reaps_reused_or_zombie_orphans(
+    ) {
         let dir = staged_dir("sweep-live-owner-p1-p10");
 
         #[cfg(unix)]
@@ -6022,8 +6096,7 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let zombie_orphan =
-                dir.join(format!("P3B_ZOMBIE.jsonl.tmp-{}-0", zombie_proc.id()));
+            let zombie_orphan = dir.join(format!("P3B_ZOMBIE.jsonl.tmp-{}-0", zombie_proc.id()));
             std::fs::write(&zombie_orphan, b"zombie-orphan").unwrap();
             set_ft(&zombie_orphan, past_25h);
 
@@ -6150,9 +6223,15 @@ mod tests {
                 std::fs::symlink_metadata(&sym_tmp).is_ok() && victim.exists(),
                 "P5 심볼릭 링크 및 대상 파일이 삭제되면 안 됨"
             );
-            assert!(child_held.exists(), "P8 자식 열린 FD 보유 파일이 삭제되면 안 됨");
+            assert!(
+                child_held.exists(),
+                "P8 자식 열린 FD 보유 파일이 삭제되면 안 됨"
+            );
             for tp in &staged_tmps {
-                assert!(tp.exists(), "P6 배치 스테이징 파일이 commit 전 삭제되면 안 됨");
+                assert!(
+                    tp.exists(),
+                    "P6 배치 스테이징 파일이 commit 전 삭제되면 안 됨"
+                );
             }
 
             // P6 배치 확정 성공 및 `NotFound == 0` 검증 (반복 sweep 중에도 전원 정상 확정)
@@ -6313,7 +6392,8 @@ mod tests {
         let stage = |dir: &Path, n: usize| -> Vec<(WorkOut, StagedSem)> {
             (0..n)
                 .map(|i| {
-                    let (w, st) = worker_staged(&staged_law(&format!("FD{i:03}"), body), &staged_env(dir));
+                    let (w, st) =
+                        worker_staged(&staged_law(&format!("FD{i:03}"), body), &staged_env(dir));
                     assert!(w.err.is_none(), "{:?}", w.err);
                     (w, st.unwrap())
                 })
@@ -6431,9 +6511,8 @@ mod tests {
         let law_p = dir.join("CUST01.jsonl");
         assert!(marker_p.exists() && law_p.exists());
 
-        let events_custom = std::mem::take(
-            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
-        );
+        let events_custom =
+            std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
         assert_eq!(
             events_custom,
             vec![
@@ -6534,9 +6613,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing marker IN_MOVED_TO in {vfs_events:?}"));
             let pos_law_tmp_create = vfs_events
                 .iter()
-                .position(|(m, n)| {
-                    (*m & IN_CREATE) != 0 && n.starts_with("CUST_INO.jsonl.tmp-")
-                })
+                .position(|(m, n)| (*m & IN_CREATE) != 0 && n.starts_with("CUST_INO.jsonl.tmp-"))
                 .unwrap_or_else(|| panic!("missing law tmp IN_CREATE in {vfs_events:?}"));
             let pos_law_pub = vfs_events
                 .iter()
@@ -6555,7 +6632,10 @@ mod tests {
         let w_seed = worker(&crash_law, &env);
         assert!(w_seed.err.is_none() && !w_seed.cached);
         let w_hit = worker(&crash_law, &env);
-        assert!(w_hit.err.is_none() && w_hit.cached, "마커가 없을 때는 정상 캐시 히트여야 함");
+        assert!(
+            w_hit.err.is_none() && w_hit.cached,
+            "마커가 없을 때는 정상 캐시 히트여야 함"
+        );
         let crash_marker = unbound_table_marker_path(&dir, "CUST_CRASH");
         std::fs::write(&crash_marker, b"1").unwrap();
         let _ = std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
@@ -6580,9 +6660,8 @@ mod tests {
             marker_p.exists(),
             "T4a: 법령 파일 sync/rename 실패 시 비바인딩 마커를 지우면 안 됨"
         );
-        let events_sync_fail = std::mem::take(
-            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
-        );
+        let events_sync_fail =
+            std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
         assert!(
             !events_sync_fail
                 .iter()
@@ -6596,9 +6675,7 @@ mod tests {
         commit_staged(vec![(&mut w_bound, st_bound.unwrap())]);
         assert!(w_bound.err.is_none() && law_p.exists() && !marker_p.exists());
 
-        let events_bound = std::mem::take(
-            CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap(),
-        );
+        let events_bound = std::mem::take(CONFIRM_EVENT_LOG.lock().unwrap().get_mut(&dir).unwrap());
         assert_eq!(
             events_bound,
             vec![
@@ -6653,11 +6730,7 @@ mod tests {
             !fail_law_p.exists(),
             "T3 마커 기록 실패 시 옛 산출물이 남으면 안 됨"
         );
-        let events_fail = CONFIRM_EVENT_LOG
-            .lock()
-            .unwrap()
-            .remove(&dir)
-            .unwrap();
+        let events_fail = CONFIRM_EVENT_LOG.lock().unwrap().remove(&dir).unwrap();
         assert!(
             events_fail
                 .iter()
@@ -6667,7 +6740,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     /// INV-10 (`#81` validNB, fsync 호출 민감도): 실제 동기화가 모두 거치는
     /// [`durable_sync_all`] 경계에 failpoint 를 걸면 어느 경로든 게시가 막혀야 한다.
@@ -6821,7 +6893,10 @@ mod tests {
         inject(&dir4, DurableSyncKind::File);
         let w7 = worker(&law4, &env4);
         clear(&dir4, DurableSyncKind::File);
-        assert!(w7.err.is_some(), "S4: sync 실패 시 즉시 publish 가 막혀야 함");
+        assert!(
+            w7.err.is_some(),
+            "S4: sync 실패 시 즉시 publish 가 막혀야 함"
+        );
         assert!(!dir4.join("SYNC04.jsonl").exists());
         let before4 = count(&dir4, DurableSyncKind::File);
         let w8 = worker(&law4, &env4);
@@ -6897,7 +6972,10 @@ mod tests {
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(old))
             .unwrap();
-        assert!(st.file.is_some(), "lease failure must retain the temp FD fallback");
+        assert!(
+            st.file.is_some(),
+            "lease failure must retain the temp FD fallback"
+        );
         if std::env::var_os("KLAW_SEM_ENOLCK_MUTATE_OLD_FD_DROP").is_some() {
             drop(st.file.take());
         }
@@ -6981,9 +7059,18 @@ mod tests {
         let mutant_dir = staged_dir("sweep-one-shot-enolck-mutant");
         let (mutant_sweep, mutant_kept, mutant_status, mutant_stderr) =
             run_child(&mutant_dir, true);
-        assert_eq!(mutant_sweep.removed, 1, "old FD-drop mutation must expose deletion");
-        assert!(!mutant_kept, "old FD-drop mutation should delete the aged live temp");
-        assert!(!mutant_status.success(), "one-shot ENOLCK mutation survived the invariant");
+        assert_eq!(
+            mutant_sweep.removed, 1,
+            "old FD-drop mutation must expose deletion"
+        );
+        assert!(
+            !mutant_kept,
+            "old FD-drop mutation should delete the aged live temp"
+        );
+        assert!(
+            !mutant_status.success(),
+            "one-shot ENOLCK mutation survived the invariant"
+        );
         assert!(
             mutant_stderr.contains("live writer temp was removed"),
             "mutant failed for an unexpected reason: {mutant_stderr}"
@@ -7020,7 +7107,10 @@ mod tests {
             );
             assert!(orphan.exists(), "{label} error must not delete the orphan");
             let recovered = sweep_stale_tmp(&dir, std::time::Duration::ZERO);
-            assert_eq!(recovered.removed, 1, "{label} recovery should reap the orphan");
+            assert_eq!(
+                recovered.removed, 1,
+                "{label} recovery should reap the orphan"
+            );
             assert!(!orphan.exists());
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -7064,7 +7154,10 @@ mod tests {
         }
 
         // 1b) metadata 오류 처리 분기
-        FORCE_LEASE_METADATA_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        FORCE_LEASE_METADATA_ERROR_DIRS
+            .lock()
+            .unwrap()
+            .insert(dir.clone());
         let state_meta = writer_lease_lock_state(&dir, pid);
         FORCE_LEASE_METADATA_ERROR_DIRS.lock().unwrap().remove(&dir);
         assert_eq!(
@@ -7074,7 +7167,10 @@ mod tests {
         );
 
         // 2b) open 오류 처리 분기
-        FORCE_LEASE_OPEN_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        FORCE_LEASE_OPEN_ERROR_DIRS
+            .lock()
+            .unwrap()
+            .insert(dir.clone());
         let state_open = writer_lease_lock_state(&dir, pid);
         FORCE_LEASE_OPEN_ERROR_DIRS.lock().unwrap().remove(&dir);
         assert_eq!(
@@ -7084,7 +7180,10 @@ mod tests {
         );
 
         // 3) f.metadata() 오류 처리 분기
-        FORCE_LEASE_FMETA_ERROR_DIRS.lock().unwrap().insert(dir.clone());
+        FORCE_LEASE_FMETA_ERROR_DIRS
+            .lock()
+            .unwrap()
+            .insert(dir.clone());
         let state_fmeta = writer_lease_lock_state(&dir, pid);
         FORCE_LEASE_FMETA_ERROR_DIRS.lock().unwrap().remove(&dir);
         assert_eq!(
@@ -7122,17 +7221,25 @@ mod tests {
         // (1) 작성자: FIFO 리스 경로 거부와 임시 파일 FD flock 폴백
         let dir = staged_dir("fifo-lease-writer");
         let fifo_lease = dir.join(format!("_sem_writer_{}.lock", std::process::id()));
-        let mk = std::process::Command::new("mkfifo").arg(&fifo_lease).status();
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&fifo_lease)
+            .status();
         assert!(mk.map(|s| s.success()).unwrap_or(false), "mkfifo 실패");
         let lease = SemWriterLease::acquire(&dir);
-        assert!(!lease.protects, "FIFO 리스는 작성자 잠금으로 채택되면 안 됨");
+        assert!(
+            !lease.protects,
+            "FIFO 리스는 작성자 잠금으로 채택되면 안 됨"
+        );
         assert!(lease.file.is_none());
         let law = staged_law("FIFO01", "제1조(목적) 시장은 계획을 수립하여야 한다.");
         let env = staged_env(&dir);
         let (w, st) = worker_staged(&law, &env);
         assert!(w.err.is_none(), "staging failed: {:?}", w.err);
         let st = st.expect("staged temp");
-        assert!(st.file.is_some(), "리스 보호 실패 시 임시 파일 FD flock 폴백이 유지돼야 함");
+        assert!(
+            st.file.is_some(),
+            "리스 보호 실패 시 임시 파일 FD flock 폴백이 유지돼야 함"
+        );
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
         std::fs::OpenOptions::new()
             .write(true)
@@ -7141,7 +7248,10 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(old))
             .unwrap();
         let kept = sweep_stale_tmp(&dir, std::time::Duration::from_secs(24 * 3600));
-        assert_eq!(kept.removed, 0, "FIFO 리스 아래 살아 있는 작성자 임시 파일을 지우면 안 됨");
+        assert_eq!(
+            kept.removed, 0,
+            "FIFO 리스 아래 살아 있는 작성자 임시 파일을 지우면 안 됨"
+        );
         assert!(st.tmp.exists());
         drop(st);
         drop(lease);
@@ -7176,10 +7286,16 @@ mod tests {
             },
             "FIFO 리스는 fail-closed 보존으로 집계돼야 함"
         );
-        assert!(orphan.exists(), "FIFO 리스가 있는 PID 의 임시 파일을 지우면 안 됨");
+        assert!(
+            orphan.exists(),
+            "FIFO 리스가 있는 PID 의 임시 파일을 지우면 안 됨"
+        );
         let _ = std::fs::remove_file(&fifo2);
         let recovered = sweep_stale_tmp(&dir2, std::time::Duration::from_secs(24 * 3600));
-        assert_eq!(recovered.removed, 1, "리스 경로가 정리된 뒤에는 회수돼야 함");
+        assert_eq!(
+            recovered.removed, 1,
+            "리스 경로가 정리된 뒤에는 회수돼야 함"
+        );
         assert!(!orphan.exists());
         let _ = std::fs::remove_dir_all(&dir2);
     }
@@ -7291,7 +7407,10 @@ mod tests {
             .lock()
             .unwrap()
             .remove(&(dir.clone(), DurableSyncKind::Dir));
-        assert!(w.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(w
+            .err
+            .as_deref()
+            .is_some_and(|e| e.contains("directory sync")));
         assert_eq!(
             std::fs::read(&victim).unwrap(),
             b"victim",
@@ -7343,7 +7462,10 @@ mod tests {
         assert!(staged_out.err.is_none() && staged.is_some());
         inject(&staged_dir_path);
         commit_staged(vec![(&mut staged_out, staged.unwrap())]);
-        assert!(staged_out.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(staged_out
+            .err
+            .as_deref()
+            .is_some_and(|e| e.contains("directory sync")));
         assert!(staged_dir_path.join("DIRSYNC01.jsonl").exists());
         assert!(has_unsynced_dir_marker(&staged_dir_path, "DIRSYNC01"));
 
@@ -7354,13 +7476,19 @@ mod tests {
             "미확정 디렉터리 마커가 있으면 증분 재시도가 캐시 히트로 건너뛰면 안 됨"
         );
         commit_staged(vec![(&mut still_bad_out, still_bad_staged.unwrap())]);
-        assert!(still_bad_out.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(still_bad_out
+            .err
+            .as_deref()
+            .is_some_and(|e| e.contains("directory sync")));
         assert!(has_unsynced_dir_marker(&staged_dir_path, "DIRSYNC01"));
 
         clear(&staged_dir_path);
         let before_staged_retry = count_dir_syncs(&staged_dir_path);
         let (mut staged_retry_out, staged_retry) = worker_staged(&law, &env_staged);
-        assert!(staged_retry.is_some(), "수동 삭제 없는 증분 재시도가 재스테이징해야 함");
+        assert!(
+            staged_retry.is_some(),
+            "수동 삭제 없는 증분 재시도가 재스테이징해야 함"
+        );
         commit_staged(vec![(&mut staged_retry_out, staged_retry.unwrap())]);
         assert!(staged_retry_out.err.is_none());
         assert!(count_dir_syncs(&staged_dir_path) > before_staged_retry);
@@ -7368,19 +7496,29 @@ mod tests {
 
         // 확정 완료 뒤 다음 증분 실행은 정상적으로 Exact 캐시 히트되어야 한다.
         let (cached_after_staged, restaged_after) = worker_staged(&law, &env_staged);
-        assert!(cached_after_staged.err.is_none() && cached_after_staged.cached && restaged_after.is_none());
+        assert!(
+            cached_after_staged.err.is_none()
+                && cached_after_staged.cached
+                && restaged_after.is_none()
+        );
 
         // 2) 즉시 게시 경로: 동일한 fail-closed 및 수동 unlink 없는 증분 복구 검증
         let immediate_dir_path = staged_dir("post-rename-dir-sync-immediate");
         let immediate_env = staged_env(&immediate_dir_path);
         inject(&immediate_dir_path);
         let failed = worker(&law, &immediate_env);
-        assert!(failed.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(failed
+            .err
+            .as_deref()
+            .is_some_and(|e| e.contains("directory sync")));
         assert!(immediate_dir_path.join("DIRSYNC01.jsonl").exists());
         assert!(has_unsynced_dir_marker(&immediate_dir_path, "DIRSYNC01"));
 
         let still_failed = worker(&law, &immediate_env);
-        assert!(still_failed.err.as_deref().is_some_and(|e| e.contains("directory sync")));
+        assert!(still_failed
+            .err
+            .as_deref()
+            .is_some_and(|e| e.contains("directory sync")));
 
         clear(&immediate_dir_path);
         let before_immediate_retry = count_dir_syncs(&immediate_dir_path);
@@ -7443,14 +7581,21 @@ mod tests {
         let pipe_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let err = durable_sync_all(&pipe_file, &dir, DurableSyncKind::File)
             .expect_err("파이프 FD에 대한 실제 커널 fsync 는 EINVAL 로 실패해야 함");
-        assert_eq!(err.raw_os_error(), Some(22), "expected EINVAL(22), got {err:?}");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(22),
+            "expected EINVAL(22), got {err:?}"
+        );
         let after_err = SYNC_CALL_COUNTS
             .lock()
             .unwrap()
             .get(&(dir.clone(), DurableSyncKind::File))
             .copied()
             .unwrap_or(0);
-        assert_eq!(after_err, after_ok, "실패한 fsync 는 성공 횟수에 집계되면 안 됨");
+        assert_eq!(
+            after_err, after_ok,
+            "실패한 fsync 는 성공 횟수에 집계되면 안 됨"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10074,7 +10219,10 @@ mod tests {
             }));
         }
         for h in handles {
-            assert!(h.join().unwrap(), "동시 기본 표 재바인딩이 모두 성공해야 함");
+            assert!(
+                h.join().unwrap(),
+                "동시 기본 표 재바인딩이 모두 성공해야 함"
+            );
         }
         assert!(
             !conc_dir.join("L54CONC.jsonl").exists(),
@@ -10091,11 +10239,7 @@ mod tests {
     fn round6_peek_meta_first_line_read_is_capped() {
         let dir = tmp_dir("peek_meta_cap");
         let ok = dir.join("ok.jsonl");
-        std::fs::write(
-            &ok,
-            "{\"_meta\":true,\"version\":\"codeA::prv_ok\"}\n",
-        )
-        .unwrap();
+        std::fs::write(&ok, "{\"_meta\":true,\"version\":\"codeA::prv_ok\"}\n").unwrap();
         assert_eq!(
             peek_cached_file_version_axes(&ok),
             Some(("codeA".to_string(), "prv_ok".to_string()))
@@ -10104,9 +10248,8 @@ mod tests {
         // 상한 이하의 정상 메타는 그대로 파싱된다.
         let edge = dir.join("edge.jsonl");
         let pad = "x".repeat((MAX_META_FIRST_LINE_BYTES as usize) - 80);
-        let edge_line = format!(
-            "{{\"_meta\":true,\"version\":\"codeB::prv_edge\",\"pad\":\"{pad}\"}}\n"
-        );
+        let edge_line =
+            format!("{{\"_meta\":true,\"version\":\"codeB::prv_edge\",\"pad\":\"{pad}\"}}\n");
         std::fs::write(&edge, &edge_line).unwrap();
         assert_eq!(
             peek_cached_file_version_axes(&edge),
@@ -10116,9 +10259,8 @@ mod tests {
         // 상한을 넘는 첫 줄(개행 없음·거대 패딩)은 읽지 않고 None 으로 거부한다.
         let huge = dir.join("huge.jsonl");
         let huge_pad = "y".repeat((MAX_META_FIRST_LINE_BYTES as usize) + 1024);
-        let huge_line = format!(
-            "{{\"_meta\":true,\"version\":\"codeC::prv_huge\",\"pad\":\"{huge_pad}\"}}\n"
-        );
+        let huge_line =
+            format!("{{\"_meta\":true,\"version\":\"codeC::prv_huge\",\"pad\":\"{huge_pad}\"}}\n");
         std::fs::write(&huge, &huge_line).unwrap();
         assert_eq!(
             peek_cached_file_version_axes(&huge),
@@ -10144,12 +10286,18 @@ mod tests {
             ]
         });
         assert!(art_no_sem_paras(&reason));
-        assert!(sem_article(&id, &reason).unwrap().is_empty(), "이유 항 레코드 0건이어야 한다");
+        assert!(
+            sem_article(&id, &reason).unwrap().is_empty(),
+            "이유 항 레코드 0건이어야 한다"
+        );
 
         // 구 생산자 폴백: 키 없음 + no_sem + 19..20*SEC 구간이면 fail-closed 제외.
         let mut old_reason = reason.clone();
         old_reason.as_object_mut().unwrap().remove("no_sem_paras");
-        assert!(art_no_sem_paras(&old_reason), "구 JSONL 이유도 폴백으로 제외");
+        assert!(
+            art_no_sem_paras(&old_reason),
+            "구 JSONL 이유도 폴백으로 제외"
+        );
         assert!(sem_article(&id, &old_reason).unwrap().is_empty());
         let mut old_full = old_reason.clone();
         old_full["code"] = json!(2_000_000_000i64);
@@ -10162,7 +10310,10 @@ mod tests {
             "paras": [{"no": 1, "text": "사업자는 안전기준을 준수하여야 한다.", "items": [], "deleted": false}]
         });
         assert!(!art_no_sem_paras(&annex));
-        assert!(!sem_article(&id, &annex).unwrap().is_empty(), "별표 항은 분석돼야 한다");
+        assert!(
+            !sem_article(&id, &annex).unwrap().is_empty(),
+            "별표 항은 분석돼야 한다"
+        );
 
         // 음성 대조 2: 명시 false / "false" 문자열은 제외하지 않는다.
         let mut explicit_false = reason.clone();
@@ -10171,7 +10322,10 @@ mod tests {
         assert!(!sem_article(&id, &explicit_false).unwrap().is_empty());
         let mut string_false = reason.clone();
         string_false["no_sem_paras"] = json!("false");
-        assert!(!art_no_sem_paras(&string_false), "\"false\" 문자열 오판 금지");
+        assert!(
+            !art_no_sem_paras(&string_false),
+            "\"false\" 문자열 오판 금지"
+        );
 
         // 양성 대조: 주문(1*SEC)은 기존대로 분석된다.
         let order = json!({

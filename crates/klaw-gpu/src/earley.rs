@@ -213,14 +213,21 @@ fn try_extract_unambiguous_dag_from_bitchart(
             let is_nt = ((g.nonterm >> sym) & 1) == 1;
             let mut bl = Vec::new();
             if !is_nt {
-                if k == 0 || k - 1 < org || !chart_bit(chart_slice, k - 1, org, dot_off[ri] + dot - 1) {
+                if k == 0
+                    || k - 1 < org
+                    || !chart_bit(chart_slice, k - 1, org, dot_off[ri] + dot - 1)
+                {
                     return None;
                 }
                 let m = k - 1;
                 for (j, &t) in lattice[m].iter().enumerate() {
                     if t == sym {
                         let prev = if dot >= 2 {
-                            Some(get_item_id((m, ri, dot - 1, org), &mut item_map, &mut item_q))
+                            Some(get_item_id(
+                                (m, ri, dot - 1, org),
+                                &mut item_map,
+                                &mut item_q,
+                            ))
                         } else {
                             None
                         };
@@ -245,7 +252,11 @@ fn try_extract_unambiguous_dag_from_bitchart(
                 }
                 let m = found_m?;
                 let prev = if dot >= 2 {
-                    Some(get_item_id((m, ri, dot - 1, org), &mut item_map, &mut item_q))
+                    Some(get_item_id(
+                        (m, ri, dot - 1, org),
+                        &mut item_map,
+                        &mut item_q,
+                    ))
                 } else {
                     None
                 };
@@ -475,8 +486,7 @@ fn dispatch_gpu_bucket(
     let bmax = bucket.max_len();
     let cells_per_sent = bucket.cells_per_sentence();
     let bytes_per_sent_chart = cells_per_sent * WORDS_PER_CELL * 4;
-    let max_sub_batch = (ctx.max_dispatch_bytes / bytes_per_sent_chart.max(1))
-        .clamp(1, 32_768);
+    let max_sub_batch = (ctx.max_dispatch_bytes / bytes_per_sent_chart.max(1)).clamp(1, 32_768);
 
     let wgpu_gram_buffer = match &ctx.engine {
         GpuEngine::Wgpu(wctx) => Some(wctx.device.create_buffer_init(
@@ -707,14 +717,14 @@ pub fn earley_parse_batch(
         }
     }
 
-    Ok(out.into_iter().map(|x| x.expect("모든 문장 결과 채워짐")).collect())
+    Ok(out
+        .into_iter()
+        .map(|x| x.expect("모든 문장 결과 채워짐"))
+        .collect())
 }
 
 /// 원격/로컬 고정 프레임(`KEB1` `BatchEarleyReq`)을 받아 `BatchEarleyResp` 로 실행한다 (`GPU-E`/`GPU-F` 직결).
-pub fn earley_parse_wire_req(
-    g: &Grammar,
-    req: &BatchEarleyReq,
-) -> Result<BatchEarleyResp, String> {
+pub fn earley_parse_wire_req(g: &Grammar, req: &BatchEarleyReq) -> Result<BatchEarleyResp, String> {
     earley_parse_wire_req_with_backends(g, req).map(|(resp, _)| resp)
 }
 

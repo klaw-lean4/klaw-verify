@@ -53,7 +53,12 @@ fn issue964_empty_header_ho_is_skipped() {
     });
     let law = Law::from_value(&j);
     let items = &law.articles[0].paras[0].items;
-    assert_eq!(items.len(), 2, "머리말 빈 호가 항목으로 남았다: {:?}", items.iter().map(|i| (i.no, &i.text)).collect::<Vec<_>>());
+    assert_eq!(
+        items.len(),
+        2,
+        "머리말 빈 호가 항목으로 남았다: {:?}",
+        items.iter().map(|i| (i.no, &i.text)).collect::<Vec<_>>()
+    );
     assert_eq!(items[0].no, 1000);
     assert_eq!(items[0].text, "1. 신청서를 접수한다.");
     assert_eq!(items[1].no, 2000);
@@ -71,7 +76,9 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        Law::from_value(&with_text).articles[0].paras[0].items.is_empty(),
+        Law::from_value(&with_text).articles[0].paras[0]
+            .items
+            .is_empty(),
         "본문이 있는 호 no 0 이 스킵되지 않고 적재됨"
     );
     let with_subs = json!({
@@ -82,7 +89,9 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        Law::from_value(&with_subs).articles[0].paras[0].items.is_empty(),
+        Law::from_value(&with_subs).articles[0].paras[0]
+            .items
+            .is_empty(),
         "목이 있는 호 no 0 이 스킵되지 않고 적재됨"
     );
     let negative = json!({
@@ -93,7 +102,9 @@ fn issue964_text_no_zero_ho_is_still_rejected() {
         "annexes": []
     });
     assert!(
-        Law::from_value(&negative).articles[0].paras[0].items.is_empty(),
+        Law::from_value(&negative).articles[0].paras[0]
+            .items
+            .is_empty(),
         "음수 호 번호가 스킵되지 않고 적재됨"
     );
 }
@@ -152,7 +163,9 @@ fn issue964_empty_no_zero_ho_not_first_or_deleted_is_rejected() {
         "annexes": []
     });
     assert!(
-        Law::from_value(&deleted).articles[0].paras[0].items.is_empty(),
+        Law::from_value(&deleted).articles[0].paras[0]
+            .items
+            .is_empty(),
         "삭제 표시가 있는 빈 호 no 0 이 스킵되지 않고 적재됨"
     );
 }
@@ -171,15 +184,37 @@ fn issue964_caps_jsonl_identical_with_and_without_header_ho() {
     for (tag, inp) in [("with", &with_p), ("without", &without_p)] {
         let out = d.join(tag);
         std::fs::create_dir_all(&out).unwrap();
-        let o = run(&["caps", "--laws", inp.to_str().unwrap(), "--out", out.to_str().unwrap()]);
-        assert_eq!(o.code, Some(0), "{tag}: caps 실패 stdout={} stderr={:?}", o.stdout, o.stderr);
-        assert!(o.stdout.contains("\"pairs\": 1"), "{tag}: 짝이 하나가 아님: {}", o.stdout);
+        let o = run(&[
+            "caps",
+            "--laws",
+            inp.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(
+            o.code,
+            Some(0),
+            "{tag}: caps 실패 stdout={} stderr={:?}",
+            o.stdout,
+            o.stderr
+        );
+        assert!(
+            o.stdout.contains("\"pairs\": 1"),
+            "{tag}: 짝이 하나가 아님: {}",
+            o.stdout
+        );
         let caps = std::fs::read(out.join("caps.jsonl")).unwrap();
         assert!(!caps.is_empty(), "{tag}: caps.jsonl 이 비어 있음");
         let lean = std::fs::read(out.join("lean/KLawC/Caps.lean")).unwrap();
         assert!(!lean.is_empty(), "{tag}: Caps.lean 이 비어 있음");
         let f = run(&["fines", "--laws", inp.to_str().unwrap()]);
-        assert_eq!(f.code, Some(0), "{tag}: fines 실패 stdout={} stderr={:?}", f.stdout, f.stderr);
+        assert_eq!(
+            f.code,
+            Some(0),
+            "{tag}: fines 실패 stdout={} stderr={:?}",
+            f.stdout,
+            f.stderr
+        );
         outputs.push((caps, lean, f.stdout));
     }
     assert_eq!(
@@ -226,7 +261,10 @@ fn issue964_sample_admrul_with_empty_header_ho_passes_caps() {
         o.stdout,
         o.stderr
     );
-    assert!(out.join("caps.jsonl").exists(), "caps.jsonl 이 만들어지지 않음");
+    assert!(
+        out.join("caps.jsonl").exists(),
+        "caps.jsonl 이 만들어지지 않음"
+    );
 }
 
 /// 무항 조문의 의사 항(`no: 0`, 빈 본문)에 빈 머리말 호만 있으면 호를 건너뛴 뒤
@@ -242,7 +280,11 @@ fn issue964_pseudo_para_with_only_empty_header_ho_is_skipped() {
         "annexes": []
     });
     let law = Law::from_value(&j);
-    assert!(law.articles[0].paras.is_empty(), "빈 의사 항이 남았다: {:?}", law.articles[0].paras.len());
+    assert!(
+        law.articles[0].paras.is_empty(),
+        "빈 의사 항이 남았다: {:?}",
+        law.articles[0].paras.len()
+    );
 
     let originally_empty = json!({
         "id": "A964", "name": "사무처리규정", "kind": "훈령", "context": false,
@@ -252,7 +294,9 @@ fn issue964_pseudo_para_with_only_empty_header_ho_is_skipped() {
         "annexes": []
     });
     assert!(
-        Law::from_value(&originally_empty).articles[0].paras.is_empty(),
+        Law::from_value(&originally_empty).articles[0]
+            .paras
+            .is_empty(),
         "처음부터 빈 의사 항이 스킵되지 않고 적재됨"
     );
 }

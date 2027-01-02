@@ -71,7 +71,12 @@ pub fn analyze_impact(
 
     let mut baseline_findings = Vec::new();
     evaluate_citations(&baseline_map, citations, &empty_set, &mut baseline_findings);
-    evaluate_delegations(&baseline_map, delegations, &empty_set, &mut baseline_findings);
+    evaluate_delegations(
+        &baseline_map,
+        delegations,
+        &empty_set,
+        &mut baseline_findings,
+    );
     sort_findings(&mut baseline_findings);
 
     let patched: PatchedCorpus = apply_legislative_patch(baseline, patch)?;
@@ -98,7 +103,10 @@ pub fn analyze_impact(
     sort_findings(&mut post_patch_findings);
 
     let baseline_ids: BTreeSet<&str> = baseline_findings.iter().map(|f| f.id.0.as_str()).collect();
-    let post_ids: BTreeSet<&str> = post_patch_findings.iter().map(|f| f.id.0.as_str()).collect();
+    let post_ids: BTreeSet<&str> = post_patch_findings
+        .iter()
+        .map(|f| f.id.0.as_str())
+        .collect();
 
     let mut newly_introduced: Vec<FindingRecord> = post_patch_findings
         .iter()
@@ -450,7 +458,10 @@ mod tests {
         };
         let report_pos = analyze_impact(&baseline, &[], &delegations, &patch_orphan).unwrap();
         assert_eq!(report_pos.newly_introduced.len(), 1);
-        assert_eq!(report_pos.newly_introduced[0].rule_id, RULE_ORPHAN_DELEGATION);
+        assert_eq!(
+            report_pos.newly_introduced[0].rule_id,
+            RULE_ORPHAN_DELEGATION
+        );
         assert_eq!(report_pos.newly_introduced[0].grade, FindingGrade::M);
 
         // Negative control: deleting enabling unit WITH TransitionalCondition -> 0 M4-ORPHAN-DELEGATION.
@@ -463,7 +474,8 @@ mod tests {
                 },
                 PartialAmendOp::TransitionalCondition {
                     target: coord("LAW-A", "제20조"),
-                    condition_text: "종전의 대통령령은 이 법 시행 후 6개월간 효력을 가진다.".to_string(),
+                    condition_text: "종전의 대통령령은 이 법 시행 후 6개월간 효력을 가진다."
+                        .to_string(),
                     effective_from: Some(eff_date()),
                 },
             ],
@@ -495,7 +507,10 @@ mod tests {
         };
         let report_pos = analyze_impact(&baseline, &[], &[], &patch_unresolved).unwrap();
         assert_eq!(report_pos.newly_introduced.len(), 1);
-        assert_eq!(report_pos.newly_introduced[0].rule_id, RULE_UNRESOLVED_NEW_REF);
+        assert_eq!(
+            report_pos.newly_introduced[0].rule_id,
+            RULE_UNRESOLVED_NEW_REF
+        );
         assert_eq!(report_pos.newly_introduced[0].grade, FindingGrade::A);
 
         // Negative control: newly inserted unit references live 제1조 -> 0 M4-UNRESOLVED-NEW-REF.
@@ -596,6 +611,9 @@ mod tests {
 
         let json_a = serde_json::to_vec(&report_a).unwrap();
         let json_b = serde_json::to_vec(&report_b).unwrap();
-        assert_eq!(json_a, json_b, "INV-04: replay output must be byte-identical");
+        assert_eq!(
+            json_a, json_b,
+            "INV-04: replay output must be byte-identical"
+        );
     }
 }

@@ -113,7 +113,9 @@ impl LawOut {
                 "local_reserve": Value::Object(r.local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()),
                 "err": self.err
             }),
-            None => json!({"id": self.id, "st": self.st, "recs": Value::Null, "qty_dropped": Value::Null, "local_reserve": Value::Null, "err": self.err}),
+            None => {
+                json!({"id": self.id, "st": self.st, "recs": Value::Null, "qty_dropped": Value::Null, "local_reserve": Value::Null, "err": self.err})
+            }
         }
     }
 }
@@ -123,7 +125,9 @@ impl LawOut {
 pub fn safe_law_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 120
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
         && !id.starts_with('.')
         && id != ".."
 }
@@ -141,17 +145,28 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
     let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
-    let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    let n = rd
+        .read_until(b'\n', &mut line)
+        .map_err(|e| format!("sem cache {}: {e}", path.display()))?;
     if n == 0 {
         return Err(format!("sem cache {}: 비어 있습니다", path.display()));
     }
     if line.last() != Some(&b'\n') {
-        return Err(format!("sem cache {}: 메타 줄이 줄 경계에서 끝나지 않은 잘린 파일입니다", path.display()));
+        return Err(format!(
+            "sem cache {}: 메타 줄이 줄 경계에서 끝나지 않은 잘린 파일입니다",
+            path.display()
+        ));
     }
-    let meta: Value = serde_json::from_slice(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
+    let meta: Value =
+        serde_json::from_slice(&line).map_err(|e| format!("sem meta {}: {e}", path.display()))?;
     match meta.get("_meta") {
         Some(Value::Bool(true)) => {}
-        _ => return Err(format!("sem cache {}: 첫 줄 _meta 가 true 가 아닙니다", path.display())),
+        _ => {
+            return Err(format!(
+                "sem cache {}: 첫 줄 _meta 가 true 가 아닙니다",
+                path.display()
+            ))
+        }
     }
     let sha = match law.get("sha256") {
         Some(Value::String(s)) if !s.is_empty() => s,
@@ -160,44 +175,81 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
     match meta.get("sha256") {
         Some(Value::String(m)) if m == sha => {}
         Some(_) => return Err("sem cache: sha256 mismatch".into()),
-        None => return Err(format!("sem cache {}: _meta 에 sha256 이 없습니다", path.display())),
+        None => {
+            return Err(format!(
+                "sem cache {}: _meta 에 sha256 이 없습니다",
+                path.display()
+            ))
+        }
     }
     match meta.get("version") {
         Some(Value::String(v)) if v == version => {}
-        Some(Value::String(v)) => return Err(format!("sem cache: version mismatch ({v} != {version})")),
+        Some(Value::String(v)) => {
+            return Err(format!("sem cache: version mismatch ({v} != {version})"))
+        }
         Some(_) => return Err("sem cache: version 이 문자열이 아닙니다".into()),
-        None => return Err(format!("sem cache {}: _meta 에 version 이 없습니다", path.display())),
+        None => {
+            return Err(format!(
+                "sem cache {}: _meta 에 version 이 없습니다",
+                path.display()
+            ))
+        }
     }
     let expect_rows = match meta.get("rows").and_then(|v| v.as_u64()) {
         Some(n) => n,
-        None => return Err(format!("sem cache {}: _meta 에 rows(행 수)가 없거나 음이 아닌 정수가 아닙니다", path.display())),
+        None => {
+            return Err(format!(
+                "sem cache {}: _meta 에 rows(행 수)가 없거나 음이 아닌 정수가 아닙니다",
+                path.display()
+            ))
+        }
     };
     let sig = util::law_input_sig(law);
     match meta.get("ast") {
         Some(Value::String(a)) if *a == sig => {}
         Some(Value::String(a)) => return Err(format!("sem cache: ast mismatch ({a} != {sig})")),
         Some(_) => return Err("sem cache: _meta.ast 가 문자열이 아닙니다".into()),
-        None => return Err(format!("sem cache {}: _meta 에 ast 가 없습니다", path.display())),
+        None => {
+            return Err(format!(
+                "sem cache {}: _meta 에 ast 가 없습니다",
+                path.display()
+            ))
+        }
     }
-    if util::flag_on(meta.get("volatile")) && meta.get("arts").and_then(|v| v.as_array()).is_none() {
-        return Err(format!("sem cache {}: volatile 캐시이며 조문 색인(arts)이 없어 재사용할 수 없습니다", path.display()));
+    if util::flag_on(meta.get("volatile")) && meta.get("arts").and_then(|v| v.as_array()).is_none()
+    {
+        return Err(format!(
+            "sem cache {}: volatile 캐시이며 조문 색인(arts)이 없어 재사용할 수 없습니다",
+            path.display()
+        ));
     }
     // arts 색인이 있으면 항목별 행 수 합이 rows 와 맞아야 한다. 빈 색인(`arts: []`)이나
     // 잘린 색인으로 행이 있는 캐시를 통과시키지 않는다 (#22 리뷰, 생산자 sem_law_incremental 과 같은 계약).
     if let Some(arts) = meta.get("arts") {
-        let arts = arts
-            .as_array()
-            .ok_or_else(|| format!("sem cache {}: _meta.arts 가 목록이 아닙니다", path.display()))?;
+        let arts = arts.as_array().ok_or_else(|| {
+            format!(
+                "sem cache {}: _meta.arts 가 목록이 아닙니다",
+                path.display()
+            )
+        })?;
         let mut sum: u64 = 0;
         for entry in arts {
             let cnt = entry
                 .as_array()
                 .and_then(|a| a.get(5))
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| format!("sem cache {}: _meta.arts 항목 모양이 어긋납니다", path.display()))?;
-            sum = sum
-                .checked_add(cnt)
-                .ok_or_else(|| format!("sem cache {}: _meta.arts 행 수 합이 넘칩니다", path.display()))?;
+                .ok_or_else(|| {
+                    format!(
+                        "sem cache {}: _meta.arts 항목 모양이 어긋납니다",
+                        path.display()
+                    )
+                })?;
+            sum = sum.checked_add(cnt).ok_or_else(|| {
+                format!(
+                    "sem cache {}: _meta.arts 행 수 합이 넘칩니다",
+                    path.display()
+                )
+            })?;
         }
         if sum != expect_rows {
             return Err(format!(
@@ -210,24 +262,40 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: &str) -> R<Vec<Val
     let mut rows_sha = util::SemRowsSha256::new();
     loop {
         line.clear();
-        let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+        let n = rd
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("sem cache {}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
         if line.last() != Some(&b'\n') {
-            return Err(format!("sem cache {}:{}: 줄 경계에서 잘린 캐시입니다", path.display(), res.len() + 2));
+            return Err(format!(
+                "sem cache {}:{}: 줄 경계에서 잘린 캐시입니다",
+                path.display(),
+                res.len() + 2
+            ));
         }
         rows_sha.update_line(&line);
-        res.push(serde_json::from_slice(&line).map_err(|e| format!("sem row {}:{}: {e}", path.display(), res.len() + 2))?);
+        res.push(
+            serde_json::from_slice(&line)
+                .map_err(|e| format!("sem row {}:{}: {e}", path.display(), res.len() + 2))?,
+        );
     }
     if res.len() as u64 != expect_rows {
-        return Err(format!("sem cache {}: 행 수 불일치 (_meta.rows={expect_rows}, 실제={})", path.display(), res.len()));
+        return Err(format!(
+            "sem cache {}: 행 수 불일치 (_meta.rows={expect_rows}, 실제={})",
+            path.display(),
+            res.len()
+        ));
     }
     // 행 내용 해시가 없거나 어긋나면 같은 행 수로 교체된 캐시로 보고 거부한다 (#19).
     match meta.get("rows_sha256") {
         Some(Value::String(expect)) if *expect == rows_sha.finish_hex() => {}
         Some(Value::String(_)) => {
-            return Err(format!("sem cache {}: rows_sha256 불일치 (행 내용 교체 의심)", path.display()))
+            return Err(format!(
+                "sem cache {}: rows_sha256 불일치 (행 내용 교체 의심)",
+                path.display()
+            ))
         }
         Some(_) => return Err("sem cache: _meta.rows_sha256 이 문자열이 아닙니다".into()),
         None => {
@@ -281,14 +349,32 @@ pub fn process_law(
     let lid = match &id {
         Value::String(s) if safe_law_id(s) => s.clone(),
         _ => {
-            return LawOut { id, st: None, recs: None, err: Some(format!("sem cache: 법령 id 를 파일 이름으로 쓸 수 없습니다: {lid:?}")) };
+            return LawOut {
+                id,
+                st: None,
+                recs: None,
+                err: Some(format!(
+                    "sem cache: 법령 id 를 파일 이름으로 쓸 수 없습니다: {lid:?}"
+                )),
+            };
         }
     };
     let path = sem_dir.join(format!("{lid}.jsonl"));
-    let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp, ord_deleg));
+    let r = read_sem(&path, law, version)
+        .and_then(|res| process_rows(law, &res, chains, knp, ord_deleg));
     match r {
-        Ok((st, recs)) => LawOut { id, st: Some(st), recs: Some(recs), err: None },
-        Err(e) => LawOut { id, st: None, recs: None, err: Some(e) },
+        Ok((st, recs)) => LawOut {
+            id,
+            st: Some(st),
+            recs: Some(recs),
+            err: None,
+        },
+        Err(e) => LawOut {
+            id,
+            st: None,
+            recs: None,
+            err: Some(e),
+        },
     }
 }
 
@@ -299,20 +385,43 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
     let g = |v: &Value, k: &str| -> R<String> { Ok(text::py_str(req(v, k)?)) };
     for n in &r.norms {
         let fam = g(n, "fam")?;
-        out.push(("norm", shard_of(&format!("{}|{}|{}", fam_shard_base(&fam), g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
+        out.push((
+            "norm",
+            shard_of(&format!(
+                "{}|{}|{}",
+                fam_shard_base(&fam),
+                g(n, "subj")?,
+                g(n, "act")?
+            )),
+            dumps_line(n),
+        ));
     }
     // 효력 기한 칸의 '존재'가 아니라 값을 본다: `expired: false`·`null`·`0` 은 만료가 아니다(#742).
     for q in &r.qtys {
         if !flag_on(q.get("expired")) {
             let fam = g(q, "fam")?;
-            out.push(("qty", shard_of(&format!("{}|{}|{}|{}", fam_shard_base(&fam), g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
+            out.push((
+                "qty",
+                shard_of(&format!(
+                    "{}|{}|{}|{}",
+                    fam_shard_base(&fam),
+                    g(q, "subj")?,
+                    g(q, "act")?,
+                    g(q, "kind")?
+                )),
+                dumps_line(q),
+            ));
         }
     }
     for d in &r.defs {
         if !flag_on(d.get("expired")) {
             let fam = g(d, "fam")?;
             let base = fam_shard_base_ordinance(&fam, record_ordinance(d));
-            out.push(("def", shard_of(&format!("{}|{}", base, g(d, "term")?)), dumps_line(d)));
+            out.push((
+                "def",
+                shard_of(&format!("{}|{}", base, g(d, "term")?)),
+                dumps_line(d),
+            ));
         }
     }
     for d in &r.dls {
@@ -343,7 +452,11 @@ pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
             x.as_array()
                 .ok_or_else(|| format!("{at}: {k} 가 목록이 아닙니다"))?
                 .iter()
-                .map(|y| as_s(y).map(|z| z.to_string()).map_err(|e| format!("{at}: {k}: {e}")))
+                .map(|y| {
+                    as_s(y)
+                        .map(|z| z.to_string())
+                        .map_err(|e| format!("{at}: {k}: {e}"))
+                })
                 .collect()
         };
         let text = match v.get("text") {
@@ -362,10 +475,7 @@ pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
             None => return Err(format!("{at}: truncated 가 없습니다")),
         };
         let heads = match v.get("heads") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|h| strs(h, "heads"))
-                .collect::<R<Vec<_>>>()?,
+            Some(Value::Array(a)) => a.iter().map(|h| strs(h, "heads")).collect::<R<Vec<_>>>()?,
             Some(_) => return Err(format!("{at}: heads 가 목록이 아닙니다")),
             None => vec![],
         };
@@ -376,25 +486,43 @@ pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
         if t.contains_key(&text) {
             return Err(format!("{at}: 같은 text 가 두 번 나옵니다: {text:?}"));
         }
-        t.insert(text, rec::Knp { ok, truncated: Value::Bool(truncated), heads, keys });
+        t.insert(
+            text,
+            rec::Knp {
+                ok,
+                truncated: Value::Bool(truncated),
+                heads,
+                keys,
+            },
+        );
     }
     Ok(KnpTable::from_table(t))
 }
 
 /// `--kiwi-model DIR` (와 `--kiwi-lib FILE`): 명사구 층을 표 없이 그 자리에서 klaw-knp(libkiwi)로 분석한다.
 /// `--knp-templates FILE` 은 분석한 글의 템플릿을, `--knp-keep IDS.json`(법령 id 목록)이 있으면 그 법령의 글만 쓴다.
-pub fn live_knp<S: std::hash::BuildHasher>(opt: &std::collections::HashMap<String, String, S>) -> Result<Option<KnpTable>, String> {
-    let Some(model) = opt.get("kiwi-model") else { return Ok(None) };
+pub fn live_knp<S: std::hash::BuildHasher>(
+    opt: &std::collections::HashMap<String, String, S>,
+) -> Result<Option<KnpTable>, String> {
+    let Some(model) = opt.get("kiwi-model") else {
+        return Ok(None);
+    };
     let an = klaw_knp::Analyzer::load(opt.get("kiwi-lib").map(|s| s.as_str()), Some(model))?;
     let keep = match opt.get("knp-keep") {
         Some(p) => {
-            let v: Vec<String> = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p).map_err(|e| format!("knp-keep: {e}"))?))
-                .map_err(|e| format!("knp-keep: {e}"))?;
+            let v: Vec<String> = serde_json::from_reader(std::io::BufReader::new(
+                std::fs::File::open(p).map_err(|e| format!("knp-keep: {e}"))?,
+            ))
+            .map_err(|e| format!("knp-keep: {e}"))?;
             Some(v.into_iter().collect())
         }
         None => None,
     };
-    Ok(Some(KnpTable::live(an, opt.contains_key("knp-templates"), keep)))
+    Ok(Some(KnpTable::live(
+        an,
+        opt.contains_key("knp-templates"),
+        keep,
+    )))
 }
 
 #[cfg(test)]
@@ -419,8 +547,7 @@ mod tests {
                 .iter()
                 .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
                 .collect();
-            meta["rows_sha256"] =
-                json!(util::sem_rows_sha256(lines.iter().map(|l| l.as_bytes())));
+            meta["rows_sha256"] = json!(util::sem_rows_sha256(lines.iter().map(|l| l.as_bytes())));
         }
         let mut s = String::new();
         s.push_str(&serde_json::to_string(&meta).unwrap());
@@ -448,7 +575,17 @@ mod tests {
         for ok in ["L001", "000001", "a.b-c_1", "ORD-2024-1"] {
             assert!(safe_law_id(ok), "{ok}");
         }
-        for bad in ["", "../x", "a/b", "/abs", "..", ".hidden", "a b", "x\ny", "가나다"] {
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "/abs",
+            "..",
+            ".hidden",
+            "a b",
+            "x\ny",
+            "가나다",
+        ] {
             assert!(!safe_law_id(bad), "{bad}");
         }
         assert!(safe_law_id(&"a".repeat(120)));
@@ -553,12 +690,20 @@ mod tests {
         let p = sem_file(&d, &m, &[sem_row()]);
         assert_eq!(read_sem(&p, &law, "v1").unwrap().len(), 1);
         // 음성: 행이 있는데 arts 색인이 비었거나 행 수 합이 rows 와 다르면 거부한다
-        for arts in [json!([]), json!([[0, 1000, "cs", "ss", false, 0]]), json!([["x"]])] {
+        for arts in [
+            json!([]),
+            json!([[0, 1000, "cs", "ss", false, 0]]),
+            json!([["x"]]),
+        ] {
             let mut m = good.clone();
             m["volatile"] = json!(true);
             m["arts"] = arts;
             let p = sem_file(&d, &m, &[sem_row()]);
-            assert!(err_of(read_sem(&p, &law, "v1")).contains("arts"), "{}", m["arts"]);
+            assert!(
+                err_of(read_sem(&p, &law, "v1")).contains("arts"),
+                "{}",
+                m["arts"]
+            );
         }
         // 음성 (#19): 같은 행 수로 다른 행으로 교체하면 rows_sha256 이 어긋난다
         let orig_line = format!("{}\n", serde_json::to_string(&sem_row()).unwrap());
@@ -596,13 +741,19 @@ mod tests {
         let outside = d.join("outside.jsonl");
         let body = format!(
             "{}\n{}\n",
-            serde_json::to_string(&json!({"_meta": true, "sha256": "abc", "version": "v1"})).unwrap(),
+            serde_json::to_string(&json!({"_meta": true, "sha256": "abc", "version": "v1"}))
+                .unwrap(),
             serde_json::to_string(&sem_row()).unwrap()
         );
         std::fs::write(&d.join("x.jsonl"), body).unwrap();
         std::fs::create_dir_all(d.join("sem")).unwrap();
         std::fs::copy(&d.join("x.jsonl"), &outside).unwrap();
-        for id in [json!("../outside"), json!("/etc/passwd"), Value::Null, json!(true)] {
+        for id in [
+            json!("../outside"),
+            json!("/etc/passwd"),
+            Value::Null,
+            json!(true),
+        ] {
             let law = json!({"id": id, "name": "시험법", "kind": "법률", "sha256": "abc"});
             let o = process_law(&law, &d.join("sem"), "v1", None, None, None);
             let e = o.err.unwrap_or_default();
@@ -627,36 +778,62 @@ mod tests {
             p
         };
         let good = "{\"text\":\"신청인\",\"ok\":true,\"truncated\":false,\"heads\":[[\"신청인\"]],\"keys\":[\"a\"]}";
-        assert_eq!(read_knp(&write("ok.jsonl", &[good])).unwrap().table.len(), 1);
+        assert_eq!(
+            read_knp(&write("ok.jsonl", &[good])).unwrap().table.len(),
+            1
+        );
         // heads 가 목록이 아니면 예전에는 빈 목록으로 접었다
-        let p = write("heads.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":3}"]);
+        let p = write(
+            "heads.jsonl",
+            &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":3}"],
+        );
         assert!(err_of(read_knp(&p)).contains("heads"));
-        let p = write("heads2.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":[\"t\"]}"]);
+        let p = write(
+            "heads2.jsonl",
+            &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"heads\":[\"t\"]}"],
+        );
         assert!(err_of(read_knp(&p)).contains("heads"));
         // keys 가 목록이 아니면 오류(예전과 같다)
-        let p = write("keys.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        let p = write(
+            "keys.jsonl",
+            &["{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"],
+        );
         assert!(err_of(read_knp(&p)).contains("keys"));
         // ok 가 문자열이면 예전에는 참으로 읽었다
-        let p = write("okstr.jsonl", &["{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}"]);
+        let p = write(
+            "okstr.jsonl",
+            &["{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}"],
+        );
         assert!(err_of(read_knp(&p)).contains("ok"));
         // ok 가 없어도 오류
         let p = write("oknone.jsonl", &["{\"text\":\"t\",\"truncated\":false}"]);
         assert!(err_of(read_knp(&p)).contains("ok"));
         // truncated 는 형을 보지 않고 그대로 실렸다
-        let p = write("trunc.jsonl", &["{\"text\":\"t\",\"ok\":true,\"truncated\":\"yes\"}"]);
+        let p = write(
+            "trunc.jsonl",
+            &["{\"text\":\"t\",\"ok\":true,\"truncated\":\"yes\"}"],
+        );
         assert!(err_of(read_knp(&p)).contains("truncated"));
         // 같은 text 가 두 번이면 마지막 줄이 이기던 것
         let p = write("dup.jsonl", &[good, good]);
         assert!(err_of(read_knp(&p)).contains("두 번"));
         // 줄 번호를 알려 준다
-        let p = write("line.jsonl", &["", "{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}"]);
+        let p = write(
+            "line.jsonl",
+            &[
+                "",
+                "{\"text\":\"t\",\"ok\":true,\"truncated\":false,\"keys\":1}",
+            ],
+        );
         assert!(err_of(read_knp(&p)).contains(":2"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
     fn recs(qty: Value, def: Value, dl: Value) -> rec::Records {
         rec::Records {
-            norms: vec![json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            norms: vec![
+                json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            ],
             qtys: vec![qty],
             defs: vec![def],
             typing: vec![],
@@ -674,14 +851,22 @@ mod tests {
             json!({"fam": "f", "term": "t", "expired": Value::Null}),
             json!({"fam": "f", "expired": 0}),
         );
-        assert_eq!(shard_lines(&r).unwrap().len(), 4, "규범 1 + 수치·정의·기한 3");
+        assert_eq!(
+            shard_lines(&r).unwrap().len(),
+            4,
+            "규범 1 + 수치·정의·기한 3"
+        );
         // 문자열 `"false"` 는 klaw-sem `flag_on` 처럼 만료가 아니다(단독 경로 `truthy` 는 참으로 읽어 샤드에서 뺐다)
         let r = recs(
             json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": "false"}),
             json!({"fam": "f", "term": "t", "expired": "false"}),
             json!({"fam": "f", "expired": "false"}),
         );
-        assert_eq!(shard_lines(&r).unwrap().len(), 4, "문자열 false 는 만료가 아니다");
+        assert_eq!(
+            shard_lines(&r).unwrap().len(),
+            4,
+            "문자열 false 는 만료가 아니다"
+        );
         let r = recs(
             json!({"fam": "f", "subj": "s", "act": "a", "kind": "day", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
             json!({"fam": "f", "term": "t", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
@@ -716,7 +901,9 @@ mod tests {
             };
             rec::Records {
                 norms: vec![json!({"fam": fam, "subj": "장관", "act": "허가"})],
-                qtys: vec![json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"})],
+                qtys: vec![
+                    json!({"fam": fam, "subj": "심의위원회 위원", "act": "임기", "kind": "년"}),
+                ],
                 defs: vec![def],
                 typing: vec![],
                 dls: vec![dl],
@@ -740,16 +927,33 @@ mod tests {
         let admin = shard_lines(&rec("임기시험법@재외동포청", false)).unwrap();
         assert_eq!(admin[0].1, national[0].1, "norm 은 기존대로 base fam 샤드");
         assert_eq!(admin[1].1, national[1].1, "qty 도 기존대로 base fam 샤드");
-        assert_eq!(admin[2].1, shard_of("임기시험법@재외동포청|공직자"), "행정규칙 def 는 원본 fam 샤드");
-        assert_eq!(admin[3].1, shard_of("임기시험법@재외동포청"), "행정규칙 dl 은 원본 fam 샤드");
+        assert_eq!(
+            admin[2].1,
+            shard_of("임기시험법@재외동포청|공직자"),
+            "행정규칙 def 는 원본 fam 샤드"
+        );
+        assert_eq!(
+            admin[3].1,
+            shard_of("임기시험법@재외동포청"),
+            "행정규칙 dl 은 원본 fam 샤드"
+        );
         assert_ne!(admin[2].1, national[2].1);
         assert_ne!(admin[3].1, national[3].1);
     }
 
     #[test]
     fn fam_shard_base_ordinance_folds_only_autonomous_records() {
-        assert_eq!(fam_shard_base_ordinance("고성군건축조례@경상남도 고성군", true), "고성군건축조례");
-        assert_eq!(fam_shard_base_ordinance("부패방지및국민권익위원회의설치와운영에관한법률@재외동포청", false), "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청");
+        assert_eq!(
+            fam_shard_base_ordinance("고성군건축조례@경상남도 고성군", true),
+            "고성군건축조례"
+        );
+        assert_eq!(
+            fam_shard_base_ordinance(
+                "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청",
+                false
+            ),
+            "부패방지및국민권익위원회의설치와운영에관한법률@재외동포청"
+        );
         assert_eq!(fam_shard_base_ordinance("임기시험법", false), "임기시험법");
     }
 
@@ -829,9 +1033,29 @@ mod tests {
 
     #[test]
     fn quantities_like_python() {
-        let (q, d) = qty::quantities_ex("위원의 임기는 1년 6개월 이내로 하며 3분의 2 이상, 5명 미만").unwrap();
-        let got: Vec<String> = q.iter().map(|(k, v)| format!("{k} {} {:?} {} {}", v.lo, v.hi.as_ref().map(|h| h.to_string()), v.lo_o, v.hi_o)).collect();
-        assert_eq!(got, vec!["month 0 Some(\"18\") false false", "person 0 Some(\"4\") false false", "ratio 2/3 None false false"]);
+        let (q, d) =
+            qty::quantities_ex("위원의 임기는 1년 6개월 이내로 하며 3분의 2 이상, 5명 미만")
+                .unwrap();
+        let got: Vec<String> = q
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k} {} {:?} {} {}",
+                    v.lo,
+                    v.hi.as_ref().map(|h| h.to_string()),
+                    v.lo_o,
+                    v.hi_o
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "month 0 Some(\"18\") false false",
+                "person 0 Some(\"4\") false false",
+                "ratio 2/3 None false false"
+            ]
+        );
         assert_eq!(d, 0);
         let (q, d) = qty::quantities_ex("홍보 3명, 통계 1명").unwrap();
         assert!(q.is_empty());
@@ -840,10 +1064,21 @@ mod tests {
 
     #[test]
     fn conds_like_python() {
-        let l = text::cond_lits("채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 경우").unwrap();
-        assert_eq!(l, vec![("책임:채권자".to_string(), true), ("책임:채무자".to_string(), true), ("채무가이행할수없게".to_string(), false)]);
+        let l =
+            text::cond_lits("채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 경우").unwrap();
+        assert_eq!(
+            l,
+            vec![
+                ("책임:채권자".to_string(), true),
+                ("책임:채무자".to_string(), true),
+                ("채무가이행할수없게".to_string(), false)
+            ]
+        );
         assert_eq!(text::canon("공개하지"), "공개");
-        assert_eq!(text::cond_atom("신고하지 아니한 경우"), ("신고".to_string(), true));
+        assert_eq!(
+            text::cond_atom("신고하지 아니한 경우"),
+            ("신고".to_string(), true)
+        );
         // U+001C 는 파이썬에서 공백이다
         assert_eq!(text::canon("공개\u{1c}하지"), "공개");
     }
@@ -862,7 +1097,10 @@ mod tests {
             "articles": [{"code": 100_000_000, "title": "", "text": "", "deleted": false, "paras": [{"no": 1, "text": "피고는 30일 이내에 1억원을 지급하여야 한다.", "items": [], "deleted": false}]}]
         });
         let ctx = rec::law_ctx(&law, None, None).unwrap();
-        assert!(ctx.fams.is_none(), "Case documents must not fan out into cited law fams");
+        assert!(
+            ctx.fams.is_none(),
+            "Case documents must not fan out into cited law fams"
+        );
 
         let rows = vec![json!({
             "law": "PREC99",
@@ -889,8 +1127,14 @@ mod tests {
         })];
         let (_st, recs) = process_rows(&law, &rows, None, None, None).unwrap();
         assert_eq!(recs.norms.len(), 1);
-        assert_eq!(recs.norms[0].get("fam").and_then(|v| v.as_str()), Some("PREC99"));
-        assert!(recs.qtys.is_empty(), "Case documents must not emit quantity conflict records");
+        assert_eq!(
+            recs.norms[0].get("fam").and_then(|v| v.as_str()),
+            Some("PREC99")
+        );
+        assert!(
+            recs.qtys.is_empty(),
+            "Case documents must not emit quantity conflict records"
+        );
         assert!(recs.defs.is_empty());
         assert!(recs.dls.is_empty());
     }
@@ -937,8 +1181,16 @@ mod tests {
             let (qs, _) = qty::quantities_ex(txt).unwrap();
             assert_eq!(qs.len(), 1, "{txt}");
             assert_eq!(qs[0].0, "won", "{txt}");
-            assert_eq!(qs[0].1.lo, num_bigint::BigInt::from(expected).into(), "{txt}");
-            assert_eq!(qs[0].1.hi, Some(num_bigint::BigInt::from(expected).into()), "{txt}");
+            assert_eq!(
+                qs[0].1.lo,
+                num_bigint::BigInt::from(expected).into(),
+                "{txt}"
+            );
+            assert_eq!(
+                qs[0].1.hi,
+                Some(num_bigint::BigInt::from(expected).into()),
+                "{txt}"
+            );
         }
     }
 

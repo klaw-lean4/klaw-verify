@@ -112,7 +112,10 @@ fn empty_shards_and_missing_kinds_are_zero_records() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let stats: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
-    assert_eq!(stats["missing_shard_kinds"], serde_json::json!(["qty", "def", "dl"]));
+    assert_eq!(
+        stats["missing_shard_kinds"],
+        serde_json::json!(["qty", "def", "dl"])
+    );
     assert_eq!(stats["farkas_conflicts"], 0);
     assert!(out.join("farkas_conflicts.jsonl").exists());
     let _ = fs::remove_dir_all(&root);
@@ -149,7 +152,12 @@ fn probe_broken_input_exit2_and_closed_pipe_ok() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"not json\n").unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"not json\n")
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{sub} 깨진 입력은 종료 코드 2");
     }
@@ -170,7 +178,11 @@ fn probe_broken_input_exit2_and_closed_pipe_ok() {
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "닫힌 파이프에서 실패: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "닫힌 파이프에서 실패: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -392,10 +404,15 @@ fn expired_array_and_string_forms_accepted_invalid_rejected() {
         let b = norm_rec("000001", "시험법", "PROH", 2, "허가", 1);
         write_shards(&shards, &[a.to_string(), b]);
         let r = run(&shards, &out, &[]);
-        assert!(r.status.success(), "{i} {exp}: {}", String::from_utf8_lossy(&r.stderr));
+        assert!(
+            r.status.success(),
+            "{i} {exp}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
         let conf = fs::read_to_string(out.join("resolved.jsonl")).unwrap();
         assert!(
-            conf.contains(r#""a_expires": "2020-12-31""#) || conf.contains(r#""b_expires": "2020-12-31""#),
+            conf.contains(r#""a_expires": "2020-12-31""#)
+                || conf.contains(r#""b_expires": "2020-12-31""#),
             "{i} {exp} 정규화된 기한이 해소 기록에 없다: {conf}"
         );
     }
@@ -411,7 +428,10 @@ fn expired_array_and_string_forms_accepted_invalid_rejected() {
             serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1, "허가", 1)).unwrap();
         a["expired"] = exp.clone();
         write_shards(&shards, &[a.to_string()]);
-        assert!(!run(&shards, &out, &[]).status.success(), "{exp} 는 거부돼야 한다");
+        assert!(
+            !run(&shards, &out, &[]).status.success(),
+            "{exp} 는 거부돼야 한다"
+        );
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -428,7 +448,10 @@ fn overlapping_out_through_symlink_parent_rejected_before_creation() {
     std::os::unix::fs::symlink(shards.join("inner"), root.join("link")).unwrap();
     let r = run(&shards, &root.join("link").join("..").join("out"), &[]);
     assert!(!r.status.success(), "링크 뒤 .. 겹침은 거부돼야 한다");
-    assert!(!shards.join("out").exists(), "거부 뒤 입력 안에 디렉터리가 남았다");
+    assert!(
+        !shards.join("out").exists(),
+        "거부 뒤 입력 안에 디렉터리가 남았다"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -464,12 +487,27 @@ fn qty_mod_null_accepted_empty_or_non_string_rejected() {
     let r = run(&shards, &out, &[]);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let qtys = fs::read_to_string(out.join("quantity_conflicts.jsonl")).unwrap();
-    assert_eq!(qtys.lines().count(), 1, "mod: null 수량 불일치가 나와야 한다: {qtys}");
+    assert_eq!(
+        qtys.lines().count(),
+        1,
+        "mod: null 수량 불일치가 나와야 한다: {qtys}"
+    );
 
     // 빈 문자열이나 문자열·null 외 타입은 여전히 거부한다
-    for bad in [serde_json::json!(""), serde_json::json!(123), serde_json::json!(false)] {
-        fs::write(shards.join("qty-00.jsonl"), format!("{}\n", mk(1000, 5, 7, bad.clone()))).unwrap();
-        assert!(!run(&shards, &out, &[]).status.success(), "잘못된 mod {bad} 는 거부돼야 한다");
+    for bad in [
+        serde_json::json!(""),
+        serde_json::json!(123),
+        serde_json::json!(false),
+    ] {
+        fs::write(
+            shards.join("qty-00.jsonl"),
+            format!("{}\n", mk(1000, 5, 7, bad.clone())),
+        )
+        .unwrap();
+        assert!(
+            !run(&shards, &out, &[]).status.success(),
+            "잘못된 mod {bad} 는 거부돼야 한다"
+        );
     }
     let _ = fs::remove_dir_all(&root);
 }

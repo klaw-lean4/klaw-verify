@@ -1163,7 +1163,8 @@ A &amp;nbsp; B[/본문]</조약내용></TrtyService>"#;
         assert!(parse_treaty_bytes(dangling.as_bytes()).is_err());
 
         // 음성 대조: 대상 태그 밖의 같은 문자열은 0.37 처럼 해석하지 않고 건너뛴다.
-        let outside = r#"<TrtyService><기타>A&nbsp;B &</기타><조약일련번호>7</조약일련번호></TrtyService>"#;
+        let outside =
+            r#"<TrtyService><기타>A&nbsp;B &</기타><조약일련번호>7</조약일련번호></TrtyService>"#;
         let t3 = parse_treaty_bytes(outside.as_bytes()).unwrap().unwrap();
         assert_eq!(t3.id, "7");
     }

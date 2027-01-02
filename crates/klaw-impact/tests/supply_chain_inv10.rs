@@ -1249,7 +1249,9 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                 };
             }
             "ignore" if val.is_empty() => {
-                *ctx = DepSubCtx::Ignore { base_indent: map_ind };
+                *ctx = DepSubCtx::Ignore {
+                    base_indent: map_ind,
+                };
             }
             _ => errs.push(format!(
                 "dependabot.yml:{line_no}: unexpected update key `{key}`"
@@ -1444,10 +1446,7 @@ fn audit_dependabot(dep_text: &str, errs: &mut Vec<String>) {
                                     "dependabot.yml:{line_no}: `groups.<name>.update-types` value `{ut}` is not allowed (allowlist: minor, patch; major rejected)"
                                 ));
                             } else {
-                                upd.group_update_types
-                                    .entry(gname)
-                                    .or_default()
-                                    .push(ut);
+                                upd.group_update_types.entry(gname).or_default().push(ut);
                             }
                             continue;
                         }
@@ -6052,7 +6051,8 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
         ext_errs.is_empty(),
         "extended allowlist dependabot must pass audit: {ext_errs:#?}"
     );
-    let ignore_block = "    ignore:\n      - dependency-name: \"klaw-*\"\n      - dependency-name: \"ksem-*\"\n";
+    let ignore_block =
+        "    ignore:\n      - dependency-name: \"klaw-*\"\n      - dependency-name: \"ksem-*\"\n";
     let allowlist_bad: Vec<(&str, String, &str)> = vec![
         (
             "update-types major",

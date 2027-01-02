@@ -30,7 +30,10 @@ struct Rx {
 const MOK_CHARS: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 
 fn mok_code(ch: char) -> Option<i64> {
-    MOK_CHARS.chars().position(|c| c == ch).map(|i| (i + 1) as i64)
+    MOK_CHARS
+        .chars()
+        .position(|c| c == ch)
+        .map(|i| (i + 1) as i64)
 }
 
 fn moklabel(n: i64) -> String {
@@ -106,11 +109,32 @@ fn strip_parens(s: &str) -> String {
 }
 
 const MARKS_0: &[&str] = &[
-    "대통령령으로", "대통령령이", "대통령령(", "대통령령또는", "대통령령및", "대통령령ㆍ", "대통령령·", "대통령령,",
+    "대통령령으로",
+    "대통령령이",
+    "대통령령(",
+    "대통령령또는",
+    "대통령령및",
+    "대통령령ㆍ",
+    "대통령령·",
+    "대통령령,",
 ];
 const MARKS_1: &[&str] = &[
-    "부령으로", "부령이", "부령(", "부령또는", "부령및", "부령ㆍ", "부령·", "부령,",
-    "총리령으로", "총리령이", "총리령(", "총리령또는", "총리령및", "총리령ㆍ", "총리령·", "총리령,",
+    "부령으로",
+    "부령이",
+    "부령(",
+    "부령또는",
+    "부령및",
+    "부령ㆍ",
+    "부령·",
+    "부령,",
+    "총리령으로",
+    "총리령이",
+    "총리령(",
+    "총리령또는",
+    "총리령및",
+    "총리령ㆍ",
+    "총리령·",
+    "총리령,",
 ];
 
 fn ns(s: &str) -> String {
@@ -118,19 +142,26 @@ fn ns(s: &str) -> String {
 }
 
 fn rank_of(q: &str) -> i64 {
-    if q.starts_with("대통령령") { 0 } else { 1 }
+    if q.starts_with("대통령령") {
+        0
+    } else {
+        1
+    }
 }
 
 fn spelling_key(s: &str) -> String {
-    rxs().spell.replace_all(s, |caps: &regex::Captures| {
-        if caps[0].starts_with("대통령령") {
-            "<대통령령>"
-        } else if caps[0].starts_with("총리령") {
-            "<총리령>"
-        } else {
-            "<부령>"
-        }
-    }).into_owned()
+    rxs()
+        .spell
+        .replace_all(s, |caps: &regex::Captures| {
+            if caps[0].starts_with("대통령령") {
+                "<대통령령>"
+            } else if caps[0].starts_with("총리령") {
+                "<총리령>"
+            } else {
+                "<부령>"
+            }
+        })
+        .into_owned()
 }
 
 fn verdict(rank: i64, phrase: &str, cited: &str, wit: &str) -> &'static str {
@@ -149,13 +180,21 @@ fn verdict(rank: i64, phrase: &str, cited: &str, wit: &str) -> &'static str {
 
 fn artnum(no: &str, branch: &str) -> i64 {
     let n: i64 = no.parse().unwrap_or(0);
-    let b: i64 = if branch.is_empty() { 0 } else { branch.parse().unwrap_or(0) };
+    let b: i64 = if branch.is_empty() {
+        0
+    } else {
+        branch.parse().unwrap_or(0)
+    };
     n * 1000 + b
 }
 
 fn itemlabel(n: i64) -> String {
     let (a, b) = (n.div_euclid(1000), n.rem_euclid(1000));
-    if b != 0 { format!("제{a}호의{b}") } else { format!("제{a}호") }
+    if b != 0 {
+        format!("제{a}호의{b}")
+    } else {
+        format!("제{a}호")
+    }
 }
 
 fn parent_names(name: &str) -> Vec<(&'static str, String)> {
@@ -172,14 +211,22 @@ fn parent_names(name: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64>, excl: Option<&str>) -> String {
+fn art_text(
+    art: &Article,
+    para: Option<i64>,
+    item: Option<i64>,
+    mok: Option<i64>,
+    excl: Option<&str>,
+) -> String {
     let mut out: Vec<&str> = Vec::new();
     if para.is_none() && item.is_none() && mok.is_none() {
         out.push(&art.text);
     }
     for p in &art.paras {
         if let Some(pn) = para {
-            if p.no != pn { continue; }
+            if p.no != pn {
+                continue;
+            }
         }
         if item.is_none() && mok.is_none() {
             out.push(&p.text);
@@ -190,7 +237,9 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
         }
         for it in &p.items {
             if let Some(ino) = item {
-                if it.no != ino { continue; }
+                if it.no != ino {
+                    continue;
+                }
             } else if truthy(&it.deleted) {
                 continue;
             }
@@ -203,7 +252,9 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
             }
             for s in &it.subs {
                 if let Some(mno) = mok {
-                    if s.no != mno { continue; }
+                    if s.no != mno {
+                        continue;
+                    }
                 } else if truthy(&s.deleted) {
                     continue;
                 }
@@ -217,11 +268,15 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, mok: Option<i64
 fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
     let mut out = Vec::new();
     for a in &law.articles {
-        if !law.art_live(a) { continue; }
+        if !law.art_live(a) {
+            continue;
+        }
         let lab = artlabel(a.code);
         out.push((lab.clone(), ns(&a.text), a.code));
         for p in &a.paras {
-            if !law.para_live(a, p) { continue; }
+            if !law.para_live(a, p) {
+                continue;
+            }
             let pl = if p.no != 0 && !p.text.trim().is_empty() {
                 format!("{lab}제{}항", p.no)
             } else {
@@ -229,13 +284,19 @@ fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
             };
             out.push((pl.clone(), ns(&p.text), a.code));
             for it in &p.items {
-                if !law.item_live(a, p, it) { continue; }
+                if !law.item_live(a, p, it) {
+                    continue;
+                }
                 let mut combined = it.text.clone();
                 combined.push(' ');
                 let mut first = true;
                 for s in &it.subs {
-                    if !law.sub_live(a, p, it, s) { continue; }
-                    if !first { combined.push(' '); }
+                    if !law.sub_live(a, p, it, s) {
+                        continue;
+                    }
+                    if !first {
+                        combined.push(' ');
+                    }
                     first = false;
                     combined.push_str(&s.text);
                 }
@@ -247,7 +308,9 @@ fn parent_units(law: &Law) -> Vec<(String, String, i64)> {
 }
 
 fn after_date(v: &Value, date: &str) -> bool {
-    if !valid_ymd8(date) { return false; }
+    if !valid_ymd8(date) {
+        return false;
+    }
     let Some(s) = v.as_str() else { return false };
     let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
     // 없는 날짜(예: 20261301)를 미래 시행으로 읽으면 skew 가 서서
@@ -309,7 +372,12 @@ struct ParentIdx {
 
 /// 부모 법령의 삭제되지 않은 조문 코드를 정렬·중복 제거해 돌려준다 (#70).
 fn live_article_codes(parent: &Law) -> Vec<i64> {
-    let mut codes: Vec<i64> = parent.articles.iter().filter(|a| !truthy(&a.deleted)).map(|a| a.code).collect();
+    let mut codes: Vec<i64> = parent
+        .articles
+        .iter()
+        .filter(|a| !truthy(&a.deleted))
+        .map(|a| a.code)
+        .collect();
     codes.sort_unstable();
     codes.dedup();
     codes
@@ -357,10 +425,20 @@ fn update_last_parent_ref(slice: &str, rx: &Rx, last: &mut Option<ParentRef>) {
                 }
             }
             let which = if pw.as_str() == "법" { "법" } else { "영" };
-            let art = artnum(m.name("pa").unwrap().as_str(), m.name("pab").map_or("", |x| x.as_str()));
+            let art = artnum(
+                m.name("pa").unwrap().as_str(),
+                m.name("pab").map_or("", |x| x.as_str()),
+            );
             let para = m.name("pp").and_then(|x| x.as_str().parse::<i64>().ok());
-            let item = m.name("pi").map(|x| artnum(x.as_str(), m.name("pib").map_or("", |y| y.as_str())));
-            *last = Some(ParentRef { which, art, para, item });
+            let item = m
+                .name("pi")
+                .map(|x| artnum(x.as_str(), m.name("pib").map_or("", |y| y.as_str())));
+            *last = Some(ParentRef {
+                which,
+                art,
+                para,
+                item,
+            });
             continue;
         }
         if m.name("self_art").is_some() {
@@ -489,14 +567,26 @@ fn parse_loc_chain(
                 }
                 Some(p)
             }
-            None => if reset_below_art { None } else { cur_para },
+            None => {
+                if reset_below_art {
+                    None
+                } else {
+                    cur_para
+                }
+            }
         };
         let item = match t_item {
             Some(ino) => {
                 cur_item = Some(ino);
                 Some(ino)
             }
-            None => if reset_below_art || reset_below_para { None } else { cur_item },
+            None => {
+                if reset_below_art || reset_below_para {
+                    None
+                } else {
+                    cur_item
+                }
+            }
         };
         let mok = if reset_below_art || reset_below_para || reset_below_item {
             t_mok
@@ -504,10 +594,19 @@ fn parse_loc_chain(
             t_mok
         };
 
-        groups.push((LocTarget { art, para, item, mok }, range_next));
+        groups.push((
+            LocTarget {
+                art,
+                para,
+                item,
+                mok,
+            },
+            range_next,
+        ));
         if j < toks.len() {
             let between = &chain[toks[j - 1].1..toks[j].0];
-            range_next = between.contains("부터") || between.contains('~') || between.contains('～');
+            range_next =
+                between.contains("부터") || between.contains('~') || between.contains('～');
         }
         i = j;
     }
@@ -517,7 +616,14 @@ fn parse_loc_chain(
     for (idx, &(tgt, is_range)) in groups.iter().enumerate() {
         if is_range && idx > 0 {
             let prev = groups[idx - 1].0;
-            if prev.para.is_none() && tgt.para.is_none() && prev.item.is_none() && tgt.item.is_none() && prev.mok.is_none() && tgt.mok.is_none() && tgt.art > prev.art {
+            if prev.para.is_none()
+                && tgt.para.is_none()
+                && prev.item.is_none()
+                && tgt.item.is_none()
+                && prev.mok.is_none()
+                && tgt.mok.is_none()
+                && tgt.art > prev.art
+            {
                 // 부모 조문 전체를 훑지 않고 정렬된 비삭제 조문 코드 색인에서 (prev.art, tgt.art) 구간만 잘라낸다 (#70).
                 let codes = pidx.live_codes.get_or_init(|| live_article_codes(parent));
                 let lo = codes.partition_point(|&c| c <= prev.art);
@@ -530,32 +636,86 @@ fn parse_loc_chain(
                     *range_capped += 1;
                     if codes.binary_search(&prev.art).is_err() {
                         if let Some(&first) = mids.first() {
-                            push_once(&mut out, &mut seen, LocTarget { art: first, para: None, item: None, mok: None });
+                            push_once(
+                                &mut out,
+                                &mut seen,
+                                LocTarget {
+                                    art: first,
+                                    para: None,
+                                    item: None,
+                                    mok: None,
+                                },
+                            );
                         }
                     }
                     if codes.binary_search(&tgt.art).is_err() {
                         if let Some(&last) = mids.last() {
-                            push_once(&mut out, &mut seen, LocTarget { art: last, para: None, item: None, mok: None });
+                            push_once(
+                                &mut out,
+                                &mut seen,
+                                LocTarget {
+                                    art: last,
+                                    para: None,
+                                    item: None,
+                                    mok: None,
+                                },
+                            );
                         }
                     }
                 } else {
                     for &mid in mids {
-                        push_once(&mut out, &mut seen, LocTarget { art: mid, para: None, item: None, mok: None });
+                        push_once(
+                            &mut out,
+                            &mut seen,
+                            LocTarget {
+                                art: mid,
+                                para: None,
+                                item: None,
+                                mok: None,
+                            },
+                        );
                     }
                 }
-            } else if prev.art == tgt.art && prev.item.is_none() && tgt.item.is_none() && prev.mok.is_none() && tgt.mok.is_none() {
+            } else if prev.art == tgt.art
+                && prev.item.is_none()
+                && tgt.item.is_none()
+                && prev.mok.is_none()
+                && tgt.mok.is_none()
+            {
                 if let (Some(p1), Some(p2)) = (prev.para, tgt.para) {
                     if p2 > p1 && p2 - p1 <= 50 {
                         for mid in (p1 + 1)..p2 {
-                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: Some(mid), item: None, mok: None });
+                            push_once(
+                                &mut out,
+                                &mut seen,
+                                LocTarget {
+                                    art: prev.art,
+                                    para: Some(mid),
+                                    item: None,
+                                    mok: None,
+                                },
+                            );
                         }
                     }
                 }
-            } else if prev.art == tgt.art && prev.para == tgt.para && prev.mok.is_none() && tgt.mok.is_none() {
+            } else if prev.art == tgt.art
+                && prev.para == tgt.para
+                && prev.mok.is_none()
+                && tgt.mok.is_none()
+            {
                 if let (Some(i1), Some(i2)) = (prev.item, tgt.item) {
                     if i1 % 1000 == 0 && i2 % 1000 == 0 && i2 > i1 && (i2 - i1) / 1000 <= 50 {
                         for mid in ((i1 / 1000) + 1)..(i2 / 1000) {
-                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: prev.para, item: Some(mid * 1000), mok: None });
+                            push_once(
+                                &mut out,
+                                &mut seen,
+                                LocTarget {
+                                    art: prev.art,
+                                    para: prev.para,
+                                    item: Some(mid * 1000),
+                                    mok: None,
+                                },
+                            );
                         }
                     }
                 }
@@ -563,7 +723,16 @@ fn parse_loc_chain(
                 if let (Some(m1), Some(m2)) = (prev.mok, tgt.mok) {
                     if m2 > m1 && m2 - m1 <= 28 {
                         for mid in (m1 + 1)..m2 {
-                            push_once(&mut out, &mut seen, LocTarget { art: prev.art, para: prev.para, item: prev.item, mok: Some(mid) });
+                            push_once(
+                                &mut out,
+                                &mut seen,
+                                LocTarget {
+                                    art: prev.art,
+                                    para: prev.para,
+                                    item: prev.item,
+                                    mok: Some(mid),
+                                },
+                            );
                         }
                     }
                 }
@@ -571,7 +740,11 @@ fn parse_loc_chain(
         }
         push_once(&mut out, &mut seen, tgt);
     }
-    if out.is_empty() { None } else { Some(out) }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn format_single_loc(t: LocTarget) -> String {
@@ -640,7 +813,11 @@ struct Ac {
 
 impl Ac {
     fn new(pats: &[&str]) -> Ac {
-        let mut ac = Ac { next: vec![HashMap::new()], fail: vec![0], out: vec![Vec::new()] };
+        let mut ac = Ac {
+            next: vec![HashMap::new()],
+            fail: vec![0],
+            out: vec![Vec::new()],
+        };
         for (pi, p) in pats.iter().enumerate() {
             let mut s = 0usize;
             for ch in p.chars() {
@@ -781,7 +958,9 @@ fn resolve_witnesses<'a>(
         .enumerate()
         .map(|(k, &id)| {
             let (pi, tcode) = (q_pat[k], q_code[k]);
-            let idx = *cache.entry((pi, tcode)).or_insert_with(|| pick_hit_unit(punits, &hits[pi], tcode));
+            let idx = *cache
+                .entry((pi, tcode))
+                .or_insert_with(|| pick_hit_unit(punits, &hits[pi], tcode));
             (id, idx.map(|i| (punits[i].0.clone(), punits[i].1.clone())))
         })
         .collect()
@@ -792,7 +971,9 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(laws.len());
     for (idx, l) in laws.iter().enumerate() {
         let k = l.lname();
-        let keep_existing = by_name.get(&k).is_some_and(|&prev| !laws[prev].is_context() && l.is_context());
+        let keep_existing = by_name
+            .get(&k)
+            .is_some_and(|&prev| !laws[prev].is_context() && l.is_context());
         if !keep_existing {
             by_name.insert(k, idx);
         }
@@ -805,7 +986,11 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
             for (ai, a) in l.articles.iter().enumerate() {
                 art_by_code.entry(a.code).or_insert(ai);
             }
-            ParentIdx { art_by_code, live_codes: OnceLock::new(), units: OnceLock::new() }
+            ParentIdx {
+                art_by_code,
+                live_codes: OnceLock::new(),
+                units: OnceLock::new(),
+            }
         })
         .collect();
 
@@ -819,11 +1004,19 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
             let mut why: BTreeMap<&'static str, i64> = BTreeMap::new();
             let mut range_capped: i64 = 0;
             if dec.is_context() {
-                return LawScan { pending, queries, why };
+                return LawScan {
+                    pending,
+                    queries,
+                    why,
+                };
             }
             let parents = parent_names(&dec.name);
             if parents.is_empty() {
-                return LawScan { pending, queries, why };
+                return LawScan {
+                    pending,
+                    queries,
+                    why,
+                };
             }
             let mut prev_art_code: Option<i64> = None;
             let mut last_parent_ref: Option<ParentRef> = None;
@@ -843,7 +1036,11 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                     if let Some(prev) = text[..start].chars().next_back() {
                         if is_blocked_before(prev) {
                             let step = text[start..].chars().next().map_or(1, |c| c.len_utf8());
-                            update_last_parent_ref(&text[pos..start + step], rx, &mut last_parent_ref);
+                            update_last_parent_ref(
+                                &text[pos..start + step],
+                                rx,
+                                &mut last_parent_ref,
+                            );
                             pos = start + step;
                             continue;
                         }
@@ -856,17 +1053,35 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                             let w = if wm.as_str() == "법" { "법" } else { "영" };
                             (w, m.name("chain_abs").unwrap().as_str(), None)
                         } else if let Some(rl) = m.name("rel_law") {
-                            let w = if rl.as_str().ends_with("법") { "법" } else { "영" };
-                            let Some(ref lr) = last_parent_ref else { continue };
-                            if lr.which != w { continue; }
+                            let w = if rl.as_str().ends_with("법") {
+                                "법"
+                            } else {
+                                "영"
+                            };
+                            let Some(ref lr) = last_parent_ref else {
+                                continue;
+                            };
+                            if lr.which != w {
+                                continue;
+                            }
                             (w, m.name("chain_rl").unwrap().as_str(), Some(lr.clone()))
                         } else {
-                            let Some(ref lr) = last_parent_ref else { continue };
-                            (lr.which, m.name("chain_ro").unwrap().as_str(), Some(lr.clone()))
+                            let Some(ref lr) = last_parent_ref else {
+                                continue;
+                            };
+                            (
+                                lr.which,
+                                m.name("chain_ro").unwrap().as_str(),
+                                Some(lr.clone()),
+                            )
                         };
 
                     let q = m.name("q").unwrap().as_str();
-                    let pn = parents.iter().rev().find(|(k, _)| *k == which).map(|(_, v)| v.as_str());
+                    let pn = parents
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| *k == which)
+                        .map(|(_, v)| v.as_str());
                     let Some(&pidx) = pn.and_then(|name| by_name.get(name)) else {
                         *why.entry("parentMissing").or_insert(0) += 1;
                         continue;
@@ -877,7 +1092,14 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                         continue;
                     }
                     let excl: Option<&str> = m.name("excl").map(|x| x.as_str());
-                    let Some(targets) = parse_loc_chain(chain_str, rx, use_base.as_ref(), parent, &parent_indices[pidx], &mut range_capped) else {
+                    let Some(targets) = parse_loc_chain(
+                        chain_str,
+                        rx,
+                        use_base.as_ref(),
+                        parent,
+                        &parent_indices[pidx],
+                        &mut range_capped,
+                    ) else {
                         continue;
                     };
                     if let Some(last_t) = targets.last() {
@@ -914,7 +1136,9 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                             }
                         }
                         if let Some(ino_t) = t.item {
-                            let its: Vec<_> = a_ref.paras.iter()
+                            let its: Vec<_> = a_ref
+                                .paras
+                                .iter()
                                 .filter(|p| t.para.is_none() || Some(p.no) == t.para)
                                 .flat_map(|p| p.items.iter().filter(|it| it.no == ino_t))
                                 .collect();
@@ -922,25 +1146,34 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                                 first_err.get_or_insert("itemMissing");
                                 continue;
                             }
-                            if its.iter().all(|it| truthy(&it.deleted) || rx.item_del.is_match(&it.text)) {
+                            if its
+                                .iter()
+                                .all(|it| truthy(&it.deleted) || rx.item_del.is_match(&it.text))
+                            {
                                 first_err.get_or_insert("targetDeleted");
                                 continue;
                             }
                             if let Some(mno_t) = t.mok {
-                                let subs: Vec<_> = its.iter()
+                                let subs: Vec<_> = its
+                                    .iter()
                                     .flat_map(|it| it.subs.iter().filter(|s| s.no == mno_t))
                                     .collect();
                                 if subs.is_empty() {
                                     first_err.get_or_insert("mokMissing");
                                     continue;
                                 }
-                                if subs.iter().all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text)) {
+                                if subs
+                                    .iter()
+                                    .all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text))
+                                {
                                     first_err.get_or_insert("targetDeleted");
                                     continue;
                                 }
                             }
                         } else if let Some(mno_t) = t.mok {
-                            let subs: Vec<_> = a_ref.paras.iter()
+                            let subs: Vec<_> = a_ref
+                                .paras
+                                .iter()
                                 .filter(|p| t.para.is_none() || Some(p.no) == t.para)
                                 .flat_map(|p| p.items.iter())
                                 .flat_map(|it| it.subs.iter().filter(|s| s.no == mno_t))
@@ -949,7 +1182,10 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                                 first_err.get_or_insert("mokMissing");
                                 continue;
                             }
-                            if subs.iter().all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text)) {
+                            if subs
+                                .iter()
+                                .all(|s| truthy(&s.deleted) || rx.mok_del.is_match(&s.text))
+                            {
                                 first_err.get_or_insert("targetDeleted");
                                 continue;
                             }
@@ -973,7 +1209,11 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                     let tcode = targets[0].art;
                     let query = if !cited.contains(&phrase) {
                         let qi = queries.len();
-                        queries.push(WitnessQuery { parent: pidx, phrase: phrase.clone(), tcode });
+                        queries.push(WitnessQuery {
+                            parent: pidx,
+                            phrase: phrase.clone(),
+                            tcode,
+                        });
                         Some(qi)
                     } else {
                         None
@@ -1016,7 +1256,11 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
             if range_capped > 0 {
                 *why.entry("articleRangeCapped").or_insert(0) += range_capped;
             }
-            LawScan { pending, queries, why }
+            LawScan {
+                pending,
+                queries,
+                why,
+            }
         })
         .collect();
 
@@ -1041,7 +1285,9 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
     let resolved: Vec<Vec<(usize, Option<(String, String)>)>> = groups
         .into_par_iter()
         .map(|(pidx, ids)| {
-            let punits = parent_indices[pidx].units.get_or_init(|| parent_units(&laws[pidx]));
+            let punits = parent_indices[pidx]
+                .units
+                .get_or_init(|| parent_units(&laws[pidx]));
             resolve_witnesses(punits, &ids, |qi| (q_phrase[qi], q_tcode[qi]))
         })
         .collect();
@@ -1063,7 +1309,8 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                 None => (String::new(), String::new()),
             };
             let v = verdict(p.rank, &p.phrase, &p.cited, &wit);
-            let spelling = v == "drift" && spelling_key(&p.cited).contains(&spelling_key(&p.phrase));
+            let spelling =
+                v == "drift" && spelling_key(&p.cited).contains(&spelling_key(&p.phrase));
             let grade = if v == "exact" || spelling {
                 ""
             } else if v == "noDeleg" && !p.skew {
@@ -1103,7 +1350,9 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
 fn nat_list(s: &str) -> String {
     let mut out = String::from("[");
     for (i, c) in s.chars().enumerate() {
-        if i > 0 { out.push_str(", "); }
+        if i > 0 {
+            out.push_str(", ");
+        }
         out.push_str(&(c as u32).to_string());
     }
     out.push(']');
@@ -1120,7 +1369,10 @@ fn kind_of(v: &str) -> &'static str {
 
 pub fn emit(recs: &[Rec], out: &Path) -> Vec<&'static str> {
     let dpath = out.join("lean").join("KLawC").join("Delegs.lean");
-    let fs: Vec<&Rec> = recs.iter().filter(|r| r.verdict != "exact" && !r.spelling).collect();
+    let fs: Vec<&Rec> = recs
+        .iter()
+        .filter(|r| r.verdict != "exact" && !r.spelling)
+        .collect();
     if fs.is_empty() {
         crate::lean::remove_stale_lean_file_checked(&dpath);
         return vec![];
@@ -1128,22 +1380,48 @@ pub fn emit(recs: &[Rec], out: &Path) -> Vec<&'static str> {
     let mut lines: Vec<String> = vec![
         "import KLawC.Core".into(),
         "".into(),
-        "/-! 하위 법령이 인용한 위임 근거 대조의 발견 (#205). 생성됨: 손으로 고치지 말 것. -/".into(),
+        "/-! 하위 법령이 인용한 위임 근거 대조의 발견 (#205). 생성됨: 손으로 고치지 말 것. -/"
+            .into(),
         "namespace KLawC.Delegs".into(),
         "open KLawC.Deleg".into(),
         "".into(),
     ];
     for (k, r) in fs.iter().enumerate() {
-        let where_s = if r.verdict == "misplaced" { format!(" (증인: {})", r.wit_loc) } else { String::new() };
+        let where_s = if r.verdict == "misplaced" {
+            format!(" (증인: {})", r.wit_loc)
+        } else {
+            String::new()
+        };
         let q80: String = r.quote.chars().take(80).collect();
-        let skew_s = if r.skew { " (시행일이 기준일 뒤)" } else { "" };
+        let skew_s = if r.skew {
+            " (시행일이 기준일 뒤)"
+        } else {
+            ""
+        };
         lines.push(format!(
             "/-- [{}·{}] 「{}」 {}: {} {}에서 \"{}\" → 「{}」{}{} -/",
-            r.grade, kind_of(r.verdict), lean_doc(&r.dec_name), artlabel(r.art),
-            r.which, r.loc, lean_doc(&q80), lean_doc(&r.parent_name), where_s, skew_s
+            r.grade,
+            kind_of(r.verdict),
+            lean_doc(&r.dec_name),
+            artlabel(r.art),
+            r.which,
+            r.loc,
+            lean_doc(&q80),
+            lean_doc(&r.parent_name),
+            where_s,
+            skew_s
         ));
-        lines.push(format!("def d{k} : Item := ⟨{}, {}, {}, {}⟩", r.rank, nat_list(&r.phrase), nat_list(&r.cited), nat_list(&r.wit)));
-        lines.push(format!("theorem v{k} : d{k}.verdict = .{} := by decide +kernel", r.verdict));
+        lines.push(format!(
+            "def d{k} : Item := ⟨{}, {}, {}, {}⟩",
+            r.rank,
+            nat_list(&r.phrase),
+            nat_list(&r.cited),
+            nat_list(&r.wit)
+        ));
+        lines.push(format!(
+            "theorem v{k} : d{k}.verdict = .{} := by decide +kernel",
+            r.verdict
+        ));
         let thm = match r.verdict {
             "misplaced" => "misplaced_sound",
             "drift" => "drift_sound",
@@ -1152,7 +1430,10 @@ pub fn emit(recs: &[Rec], out: &Path) -> Vec<&'static str> {
         lines.push(format!("example := {thm} d{k} v{k}\n"));
     }
     lines.push("end KLawC.Delegs\n".into());
-    write_if_changed(&out.join("lean").join("KLawC").join("Delegs.lean"), &lines.join("\n"));
+    write_if_changed(
+        &out.join("lean").join("KLawC").join("Delegs.lean"),
+        &lines.join("\n"),
+    );
     vec!["KLawC.Delegs"]
 }
 
@@ -1166,8 +1447,12 @@ pub fn summary(recs: &[Rec], why: &BTreeMap<&'static str, i64>) -> String {
             "noDeleg" => no_deleg += 1,
             _ => {}
         }
-        if r.spelling { sp += 1; }
-        if !r.spelling && r.grade == "A" { a += 1; }
+        if r.spelling {
+            sp += 1;
+        }
+        if !r.spelling && r.grade == "A" {
+            a += 1;
+        }
     }
     let tail = if why.is_empty() {
         String::new()
@@ -1182,7 +1467,8 @@ pub fn summary(recs: &[Rec], why: &BTreeMap<&'static str, i64>) -> String {
 }
 
 pub fn write_jsonl(recs: &[Rec], out: &Path) {
-    let mut f = BufWriter::new(File::create(out.join("deleg.jsonl")).expect("deleg.jsonl 을 열지 못함"));
+    let mut f =
+        BufWriter::new(File::create(out.join("deleg.jsonl")).expect("deleg.jsonl 을 열지 못함"));
     let mut line = String::new();
     for r in recs {
         line.clear();
@@ -1203,7 +1489,8 @@ pub fn write_jsonl(recs: &[Rec], out: &Path) {
             ("skew", J::Bool(r.skew)),
             ("grade", J::s(r.grade)),
             ("wit_loc", J::s(&r.wit_loc)),
-        ]).write(&mut line);
+        ])
+        .write(&mut line);
         line.push('\n');
         f.write_all(line.as_bytes()).unwrap();
     }
@@ -1223,8 +1510,12 @@ pub fn run(laws: &[Law], out: &Path, date: &str, no_lean: bool) -> J {
 
 pub fn main(args: &[String]) {
     use crate::cli;
-    let (mut laws_path, mut out, mut date, mut jobs) =
-        (None::<String>, None::<PathBuf>, None::<String>, None::<usize>);
+    let (mut laws_path, mut out, mut date, mut jobs) = (
+        None::<String>,
+        None::<PathBuf>,
+        None::<String>,
+        None::<usize>,
+    );
     let mut no_lean = false;
     let mut no_lean_seen = false;
     let mut i = 0;
@@ -1255,10 +1546,11 @@ pub fn main(args: &[String]) {
     let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     let date = date.unwrap_or_default();
     cli::init_pool(jobs.unwrap_or(0));
-    std::fs::create_dir_all(&out)
-        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
-        .unwrap_or_else(|e| crate::die_msg(&e));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| {
+        crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display()))
+    });
+    let (laws, _input) =
+        crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, &date, no_lean);
     crate::print_summary(&out_j);
 }
@@ -1273,15 +1565,38 @@ mod tests {
         // lean4#929: 없는 날짜가 문자열 비교로 미래 시행(skew)이 되면
         // noDeleg A등급이 M 으로 강등된다.
         let v = |s: &str| Value::String(s.to_string());
-        assert!(after_date(&v("20270101"), "20261229"), "유효한 미래 날짜는 skew");
-        assert!(after_date(&v("2027-01-01"), "20261229"), "구분자 있는 유효 날짜도 skew");
-        assert!(!after_date(&v("20261229"), "20261229"), "기준일 당일은 skew 아님");
-        assert!(!after_date(&v("20260101"), "20261229"), "과거 날짜는 skew 아님");
-        for bad in ["20261301", "20260230", "20270229", "99999999", "00000000", "20260010", "20260100"] {
-            assert!(!after_date(&v(bad), "20261229"), "없는 날짜 {bad} 는 skew 가 아니다");
+        assert!(
+            after_date(&v("20270101"), "20261229"),
+            "유효한 미래 날짜는 skew"
+        );
+        assert!(
+            after_date(&v("2027-01-01"), "20261229"),
+            "구분자 있는 유효 날짜도 skew"
+        );
+        assert!(
+            !after_date(&v("20261229"), "20261229"),
+            "기준일 당일은 skew 아님"
+        );
+        assert!(
+            !after_date(&v("20260101"), "20261229"),
+            "과거 날짜는 skew 아님"
+        );
+        for bad in [
+            "20261301", "20260230", "20270229", "99999999", "00000000", "20260010", "20260100",
+        ] {
+            assert!(
+                !after_date(&v(bad), "20261229"),
+                "없는 날짜 {bad} 는 skew 가 아니다"
+            );
         }
-        assert!(after_date(&v("20280229"), "20261229"), "윤년 2월 29일은 유효한 미래 날짜");
-        assert!(!after_date(&v("20270101"), "20261301"), "기준일 자체가 없는 날짜면 비교하지 않는다");
+        assert!(
+            after_date(&v("20280229"), "20261229"),
+            "윤년 2월 29일은 유효한 미래 날짜"
+        );
+        assert!(
+            !after_date(&v("20270101"), "20261301"),
+            "기준일 자체가 없는 날짜면 비교하지 않는다"
+        );
         assert!(!after_date(&v("20270101"), ""), "기준일 없음은 skew 아님");
     }
 
@@ -1315,7 +1630,11 @@ mod tests {
         let (parent, dec) = pair("20270101");
         let (recs_ok, why_ok) = scan(&[parent, dec], "20261229");
         assert!(recs_ok[0].skew, "유효한 미래 시행일은 skew");
-        assert_eq!(why_ok.get("invalidEffectiveDate"), None, "건너뛴 날짜가 없으면 카운터가 없다: {why_ok:?}");
+        assert_eq!(
+            why_ok.get("invalidEffectiveDate"),
+            None,
+            "건너뛴 날짜가 없으면 카운터가 없다: {why_ok:?}"
+        );
         // 빈 시행일도 건너뜀으로 세지 않는다.
         let (parent, dec) = pair("");
         let (_recs_empty, why_empty) = scan(&[parent, dec], "20261229");
@@ -1323,7 +1642,11 @@ mod tests {
         // 기준일이 달력에 없으면 비교 자체가 없으므로 세지 않는다.
         let (parent, dec) = pair("20261301");
         let (_recs_baddate, why_baddate) = scan(&[parent, dec], "20261301");
-        assert_eq!(why_baddate.get("invalidEffectiveDate"), None, "{why_baddate:?}");
+        assert_eq!(
+            why_baddate.get("invalidEffectiveDate"),
+            None,
+            "{why_baddate:?}"
+        );
 
         // 조문 단위(a_ref.effective): 법령 헤더 시행일은 비어 있고 피인용 조문만 없는 날짜인 경우 (verify#135 nb-1).
         let art_pair = |art_eff: &str| {
@@ -1342,7 +1665,10 @@ mod tests {
         let (p_art_bad, d_art_bad) = art_pair("20261301");
         let (recs_art_bad, why_art_bad) = scan(&[p_art_bad, d_art_bad], "20261229");
         assert_eq!(recs_art_bad.len(), 1);
-        assert!(!recs_art_bad[0].skew, "조문 시행일이 없는 날짜면 skew 가 아니다");
+        assert!(
+            !recs_art_bad[0].skew,
+            "조문 시행일이 없는 날짜면 skew 가 아니다"
+        );
         assert_eq!(
             why_art_bad.get("invalidEffectiveDate"),
             Some(&1),
@@ -1351,7 +1677,11 @@ mod tests {
         let (p_art_ok, d_art_ok) = art_pair("20270101");
         let (recs_art_ok, why_art_ok) = scan(&[p_art_ok, d_art_ok], "20261229");
         assert!(recs_art_ok[0].skew, "유효한 미래 조문 시행일은 skew");
-        assert_eq!(why_art_ok.get("invalidEffectiveDate"), None, "{why_art_ok:?}");
+        assert_eq!(
+            why_art_ok.get("invalidEffectiveDate"),
+            None,
+            "{why_art_ok:?}"
+        );
 
         // #141 NB-2 단위 고정: 한 방출 레코드 안에서 부모 법령과 피인용 조문 시행일이 모두 무효여도 레코드당 1회만 집계된다.
         let p_both_bad = crate::law::law_of(
@@ -1380,9 +1710,19 @@ mod tests {
         );
         // 7자리 구분자 문자열("2026.13.1")은 미집계, 8자리("2026.13.01")는 집계된다.
         let (p_7digit, d_7digit) = pair("2026.13.1");
-        assert_eq!(scan(&[p_7digit, d_7digit], "20261229").1.get("invalidEffectiveDate"), None);
+        assert_eq!(
+            scan(&[p_7digit, d_7digit], "20261229")
+                .1
+                .get("invalidEffectiveDate"),
+            None
+        );
         let (p_8digit, d_8digit) = pair("2026.13.01");
-        assert_eq!(scan(&[p_8digit, d_8digit], "20261229").1.get("invalidEffectiveDate"), Some(&1));
+        assert_eq!(
+            scan(&[p_8digit, d_8digit], "20261229")
+                .1
+                .get("invalidEffectiveDate"),
+            Some(&1)
+        );
     }
     use std::time::Instant;
 
@@ -1431,7 +1771,11 @@ mod tests {
             false,
         );
         let (recs, why) = scan(&[parent_raw, dec_raw, parent_ctx], "");
-        assert_eq!(recs.len(), 1, "trailing context parent skeleton must not shadow raw parent");
+        assert_eq!(
+            recs.len(),
+            1,
+            "trailing context parent skeleton must not shadow raw parent"
+        );
         assert_eq!(recs[0].verdict, "exact");
         assert_eq!(why.get("parentContext"), None);
     }
@@ -1446,7 +1790,10 @@ mod tests {
         std::fs::write(&dpath, "-- stale").unwrap();
         let mods = emit(&[], &dir);
         assert!(mods.is_empty());
-        assert!(!dpath.exists(), "0건 전이 시 기존 Delegs.lean 이 삭제되어야 함");
+        assert!(
+            !dpath.exists(),
+            "0건 전이 시 기존 Delegs.lean 이 삭제되어야 함"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1470,17 +1817,27 @@ mod tests {
                 items: vec![Item {
                     no: 1000,
                     text: "총리령으로 정하는 사항".into(),
-                    subs: vec![Sub { no: 1, text: "부령으로 정하는 세부사항".into(), deleted: Flag(false) }],
+                    subs: vec![Sub {
+                        no: 1,
+                        text: "부령으로 정하는 세부사항".into(),
+                        deleted: Flag(false),
+                    }],
                     deleted: Flag(false),
                 }],
             }],
         };
         let excl_ho = art_text(&art, Some(1), None, None, Some("호"));
         assert!(excl_ho.contains("대통령령으로정한다"));
-        assert!(!excl_ho.contains("총리령"), "각 호 외의 부분은 호 본문을 제외해야 함 (#561)");
+        assert!(
+            !excl_ho.contains("총리령"),
+            "각 호 외의 부분은 호 본문을 제외해야 함 (#561)"
+        );
         let excl_mok = art_text(&art, Some(1), Some(1000), None, Some("목"));
         assert!(excl_mok.contains("총리령으로정하는사항"));
-        assert!(!excl_mok.contains("부령"), "각 목 외의 부분은 목 본문을 제외해야 함 (#561)");
+        assert!(
+            !excl_mok.contains("부령"),
+            "각 목 외의 부분은 목 본문을 제외해야 함 (#561)"
+        );
     }
 
     #[test]
@@ -1520,13 +1877,24 @@ mod tests {
         );
 
         let (recs, why) = scan(&[parent, dec, rule], "");
-        assert_eq!(recs.len(), 5, "목·병렬·범위·상대항 4건 + 총리령↔부령 1건 모두 대조: {why:?}");
+        assert_eq!(
+            recs.len(),
+            5,
+            "목·병렬·범위·상대항 4건 + 총리령↔부령 1건 모두 대조: {why:?}"
+        );
         for r in &recs[..4] {
-            assert_eq!(r.verdict, "exact", "목/병렬/범위/상대항 인용은 exact여야 함: {}", r.loc);
+            assert_eq!(
+                r.verdict, "exact",
+                "목/병렬/범위/상대항 인용은 exact여야 함: {}",
+                r.loc
+            );
         }
         let drift = &recs[4];
         assert_eq!(drift.verdict, "drift");
-        assert!(!drift.spelling, "총리령↔부령 차이는 표기 차이(spelling=true)로 숨겨지면 안 됨");
+        assert!(
+            !drift.spelling,
+            "총리령↔부령 차이는 표기 차이(spelling=true)로 숨겨지면 안 됨"
+        );
         assert_eq!(drift.grade, "M");
     }
 
@@ -1542,10 +1910,15 @@ mod tests {
             let mut best = f64::MAX;
             let mut n_targets = 0usize;
             for _ in 0..5 {
-                let pidx = ParentIdx { art_by_code: HashMap::new(), live_codes: OnceLock::new(), units: OnceLock::new() };
+                let pidx = ParentIdx {
+                    art_by_code: HashMap::new(),
+                    live_codes: OnceLock::new(),
+                    units: OnceLock::new(),
+                };
                 let t0 = Instant::now();
                 let mut capped = 0i64;
-                let out = parse_loc_chain(&chain, rx, None, &parent, &pidx, &mut capped).expect("범위 체인");
+                let out = parse_loc_chain(&chain, rx, None, &parent, &pidx, &mut capped)
+                    .expect("범위 체인");
                 let dt = t0.elapsed().as_secs_f64();
                 assert_eq!(capped, 0, "범위 {ranges}: 상한 이내여야 함");
                 assert_eq!(out.len(), 51 * ranges, "범위마다 양 끝+중간 49개 전개");

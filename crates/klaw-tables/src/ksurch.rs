@@ -27,11 +27,19 @@ fn r_ws() -> &'static Regex {
 }
 fn r_law_rate() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| rx(&format!(r"(?P<base>[^,.]{{0,60}}?)에\s*{FRAC_RX}\s*(?:을|를)\s*곱한\s*금액{NOT_EXCEED}")))
+    R.get_or_init(|| {
+        rx(&format!(
+            r"(?P<base>[^,.]{{0,60}}?)에\s*{FRAC_RX}\s*(?:을|를)\s*곱한\s*금액{NOT_EXCEED}"
+        ))
+    })
 }
 fn r_law_times() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| rx(&format!(r"(?P<base>[^,.]{{0,60}}?)의\s*(?P<k>\d+)\s*배{NOT_EXCEED}")))
+    R.get_or_init(|| {
+        rx(&format!(
+            r"(?P<base>[^,.]{{0,60}}?)의\s*(?P<k>\d+)\s*배{NOT_EXCEED}"
+        ))
+    })
 }
 fn r_law_amt() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -43,7 +51,11 @@ fn r_law_amt() -> &'static Regex {
 }
 fn r_law_base() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| rx(&format!(r"(?P<base>대통령령으로\s*정하는\s*[^,.을를]{{1,40}}?){NOT_EXCEED}")))
+    R.get_or_init(|| {
+        rx(&format!(
+            r"(?P<base>대통령령으로\s*정하는\s*[^,.을를]{{1,40}}?){NOT_EXCEED}"
+        ))
+    })
 }
 fn r_surch() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -83,7 +95,11 @@ fn r_basic_rate() -> &'static Regex {
 }
 fn r_basic_amt() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| rx(&format!(r"(?P<amt>{NUMK})\s*원\s*(?:이내에서|의\s*범위(?:에서|\s*내에서))")))
+    R.get_or_init(|| {
+        rx(&format!(
+            r"(?P<amt>{NUMK})\s*원\s*(?:이내에서|의\s*범위(?:에서|\s*내에서))"
+        ))
+    })
 }
 fn r_stage() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
@@ -128,8 +144,13 @@ fn find_lawrefs(s: &str) -> Vec<(i64, i64)> {
             }
         }
         let a = m[1].parse::<i64>().unwrap_or(0) * 1000
-            + m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
-        let p = m.get(3).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
+            + m.get(2)
+                .and_then(|x| x.as_str().parse::<i64>().ok())
+                .unwrap_or(0);
+        let p = m
+            .get(3)
+            .and_then(|x| x.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
         out.push((a, p));
     }
     out
@@ -145,8 +166,13 @@ fn find_artrefs(s: &str) -> Vec<(i64, i64)> {
             }
         }
         let a = m[1].parse::<i64>().unwrap_or(0) * 1000
-            + m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
-        let p = m.get(3).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
+            + m.get(2)
+                .and_then(|x| x.as_str().parse::<i64>().ok())
+                .unwrap_or(0);
+        let p = m
+            .get(3)
+            .and_then(|x| x.as_str().parse::<i64>().ok())
+            .unwrap_or(0);
         out.push((a, p));
     }
     out
@@ -212,13 +238,21 @@ fn cap_of(s: &str) -> Option<CapSpec> {
     }
     if let Some(m) = r_law_times().captures(s) {
         let k: i64 = m.name("k").unwrap().as_str().parse().ok()?;
-        return Some((true, q_int(BigInt::from(k)), m.name("base").unwrap().as_str().trim().to_string()));
+        return Some((
+            true,
+            q_int(BigInt::from(k)),
+            m.name("base").unwrap().as_str().trim().to_string(),
+        ));
     }
     if let Some(m) = r_law_amt().captures(s) {
         return Some((false, won(m.name("amt").unwrap().as_str())?, String::new()));
     }
     if let Some(m) = r_law_base().captures(s) {
-        return Some((true, Q::one(), m.name("base").unwrap().as_str().trim().to_string()));
+        return Some((
+            true,
+            Q::one(),
+            m.name("base").unwrap().as_str().trim().to_string(),
+        ));
     }
     None
 }
@@ -296,13 +330,19 @@ fn table_rows(text: &str) -> (Vec<String>, String) {
                 &[]
             };
             if let Some(last_c) = cells.last() {
-                if !last_c.trim_matches(|c| c == '─' || c == '━' || c == ' ').is_empty() {
+                if !last_c
+                    .trim_matches(|c| c == '─' || c == '━' || c == ' ')
+                    .is_empty()
+                {
                     let cs = cur.as_mut().unwrap();
                     while cs.len() < cells.len() {
                         cs.push(Vec::new());
                     }
                     for (k, c) in cells.iter().enumerate() {
-                        if !c.trim_matches(|ch| ch == '─' || ch == '━' || ch == ' ').is_empty() {
+                        if !c
+                            .trim_matches(|ch| ch == '─' || ch == '━' || ch == ' ')
+                            .is_empty()
+                        {
                             cs[k].push(c.trim().to_string());
                         }
                     }
@@ -486,7 +526,9 @@ fn decree_clamp(t: &str, cap: Option<&CapSpec>) -> Option<String> {
                 let tm = r_times.captures(seg);
                 if let Some(last_w) = words.last() {
                     if seg.contains(last_w)
-                        && tm.map_or(true, |c| q_int(BigInt::from(c[1].parse::<i64>().unwrap_or(0))) == *cap_v)
+                        && tm.map_or(true, |c| {
+                            q_int(BigInt::from(c[1].parse::<i64>().unwrap_or(0))) == *cap_v
+                        })
                     {
                         return Some(seg.to_string());
                     }
@@ -570,7 +612,9 @@ fn gosi_link(gosi: &Law, by_name: &HashMap<String, &Law>) -> Option<(String, i64
     let name = format!("{} 시행령", fold_dots(&m[1]).trim());
     if by_name.contains_key(&name) {
         let code = m[2].parse::<i64>().unwrap_or(0) * 1000
-            + m.get(3).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
+            + m.get(3)
+                .and_then(|x| x.as_str().parse::<i64>().ok())
+                .unwrap_or(0);
         Some((name, code))
     } else {
         None
@@ -597,7 +641,10 @@ fn contains_annex_lab(t: &str, lab: &str) -> bool {
             if c.is_ascii_digit() {
                 true
             } else if c == '의' {
-                rest['의'.len_utf8()..].chars().next().map_or(false, |d| d.is_ascii_digit())
+                rest['의'.len_utf8()..]
+                    .chars()
+                    .next()
+                    .map_or(false, |d| d.is_ascii_digit())
             } else {
                 false
             }
@@ -652,7 +699,11 @@ fn witness(it: &Item) -> Option<Wit> {
     let cap = &it.cap;
     let Some(rho) = &it.basic else {
         let b = BigInt::one();
-        let lim = if it.cap_rel { cap * q_int(b.clone()) } else { cap.clone() };
+        let lim = if it.cap_rel {
+            cap * q_int(b.clone())
+        } else {
+            cap.clone()
+        };
         let mut v0 = lim.to_integer() + BigInt::one();
         let mut vs: Vec<Q> = Vec::new();
         let mut v = q_int(v0.clone());
@@ -663,7 +714,10 @@ fn witness(it: &Item) -> Option<Wit> {
         let dens: Vec<BigInt> = vs.iter().map(|x| x.denom().clone()).collect();
         let k = lcm_all(&dens);
         v0 *= &k;
-        let vs_i: Vec<BigInt> = vs.into_iter().map(|x| (x * q_int(k.clone())).to_integer()).collect();
+        let vs_i: Vec<BigInt> = vs
+            .into_iter()
+            .map(|x| (x * q_int(k.clone())).to_integer())
+            .collect();
         return Some(Wit { b, v0, vs: vs_i });
     };
     let mult: Vec<Q> = it.ups.iter().map(|u| Q::one() + u).collect();
@@ -681,7 +735,11 @@ fn witness(it: &Item) -> Option<Wit> {
     } else {
         BigInt::one()
     };
-    let mut vals: Vec<Q> = vec![if it.basic_rel { rho * q_int(b.clone()) } else { rho.clone() }];
+    let mut vals: Vec<Q> = vec![if it.basic_rel {
+        rho * q_int(b.clone())
+    } else {
+        rho.clone()
+    }];
     for x in &mult {
         let nxt = vals.last().unwrap() * x;
         vals.push(nxt);
@@ -707,10 +765,17 @@ fn witness(it: &Item) -> Option<Wit> {
     })
 }
 
-fn readings(ups: &[(Q, &'static str)], gclamp: Option<&'static str>) -> Vec<(String, Vec<Q>, bool)> {
+fn readings(
+    ups: &[(Q, &'static str)],
+    gclamp: Option<&'static str>,
+) -> Vec<(String, Vec<Q>, bool)> {
     let has_adj = ups.iter().any(|(_, k)| *k == "adj");
     let adj_opts: &[bool] = if has_adj { &[true, false] } else { &[true] };
-    let sum_opts: &[bool] = if gclamp == Some("sum") { &[true, false] } else { &[true] };
+    let sum_opts: &[bool] = if gclamp == Some("sum") {
+        &[true, false]
+    } else {
+        &[true]
+    };
     let mut out = Vec::new();
     for &adj_up in adj_opts {
         for &sum_one in sum_opts {
@@ -813,7 +878,8 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                 a.kind == 1
                     && a.title.contains("과징금")
                     && !a.text.is_empty()
-                    && r_stage().is_match(&a.text.chars().filter(|&c| !is_space(c)).collect::<String>())
+                    && r_stage()
+                        .is_match(&a.text.chars().filter(|&c| !is_space(c)).collect::<String>())
             })
             .collect();
         if staged.is_empty() {
@@ -843,7 +909,9 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
             }
             let mine: BTreeMap<(i64, i64), &LawCap> = caps
                 .iter()
-                .filter(|(&(k0, _), v)| cited.contains(&k0) || v.viol.iter().any(|x| per.contains_key(x)))
+                .filter(|(&(k0, _), v)| {
+                    cited.contains(&k0) || v.viol.iter().any(|x| per.contains_key(x))
+                })
                 .map(|(&k, v)| (k, v))
                 .collect();
             if mine.is_empty() {
@@ -855,9 +923,15 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                 continue;
             };
             let (ups, flags) = stages(&t);
-            let gl = gosis.get(&(fold_dots(&dec.name), code)).cloned().unwrap_or_default();
-            let (mut gkind, mut gtext, mut gname): (Option<&'static str>, Option<String>, Option<String>) =
-                (None, None, None);
+            let gl = gosis
+                .get(&(fold_dots(&dec.name), code))
+                .cloned()
+                .unwrap_or_default();
+            let (mut gkind, mut gtext, mut gname): (
+                Option<&'static str>,
+                Option<String>,
+                Option<String>,
+            ) = (None, None, None);
             for g in &gl {
                 let (gk, gt) = gosi_clamp(g);
                 if gk.is_some() {
@@ -893,7 +967,9 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                     .unwrap_or((None, None));
                 if rows.is_empty() && uniq_arts.len() == 1 {
                     prate = mr_g.as_ref().and_then(|m| frac(&m[1], &m[2]));
-                    pamt = ma_g.as_ref().and_then(|m| won(m.name("amt").unwrap().as_str()));
+                    pamt = ma_g
+                        .as_ref()
+                        .and_then(|m| won(m.name("amt").unwrap().as_str()));
                 }
                 let dclamp = decree_clamp(&t, Some(&c.main));
                 let mut variants: Vec<(&str, Option<Q>, bool, bool, Q)> = vec![(
@@ -943,13 +1019,14 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                             ups: us,
                             clamp: dclamp.is_some() || g,
                         };
-                        let mut layer: Option<&'static str> = if dclamp.is_some() || (!g && closed_by_stages(&it)) {
-                            Some("decree")
-                        } else if g {
-                            Some("gosi")
-                        } else {
-                            None
-                        };
+                        let mut layer: Option<&'static str> =
+                            if dclamp.is_some() || (!g && closed_by_stages(&it)) {
+                                Some("decree")
+                            } else if g {
+                                Some("gosi")
+                            } else {
+                                None
+                            };
                         if closed_by_stages(&it) {
                             layer = Some("decree");
                         }
@@ -974,7 +1051,10 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                             has_wit_key,
                         });
                     }
-                    let all_decree = rec.readings.iter().all(|r| r.closed.as_deref() == Some("decree"));
+                    let all_decree = rec
+                        .readings
+                        .iter()
+                        .all(|r| r.closed.as_deref() == Some("decree"));
                     let all_shut = rec
                         .readings
                         .iter()
@@ -1024,7 +1104,13 @@ fn q_pair_j(q: &Q) -> J {
 
 fn item_j(it: &Item) -> J {
     J::Obj(vec![
-        ("basic", match &it.basic { Some(q) => q_pair_j(q), None => J::Null }),
+        (
+            "basic",
+            match &it.basic {
+                Some(q) => q_pair_j(q),
+                None => J::Null,
+            },
+        ),
         ("basicRel", J::Bool(it.basic_rel)),
         ("cap", q_pair_j(&it.cap)),
         ("capRel", J::Bool(it.cap_rel)),
@@ -1037,14 +1123,23 @@ fn reading_j(r: &ReadingRec) -> J {
     let mut fs = vec![
         ("reading", J::Str(r.reading.clone())),
         ("item", item_j(&r.item)),
-        ("closed", match &r.closed { Some(s) => J::Str(s.clone()), None => J::Null }),
+        (
+            "closed",
+            match &r.closed {
+                Some(s) => J::Str(s.clone()),
+                None => J::Null,
+            },
+        ),
     ];
     if r.has_wit_key {
         let wj = match &r.wit {
             Some(w) => J::Obj(vec![
                 ("b", J::Int(w.b.clone())),
                 ("v0", J::Int(w.v0.clone())),
-                ("vs", J::Arr(w.vs.iter().map(|x| J::Int(x.clone())).collect())),
+                (
+                    "vs",
+                    J::Arr(w.vs.iter().map(|x| J::Int(x.clone())).collect()),
+                ),
             ]),
             None => J::Null,
         };
@@ -1064,13 +1159,43 @@ fn chain_j(c: &ChainRec) -> J {
         ("dec_name", J::Str(c.dec_name.clone())),
         ("annex", J::I(c.annex)),
         ("annex_title", J::Str(c.annex_title.clone())),
-        ("gosi", match &c.gosi { Some(s) => J::Str(s.clone()), None => J::Null }),
-        ("decree_clamp", match &c.decree_clamp { Some(s) => J::Str(s.clone()), None => J::Null }),
-        ("gosi_clamp", match &c.gosi_clamp { Some(s) => J::Str(s.clone()), None => J::Null }),
-        ("gosi_clamp_kind", match &c.gosi_clamp_kind { Some(s) => J::Str(s.clone()), None => J::Null }),
-        ("flags", J::Arr(c.flags.iter().map(|s| J::Str(s.clone())).collect())),
+        (
+            "gosi",
+            match &c.gosi {
+                Some(s) => J::Str(s.clone()),
+                None => J::Null,
+            },
+        ),
+        (
+            "decree_clamp",
+            match &c.decree_clamp {
+                Some(s) => J::Str(s.clone()),
+                None => J::Null,
+            },
+        ),
+        (
+            "gosi_clamp",
+            match &c.gosi_clamp {
+                Some(s) => J::Str(s.clone()),
+                None => J::Null,
+            },
+        ),
+        (
+            "gosi_clamp_kind",
+            match &c.gosi_clamp_kind {
+                Some(s) => J::Str(s.clone()),
+                None => J::Null,
+            },
+        ),
+        (
+            "flags",
+            J::Arr(c.flags.iter().map(|s| J::Str(s.clone())).collect()),
+        ),
         ("law_text", J::Str(c.law_text.clone())),
-        ("readings", J::Arr(c.readings.iter().map(reading_j).collect())),
+        (
+            "readings",
+            J::Arr(c.readings.iter().map(reading_j).collect()),
+        ),
         ("status", J::Str(c.status.clone())),
     ])
 }
@@ -1138,10 +1263,17 @@ fn emit(chains: &[ChainRec], out: &Path) -> Vec<String> {
                 "theorem s{k}_{j}_within : ∀ b v₀ vs, basicOk s{k}_{j} b v₀ = true → path s{k}_{j}.ups v₀ vs = true → within s{k}_{j} b (last v₀ vs) = true :=\n  stages_within s{k}_{j} (by decide +kernel)"
             ));
         } else if r.item.clamp {
-            lines.push(format!("theorem s{k}_{j}_ok : s{k}_{j}.ok = true := by decide +kernel"));
+            lines.push(format!(
+                "theorem s{k}_{j}_ok : s{k}_{j}.ok = true := by decide +kernel"
+            ));
         } else if let Some(w) = &r.wit {
             let vs: Vec<String> = w.vs.iter().map(|x| x.to_string()).collect();
-            lines.push(format!("def w{k}_{j} : Wit := ⟨{}, {}, [{}]⟩", w.b, w.v0, vs.join(", ")));
+            lines.push(format!(
+                "def w{k}_{j} : Wit := ⟨{}, {}, [{}]⟩",
+                w.b,
+                w.v0,
+                vs.join(", ")
+            ));
             let layer_s = if c.gosi.is_some() { "·고시" } else { "" };
             lines.push(format!(
                 "/-- [surchargeChainOpen] 시행령{layer_s}의 단계를 지키면서 법률 상한을 넘는 궤적. -/"
@@ -1153,18 +1285,24 @@ fn emit(chains: &[ChainRec], out: &Path) -> Vec<String> {
         lines.push("".into());
     }
     lines.push("end KLawC.Surcharges\n".into());
-    write_if_changed(&out.join("lean").join("KLawC").join("Surcharges.lean"), &lines.join("\n"));
+    write_if_changed(
+        &out.join("lean").join("KLawC").join("Surcharges.lean"),
+        &lines.join("\n"),
+    );
     vec!["KLawC.Surcharges".into()]
 }
 
 pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> Result<J, String> {
     let (chains, st) = scan(laws);
-    let fh = File::create(out.join("surcharges.jsonl")).map_err(|e| format!("surcharges.jsonl 쓰기 실패: {e}"))?;
+    let fh = File::create(out.join("surcharges.jsonl"))
+        .map_err(|e| format!("surcharges.jsonl 쓰기 실패: {e}"))?;
     let mut w = BufWriter::new(fh);
     for c in &chains {
-        writeln!(w, "{}", chain_j(c).dumps()).map_err(|e| format!("surcharges.jsonl 쓰기 실패: {e}"))?;
+        writeln!(w, "{}", chain_j(c).dumps())
+            .map_err(|e| format!("surcharges.jsonl 쓰기 실패: {e}"))?;
     }
-    w.flush().map_err(|e| format!("surcharges.jsonl flush 실패: {e}"))?;
+    w.flush()
+        .map_err(|e| format!("surcharges.jsonl flush 실패: {e}"))?;
     let mods = if no_lean { vec![] } else { emit(&chains, out) };
     let mut scnt: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &chains {
@@ -1220,10 +1358,11 @@ pub fn main(args: &[String]) {
     let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
     cli::init_pool(jobs.unwrap_or(0));
-    std::fs::create_dir_all(&out)
-        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
-        .unwrap_or_else(|e| crate::die_msg(&e));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| {
+        crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display()))
+    });
+    let (laws, _input) =
+        crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| crate::die_msg(&e));
     match run(&laws, &out, no_lean) {
         Ok(res) => crate::print_summary(&res),
         Err(e) => crate::die_msg(&e),
@@ -1236,7 +1375,10 @@ mod tests {
 
     #[test]
     fn won_returns_none_instead_of_zero_on_parse_failure() {
-        assert!(won("알수없는금액").is_none(), "파싱 실패 시 0원 침묵 폴백 금지 (#542)");
+        assert!(
+            won("알수없는금액").is_none(),
+            "파싱 실패 시 0원 침묵 폴백 금지 (#542)"
+        );
         assert!(won("").is_none());
         assert_eq!(won("1억"), Some(q_int(BigInt::from(100_000_000i64))));
     }
@@ -1258,7 +1400,10 @@ mod tests {
         let line = r#"{"id":"G1","name":"시험고시","kind":"고시","effective":"20260101","articles":[{"code":1000,"title":"목적","text":"제1조(목적) 시험한다.","paras":[]}],"annexes":[{"kind":1,"code":1000,"title":"별표 1","text":"「시험법」 같은 법 시행령 별표 1을 따른다."}]}"#;
         let g = crate::law::law_of(line, false);
         let full = gosi_text(&g, None);
-        assert!(full.contains("별표 1을 따른다"), "별표 본문이 빠졌다: {full}");
+        assert!(
+            full.contains("별표 1을 따른다"),
+            "별표 본문이 빠졌다: {full}"
+        );
         assert!(full.contains("제1조(목적)"), "조 제목이 빠졌다: {full}");
 
         // limit_chars 는 어느 입력에서도 앞 n글자만 남긴다.

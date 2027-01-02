@@ -192,10 +192,7 @@ fn bad_comma_in_tax_table_rows_is_failed_row_not_fatal() {
         .lines()
         .filter(|l| l.contains("잘못된 숫자 표기를 건너뜁니다"))
         .count();
-    assert_eq!(
-        warn_lines, 2,
-        "경고도 표기당 한 번씩(2줄)만 나와야 함: {e}"
-    );
+    assert_eq!(warn_lines, 2, "경고도 표기당 한 번씩(2줄)만 나와야 함: {e}");
     let tables: Vec<Value> = fs::read_to_string(d.path("out/brackets.jsonl"))
         .expect("brackets.jsonl")
         .lines()
@@ -229,10 +226,7 @@ fn krw_stays_strict_and_range_formula_boundaries_downgrade() {
     assert_eq!(one_probe("krw", json!(["1,0000"])), "\"ValueError\"");
     assert_eq!(one_probe("krw", json!(["10,000"])), "10000");
     // 구간·수식 경계에서는 전체 오류가 아니라 읽지 못한 항목으로 강등한다.
-    assert_eq!(
-        one_probe("parse_range", json!(["1,0000만원 이하"])),
-        "null"
-    );
+    assert_eq!(one_probe("parse_range", json!(["1,0000만원 이하"])), "null");
     assert_eq!(
         one_probe(
             "parse_formula",
@@ -241,11 +235,8 @@ fn krw_stays_strict_and_range_formula_boundaries_downgrade() {
         "\"badNumber\""
     );
     // Positive 대조: 정상 표기는 그대로 읽힌다.
-    let got: Value = serde_json::from_str(&one_probe(
-        "parse_range",
-        json!(["1,000만원 이하"]),
-    ))
-    .expect("parse_range JSON");
+    let got: Value = serde_json::from_str(&one_probe("parse_range", json!(["1,000만원 이하"])))
+        .expect("parse_range JSON");
     assert_eq!(got["hi"], 10_000_000, "{got}");
 }
 
@@ -430,9 +421,7 @@ fn bad_comma_in_item_table_rows_is_counted_once_and_neighbour_kept() {
     assert_eq!(tables.len(), 1, "호 나열 표가 남아야 함: {tables:?}");
     let failed = tables[0]["failed"].as_array().expect("failed");
     assert!(
-        failed
-            .iter()
-            .any(|f| f["reason"] == "noMoneyRange"),
+        failed.iter().any(|f| f["reason"] == "noMoneyRange"),
         "잘못된 구간 호가 failed 에 남아야 함: {failed:?}"
     );
     let rows = tables[0]["rows"].as_array().expect("rows");
@@ -445,14 +434,12 @@ fn bad_comma_in_item_table_rows_is_counted_once_and_neighbour_kept() {
         .find(|r| r["formula_text"] == "1,0000분의 20")
         .expect("잘못된 비율 수식 행");
     assert!(
-        !bad_formula["rate"]
-            .as_str()
-            .unwrap_or("")
-            .contains("10000"),
+        !bad_formula["rate"].as_str().unwrap_or("").contains("10000"),
         "1,0000분의 20 을 1/10000 로 만들면 안 됨: {bad_formula}"
     );
     assert_eq!(
-        bad_formula["num"], json!(0),
+        bad_formula["num"],
+        json!(0),
         "잘못된 비율 수식은 값을 만들지 않아야 함: {bad_formula}"
     );
     assert_eq!(bad_formula["den"], json!(1), "{bad_formula}");
@@ -519,8 +506,20 @@ fn all_cache_cold_warm_selective_keep_bad_numbers_zero_diff() {
     let cache = d.s("cache");
 
     // 1) 비캐시 기준 실행
-    let o_ref = cmd(&["all", "--laws", &laws, "--out", &d.s("out_ref"), "--no-lean"]);
-    assert_eq!(o_ref.status.code(), Some(0), "비캐시 all 실패: {}", err(&o_ref));
+    let o_ref = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_ref"),
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_ref.status.code(),
+        Some(0),
+        "비캐시 all 실패: {}",
+        err(&o_ref)
+    );
     let s_ref = summary(&o_ref);
     assert_eq!(
         s_ref["run"]["tax"]["bad_numbers"].as_i64(),
@@ -530,18 +529,60 @@ fn all_cache_cold_warm_selective_keep_bad_numbers_zero_diff() {
     let tree_ref = tree_bytes(&d.path("out_ref"));
 
     // 2) 콜드 캐시 실행: 비캐시와 0-Diff
-    let o_cold = cmd(&["all", "--laws", &laws, "--out", &d.s("out_cold"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_cold.status.code(), Some(0), "콜드 all 실패: {}", err(&o_cold));
+    let o_cold = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_cold"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_cold.status.code(),
+        Some(0),
+        "콜드 all 실패: {}",
+        err(&o_cold)
+    );
     assert_eq!(summary(&o_cold), s_ref, "콜드 캐시 요약이 비캐시와 달라짐");
-    assert_eq!(tree_bytes(&d.path("out_cold")), tree_ref, "콜드 캐시 산출물이 비캐시와 달라짐");
-    assert_eq!(summary(&o_cold)["run"]["tax"]["bad_numbers"].as_i64(), Some(3));
+    assert_eq!(
+        tree_bytes(&d.path("out_cold")),
+        tree_ref,
+        "콜드 캐시 산출물이 비캐시와 달라짐"
+    );
+    assert_eq!(
+        summary(&o_cold)["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(3)
+    );
 
     // 3) 웜 캐시 실행: 0-Diff
-    let o_warm = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_warm.status.code(), Some(0), "웜 all 실패: {}", err(&o_warm));
+    let o_warm = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_warm"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_warm.status.code(),
+        Some(0),
+        "웜 all 실패: {}",
+        err(&o_warm)
+    );
     assert_eq!(summary(&o_warm), s_ref, "웜 캐시 요약이 비캐시와 달라짐");
-    assert_eq!(tree_bytes(&d.path("out_warm")), tree_ref, "웜 캐시 산출물이 비캐시와 달라짐");
-    assert_eq!(summary(&o_warm)["run"]["tax"]["bad_numbers"].as_i64(), Some(3));
+    assert_eq!(
+        tree_bytes(&d.path("out_warm")),
+        tree_ref,
+        "웜 캐시 산출물이 비캐시와 달라짐"
+    );
+    assert_eq!(
+        summary(&o_warm)["run"]["tax"]["bad_numbers"].as_i64(),
+        Some(3)
+    );
 
     // 4) 선택 실행: ktax 팩만 지워 ktax 서브패스만 미스로 만든다(kmirror 팩은 히트).
     //    ktax 패에 bad_numbers 0 이 기록되면 요약이 0 으로 떨어지고 다음 웜 실행도 0 이 된다.
@@ -555,17 +596,44 @@ fn all_cache_cold_warm_selective_keep_bad_numbers_zero_diff() {
         }
     }
     assert_eq!(removed, 1, "ktax 캐시 팩 하나를 지워야 함");
-    let o_sel = cmd(&["all", "--laws", &laws, "--out", &d.s("out_sel"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_sel.status.code(), Some(0), "선택 all 실패: {}", err(&o_sel));
-    assert_eq!(summary(&o_sel), s_ref, "ktax 단독 재실행 요약이 비캐시와 달라짐");
+    let o_sel = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_sel"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_sel.status.code(),
+        Some(0),
+        "선택 all 실패: {}",
+        err(&o_sel)
+    );
+    assert_eq!(
+        summary(&o_sel),
+        s_ref,
+        "ktax 단독 재실행 요약이 비캐시와 달라짐"
+    );
     assert_eq!(
         summary(&o_sel)["run"]["tax"]["bad_numbers"].as_i64(),
         Some(3),
         "선택 실행에서 bad_numbers 가 0 으로 떨어짐: {}",
         summary(&o_sel)
     );
-    assert_eq!(warn_lines(&o_sel), 3, "선택 실행에서 본문·표 경고 3줄이 나와야 함: {}", err(&o_sel));
-    assert_eq!(tree_bytes(&d.path("out_sel")), tree_ref, "선택 실행 산출물이 비캐시와 달라짐");
+    assert_eq!(
+        warn_lines(&o_sel),
+        3,
+        "선택 실행에서 본문·표 경고 3줄이 나와야 함: {}",
+        err(&o_sel)
+    );
+    assert_eq!(
+        tree_bytes(&d.path("out_sel")),
+        tree_ref,
+        "선택 실행 산출물이 비캐시와 달라짐"
+    );
     let ktax_after = fs::read_dir(&tdir)
         .expect("tables_v1")
         .flatten()
@@ -577,9 +645,27 @@ fn all_cache_cold_warm_selective_keep_bad_numbers_zero_diff() {
     assert_eq!(ktax_after, 1, "선택 실행이 ktax 캐시 팩을 다시 썼어야 함");
 
     // 5) 선택 실행 이후 웜 실행: 다시 쓴 ktax 팩이 3 을 담고 있어야 0-Diff 가 유지된다.
-    let o_warm2 = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm2"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_warm2.status.code(), Some(0), "선택 후 웜 all 실패: {}", err(&o_warm2));
-    assert_eq!(summary(&o_warm2), s_ref, "선택 실행 뒤 웜 요약이 비캐시와 달라짐(ktax 팩 오염)");
+    let o_warm2 = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_warm2"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_warm2.status.code(),
+        Some(0),
+        "선택 후 웜 all 실패: {}",
+        err(&o_warm2)
+    );
+    assert_eq!(
+        summary(&o_warm2),
+        s_ref,
+        "선택 실행 뒤 웜 요약이 비캐시와 달라짐(ktax 팩 오염)"
+    );
     assert_eq!(
         summary(&o_warm2)["run"]["tax"]["bad_numbers"].as_i64(),
         Some(3),
@@ -609,8 +695,20 @@ fn all_amendment_bad_numbers_go_to_amend_summary_and_cache_zero_diff() {
     let laws = d.write("laws.jsonl", &format!("{law}\n"));
     let cache = d.s("cache");
 
-    let o_ref = cmd(&["all", "--laws", &laws, "--out", &d.s("out_ref"), "--no-lean"]);
-    assert_eq!(o_ref.status.code(), Some(0), "비캐시 all 실패: {}", err(&o_ref));
+    let o_ref = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_ref"),
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_ref.status.code(),
+        Some(0),
+        "비캐시 all 실패: {}",
+        err(&o_ref)
+    );
     let s_ref = summary(&o_ref);
     assert_eq!(
         s_ref["run"]["tax"]["bad_numbers"].as_i64(),
@@ -622,18 +720,62 @@ fn all_amendment_bad_numbers_go_to_amend_summary_and_cache_zero_diff() {
         Some(2),
         "개정문 잘못된 표기 2건이 amend.bad_numbers 로 나와야 함: {s_ref}"
     );
-    assert!(err(&o_ref).contains("31,0000"), "본문·개정문 경고가 없음: {}", err(&o_ref));
-    assert!(err(&o_ref).contains("1,0000"), "개정문 비율 경고가 없음: {}", err(&o_ref));
+    assert!(
+        err(&o_ref).contains("31,0000"),
+        "본문·개정문 경고가 없음: {}",
+        err(&o_ref)
+    );
+    assert!(
+        err(&o_ref).contains("1,0000"),
+        "개정문 비율 경고가 없음: {}",
+        err(&o_ref)
+    );
     let tree_ref = tree_bytes(&d.path("out_ref"));
 
-    let o_cold = cmd(&["all", "--laws", &laws, "--out", &d.s("out_cold"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_cold.status.code(), Some(0), "콜드 all 실패: {}", err(&o_cold));
-    assert_eq!(summary(&o_cold), s_ref, "콜드 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)");
+    let o_cold = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_cold"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_cold.status.code(),
+        Some(0),
+        "콜드 all 실패: {}",
+        err(&o_cold)
+    );
+    assert_eq!(
+        summary(&o_cold),
+        s_ref,
+        "콜드 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)"
+    );
     assert_eq!(tree_bytes(&d.path("out_cold")), tree_ref);
 
-    let o_warm = cmd(&["all", "--laws", &laws, "--out", &d.s("out_warm"), "--cache-dir", &cache, "--no-lean"]);
-    assert_eq!(o_warm.status.code(), Some(0), "웜 all 실패: {}", err(&o_warm));
-    assert_eq!(summary(&o_warm), s_ref, "웜 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)");
+    let o_warm = cmd(&[
+        "all",
+        "--laws",
+        &laws,
+        "--out",
+        &d.s("out_warm"),
+        "--cache-dir",
+        &cache,
+        "--no-lean",
+    ]);
+    assert_eq!(
+        o_warm.status.code(),
+        Some(0),
+        "웜 all 실패: {}",
+        err(&o_warm)
+    );
+    assert_eq!(
+        summary(&o_warm),
+        s_ref,
+        "웜 캐시 요약이 비캐시와 달라짐(amend.bad_numbers 포함)"
+    );
     assert_eq!(
         summary(&o_warm)["amend"]["bad_numbers"].as_i64(),
         Some(2),

@@ -15,8 +15,8 @@ use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
     compact_law, detc_bytes_tracked, detc_file, dup_key, expc_bytes_tracked, expc_file, glob_xml,
     jun_nodes, parse_basis_date, parse_date_arg, prec_bytes_tracked, prec_file, CachedLaw, Checker,
-    DelegOutcome, DetcFileOut, DetcWitness, ExpcFileOut, ExpcWitness, Law, LawIn,
-    MAX_XML_INPUT_BYTES, PrecFileOut, PrecWitness, Wrapped,
+    DelegOutcome, DetcFileOut, DetcWitness, ExpcFileOut, ExpcWitness, Law, LawIn, PrecFileOut,
+    PrecWitness, Wrapped, MAX_XML_INPUT_BYTES,
 };
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
@@ -103,7 +103,9 @@ fn read_opt(
                 .to_str()
                 .ok_or_else(|| format!("{name} 값이 UTF-8 이 아니다"))?;
             if s.starts_with("--") {
-                return Err(format!("{name} 에 값이 없다(다음 옵션을 값으로 먹지 않는다): {s}"));
+                return Err(format!(
+                    "{name} 에 값이 없다(다음 옵션을 값으로 먹지 않는다): {s}"
+                ));
             }
             let s = s.to_string();
             it.next();
@@ -148,7 +150,9 @@ fn parse_args() -> R<Args> {
     let mut seen: HashSet<&'static str> = HashSet::new();
     let once = |k: &'static str, seen: &mut HashSet<&'static str>| -> R<()> {
         if !seen.insert(k) {
-            return Err(format!("{k} 를 두 번 주었다(먼저 준 값을 조용히 버리지 않는다)"));
+            return Err(format!(
+                "{k} 를 두 번 주었다(먼저 준 값을 조용히 버리지 않는다)"
+            ));
         }
         Ok(())
     };
@@ -654,7 +658,9 @@ struct ExpcEmittedKey {
 }
 
 fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
-    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let Ok(rd) = fs::read_dir(cache_root) else {
+        return;
+    };
     let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -673,7 +679,10 @@ fn gc_check_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
     entries.sort_by(|a, b| {
         let a_cur = a.1 == current_name;
         let b_cur = b.1 == current_name;
-        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+        b_cur
+            .cmp(&a_cur)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
     });
     for (_, _, path) in entries.into_iter().skip(keep) {
         let _ = fs::remove_dir_all(path);
@@ -888,7 +897,9 @@ fn open_regular_cache_file(path: &Path) -> Option<(File, fs::Metadata)> {
 /// 임시 팩을 잠금 아래에서 원자 발행한다. 잠금 획득에 실패하면 발행하지 않는다(fail-closed).
 /// 캐시 기록 실패는 재계산으로 흡수되므로 정확성에는 영향이 없다.
 fn publish_cache_file(tmp: &Path, dst: &Path) -> bool {
-    let Some(parent) = dst.parent() else { return false };
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
     let Some(_guard) = acquire_cache_repair_lock(parent) else {
         return false;
     };
@@ -966,7 +977,6 @@ fn detc_cache_path(detc_dir: &Path, key: &str) -> PathBuf {
         .join(&key[0..2])
         .join(format!("{key}.pack"))
 }
-
 
 fn prec_cache_key(base_nm: &str, raw: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -1083,12 +1093,7 @@ fn write_cache_envelope_json_streaming<T: Serialize>(
 /// 잠금 아래 원자 `rename`만 한다. 파일당 `sync_all` 생략은 로드 경로가 매직·길이·기대 키
 /// 바인딩 SHA-256을 소비 전에 선검증하고 불일치 시 신원 대조 퇴거+미스로 자가 치유하기 때문에
 /// 크래시 뒤 0B·절단·내부 0x00 페이지도 0-Diff 재계산으로 흡수된다.
-fn write_cache_envelope_json_tier_b<T: Serialize>(
-    dst: &Path,
-    magic: &[u8; 8],
-    key: &str,
-    val: &T,
-) {
+fn write_cache_envelope_json_tier_b<T: Serialize>(dst: &Path, magic: &[u8; 8], key: &str, val: &T) {
     let Some(parent) = dst.parent() else { return };
     if fs::create_dir_all(parent).is_err() {
         return;
@@ -1175,7 +1180,8 @@ fn read_cache_envelope_json_streaming<T: DeserializeOwned>(
     }
     let computed_hash: [u8; 32] = h.finalize().into();
     if computed_hash != stored_hash
-        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64)).is_err()
+        || f.seek(SeekFrom::Start(CHECK_ENVELOPE_HEADER_LEN as u64))
+            .is_err()
     {
         evict(f);
         return None;
@@ -1240,10 +1246,7 @@ struct LineRun {
 /// 비정형 줄은 `None` 을 돌려주어 캐시 미스 경로에서 `#766` `check_dup_keys`·`parse_obj` 오류를 그대로 발생시킨다.
 fn peek_str_or_null_field(line: &str, field: &str) -> Option<Option<String>> {
     let trimmed = line.trim_start();
-    for pat in [
-        format!("{{\"{field}\": \""),
-        format!("{{\"{field}\":\""),
-    ] {
+    for pat in [format!("{{\"{field}\": \""), format!("{{\"{field}\":\"")] {
         if let Some(rest) = trimmed.strip_prefix(&pat) {
             if let Some(end_q) = rest.find('"') {
                 let candidate = &rest[..end_q];
@@ -1336,7 +1339,6 @@ pub struct CheckCacheStats {
     pub computed_structural_shas: usize,
 }
 
-
 // ------------------------------------------------------------ 경로 겹침
 
 fn canon_input(p: &Path, what: &str) -> R<PathBuf> {
@@ -1351,8 +1353,12 @@ fn canon_output(p: &Path, what: &str) -> R<PathBuf> {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    let dir = std::fs::canonicalize(parent)
-        .map_err(|e| format!("{what} 의 디렉터리를 찾지 못했다: {}: {e}", parent.display()))?;
+    let dir = std::fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "{what} 의 디렉터리를 찾지 못했다: {}: {e}",
+            parent.display()
+        )
+    })?;
     let name = p
         .file_name()
         .ok_or_else(|| format!("{what} 에 파일 이름이 없다: {}", p.display()))?;
@@ -1701,10 +1707,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             expc_dup_dirs
         );
     }
-    let mut outputs: Vec<(&'static str, PathBuf)> = vec![(
-        "--faults-out",
-        canon_output(&a.faults_out, "--faults-out")?,
-    )];
+    let mut outputs: Vec<(&'static str, PathBuf)> =
+        vec![("--faults-out", canon_output(&a.faults_out, "--faults-out")?)];
     if let Some(p) = &a.refs_out {
         outputs.push(("--refs-out", canon_output(p, "--refs-out")?));
     }
@@ -1788,10 +1792,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
         }
         for (ol, op) in &outputs {
             if op.starts_with(&cache_c) {
-                return Err(format!(
-                    "출력 {ol} 가 --cache-dir 안이다: {}",
-                    op.display()
-                ));
+                return Err(format!("출력 {ol} 가 --cache-dir 안이다: {}", op.display()));
             }
         }
     }
@@ -1943,57 +1944,59 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let annex_cache = bucket_dir.as_ref().map(|b| b.join("annex"));
     if let Some(p) = &a.annex {
         run_batches(p, "law", 4096, |runs| {
-            let got: Vec<R<(Vec<Obj>, bool, Option<(PathBuf, String)>)>> = runs
-                .par_iter()
-                .map(|run| {
-                    let akey_opt = match (&annex_cache, &run.src_key) {
-                        (Some(adir), Some(Some(law_id))) => {
-                            let law_sha = ck.law_structural_sha_by_id(law_id);
-                            let mut h = Sha256::new();
-                            h.update(b"klaw-check-annex-run-v1\0");
-                            h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
-                            h.update(CHECK_SRC_HASH.as_bytes());
-                            h.update((ck.date.len() as u64).to_le_bytes());
-                            h.update(ck.date.as_bytes());
-                            h.update((law_id.len() as u64).to_le_bytes());
-                            h.update(law_id.as_bytes());
-                            match law_sha {
-                                Some(sha) => {
-                                    h.update([1u8]);
-                                    h.update((sha.len() as u64).to_le_bytes());
-                                    h.update(sha.as_bytes());
+            let got: Vec<R<(Vec<Obj>, bool, Option<(PathBuf, String)>)>> =
+                runs.par_iter()
+                    .map(|run| {
+                        let akey_opt = match (&annex_cache, &run.src_key) {
+                            (Some(adir), Some(Some(law_id))) => {
+                                let law_sha = ck.law_structural_sha_by_id(law_id);
+                                let mut h = Sha256::new();
+                                h.update(b"klaw-check-annex-run-v1\0");
+                                h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+                                h.update(CHECK_SRC_HASH.as_bytes());
+                                h.update((ck.date.len() as u64).to_le_bytes());
+                                h.update(ck.date.as_bytes());
+                                h.update((law_id.len() as u64).to_le_bytes());
+                                h.update(law_id.as_bytes());
+                                match law_sha {
+                                    Some(sha) => {
+                                        h.update([1u8]);
+                                        h.update((sha.len() as u64).to_le_bytes());
+                                        h.update(sha.as_bytes());
+                                    }
+                                    None => h.update([0u8]),
                                 }
-                                None => h.update([0u8]),
+                                h.update((run.lines.len() as u64).to_le_bytes());
+                                for ln in &run.lines {
+                                    h.update((ln.len() as u64).to_le_bytes());
+                                    h.update(ln.as_bytes());
+                                }
+                                let key = sha256_hex_finish(h);
+                                let apath = adir.join(&key[0..2]).join(format!("{key}.pack"));
+                                if let Some(cached) =
+                                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                                        &apath,
+                                        ANNEX_ENVELOPE_MAGIC,
+                                        &key,
+                                        MAX_ANNEX_ENVELOPE_BYTES,
+                                    )
+                                {
+                                    return Ok((cached.faults, true, None));
+                                }
+                                Some((apath, key))
                             }
-                            h.update((run.lines.len() as u64).to_le_bytes());
-                            for ln in &run.lines {
-                                h.update((ln.len() as u64).to_le_bytes());
-                                h.update(ln.as_bytes());
+                            _ => None,
+                        };
+                        let mut faults = Vec::new();
+                        for ln in &run.lines {
+                            check_dup_keys(ln, "annex")?;
+                            if let Some(f) = ck.annex_fault(&parse_obj(ln, "annex")?)? {
+                                faults.push(f);
                             }
-                            let key = sha256_hex_finish(h);
-                            let apath = adir.join(&key[0..2]).join(format!("{key}.pack"));
-                            if let Some(cached) = read_cache_envelope_json_streaming::<CachedAnnexRun>(
-                                &apath,
-                                ANNEX_ENVELOPE_MAGIC,
-                                &key,
-                                MAX_ANNEX_ENVELOPE_BYTES,
-                            ) {
-                                return Ok((cached.faults, true, None));
-                            }
-                            Some((apath, key))
                         }
-                        _ => None,
-                    };
-                    let mut faults = Vec::new();
-                    for ln in &run.lines {
-                        check_dup_keys(ln, "annex")?;
-                        if let Some(f) = ck.annex_fault(&parse_obj(ln, "annex")?)? {
-                            faults.push(f);
-                        }
-                    }
-                    Ok((faults, false, akey_opt))
-                })
-                .collect();
+                        Ok((faults, false, akey_opt))
+                    })
+                    .collect();
             for g in got {
                 let (faults, hit, store_job) = g?;
                 if let Some((dst, key)) = store_job {
@@ -2100,262 +2103,249 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let (mut nrefs, mut nok, mut next) = (0usize, 0usize, 0usize);
     let (mut nref_fault, mut nref_unver, mut nref_ambig) = (0usize, 0usize, 0usize);
     run_batches(&a.refs, "src", 8192, |runs| {
-        let got: Vec<R<(CachedEdgeRun, usize, usize, bool, Option<(PathBuf, String)>)>> =
-            runs.par_iter()
-                .map(|run| {
-                    let run_len = run.lines.len();
-                    let ekey_opt = match (&edges_cache, &run.src_key) {
-                        (Some(edir), Some(src_opt)) => {
-                            let src_sha = src_opt
-                                .as_deref()
-                                .and_then(|id| ck.law_structural_sha_by_id(id));
-                            let mut h = Sha256::new();
-                            h.update(b"klaw-check-edge-run-v1\0");
-                            h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
-                            h.update(CHECK_SRC_HASH.as_bytes());
-                            h.update((ck.date.len() as u64).to_le_bytes());
-                            h.update(ck.date.as_bytes());
-                            match src_opt {
-                                Some(id) => {
-                                    h.update([1u8]);
-                                    h.update((id.len() as u64).to_le_bytes());
-                                    h.update(id.as_bytes());
-                                    match src_sha {
-                                        Some(sha) => {
-                                            h.update([1u8]);
-                                            h.update((sha.len() as u64).to_le_bytes());
-                                            h.update(sha.as_bytes());
-                                        }
-                                        None => h.update([0u8]),
+        let got: Vec<R<(CachedEdgeRun, usize, usize, bool, Option<(PathBuf, String)>)>> = runs
+            .par_iter()
+            .map(|run| {
+                let run_len = run.lines.len();
+                let ekey_opt = match (&edges_cache, &run.src_key) {
+                    (Some(edir), Some(src_opt)) => {
+                        let src_sha = src_opt
+                            .as_deref()
+                            .and_then(|id| ck.law_structural_sha_by_id(id));
+                        let mut h = Sha256::new();
+                        h.update(b"klaw-check-edge-run-v1\0");
+                        h.update((CHECK_SRC_HASH.len() as u64).to_le_bytes());
+                        h.update(CHECK_SRC_HASH.as_bytes());
+                        h.update((ck.date.len() as u64).to_le_bytes());
+                        h.update(ck.date.as_bytes());
+                        match src_opt {
+                            Some(id) => {
+                                h.update([1u8]);
+                                h.update((id.len() as u64).to_le_bytes());
+                                h.update(id.as_bytes());
+                                match src_sha {
+                                    Some(sha) => {
+                                        h.update([1u8]);
+                                        h.update((sha.len() as u64).to_le_bytes());
+                                        h.update(sha.as_bytes());
                                     }
-                                }
-                                None => h.update([0u8]),
-                            }
-                            h.update((run_len as u64).to_le_bytes());
-                            for (rel_i, ln) in run.lines.iter().enumerate() {
-                                let want_jun = need.contains(&(run.start_idx + rel_i));
-                                h.update([u8::from(want_jun)]);
-                                h.update((ln.len() as u64).to_le_bytes());
-                                h.update(ln.as_bytes());
-                            }
-                            let key = sha256_hex_finish(h);
-                            let epath = edir.join(&key[0..2]).join(format!("{key}.pack"));
-                            if let Some(entry) = read_cache_envelope_json_streaming::<CachedEdgeRun>(
-                                &epath,
-                                EDGE_ENVELOPE_MAGIC,
-                                &key,
-                                MAX_EDGE_ENVELOPE_BYTES,
-                            ) {
-                                let dst_ok = entry.dst_states.iter().all(|(dst_id, exp_sha)| {
-                                    ck.law_structural_sha_by_id(dst_id) == exp_sha.as_deref()
-                                });
-                                let alt_ok = entry.alt_states.iter().all(|(norm_nm, exp)| {
-                                    let cur =
-                                        ck.law_by_norm_name_sha(norm_nm).map(|(id, sha)| {
-                                            (id.to_string(), sha.to_string())
-                                        });
-                                    cur.as_ref() == exp.as_ref()
-                                });
-                                if dst_ok && alt_ok {
-                                    return Ok((entry, run.start_idx, run_len, true, None));
+                                    None => h.update([0u8]),
                                 }
                             }
-                            Some((epath, key))
+                            None => h.update([0u8]),
                         }
-                        _ => None,
-                    };
+                        h.update((run_len as u64).to_le_bytes());
+                        for (rel_i, ln) in run.lines.iter().enumerate() {
+                            let want_jun = need.contains(&(run.start_idx + rel_i));
+                            h.update([u8::from(want_jun)]);
+                            h.update((ln.len() as u64).to_le_bytes());
+                            h.update(ln.as_bytes());
+                        }
+                        let key = sha256_hex_finish(h);
+                        let epath = edir.join(&key[0..2]).join(format!("{key}.pack"));
+                        if let Some(entry) = read_cache_envelope_json_streaming::<CachedEdgeRun>(
+                            &epath,
+                            EDGE_ENVELOPE_MAGIC,
+                            &key,
+                            MAX_EDGE_ENVELOPE_BYTES,
+                        ) {
+                            let dst_ok = entry.dst_states.iter().all(|(dst_id, exp_sha)| {
+                                ck.law_structural_sha_by_id(dst_id) == exp_sha.as_deref()
+                            });
+                            let alt_ok = entry.alt_states.iter().all(|(norm_nm, exp)| {
+                                let cur = ck
+                                    .law_by_norm_name_sha(norm_nm)
+                                    .map(|(id, sha)| (id.to_string(), sha.to_string()));
+                                cur.as_ref() == exp.as_ref()
+                            });
+                            if dst_ok && alt_ok {
+                                return Ok((entry, run.start_idx, run_len, true, None));
+                            }
+                        }
+                        Some((epath, key))
+                    }
+                    _ => None,
+                };
 
-                    let line_results: Vec<
-                        R<(
-                            String,
-                            Option<String>,
-                            klaw_check::RefOut,
-                            bool,
-                            String,
-                            Option<String>,
-                            Option<String>,
-                            Vec<String>,
-                        )>,
-                    > = if run_len >= 64 {
-                        run.lines
-                            .par_iter()
-                            .enumerate()
-                            .map(|(rel_i, line)| {
-                                check_dup_keys(line, "refs")?;
-                                let mut r = parse_obj(line, "refs")?;
-                                let ext = matches!(r.get("dst"), Some(Value::Null));
-                                let dst_before = r
-                                    .get("dst")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                let mut alt_norms = Vec::new();
-                                if let Some(Value::Array(arr)) = r.get("alts") {
-                                    for v in arr {
-                                        if let Some(nm) = v.as_str() {
-                                            alt_norms.push(Checker::norm_law_name(nm));
-                                        }
+                let line_results: Vec<
+                    R<(
+                        String,
+                        Option<String>,
+                        klaw_check::RefOut,
+                        bool,
+                        String,
+                        Option<String>,
+                        Option<String>,
+                        Vec<String>,
+                    )>,
+                > = if run_len >= 64 {
+                    run.lines
+                        .par_iter()
+                        .enumerate()
+                        .map(|(rel_i, line)| {
+                            check_dup_keys(line, "refs")?;
+                            let mut r = parse_obj(line, "refs")?;
+                            let ext = matches!(r.get("dst"), Some(Value::Null));
+                            let dst_before =
+                                r.get("dst").and_then(|v| v.as_str()).map(str::to_string);
+                            let mut alt_norms = Vec::new();
+                            if let Some(Value::Array(arr)) = r.get("alts") {
+                                for v in arr {
+                                    if let Some(nm) = v.as_str() {
+                                        alt_norms.push(Checker::norm_law_name(nm));
                                     }
-                                }
-                                let out = ck.check_ref(
-                                    &mut r,
-                                    need.contains(&(run.start_idx + rel_i)),
-                                )?;
-                                let dst_after = r
-                                    .get("dst")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                let fl = out.fault.as_ref().map(line_of);
-                                let st = r
-                                    .get("status")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let ambig =
-                                    r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
-                                let st = if ambig && st == "ok" {
-                                    format!("{st}:ambig")
-                                } else {
-                                    st
-                                };
-                                Ok((
-                                    line_of(&r),
-                                    fl,
-                                    out,
-                                    ext,
-                                    st,
-                                    dst_before,
-                                    dst_after,
-                                    alt_norms,
-                                ))
-                            })
-                            .collect()
-                    } else {
-                        run.lines
-                            .iter()
-                            .enumerate()
-                            .map(|(rel_i, line)| {
-                                check_dup_keys(line, "refs")?;
-                                let mut r = parse_obj(line, "refs")?;
-                                let ext = matches!(r.get("dst"), Some(Value::Null));
-                                let dst_before = r
-                                    .get("dst")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                let mut alt_norms = Vec::new();
-                                if let Some(Value::Array(arr)) = r.get("alts") {
-                                    for v in arr {
-                                        if let Some(nm) = v.as_str() {
-                                            alt_norms.push(Checker::norm_law_name(nm));
-                                        }
-                                    }
-                                }
-                                let out = ck.check_ref(
-                                    &mut r,
-                                    need.contains(&(run.start_idx + rel_i)),
-                                )?;
-                                let dst_after = r
-                                    .get("dst")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                let fl = out.fault.as_ref().map(line_of);
-                                let st = r
-                                    .get("status")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let ambig =
-                                    r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
-                                let st = if ambig && st == "ok" {
-                                    format!("{st}:ambig")
-                                } else {
-                                    st
-                                };
-                                Ok((
-                                    line_of(&r),
-                                    fl,
-                                    out,
-                                    ext,
-                                    st,
-                                    dst_before,
-                                    dst_after,
-                                    alt_norms,
-                                ))
-                            })
-                            .collect()
-                    };
-
-                    let mut dst_map: BTreeMap<String, Option<String>> = BTreeMap::new();
-                    let mut alt_map: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
-                    let mut refs_out = String::new();
-                    let mut ok_out = String::new();
-                    let mut faults_out = String::new();
-                    let (mut n_ok, mut n_ambig, mut n_fault, mut n_unver, mut n_ext, mut n_fault_rows) =
-                        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-                    let mut recvs = Vec::new();
-                    let mut juns = Vec::new();
-
-                    for (rel_i, item) in line_results.into_iter().enumerate() {
-                        let (rl, fl, out, ext, st, dst_before, dst_after, alt_norms) = item
-                            .map_err(|e| format!("refs[{}]: {e}", run.start_idx + rel_i))?;
-                        if ekey_opt.is_some() {
-                            for d_opt in [dst_before, dst_after] {
-                                if let Some(d_id) = d_opt {
-                                    dst_map.entry(d_id).or_insert_with_key(|k| {
-                                        ck.law_structural_sha_by_id(k).map(str::to_string)
-                                    });
                                 }
                             }
-                            for norm_nm in alt_norms {
-                                alt_map.entry(norm_nm).or_insert_with_key(|k| {
-                                    ck.law_by_norm_name_sha(k)
-                                        .map(|(id, sha)| (id.to_string(), sha.to_string()))
+                            let out =
+                                ck.check_ref(&mut r, need.contains(&(run.start_idx + rel_i)))?;
+                            let dst_after =
+                                r.get("dst").and_then(|v| v.as_str()).map(str::to_string);
+                            let fl = out.fault.as_ref().map(line_of);
+                            let st = r
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ambig =
+                                r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                            let st = if ambig && st == "ok" {
+                                format!("{st}:ambig")
+                            } else {
+                                st
+                            };
+                            Ok((
+                                line_of(&r),
+                                fl,
+                                out,
+                                ext,
+                                st,
+                                dst_before,
+                                dst_after,
+                                alt_norms,
+                            ))
+                        })
+                        .collect()
+                } else {
+                    run.lines
+                        .iter()
+                        .enumerate()
+                        .map(|(rel_i, line)| {
+                            check_dup_keys(line, "refs")?;
+                            let mut r = parse_obj(line, "refs")?;
+                            let ext = matches!(r.get("dst"), Some(Value::Null));
+                            let dst_before =
+                                r.get("dst").and_then(|v| v.as_str()).map(str::to_string);
+                            let mut alt_norms = Vec::new();
+                            if let Some(Value::Array(arr)) = r.get("alts") {
+                                for v in arr {
+                                    if let Some(nm) = v.as_str() {
+                                        alt_norms.push(Checker::norm_law_name(nm));
+                                    }
+                                }
+                            }
+                            let out =
+                                ck.check_ref(&mut r, need.contains(&(run.start_idx + rel_i)))?;
+                            let dst_after =
+                                r.get("dst").and_then(|v| v.as_str()).map(str::to_string);
+                            let fl = out.fault.as_ref().map(line_of);
+                            let st = r
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ambig =
+                                r.get("status_note").and_then(|v| v.as_str()) == Some("ok_ambig");
+                            let st = if ambig && st == "ok" {
+                                format!("{st}:ambig")
+                            } else {
+                                st
+                            };
+                            Ok((
+                                line_of(&r),
+                                fl,
+                                out,
+                                ext,
+                                st,
+                                dst_before,
+                                dst_after,
+                                alt_norms,
+                            ))
+                        })
+                        .collect()
+                };
+
+                let mut dst_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+                let mut alt_map: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+                let mut refs_out = String::new();
+                let mut ok_out = String::new();
+                let mut faults_out = String::new();
+                let (mut n_ok, mut n_ambig, mut n_fault, mut n_unver, mut n_ext, mut n_fault_rows) =
+                    (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+                let mut recvs = Vec::new();
+                let mut juns = Vec::new();
+
+                for (rel_i, item) in line_results.into_iter().enumerate() {
+                    let (rl, fl, out, ext, st, dst_before, dst_after, alt_norms) =
+                        item.map_err(|e| format!("refs[{}]: {e}", run.start_idx + rel_i))?;
+                    if ekey_opt.is_some() {
+                        for d_opt in [dst_before, dst_after] {
+                            if let Some(d_id) = d_opt {
+                                dst_map.entry(d_id).or_insert_with_key(|k| {
+                                    ck.law_structural_sha_by_id(k).map(str::to_string)
                                 });
                             }
                         }
-                        refs_out.push_str(&rl);
-                        if out.ok {
-                            n_ok += 1;
-                            if st == "ok:ambig" {
-                                n_ambig += 1;
-                            }
-                            ok_out.push_str(&rl);
-                        }
-                        if st == "fault" {
-                            n_fault += 1;
-                        } else if st == "unverifiable" {
-                            n_unver += 1;
-                        }
-                        n_ext += ext as usize;
-                        if let Some(fl) = fl {
-                            faults_out.push_str(&fl);
-                            n_fault_rows += 1;
-                        }
-                        if let Some(recv) = out.recv {
-                            recvs.push(recv);
-                        }
-                        if let Some(j) = out.jun {
-                            juns.push((rel_i, j));
+                        for norm_nm in alt_norms {
+                            alt_map.entry(norm_nm).or_insert_with_key(|k| {
+                                ck.law_by_norm_name_sha(k)
+                                    .map(|(id, sha)| (id.to_string(), sha.to_string()))
+                            });
                         }
                     }
+                    refs_out.push_str(&rl);
+                    if out.ok {
+                        n_ok += 1;
+                        if st == "ok:ambig" {
+                            n_ambig += 1;
+                        }
+                        ok_out.push_str(&rl);
+                    }
+                    if st == "fault" {
+                        n_fault += 1;
+                    } else if st == "unverifiable" {
+                        n_unver += 1;
+                    }
+                    n_ext += ext as usize;
+                    if let Some(fl) = fl {
+                        faults_out.push_str(&fl);
+                        n_fault_rows += 1;
+                    }
+                    if let Some(recv) = out.recv {
+                        recvs.push(recv);
+                    }
+                    if let Some(j) = out.jun {
+                        juns.push((rel_i, j));
+                    }
+                }
 
-                    let built = CachedEdgeRun {
-                        dst_states: dst_map.into_iter().collect(),
-                        alt_states: alt_map.into_iter().collect(),
-                        refs_out,
-                        ok_out,
-                        faults_out,
-                        n_ok,
-                        n_ambig,
-                        n_fault,
-                        n_unver,
-                        n_ext,
-                        n_fault_rows,
-                        recvs,
-                        juns,
-                    };
-                    Ok((built, run.start_idx, run_len, false, ekey_opt))
-                })
-                .collect();
+                let built = CachedEdgeRun {
+                    dst_states: dst_map.into_iter().collect(),
+                    alt_states: alt_map.into_iter().collect(),
+                    refs_out,
+                    ok_out,
+                    faults_out,
+                    n_ok,
+                    n_ambig,
+                    n_fault,
+                    n_unver,
+                    n_ext,
+                    n_fault_rows,
+                    recvs,
+                    juns,
+                };
+                Ok((built, run.start_idx, run_len, false, ekey_opt))
+            })
+            .collect();
 
         for g in got {
             let (entry, start_idx, run_len, hit, store_job) = g?;
@@ -2409,7 +2399,8 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     }
     // 5. 위임 미이행 후보 (시행령 -> 상위법 역 1-hop received 반영)
     // 시행령 부재·문맥 전용·수신 완료·미수신을 통계로 나눠 남기고, 같은 조·항의 중복 위임은 한 결함으로 접는다 (#846).
-    let (mut deleg_rows, mut deleg_decree, mut deleg_received, mut deleg_unreceived) = (0usize, 0usize, 0usize, 0usize);
+    let (mut deleg_rows, mut deleg_decree, mut deleg_received, mut deleg_unreceived) =
+        (0usize, 0usize, 0usize, 0usize);
     let (mut deleg_no_child, mut deleg_child_ctx, mut deleg_other) = (0usize, 0usize, 0usize);
     let mut deleg_seen: HashSet<String> = HashSet::new();
     windows(&a.deleg, 4096, |buf| {
@@ -2502,13 +2493,27 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let detc_cache = bucket_dir.as_ref().map(|b| b.join("detc"));
     for pd in &mut detc_prepared.dirs {
         for chunk in pd.files.chunks(256) {
-            let got: Vec<R<(DetcFileOut, bool, Option<(PathBuf, String, CachedDetcEntry)>)>> = chunk
+            let got: Vec<
+                R<(
+                    DetcFileOut,
+                    bool,
+                    Option<(PathBuf, String, CachedDetcEntry)>,
+                )>,
+            > = chunk
                 .par_iter()
                 .map(|(f, _)| {
                     if let Some(cdir) = detc_cache.as_deref() {
                         // FIFO 등을 읽으면 무기한 멈출 수 있다: detc_file 과 같은 가드를 먼저 건다 (#766).
                         let skip_out = |skip: String| {
-                            Ok((DetcFileOut { seen: false, skip: Some(skip), faults: vec![] }, false, None))
+                            Ok((
+                                DetcFileOut {
+                                    seen: false,
+                                    skip: Some(skip),
+                                    faults: vec![],
+                                },
+                                false,
+                                None,
+                            ))
                         };
                         match fs::metadata(f) {
                             Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
@@ -2539,7 +2544,11 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                         ) {
                             if entry.witness.is_valid(&ck) {
                                 return Ok((
-                                    DetcFileOut { seen: entry.read, skip: entry.skip, faults: entry.faults },
+                                    DetcFileOut {
+                                        seen: entry.read,
+                                        skip: entry.skip,
+                                        faults: entry.faults,
+                                    },
                                     true,
                                     None,
                                 ));
@@ -2569,12 +2578,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                     record_file_id_seen(&mut detc_file_ids, id, o.seen);
                 }
                 if let Some((dst, key, entry)) = store_job {
-                    write_cache_envelope_json_tier_b(
-                        &dst,
-                        DETC_ENVELOPE_MAGIC,
-                        &key,
-                        &entry,
-                    );
+                    write_cache_envelope_json_tier_b(&dst, DETC_ENVELOPE_MAGIC, &key, &entry);
                 }
                 if hit {
                     cstats.detc_hits += 1;
@@ -2603,7 +2607,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             }
         }
     }
-    verify_xml_kind_zero_seen(&detc_prepared, &detc_file_ids, "--detc", "헌재결정례가", "결정례가")?;
+    verify_xml_kind_zero_seen(
+        &detc_prepared,
+        &detc_file_ids,
+        "--detc",
+        "헌재결정례가",
+        "결정례가",
+    )?;
     if detc_dup_files > 0 {
         eprintln!(
             "klaw-check: 경고: --detc 에 같은 파일을 가리키는 링크가 {detc_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
@@ -2631,81 +2641,84 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let prec_cache = bucket_dir.as_ref().map(|b| b.join("prec"));
     for pd in &mut prec_prepared.dirs {
         for chunk in pd.files.chunks(256) {
-            let got: Vec<R<(PrecFileOut, bool, Option<(PathBuf, String, CachedPrecEntry)>)>> =
-                chunk
-                    .par_iter()
-                    .map(|(f, _)| {
-                        if let Some(cdir) = prec_cache.as_deref() {
-                            let skip_out = |skip: String| {
-                                Ok((
-                                    PrecFileOut {
-                                        seen: false,
-                                        skip: Some(skip),
-                                        faults: vec![],
-                                    },
-                                    false,
-                                    None,
-                                ))
-                            };
-                            match fs::metadata(f) {
-                                Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
-                                    return skip_out(format!(
-                                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
-                                        m.len()
-                                    ));
-                                }
-                                Ok(m) if m.is_file() => {}
-                                Ok(_) => return skip_out("일반 파일이 아님".into()),
-                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
+            let got: Vec<
+                R<(
+                    PrecFileOut,
+                    bool,
+                    Option<(PathBuf, String, CachedPrecEntry)>,
+                )>,
+            > = chunk
+                .par_iter()
+                .map(|(f, _)| {
+                    if let Some(cdir) = prec_cache.as_deref() {
+                        let skip_out = |skip: String| {
+                            Ok((
+                                PrecFileOut {
+                                    seen: false,
+                                    skip: Some(skip),
+                                    faults: vec![],
+                                },
+                                false,
+                                None,
+                            ))
+                        };
+                        match fs::metadata(f) {
+                            Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
+                                return skip_out(format!(
+                                    "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                                    m.len()
+                                ));
                             }
-                            let raw = match fs::read(f) {
-                                Ok(r) => r,
-                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
-                            };
-                            let base_nm = Path::new(f)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(f.as_str());
-                            let key = prec_cache_key(base_nm, &raw);
-                            let cpath = prec_cache_path(cdir, &key);
-                            if let Some(entry) =
-                                read_cache_envelope_json_streaming::<CachedPrecEntry>(
-                                    &cpath,
-                                    PREC_ENVELOPE_MAGIC,
-                                    &key,
-                                    MAX_PREC_ENVELOPE_BYTES,
-                                )
-                            {
-                                if entry.witness.is_valid(&ck) {
-                                    return Ok((
-                                        PrecFileOut {
-                                            seen: entry.read,
-                                            skip: entry.skip,
-                                            faults: entry.faults,
-                                        },
-                                        true,
-                                        None,
-                                    ));
-                                }
-                            }
-                            let (out, wit_opt) = prec_bytes_tracked(&ck, f, &raw)?;
-                            let store_job = wit_opt.map(|witness| {
-                                (
-                                    cpath,
-                                    key,
-                                    CachedPrecEntry {
-                                        witness,
-                                        read: out.seen,
-                                        skip: out.skip.clone(),
-                                        faults: out.faults.clone(),
-                                    },
-                                )
-                            });
-                            return Ok((out, false, store_job));
+                            Ok(m) if m.is_file() => {}
+                            Ok(_) => return skip_out("일반 파일이 아님".into()),
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
                         }
-                        Ok((prec_file(&ck, f)?, false, None))
-                    })
-                    .collect();
+                        let raw = match fs::read(f) {
+                            Ok(r) => r,
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        };
+                        let base_nm = Path::new(f)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(f.as_str());
+                        let key = prec_cache_key(base_nm, &raw);
+                        let cpath = prec_cache_path(cdir, &key);
+                        if let Some(entry) = read_cache_envelope_json_streaming::<CachedPrecEntry>(
+                            &cpath,
+                            PREC_ENVELOPE_MAGIC,
+                            &key,
+                            MAX_PREC_ENVELOPE_BYTES,
+                        ) {
+                            if entry.witness.is_valid(&ck) {
+                                return Ok((
+                                    PrecFileOut {
+                                        seen: entry.read,
+                                        skip: entry.skip,
+                                        faults: entry.faults,
+                                    },
+                                    true,
+                                    None,
+                                ));
+                            }
+                        }
+                        let (out, wit_opt) = prec_bytes_tracked(&ck, f, &raw)?;
+                        let store_job = wit_opt.map(|witness| {
+                            (
+                                cpath,
+                                key,
+                                CachedPrecEntry {
+                                    witness,
+                                    read: out.seen,
+                                    skip: out.skip.clone(),
+                                    faults: out.faults.clone(),
+                                },
+                            )
+                        });
+                        return Ok((out, false, store_job));
+                    }
+                    Ok((prec_file(&ck, f)?, false, None))
+                })
+                .collect();
             for (g, (f, id)) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
                 if let Some(id) = id {
@@ -2741,7 +2754,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             }
         }
     }
-    verify_xml_kind_zero_seen(&prec_prepared, &prec_file_ids, "--prec", "대법원판례가", "판례가")?;
+    verify_xml_kind_zero_seen(
+        &prec_prepared,
+        &prec_file_ids,
+        "--prec",
+        "대법원판례가",
+        "판례가",
+    )?;
     if prec_dup_files > 0 {
         eprintln!(
             "klaw-check: 경고: --prec 에 같은 파일을 가리키는 링크가 {prec_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
@@ -2770,84 +2789,87 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
     let expc_cache = bucket_dir.as_ref().map(|b| b.join("expc"));
     for pd in &mut expc_prepared.dirs {
         for chunk in pd.files.chunks(256) {
-            let got: Vec<R<(ExpcFileOut, bool, Option<(PathBuf, String, CachedExpcEntry)>)>> =
-                chunk
-                    .par_iter()
-                    .map(|(f, _)| {
-                        if let Some(cdir) = expc_cache.as_deref() {
-                            let skip_out = |skip: String| {
-                                Ok((
-                                    ExpcFileOut {
-                                        seen: false,
-                                        skip: Some(skip),
-                                        explicit_case: false,
-                                        faults: vec![],
-                                    },
-                                    false,
-                                    None,
-                                ))
-                            };
-                            match fs::metadata(f) {
-                                Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
-                                    return skip_out(format!(
-                                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
-                                        m.len()
-                                    ));
-                                }
-                                Ok(m) if m.is_file() => {}
-                                Ok(_) => return skip_out("일반 파일이 아님".into()),
-                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
+            let got: Vec<
+                R<(
+                    ExpcFileOut,
+                    bool,
+                    Option<(PathBuf, String, CachedExpcEntry)>,
+                )>,
+            > = chunk
+                .par_iter()
+                .map(|(f, _)| {
+                    if let Some(cdir) = expc_cache.as_deref() {
+                        let skip_out = |skip: String| {
+                            Ok((
+                                ExpcFileOut {
+                                    seen: false,
+                                    skip: Some(skip),
+                                    explicit_case: false,
+                                    faults: vec![],
+                                },
+                                false,
+                                None,
+                            ))
+                        };
+                        match fs::metadata(f) {
+                            Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
+                                return skip_out(format!(
+                                    "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                                    m.len()
+                                ));
                             }
-                            let raw = match fs::read(f) {
-                                Ok(r) => r,
-                                Err(e) => return skip_out(format!("읽기 실패: {e}")),
-                            };
-                            let base_nm = Path::new(f)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(f.as_str());
-                            let key = expc_cache_key(base_nm, &raw);
-                            let cpath = expc_cache_path(cdir, &key);
-                            if let Some(entry) =
-                                read_cache_envelope_json_streaming::<CachedExpcEntry>(
-                                    &cpath,
-                                    EXPC_ENVELOPE_MAGIC,
-                                    &key,
-                                    MAX_EXPC_ENVELOPE_BYTES,
-                                )
-                            {
-                                if entry.witness.is_valid(&ck) {
-                                    return Ok((
-                                        ExpcFileOut {
-                                            seen: entry.read,
-                                            skip: entry.skip,
-                                            explicit_case: entry.explicit_case,
-                                            faults: entry.faults,
-                                        },
-                                        true,
-                                        None,
-                                    ));
-                                }
-                            }
-                            let (out, wit_opt) = expc_bytes_tracked(&ck, f, &raw)?;
-                            let store_job = wit_opt.map(|witness| {
-                                (
-                                    cpath,
-                                    key,
-                                    CachedExpcEntry {
-                                        witness,
-                                        read: out.seen,
-                                        skip: out.skip.clone(),
-                                        explicit_case: out.explicit_case,
-                                        faults: out.faults.clone(),
-                                    },
-                                )
-                            });
-                            return Ok((out, false, store_job));
+                            Ok(m) if m.is_file() => {}
+                            Ok(_) => return skip_out("일반 파일이 아님".into()),
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
                         }
-                        Ok((expc_file(&ck, f)?, false, None))
-                    })
-                    .collect();
+                        let raw = match fs::read(f) {
+                            Ok(r) => r,
+                            Err(e) => return skip_out(format!("읽기 실패: {e}")),
+                        };
+                        let base_nm = Path::new(f)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(f.as_str());
+                        let key = expc_cache_key(base_nm, &raw);
+                        let cpath = expc_cache_path(cdir, &key);
+                        if let Some(entry) = read_cache_envelope_json_streaming::<CachedExpcEntry>(
+                            &cpath,
+                            EXPC_ENVELOPE_MAGIC,
+                            &key,
+                            MAX_EXPC_ENVELOPE_BYTES,
+                        ) {
+                            if entry.witness.is_valid(&ck) {
+                                return Ok((
+                                    ExpcFileOut {
+                                        seen: entry.read,
+                                        skip: entry.skip,
+                                        explicit_case: entry.explicit_case,
+                                        faults: entry.faults,
+                                    },
+                                    true,
+                                    None,
+                                ));
+                            }
+                        }
+                        let (out, wit_opt) = expc_bytes_tracked(&ck, f, &raw)?;
+                        let store_job = wit_opt.map(|witness| {
+                            (
+                                cpath,
+                                key,
+                                CachedExpcEntry {
+                                    witness,
+                                    read: out.seen,
+                                    skip: out.skip.clone(),
+                                    explicit_case: out.explicit_case,
+                                    faults: out.faults.clone(),
+                                },
+                            )
+                        });
+                        return Ok((out, false, store_job));
+                    }
+                    Ok((expc_file(&ck, f)?, false, None))
+                })
+                .collect();
             for (g, (f, id)) in got.into_iter().zip(chunk) {
                 let (o, hit, store_job) = g.map_err(|e| format!("{f}: {e}"))?;
                 if let Some(id) = id {
@@ -2915,10 +2937,7 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 .unwrap_or("")
                                 .to_string(),
                             // 부분/전부 결함은 서로 다른 결함이라 키에서 구분한다 (`INV-03`).
-                            partial: x
-                                .get("partial")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
+                            partial: x.get("partial").and_then(|v| v.as_bool()).unwrap_or(false),
                         };
                         if !expc_emitted_keys.insert(dedup_k) {
                             continue;
@@ -2931,7 +2950,13 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
             }
         }
     }
-    verify_xml_kind_zero_seen(&expc_prepared, &expc_file_ids, "--expc", "유권해석이", "유권해석이")?;
+    verify_xml_kind_zero_seen(
+        &expc_prepared,
+        &expc_file_ids,
+        "--expc",
+        "유권해석이",
+        "유권해석이",
+    )?;
     if expc_dup_files > 0 {
         eprintln!(
             "klaw-check: 경고: --expc 에 같은 파일을 가리키는 링크가 {expc_dup_files}번 다시 나왔다 — 한 번만 읽는다(예: {})",
@@ -3012,9 +3037,15 @@ mod tests {
         fs::create_dir(&lock_path).unwrap();
         let valid_md = fs::metadata(&pack).unwrap();
         evict_corrupt_cache_file(&pack, &valid_md);
-        assert!(pack.exists(), "eviction without repair lock must be skipped");
+        assert!(
+            pack.exists(),
+            "eviction without repair lock must be skipped"
+        );
         fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
-        assert!(!publish_cache_file(&tmp, &pack), "publishing without repair lock must fail closed");
+        assert!(
+            !publish_cache_file(&tmp, &pack),
+            "publishing without repair lock must fail closed"
+        );
         assert_eq!(fs::read(&pack).unwrap(), b"VALID_FROM_B");
         fs::remove_dir(&lock_path).unwrap();
         #[cfg(unix)]
@@ -3025,7 +3056,10 @@ mod tests {
             std::os::unix::fs::symlink(&target, &pack).unwrap();
             let target_md = fs::metadata(&pack).unwrap();
             evict_corrupt_cache_file(&pack, &target_md);
-            assert!(fs::symlink_metadata(&pack).is_err(), "corrupt symlink must be evicted");
+            assert!(
+                fs::symlink_metadata(&pack).is_err(),
+                "corrupt symlink must be evicted"
+            );
             assert!(target.exists(), "eviction must remove only the link");
         }
         let _ = fs::remove_dir_all(&dir);
@@ -3053,7 +3087,11 @@ mod tests {
         let law_decree_unrecv = r#"{"id":"000200","name":"기본법 시행령","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 목적이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
         let law_indep = r#"{"id":"000300","name":"독립법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 독립 조문이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
 
-        fs::write(&laws_p, format!("{law_base}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        fs::write(
+            &laws_p,
+            format!("{law_base}\n{law_decree_unrecv}\n{law_indep}\n"),
+        )
+        .unwrap();
         // refs: 0번은 없는 조 인용(fault), 시행령이 기본법 제2조를 아직 인용하지 않음 -> delegationUnreceived 발생
         fs::write(
             &refs_p,
@@ -3105,14 +3143,22 @@ mod tests {
         assert_eq!((st_h1.compact_hits, st_h1.compact_misses), (3, 0));
         assert_eq!((st_h1.detc_hits, st_h1.detc_misses), (2, 0));
         for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
-            assert_eq!(fs::read(d_c1.join(f)).unwrap(), fs::read(d_h1.join(f)).unwrap(), "mismatch on {f}");
+            assert_eq!(
+                fs::read(d_c1.join(f)).unwrap(),
+                fs::read(d_h1.join(f)).unwrap(),
+                "mismatch on {f}"
+            );
         }
 
         // 변이: 기본법 제1조에 개정 표지 추가(<개정 2026. 1. 1.>) + 시행령이 기본법 제2조를 인용하도록 refs 갱신
         // -> 기본법만 compact 재계산(시행령·독립법 2건 compact 히트), d1.xml 은 증인 무효화로 재계산·d2.xml 은 증인 유효로 히트,
         // -> delegationUnreceived 해소 및 unconstitutionalAmendedAfter 전환까지 클린 실행과 바이트 0-Diff!
         let law_base_v2 = r#"{"id":"000100","name":"기본법","effective":"20260101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 개정 본문이다. <개정 2026. 1. 1.>","paras":[]},{"code":2000,"deleted":false,"text":"제2조 대통령령으로 정한다.","paras":[]}],"annexes":[],"addendum":"이 법은 공포한 날부터 시행한다. 제99조의 개정규정은 2025년 1월 1일부터 시행한다.","addendum_date":"20240101"}"#;
-        fs::write(&laws_p, format!("{law_base_v2}\n{law_decree_unrecv}\n{law_indep}\n")).unwrap();
+        fs::write(
+            &laws_p,
+            format!("{law_base_v2}\n{law_decree_unrecv}\n{law_indep}\n"),
+        )
+        .unwrap();
         fs::write(
             &refs_p,
             "{\"src\":\"000200\",\"src_name\":\"기본법 시행령\",\"src_art\":1000,\"src_para\":0,\"src_item\":0,\"dst_name\":\"기본법\",\"dst_art\":2000,\"dst_para\":0,\"dst_item\":0,\"dst_mok\":0,\"quote\":\"법 제2조\",\"dst\":\"000100\"}\n",
@@ -3126,7 +3172,11 @@ mod tests {
         assert_eq!((st_i2.compact_hits, st_i2.compact_misses), (2, 1));
         assert_eq!((st_i2.detc_hits, st_i2.detc_misses), (1, 1));
         for f in ["faults.jsonl", "refs.jsonl", "ok.jsonl", "stats.json"] {
-            assert_eq!(fs::read(d_c2.join(f)).unwrap(), fs::read(d_i2.join(f)).unwrap(), "0-Diff violated on {f}");
+            assert_eq!(
+                fs::read(d_c2.join(f)).unwrap(),
+                fs::read(d_i2.join(f)).unwrap(),
+                "0-Diff violated on {f}"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -3168,7 +3218,9 @@ mod tests {
 
         fs::write(
             &laws_p,
-            format!("{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited}\n"),
+            format!(
+                "{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited}\n"
+            ),
         )
         .unwrap();
         let refs_body = concat!(
@@ -3230,7 +3282,9 @@ mod tests {
         let l_non_cited_v2 = r#"{"id":"000900","name":"비인용단독법","effective":"20240101","base_date":"20240101","articles":[{"code":1000,"deleted":false,"text":"제1조 보존 기간은 5년이다.","paras":[]}],"annexes":[],"addendum":"","addendum_date":""}"#;
         fs::write(
             &laws_p,
-            format!("{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"),
+            format!(
+                "{l_target}\n{l_cite_a}\n{l_cite_b}\n{l_unrel_1}\n{l_unrel_2}\n{l_non_cited_v2}\n"
+            ),
         )
         .unwrap();
 
@@ -3476,11 +3530,9 @@ mod tests {
             (2, 1),
             "flipping want_jun on 000701 must invalidate 000701 edge cache"
         );
-        assert!(
-            !fs::read_to_string(d_nojun_inc.join("faults.jsonl"))
-                .unwrap()
-                .contains("\"junyongCycle\"")
-        );
+        assert!(!fs::read_to_string(d_nojun_inc.join("faults.jsonl"))
+            .unwrap()
+            .contains("\"junyongCycle\""));
         let (d_nojun_cold, a_nojun_cold) = mk_args("b2_nojun_cold", None);
         run_check(&a_nojun_cold).unwrap();
         assert_zero_diff(&d_nojun_cold, &d_nojun_inc, "want_jun_flip");
@@ -3562,11 +3614,15 @@ mod tests {
         collect_packs(&cache_dir, &mut pack_files);
         pack_files.sort();
         assert!(
-            pack_files.iter().any(|p| p.to_string_lossy().contains("/edges/")),
+            pack_files
+                .iter()
+                .any(|p| p.to_string_lossy().contains("/edges/")),
             "expected edges/*.pack files in cache"
         );
         assert!(
-            pack_files.iter().any(|p| p.to_string_lossy().contains("/annex/")),
+            pack_files
+                .iter()
+                .any(|p| p.to_string_lossy().contains("/annex/")),
             "expected annex/*.pack files in cache"
         );
         for p in &pack_files {
@@ -3611,8 +3667,14 @@ mod tests {
                 payload[pos] = if payload[pos] == b'9' { b'0' } else { b'9' };
                 let after: CachedEdgeRun = serde_json::from_slice(payload)
                     .expect("tampered edge payload must remain valid JSON");
-                assert_eq!(after.dst_states, before.dst_states, "tampering must not touch dst witnesses");
-                assert_eq!(after.alt_states, before.alt_states, "tampering must not touch alt witnesses");
+                assert_eq!(
+                    after.dst_states, before.dst_states,
+                    "tampering must not touch dst witnesses"
+                );
+                assert_eq!(
+                    after.alt_states, before.alt_states,
+                    "tampering must not touch alt witnesses"
+                );
                 assert_ne!(
                     after.refs_out, before.refs_out,
                     "tampering must change refs_out interior so only envelope SHA-256 catches it"
@@ -3637,8 +3699,14 @@ mod tests {
 
         let (_, a_post_heal) = mk_args("e_post_heal", Some(&cache_dir));
         let st_post_heal = run_check(&a_post_heal).unwrap();
-        assert_eq!((st_post_heal.edge_law_hits, st_post_heal.edge_law_misses), (3, 0));
-        assert_eq!((st_post_heal.annex_law_hits, st_post_heal.annex_law_misses), (1, 0));
+        assert_eq!(
+            (st_post_heal.edge_law_hits, st_post_heal.edge_law_misses),
+            (3, 0)
+        );
+        assert_eq!(
+            (st_post_heal.annex_law_hits, st_post_heal.annex_law_misses),
+            (1, 0)
+        );
 
         // E-2) 절단·말단 비트 반전 손상도 같은 자가 치유 경로로 미스+0-Diff여야 한다.
         let mut pack_files2 = Vec::new();
@@ -3669,8 +3737,14 @@ mod tests {
         assert_zero_diff(&d_alt_del_cold, &d_heal2_inc, "corrupt_pack_self_heal_e2");
         let (_, a_post_heal2) = mk_args("e2_post_heal", Some(&cache_dir));
         let st_post_heal2 = run_check(&a_post_heal2).unwrap();
-        assert_eq!((st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses), (3, 0));
-        assert_eq!((st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses), (1, 0));
+        assert_eq!(
+            (st_post_heal2.edge_law_hits, st_post_heal2.edge_law_misses),
+            (3, 0)
+        );
+        assert_eq!(
+            (st_post_heal2.annex_law_hits, st_post_heal2.annex_law_misses),
+            (1, 0)
+        );
 
         // E-3) INV-07 등급 B 4종 표준 손상 대조 (0B 빈 파일, 헤더/페이로드 절단, 유효 길이 내부 0x00 페이지 손상, 타 키 유효 봉투 치환):
         //      이전 전환 단계의 비활성 팩을 먼저 비워 활성 팩만 정확히 시드한 뒤(INV-03 공허 통과 차단),
@@ -3725,36 +3799,28 @@ mod tests {
             {
                 let annex_p = &annex_packs[0];
                 let valid_annex_bytes = fs::read(annex_p).unwrap();
-                let annex_key = annex_p
-                    .file_stem()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string();
+                let annex_key = annex_p.file_stem().unwrap().to_string_lossy().to_string();
 
                 // KLWCA01 (a) 0B
                 fs::write(annex_p, b"").unwrap();
-                assert!(
-                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
-                        annex_p,
-                        ANNEX_ENVELOPE_MAGIC,
-                        &annex_key,
-                        MAX_ANNEX_ENVELOPE_BYTES
-                    )
-                    .is_none()
-                );
+                assert!(read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                    annex_p,
+                    ANNEX_ENVELOPE_MAGIC,
+                    &annex_key,
+                    MAX_ANNEX_ENVELOPE_BYTES
+                )
+                .is_none());
                 assert!(!annex_p.exists(), "0B annex pack must be evicted");
 
                 // KLWCA01 (b) 유효 헤더 길이보다 짧은 절단 및 페이로드 중간 절단
                 fs::write(annex_p, &valid_annex_bytes[..valid_annex_bytes.len() - 3]).unwrap();
-                assert!(
-                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
-                        annex_p,
-                        ANNEX_ENVELOPE_MAGIC,
-                        &annex_key,
-                        MAX_ANNEX_ENVELOPE_BYTES
-                    )
-                    .is_none()
-                );
+                assert!(read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                    annex_p,
+                    ANNEX_ENVELOPE_MAGIC,
+                    &annex_key,
+                    MAX_ANNEX_ENVELOPE_BYTES
+                )
+                .is_none());
                 assert!(!annex_p.exists(), "truncated annex pack must be evicted");
 
                 // KLWCA01 (c) 파일 길이·헤더 유지 + 내부 바이트 0x00 페이지 손상
@@ -3763,15 +3829,13 @@ mod tests {
                     *b = 0;
                 }
                 fs::write(annex_p, &zeroed_annex).unwrap();
-                assert!(
-                    read_cache_envelope_json_streaming::<CachedAnnexRun>(
-                        annex_p,
-                        ANNEX_ENVELOPE_MAGIC,
-                        &annex_key,
-                        MAX_ANNEX_ENVELOPE_BYTES
-                    )
-                    .is_none()
-                );
+                assert!(read_cache_envelope_json_streaming::<CachedAnnexRun>(
+                    annex_p,
+                    ANNEX_ENVELOPE_MAGIC,
+                    &annex_key,
+                    MAX_ANNEX_ENVELOPE_BYTES
+                )
+                .is_none());
                 assert!(!annex_p.exists(), "zeroed-page annex pack must be evicted");
 
                 // KLWCA01 (d) 타 키로 정상 서명된 유효 KLWCA01 봉투를 annex_p 에 주입 -> end-to-end run_check 에서 Miss + 0-Diff 치유
@@ -3796,12 +3860,22 @@ mod tests {
                 (0, 1),
                 "wrong-key KLWCA01 pack must miss and self-heal"
             );
-            assert_zero_diff(&d_alt_del_cold, &d_heal3_inc, "tier_b_four_corruptions_self_heal");
+            assert_zero_diff(
+                &d_alt_del_cold,
+                &d_heal3_inc,
+                "tier_b_four_corruptions_self_heal",
+            );
 
             let (_, a_post_heal3) = mk_args("e3_post_heal", Some(&tier_b_cache));
             let st_post_heal3 = run_check(&a_post_heal3).unwrap();
-            assert_eq!((st_post_heal3.edge_law_hits, st_post_heal3.edge_law_misses), (3, 0));
-            assert_eq!((st_post_heal3.annex_law_hits, st_post_heal3.annex_law_misses), (1, 0));
+            assert_eq!(
+                (st_post_heal3.edge_law_hits, st_post_heal3.edge_law_misses),
+                (3, 0)
+            );
+            assert_eq!(
+                (st_post_heal3.annex_law_hits, st_post_heal3.annex_law_misses),
+                (1, 0)
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
@@ -3943,11 +4017,21 @@ mod tests {
         assert_eq!(detc_packs.len(), 4, "expected 4 detc env1 packs");
         for p in &compact_packs {
             let b = fs::read(p).unwrap();
-            assert_eq!(&b[..8], COMPACT_ENVELOPE_MAGIC, "compact envelope magic: {}", p.display());
+            assert_eq!(
+                &b[..8],
+                COMPACT_ENVELOPE_MAGIC,
+                "compact envelope magic: {}",
+                p.display()
+            );
         }
         for p in &detc_packs {
             let b = fs::read(p).unwrap();
-            assert_eq!(&b[..8], DETC_ENVELOPE_MAGIC, "detc envelope magic: {}", p.display());
+            assert_eq!(
+                &b[..8],
+                DETC_ENVELOPE_MAGIC,
+                "detc envelope magic: {}",
+                p.display()
+            );
         }
         let mut legacy_json = Vec::new();
         collect_ext(&compact_dir, "json", &mut legacy_json);
@@ -3985,7 +4069,9 @@ mod tests {
         let dkey = detc_cache_key("20261214", "d1.xml", &raw_d1);
         let dpath = detc_cache_path(&detc_cache_dir, &dkey);
         let dpayload = fs::read(&dpath).unwrap()[CHECK_ENVELOPE_HEADER_LEN..].to_vec();
-        let legacy_dpath = detc_cache_dir.join(&dkey[0..2]).join(format!("{dkey}.json"));
+        let legacy_dpath = detc_cache_dir
+            .join(&dkey[0..2])
+            .join(format!("{dkey}.json"));
         fs::create_dir_all(legacy_dpath.parent().unwrap()).unwrap();
         fs::write(&legacy_dpath, &dpayload).unwrap();
         fs::remove_file(&dpath).unwrap();
@@ -4006,7 +4092,10 @@ mod tests {
         assert!(legacy_cpath.is_file() && legacy_dpath.is_file());
         let (_, a_sep_rehit) = mk_args("sep_rehit", Some(&cache_dir));
         let st_sep_rehit = run_check(&a_sep_rehit).unwrap();
-        assert_eq!((st_sep_rehit.compact_hits, st_sep_rehit.compact_misses), (4, 0));
+        assert_eq!(
+            (st_sep_rehit.compact_hits, st_sep_rehit.compact_misses),
+            (4, 0)
+        );
         assert_eq!((st_sep_rehit.detc_hits, st_sep_rehit.detc_misses), (4, 0));
 
         // INV-07 4종 손상: 0B · 헤더 절단 · 내부 4 KiB 0x00 페이지 · 타 키 유효 봉투 치환.
@@ -4022,7 +4111,11 @@ mod tests {
             assert!(big_bytes.len() > CHECK_ENVELOPE_HEADER_LEN + 8192);
             let others: Vec<usize> = (0..packs.len()).filter(|i| *i != big_idx).collect();
             fs::write(&packs[others[0]], b"").unwrap();
-            fs::write(&packs[others[1]], &big_bytes[..CHECK_ENVELOPE_HEADER_LEN / 2]).unwrap();
+            fs::write(
+                &packs[others[1]],
+                &big_bytes[..CHECK_ENVELOPE_HEADER_LEN / 2],
+            )
+            .unwrap();
             let mut zeroed = big_bytes.clone();
             let start = CHECK_ENVELOPE_HEADER_LEN + 4096;
             for b in &mut zeroed[start..start + 4096] {
@@ -4073,15 +4166,11 @@ mod tests {
             compact_cache_key("20261214", false, true, "{\"id\":\"1\"}"),
             "compact_cache_key must length-frame date/line boundary"
         );
-        let flag_keys: std::collections::HashSet<String> = [
-            (false, false),
-            (false, true),
-            (true, false),
-            (true, true),
-        ]
-        .into_iter()
-        .map(|(w, a)| compact_cache_key("20261214", w, a, &law_lines[0]))
-        .collect();
+        let flag_keys: std::collections::HashSet<String> =
+            [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .map(|(w, a)| compact_cache_key("20261214", w, a, &law_lines[0]))
+                .collect();
         assert_eq!(
             flag_keys.len(),
             4,
@@ -4459,7 +4548,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-#[test]
+    #[test]
     fn inv10_detc_seen_false_cache_hit_keeps_unreadable_and_is_content_addressed() {
         // #41002 (qwen #41000 C3 후속): 읽지 못한 결정례(seen=false)의 캐시 히트 경로 미피복 보강.
         //
@@ -4490,7 +4579,8 @@ mod tests {
 
         // seen=true 1건 + seen=false 3건(조기 반환 3종 각 1건).
         let ok_xml = "<결정례><사건번호>2024헌가_1</사건번호><종국일자>20250115</종국일자><주문>기본법 제1조는 헌법에 위반된다.</주문></결정례>";
-        let fieldless_xml = "<결정례><사건번호>2024헌바_2</사건번호><종국일자>20250115</종국일자></결정례>";
+        let fieldless_xml =
+            "<결정례><사건번호>2024헌바_2</사건번호><종국일자>20250115</종국일자></결정례>";
         fs::write(detc_dir.join("ok.xml"), ok_xml).unwrap();
         fs::write(detc_dir.join("bad_xml.xml"), "<NotXML").unwrap();
         fs::write(detc_dir.join("binary.xml"), [0xffu8, 0xfeu8, 0x00u8]).unwrap();
@@ -4530,7 +4620,8 @@ mod tests {
             (d, a)
         };
         let detc_counts = |d: &Path| -> (u64, u64) {
-            let v: Value = serde_json::from_str(&fs::read_to_string(d.join("stats.json")).unwrap()).unwrap();
+            let v: Value =
+                serde_json::from_str(&fs::read_to_string(d.join("stats.json")).unwrap()).unwrap();
             (
                 v["detc_seen"].as_u64().unwrap(),
                 v["detc_unreadable"].as_u64().unwrap(),
@@ -4703,8 +4794,12 @@ mod tests {
         // #251 validNB-2: ((prec_hits, prec_misses), (expc_hits, expc_misses)) 4-tuple 로
         // 한 번에 단언해 양쪽 kind 가 동시에 깨질 때도 앞선 assert 패닉이 뒤쪽 kind 진단을
         // 가리지 않게 한다.
-        let stats_4 =
-            |st: &CheckCacheStats| ((st.prec_hits, st.prec_misses), (st.expc_hits, st.expc_misses));
+        let stats_4 = |st: &CheckCacheStats| {
+            (
+                (st.prec_hits, st.prec_misses),
+                (st.expc_hits, st.expc_misses),
+            )
+        };
 
         // 콜드: kind 별 4건 전부 미스(1건 읽음 + 3건 건너뜀).
         let (faults_path, _, _, a) = mk_args(None);
@@ -4816,13 +4911,12 @@ mod tests {
 
         write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
         let valid_bytes = fs::read(&pack).unwrap();
-        let loaded: Option<Value> =
-            read_cache_envelope_json_streaming(
-                &pack,
-                COMPACT_ENVELOPE_MAGIC,
-                key,
-                MAX_COMPACT_ENVELOPE_BYTES,
-            );
+        let loaded: Option<Value> = read_cache_envelope_json_streaming(
+            &pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            MAX_COMPACT_ENVELOPE_BYTES,
+        );
         assert_eq!(loaded, Some(expected));
         assert!(pack.is_file(), "valid check envelope must remain on disk");
 
@@ -4857,8 +4951,7 @@ mod tests {
             ("valid_envelope_bad_json", bad_json.as_slice()),
         ] {
             fs::write(&pack, corrupt_bytes).unwrap();
-            let got: Option<Value> =
-                read_cache_envelope_json_streaming(
+            let got: Option<Value> = read_cache_envelope_json_streaming(
                 &pack,
                 COMPACT_ENVELOPE_MAGIC,
                 key,
@@ -4896,15 +4989,15 @@ mod tests {
         let exact_len = fs::metadata(&pack).unwrap().len();
         let loaded: Option<Value> =
             read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key, exact_len);
-        assert_eq!(loaded, Some(expected.clone()), "envelope exactly at cap must load");
+        assert_eq!(
+            loaded,
+            Some(expected.clone()),
+            "envelope exactly at cap must load"
+        );
         assert!(pack.is_file(), "exact-cap envelope must remain on disk");
         // 파일 길이가 상한 + 1인 경우: 해싱 전에 미스+퇴거된다.
-        let loaded: Option<Value> = read_cache_envelope_json_streaming(
-            &pack,
-            COMPACT_ENVELOPE_MAGIC,
-            key,
-            exact_len - 1,
-        );
+        let loaded: Option<Value> =
+            read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key, exact_len - 1);
         assert_eq!(loaded, None, "envelope at cap + 1 must be rejected");
         assert!(!pack.exists(), "cap + 1 envelope must be evicted");
         // 실제 compact 상한을 넘는 희소 파일도 같은 경로로 퇴거된다.
@@ -4924,7 +5017,10 @@ mod tests {
         #[cfg(unix)]
         {
             let mkfifo = |p: &Path| {
-                let st = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+                let st = std::process::Command::new("mkfifo")
+                    .arg(p)
+                    .status()
+                    .unwrap();
                 assert!(st.success(), "mkfifo {p:?}");
             };
             mkfifo(&pack);
@@ -4950,8 +5046,14 @@ mod tests {
                 MAX_COMPACT_ENVELOPE_BYTES,
             );
             assert_eq!(loaded, None);
-            assert!(fs::symlink_metadata(&pack).is_err(), "symlink to FIFO must be evicted");
-            assert!(fs::symlink_metadata(&fifo_target).is_ok(), "FIFO target must be preserved");
+            assert!(
+                fs::symlink_metadata(&pack).is_err(),
+                "symlink to FIFO must be evicted"
+            );
+            assert!(
+                fs::symlink_metadata(&fifo_target).is_ok(),
+                "FIFO target must be preserved"
+            );
             // 끊긴 심링크와 디렉터리: 링크는 퇴거, 디렉터리는 보존.
             std::os::unix::fs::symlink(dir.join("missing_target"), &pack).unwrap();
             let loaded: Option<Value> = read_cache_envelope_json_streaming(
@@ -4961,7 +5063,10 @@ mod tests {
                 MAX_COMPACT_ENVELOPE_BYTES,
             );
             assert_eq!(loaded, None);
-            assert!(fs::symlink_metadata(&pack).is_err(), "dangling symlink must be evicted");
+            assert!(
+                fs::symlink_metadata(&pack).is_err(),
+                "dangling symlink must be evicted"
+            );
             fs::create_dir(&pack).unwrap();
             let loaded: Option<Value> = read_cache_envelope_json_streaming(
                 &pack,
@@ -5010,7 +5115,10 @@ mod tests {
         fs::create_dir_all(&shard).unwrap();
         let pack = shard.join("entry.pack");
         let mkfifo = |p: &Path| {
-            let st = std::process::Command::new("mkfifo").arg(p).status().unwrap();
+            let st = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .unwrap();
             assert!(st.success(), "mkfifo {p:?}");
         };
         let open_with_timeout = |p: &Path, precheck_md: &fs::Metadata, was_symlink: bool| -> bool {
@@ -5332,7 +5440,10 @@ mod tests {
             &socket_precheck_md
         )
         .is_none());
-        assert!(fs::symlink_metadata(&pack).is_err(), "AF_UNIX socket must be evicted on open error");
+        assert!(
+            fs::symlink_metadata(&pack).is_err(),
+            "AF_UNIX socket must be evicted on open error"
+        );
         drop(sock);
 
         // 2) TOCTOU dangling & ELOOP symlink replacement -> immediate link eviction
@@ -5357,15 +5468,25 @@ mod tests {
             open_regular_cache_file_after_precheck(&pack, loop_was_symlink, &loop_precheck_md)
                 .is_none()
         );
-        assert!(fs::symlink_metadata(&pack).is_err(), "ELOOP self-symlink must be evicted on open error");
+        assert!(
+            fs::symlink_metadata(&pack).is_err(),
+            "ELOOP self-symlink must be evicted on open error"
+        );
 
         // 3) 0o000 unreadable regular file through full reader -> evicted on first miss (no repeated miss)
         write_cache_envelope_json_tier_b(&pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
         fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
-        let miss: Option<Value> =
-            read_cache_envelope_json_streaming(&pack, COMPACT_ENVELOPE_MAGIC, key, MAX_COMPACT_ENVELOPE_BYTES);
+        let miss: Option<Value> = read_cache_envelope_json_streaming(
+            &pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            MAX_COMPACT_ENVELOPE_BYTES,
+        );
         assert_eq!(miss, None);
-        assert!(fs::symlink_metadata(&pack).is_err(), "0o000 unreadable entry must be evicted");
+        assert!(
+            fs::symlink_metadata(&pack).is_err(),
+            "0o000 unreadable entry must be evicted"
+        );
 
         // 4) Concurrent full-reader swap race (valid envelope / FIFO / AF_UNIX socket / dangling symlink)
         let valid_tmp = dir.join("valid_ref.pack");
@@ -5416,7 +5537,9 @@ mod tests {
             }
             let _ = tx.send(reads);
         });
-        let reads = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("concurrent full-reader race must not block");
+        let reads = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent full-reader race must not block");
         assert!(reads >= 40);
         writer.join().unwrap();
         reader.join().unwrap();
@@ -5451,8 +5574,7 @@ mod tests {
         }
         if Path::new("/tmp").is_dir() && Path::new("/var/tmp").is_dir() {
             let probe_tmp = Path::new("/tmp").join(format!("{fallback_prefix}probe_tmp"));
-            let probe_vartmp =
-                Path::new("/var/tmp").join(format!("{fallback_prefix}probe_vartmp"));
+            let probe_vartmp = Path::new("/var/tmp").join(format!("{fallback_prefix}probe_vartmp"));
             let _ = fs::remove_file(&probe_tmp);
             let _ = fs::remove_file(&probe_vartmp);
             std::os::unix::fs::symlink(&long_shard, &probe_vartmp).unwrap();
@@ -5500,12 +5622,10 @@ mod tests {
             );
             assert!(!vartmp_retried);
             assert!(fs::symlink_metadata(&vartmp_link_path).is_err());
-            assert!(
-                fs::symlink_metadata(&vartmp_sock_path)
-                    .unwrap()
-                    .file_type()
-                    .is_socket()
-            );
+            assert!(fs::symlink_metadata(&vartmp_sock_path)
+                .unwrap()
+                .file_type()
+                .is_socket());
             assert!(
                 collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
                 "/var/tmp fallback bind must leave zero residual symlinks (#265 validNB-A)"
@@ -5625,7 +5745,9 @@ mod tests {
                 &retry_sock_path,
                 SunSafeBindMode::SimulateProcFdBindError,
             )
-            .expect("/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)");
+            .expect(
+                "/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)",
+            );
             let SunSafeBindRoute::ShortSymlinkFallback {
                 link_path: retry_link_path,
                 link_ino: retry_link_ino,
@@ -5698,8 +5820,7 @@ mod tests {
         let no_proc_sim_sock = long_shard.join("no_proc_sim_err_sock");
         let er_before_noproc =
             SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let fb_before_noproc =
-            SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
+        let fb_before_noproc = SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
         let no_proc_err = match bind_unix_listener_sun_safe_with_roots(
             &no_proc_sim_sock,
             SunSafeBindMode::SimulateProcFdBindError,
@@ -5784,12 +5905,10 @@ mod tests {
                 SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed) - fb_before_wx,
                 1
             );
-            assert!(
-                fs::symlink_metadata(&wx_sock_path)
-                    .unwrap()
-                    .file_type()
-                    .is_socket()
-            );
+            assert!(fs::symlink_metadata(&wx_sock_path)
+                .unwrap()
+                .file_type()
+                .is_socket());
             assert!(
                 collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
                 "0o300 kernel fallback must leave zero residual /tmp symlinks"
@@ -5865,10 +5984,8 @@ mod tests {
 
     #[test]
     fn m2s4_expc_cache_stats_hits_misses_and_corrupt_pack_self_heal_inv07() {
-        let root = std::env::temp_dir().join(format!(
-            "klaw_check_m2s4_expc_cache_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("klaw_check_m2s4_expc_cache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let laws_p = root.join("laws.jsonl");
@@ -6032,7 +6149,10 @@ mod tests {
         let (d, a) = mk("empty_refs", Vec::new());
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--refs") && e.contains("0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
         fs::write(&refs_p, refs_row).unwrap();
 
         // 음성 2: 빈 --deleg 도 위임 검사 전체의 공허 통과라 오류다.
@@ -6040,7 +6160,10 @@ mod tests {
         let (d, a) = mk("empty_deleg", Vec::new());
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--deleg") && e.contains("0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
         fs::write(&deleg_p, deleg_row).unwrap();
 
         // 음성 3: --detc 를 명시했는데 읽은 결정례가 0건이면(빈 디렉터리) 오류다.
@@ -6049,7 +6172,10 @@ mod tests {
         let (d, a) = mk("empty_detc", vec![detc_empty]);
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--detc") && e.contains("0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         // 음성 4: .xml 이 아닌 파일만 있어도 seen 0건이라 오류다.
         let detc_txt = root.join("detc_txt");
@@ -6096,7 +6222,10 @@ mod tests {
         let (d, a) = mk("multi_detc_second_empty", vec![detc_ok2, detc_empty2]);
         let e = run_check(&a).unwrap_err();
         assert!(e.contains("--detc") && e.contains("0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -6166,8 +6295,14 @@ mod tests {
         fs::create_dir_all(&prec_empty).unwrap();
         let (d, a) = mk("p_empty", vec![prec_empty], Vec::new());
         let e = run_check(&a).unwrap_err();
-        assert!(e.contains("--prec") && e.contains("읽은 대법원판례가 0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert!(
+            e.contains("--prec") && e.contains("읽은 대법원판례가 0건"),
+            "{e}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         let prec_txt = root.join("prec_txt");
         fs::create_dir_all(&prec_txt).unwrap();
@@ -6205,16 +6340,28 @@ mod tests {
         fs::create_dir_all(&prec_empty2).unwrap();
         let (d, a) = mk("p_multi_bad", vec![prec_ok, prec_empty2], Vec::new());
         let e = run_check(&a).unwrap_err();
-        assert!(e.contains("--prec") && e.contains("읽은 대법원판례가 0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert!(
+            e.contains("--prec") && e.contains("읽은 대법원판례가 0건"),
+            "{e}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         // 2. --expc 음성: 빈 디렉터리·비XML 파일만·회답·이유 없는 XML 만·2개 중 한쪽 0건 모두 오류다.
         let expc_empty = root.join("expc_empty");
         fs::create_dir_all(&expc_empty).unwrap();
         let (d, a) = mk("e_empty", Vec::new(), vec![expc_empty]);
         let e = run_check(&a).unwrap_err();
-        assert!(e.contains("--expc") && e.contains("읽은 유권해석이 0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert!(
+            e.contains("--expc") && e.contains("읽은 유권해석이 0건"),
+            "{e}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         let expc_txt = root.join("expc_txt");
         fs::create_dir_all(&expc_txt).unwrap();
@@ -6251,12 +6398,17 @@ mod tests {
         fs::create_dir_all(&expc_empty2).unwrap();
         let (d, a) = mk("e_multi_bad", Vec::new(), vec![expc_ok, expc_empty2]);
         let e = run_check(&a).unwrap_err();
-        assert!(e.contains("--expc") && e.contains("읽은 유권해석이 0건"), "{e}");
-        assert_eq!(fs::read_to_string(d.join("faults.jsonl")).unwrap(), "sentinel\n");
+        assert!(
+            e.contains("--expc") && e.contains("읽은 유권해석이 0건"),
+            "{e}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.join("faults.jsonl")).unwrap(),
+            "sentinel\n"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
-
 }
 
 fn cache_sig_json() -> String {
@@ -6287,5 +6439,4 @@ fn main() {
     };
     temp_cleanup();
     std::process::exit(code);
-
 }

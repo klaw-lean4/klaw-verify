@@ -767,7 +767,14 @@ fn compact_all_checks_context_skeleton_schema_and_wrapper_err() {
         "err_ctx.jsonl",
         "{\"file\":\"ctx.xml\",\"law\":{\"id\":\"1\",\"name\":\"문맥법\",\"kind\":\"법률\",\"context\":true,\"articles\":[]},\"err\":\"부분 실패\"}\n",
     );
-    let o = cmd(&["all", "--laws", &err_ctx, "--out", &d.s("out1"), "--no-lean"]);
+    let o = cmd(&[
+        "all",
+        "--laws",
+        &err_ctx,
+        "--out",
+        &d.s("out1"),
+        "--no-lean",
+    ]);
     assert_no_panic(&o, "all wrapper err + context");
     assert_eq!(o.status.code(), Some(0), "stderr={}", err(&o));
     let e = err(&o);

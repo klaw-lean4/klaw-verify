@@ -13,7 +13,10 @@ fn tmp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "klaw_sem_cli_{tag}_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -29,7 +32,14 @@ fn issue_760_stale_penalty_outputs_removed_when_step_skipped() {
     let out = d.join("out");
     let pen = d.join("penalty.jsonl");
     let stats = d.join("penalty-stats.json");
-    std::fs::write(&laws, format!("{}\n", json!({"id": "BAD2", "name": "실패법", "kind": "법률", "articles": "not_a_list"}))).unwrap();
+    std::fs::write(
+        &laws,
+        format!(
+            "{}\n",
+            json!({"id": "BAD2", "name": "실패법", "kind": "법률", "articles": "not_a_list"})
+        ),
+    )
+    .unwrap();
     std::fs::write(&pen, "{\"stale\":1}\n").unwrap();
     std::fs::write(&stats, "{}").unwrap();
     let status = std::process::Command::new(bin)
@@ -51,7 +61,10 @@ fn issue_760_stale_penalty_outputs_removed_when_step_skipped() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(1));
-    assert!(!pen.exists(), "법령 오류로 penalty 를 건너뛰면 옛 산출물을 지워야 함");
+    assert!(
+        !pen.exists(),
+        "법령 오류로 penalty 를 건너뛰면 옛 산출물을 지워야 함"
+    );
     assert!(!stats.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -82,19 +95,34 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     std::fs::write(&laws, format!("{ok_law}\n")).unwrap();
     let ok_out = Command::new(bin)
         .args([
-            "run", "--laws", &laws.to_string_lossy(),
-            "--out", &out.to_string_lossy(),
-            "--version", "vtest",
-            "--penalty", &pen.to_string_lossy(),
-            "--penalty-stats", &stats.to_string_lossy(),
-            "--report", &rep.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--penalty",
+            &pen.to_string_lossy(),
+            "--penalty-stats",
+            &stats.to_string_lossy(),
+            "--report",
+            &rep.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
-    assert!(ok_out.status.success(), "정상 실행 실패: {}", String::from_utf8_lossy(&ok_out.stderr));
+    assert!(
+        ok_out.status.success(),
+        "정상 실행 실패: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
     assert!(pen.exists() && stats.exists() && rep.exists());
-    assert!(!audit.exists(), "치환 0건 정상 실행에서 옛 junyong_audit.jsonl 은 제거되어야 함");
+    assert!(
+        !audit.exists(),
+        "치환 0건 정상 실행에서 옛 junyong_audit.jsonl 은 제거되어야 함"
+    );
 
     // 2. 비-segpack 음성 대조 A(기존 sem 산출물이 있는 상태의 laws 오류 실행): 잔류 audit·penalty·penalty-stats 모두 제거.
     std::fs::write(&audit, "{\"stale_audit_after_warm\":1}\n").unwrap();
@@ -107,19 +135,33 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     std::fs::write(&laws, format!("{bad_law}\n")).unwrap();
     let err_out = Command::new(bin)
         .args([
-            "run", "--laws", &laws.to_string_lossy(),
-            "--out", &out.to_string_lossy(),
-            "--version", "vtest",
-            "--penalty", &pen.to_string_lossy(),
-            "--penalty-stats", &stats.to_string_lossy(),
-            "--report", &rep.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--penalty",
+            &pen.to_string_lossy(),
+            "--penalty-stats",
+            &stats.to_string_lossy(),
+            "--report",
+            &rep.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
     assert_eq!(err_out.status.code(), Some(1));
-    assert!(audit.symlink_metadata().is_err(), "laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함");
-    assert!(!pen.exists() && !stats.exists(), "laws 오류 시 penalty 잔류물이 제거되어야 함");
+    assert!(
+        audit.symlink_metadata().is_err(),
+        "laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함"
+    );
+    assert!(
+        !pen.exists() && !stats.exists(),
+        "laws 오류 시 penalty 잔류물이 제거되어야 함"
+    );
 
     // 3. 음성 대조 B(초기 빈 out 상태 + 끊어진 심링크 audit 잔류물): 깨진 링크까지 제거.
     let d2 = tmp_dir("stale_audit_fresh");
@@ -134,16 +176,25 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     std::fs::write(&pen2, "stale\n").unwrap();
     let st2 = Command::new(bin)
         .args([
-            "run", "--laws", &laws.to_string_lossy(),
-            "--out", &out2.to_string_lossy(),
-            "--version", "vtest",
-            "--penalty", &pen2.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out2.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--penalty",
+            &pen2.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .status()
         .unwrap();
     assert_eq!(st2.code(), Some(1));
-    assert!(audit2.symlink_metadata().is_err(), "끊어진 심링크 junyong_audit.jsonl 도 제거되어야 함");
+    assert!(
+        audit2.symlink_metadata().is_err(),
+        "끊어진 심링크 junyong_audit.jsonl 도 제거되어야 함"
+    );
     assert!(!pen2.exists());
 
     // 4. 음성 대조 C(삭제 실패 전파): junyong_audit.jsonl 이 디렉터리라 삭제에 실패하면
@@ -152,11 +203,17 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     std::fs::create_dir_all(&audit2).unwrap();
     let fail_audit = Command::new(bin)
         .args([
-            "run", "--laws", &laws.to_string_lossy(),
-            "--out", &out2.to_string_lossy(),
-            "--version", "vtest",
-            "--report", &rep_fail.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out2.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--report",
+            &rep_fail.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
@@ -166,19 +223,29 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
         stderr_audit.contains("junyong_audit.jsonl"),
         "audit 삭제 실패 경로가 stderr 에 드러나야 함: {stderr_audit}"
     );
-    assert!(!rep_fail.exists(), "audit 삭제 실패 시 die 로 즉시 중단해 report 를 쓰지 않아야 함");
+    assert!(
+        !rep_fail.exists(),
+        "audit 삭제 실패 시 die 로 즉시 중단해 report 를 쓰지 않아야 함"
+    );
     std::fs::remove_dir_all(&audit2).unwrap();
 
     // penalty 삭제 실패도 동일하게 즉시 중단하고 경로를 밝혀야 한다.
     std::fs::create_dir_all(&pen2).unwrap();
     let fail_pen = Command::new(bin)
         .args([
-            "run", "--laws", &laws.to_string_lossy(),
-            "--out", &out2.to_string_lossy(),
-            "--version", "vtest",
-            "--penalty", &pen2.to_string_lossy(),
-            "--report", &rep_fail.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws.to_string_lossy(),
+            "--out",
+            &out2.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--penalty",
+            &pen2.to_string_lossy(),
+            "--report",
+            &rep_fail.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
@@ -188,7 +255,10 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
         stderr_pen.contains("penalty.jsonl"),
         "penalty 삭제 실패 경로가 stderr 에 드러나야 함: {stderr_pen}"
     );
-    assert!(!rep_fail.exists(), "penalty 삭제 실패 시 report 를 쓰지 않아야 함");
+    assert!(
+        !rep_fail.exists(),
+        "penalty 삭제 실패 시 report 를 쓰지 않아야 함"
+    );
 
     // 5. segpack(`--rec-ver` 지정, `use_segpack == true`) 분기 양성·오류 정리·삭제 실패 대조 (#157 nb / M4 고정).
     let rec_ver_str = "[\"vtest\",\"rhash\",false]";
@@ -206,52 +276,90 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
     // 5a. segpack 정상 실행(양성 대조): segpack 캐시와 penalty·penalty-stats·report 생성 + 잔류 audit 제거.
     let seg_ok = Command::new(bin)
         .args([
-            "run", "--laws", &laws_s.to_string_lossy(),
-            "--out", &out_s.to_string_lossy(),
-            "--version", "vtest",
-            "--rec-ver", rec_ver_str,
-            "--penalty", &pen_s.to_string_lossy(),
-            "--penalty-stats", &stats_s.to_string_lossy(),
-            "--report", &rep_s.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws_s.to_string_lossy(),
+            "--out",
+            &out_s.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--rec-ver",
+            rec_ver_str,
+            "--penalty",
+            &pen_s.to_string_lossy(),
+            "--penalty-stats",
+            &stats_s.to_string_lossy(),
+            "--report",
+            &rep_s.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
-    assert!(seg_ok.status.success(), "segpack 정상 실행 실패: {}", String::from_utf8_lossy(&seg_ok.stderr));
+    assert!(
+        seg_ok.status.success(),
+        "segpack 정상 실행 실패: {}",
+        String::from_utf8_lossy(&seg_ok.stderr)
+    );
     assert!(pen_s.exists() && stats_s.exists() && rep_s.exists());
-    assert!(!audit_s.exists(), "segpack 치환 0건 정상 실행에서 잔류 audit 제거");
+    assert!(
+        !audit_s.exists(),
+        "segpack 치환 0건 정상 실행에서 잔류 audit 제거"
+    );
 
     // 5b. segpack 캐시가 존재하는 상태에서 laws 오류 실행: main.rs segpack 오류 블록에서 audit·penalty·penalty-stats 모두 제거 + rc=1.
     std::fs::write(&audit_s, "{\"stale_seg_warm\":1}\n").unwrap();
     std::fs::write(&laws_s, format!("{bad_law}\n")).unwrap();
     let seg_err = Command::new(bin)
         .args([
-            "run", "--laws", &laws_s.to_string_lossy(),
-            "--out", &out_s.to_string_lossy(),
-            "--version", "vtest",
-            "--rec-ver", rec_ver_str,
-            "--penalty", &pen_s.to_string_lossy(),
-            "--penalty-stats", &stats_s.to_string_lossy(),
-            "--report", &rep_s.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws_s.to_string_lossy(),
+            "--out",
+            &out_s.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--rec-ver",
+            rec_ver_str,
+            "--penalty",
+            &pen_s.to_string_lossy(),
+            "--penalty-stats",
+            &stats_s.to_string_lossy(),
+            "--report",
+            &rep_s.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
     assert_eq!(seg_err.status.code(), Some(1));
-    assert!(audit_s.symlink_metadata().is_err(), "segpack laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함");
-    assert!(!pen_s.exists() && !stats_s.exists(), "segpack laws 오류 시 penalty·penalty-stats 잔류물이 제거되어야 함");
+    assert!(
+        audit_s.symlink_metadata().is_err(),
+        "segpack laws 오류 시 junyong_audit.jsonl 잔류물이 제거되어야 함"
+    );
+    assert!(
+        !pen_s.exists() && !stats_s.exists(),
+        "segpack laws 오류 시 penalty·penalty-stats 잔류물이 제거되어야 함"
+    );
 
     // 5c. segpack 분기 삭제 실패 fail-closed: audit 또는 penalty 삭제 실패 시 report 를 쓰지 않고 실패 경로를 stderr 에 남기며 즉시 중단.
     let rep_seg_fail = ds.join("report_seg_should_not_exist.json");
     std::fs::create_dir_all(&audit_s).unwrap();
     let seg_fail_audit = Command::new(bin)
         .args([
-            "run", "--laws", &laws_s.to_string_lossy(),
-            "--out", &out_s.to_string_lossy(),
-            "--version", "vtest",
-            "--rec-ver", rec_ver_str,
-            "--report", &rep_seg_fail.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws_s.to_string_lossy(),
+            "--out",
+            &out_s.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--rec-ver",
+            rec_ver_str,
+            "--report",
+            &rep_seg_fail.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
@@ -261,19 +369,30 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
         seg_stderr_a.contains("junyong_audit.jsonl"),
         "segpack audit 삭제 실패 경로가 stderr 에 드러나야 함: {seg_stderr_a}"
     );
-    assert!(!rep_seg_fail.exists(), "segpack audit 삭제 실패 시 report 를 쓰지 않아야 함");
+    assert!(
+        !rep_seg_fail.exists(),
+        "segpack audit 삭제 실패 시 report 를 쓰지 않아야 함"
+    );
     std::fs::remove_dir_all(&audit_s).unwrap();
 
     std::fs::create_dir_all(&pen_s).unwrap();
     let seg_fail_pen = Command::new(bin)
         .args([
-            "run", "--laws", &laws_s.to_string_lossy(),
-            "--out", &out_s.to_string_lossy(),
-            "--version", "vtest",
-            "--rec-ver", rec_ver_str,
-            "--penalty", &pen_s.to_string_lossy(),
-            "--report", &rep_seg_fail.to_string_lossy(),
-            "--jobs", "1",
+            "run",
+            "--laws",
+            &laws_s.to_string_lossy(),
+            "--out",
+            &out_s.to_string_lossy(),
+            "--version",
+            "vtest",
+            "--rec-ver",
+            rec_ver_str,
+            "--penalty",
+            &pen_s.to_string_lossy(),
+            "--report",
+            &rep_seg_fail.to_string_lossy(),
+            "--jobs",
+            "1",
         ])
         .output()
         .unwrap();
@@ -283,7 +402,10 @@ fn issue_19_cli_law_error_removes_stale_audit_and_penalty_or_fails_loudly() {
         seg_stderr_p.contains("penalty.jsonl"),
         "segpack penalty 삭제 실패 경로가 stderr 에 드러나야 함: {seg_stderr_p}"
     );
-    assert!(!rep_seg_fail.exists(), "segpack penalty 삭제 실패 시 report 를 쓰지 않아야 함");
+    assert!(
+        !rep_seg_fail.exists(),
+        "segpack penalty 삭제 실패 시 report 를 쓰지 않아야 함"
+    );
 
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&d2);
@@ -300,12 +422,17 @@ fn test_cli_run_exits_nonzero_on_law_error() {
     let rep_p = dir.join("report.json");
     std::fs::create_dir_all(out_dir.join("sem").join("_rec")).unwrap();
     // 손상된 구버전 sem 캐시 및 구버전 _rec 캐시·색인이 남아 있어도 재분석 실패 시 모두 정리되고 rc=1 로 종료해야 한다.
-    std::fs::write(out_dir.join("sem").join("BADCLI.jsonl"), "{corrupt_stale_cache\n").unwrap();
+    std::fs::write(
+        out_dir.join("sem").join("BADCLI.jsonl"),
+        "{corrupt_stale_cache\n",
+    )
+    .unwrap();
     let rec_ver_str = "[\"vtest\",\"rhash\",false]";
     let rec_ver_p = klaw_rec::recpkl::ver_of(rec_ver_str).unwrap();
     let stale_rec_p = klaw_rec::recpkl::rec_path(&out_dir.join("sem").join("_rec"), "BADCLI");
     std::fs::write(&stale_rec_p, b"stale_rec_payload").unwrap();
-    let mut stale_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+    let mut stale_idx =
+        klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
     stale_idx.map.insert(
         "BADCLI".into(),
         klaw_rec::recpkl::P::Tuple(vec![
@@ -314,7 +441,9 @@ fn test_cli_run_exits_nonzero_on_law_error() {
             klaw_rec::recpkl::P::Str("old_sig".into()),
         ]),
     );
-    stale_idx.save(&out_dir.join("sem").join("_rec_index.pkl")).unwrap();
+    stale_idx
+        .save(&out_dir.join("sem").join("_rec_index.pkl"))
+        .unwrap();
     let bad_law = json!({
         "id": "BADCLI",
         "name": "실패법",
@@ -343,11 +472,22 @@ fn test_cli_run_exits_nonzero_on_law_error() {
         ])
         .status()
         .unwrap();
-    assert_eq!(status.code(), Some(1), "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함"
+    );
     assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
-    assert!(!stale_rec_p.exists(), "실패 법령의 구버전 _rec 피클이 삭제되어야 함");
-    let reloaded_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
-    assert!(!reloaded_idx.map.contains_key("BADCLI"), "실패 법령이 _rec_index.pkl 에 남으면 안 됨");
+    assert!(
+        !stale_rec_p.exists(),
+        "실패 법령의 구버전 _rec 피클이 삭제되어야 함"
+    );
+    let reloaded_idx =
+        klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+    assert!(
+        !reloaded_idx.map.contains_key("BADCLI"),
+        "실패 법령이 _rec_index.pkl 에 남으면 안 됨"
+    );
     let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
     assert_eq!(rep_v["errors"], json!(1));
     let _ = std::fs::remove_dir_all(&dir);
@@ -376,9 +516,16 @@ fn issue_816_ord_deleg_standalone_exits_one_on_law_error() {
             .arg(&out)
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(1), "{tag}: 법령 오류는 종료 코드 1 이어야 함");
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{tag}: 법령 오류는 종료 코드 1 이어야 함"
+        );
         let body = std::fs::read_to_string(out.join("ordinance_delegations.jsonl")).unwrap();
-        assert!(body.contains("GOOD1"), "{tag}: 성공한 법령의 행은 써야 함: {body}");
+        assert!(
+            body.contains("GOOD1"),
+            "{tag}: 성공한 법령의 행은 써야 함: {body}"
+        );
 
         // 입출력·빈 입력 실패는 여전히 종료 코드 2 로 갈라야 한다.
         let missing = d.join("missing_laws.jsonl");
@@ -389,7 +536,11 @@ fn issue_816_ord_deleg_standalone_exits_one_on_law_error() {
             .arg(&out)
             .status()
             .unwrap();
-        assert_eq!(io_status.code(), Some(2), "{tag}: 입출력 오류는 종료 코드 2 여야 함");
+        assert_eq!(
+            io_status.code(),
+            Some(2),
+            "{tag}: 입출력 오류는 종료 코드 2 여야 함"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -412,10 +563,21 @@ fn issue_19_ord_deleg_only_with_run_options_is_rejected_without_output() {
         .arg(&laws)
         .arg("--out")
         .arg(&out)
-        .args(["--version", "vtest", "--refs", "missing-refs.jsonl", "--jobs", "1"])
+        .args([
+            "--version",
+            "vtest",
+            "--refs",
+            "missing-refs.jsonl",
+            "--jobs",
+            "1",
+        ])
         .output()
         .unwrap();
-    assert_eq!(rejected.status.code(), Some(2), "무시될 옵션이 있으면 사용법 오류여야 함");
+    assert_eq!(
+        rejected.status.code(),
+        Some(2),
+        "무시될 옵션이 있으면 사용법 오류여야 함"
+    );
     let stderr = String::from_utf8_lossy(&rejected.stderr);
     assert_eq!(
         stderr.trim(),
@@ -512,10 +674,9 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
         .unwrap();
     assert_eq!(warm.code(), Some(0));
     let sem_cached = out.join("sem").join("ORD_ONLY.jsonl");
-    let (warm_manifest, _) =
-        klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
-            .unwrap()
-            .expect("1단계 실행 후 _sem_rec_manifest.bin + _rec_blobs.pack 이 생성되어야 함");
+    let (warm_manifest, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
+        .unwrap()
+        .expect("1단계 실행 후 _sem_rec_manifest.bin + _rec_blobs.pack 이 생성되어야 함");
     assert!(
         sem_cached.exists() && warm_manifest.laws.iter().any(|e| e.law_id == "ORD_ONLY"),
         "사전 sem 및 세그먼트 Pack 캐시가 생성되어야 함"
@@ -566,7 +727,11 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
             "paras": []
         }]
     });
-    std::fs::write(&laws, format!("{ctx_bad}\n{ord_only_bad}\n{sem_bad}\n{good_ok}\n")).unwrap();
+    std::fs::write(
+        &laws,
+        format!("{ctx_bad}\n{ord_only_bad}\n{sem_bad}\n{good_ok}\n"),
+    )
+    .unwrap();
     std::fs::write(&pen, "{\"stale\":1}\n").unwrap();
     std::fs::write(&pen_stats, "{}").unwrap();
 
@@ -596,13 +761,22 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
         ])
         .status()
         .unwrap();
-    assert_eq!(status.code(), Some(1), "추출 실패 포함 시 종료 코드 1 이어야 함");
-    assert!(!sem_cached.exists(), "추출만 실패한 법령의 옛 sem 캐시도 제거돼야 함");
-    assert!(!rec_cached.exists(), "추출만 실패한 법령의 옛 레거시 _rec 캐시도 제거돼야 함");
-    let (after_manifest, _) =
-        klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
-            .unwrap()
-            .expect("부분 실패 실행에서도 정상 법령 세그먼트 Pack 은 갱신되어야 함");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "추출 실패 포함 시 종료 코드 1 이어야 함"
+    );
+    assert!(
+        !sem_cached.exists(),
+        "추출만 실패한 법령의 옛 sem 캐시도 제거돼야 함"
+    );
+    assert!(
+        !rec_cached.exists(),
+        "추출만 실패한 법령의 옛 레거시 _rec 캐시도 제거돼야 함"
+    );
+    let (after_manifest, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&out.join("sem"))
+        .unwrap()
+        .expect("부분 실패 실행에서도 정상 법령 세그먼트 Pack 은 갱신되어야 함");
     assert!(
         !after_manifest.laws.iter().any(|e| e.law_id == "ORD_ONLY"),
         "_sem_rec_manifest.bin 에 실패 법령이 남으면 안 됨"
@@ -611,27 +785,57 @@ fn issue_816_ord_deleg_only_failure_isolated_and_ordered() {
         after_manifest.laws.iter().any(|e| e.law_id == "GOOD_OK"),
         "정상 법령은 _sem_rec_manifest.bin 에 기록돼야 함"
     );
-    assert!(!pen.exists() && !pen_stats.exists(), "옛 penalty 산출물이 정리돼야 함");
+    assert!(
+        !pen.exists() && !pen_stats.exists(),
+        "옛 penalty 산출물이 정리돼야 함"
+    );
 
     let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
     assert_eq!(rep_v["laws"], json!(3), "비문맥 법령 3건만 laws 로 집계");
-    assert_eq!(rep_v["cached"], json!(0), "추출 실패 법령이 캐시 히트로 집계되면 안 됨");
-    assert_eq!(rep_v["errors"], json!(3), "CTX_BAD·ORD_ONLY·SEM_BAD 3건 모두 오류 집계");
-    assert_eq!(rep_v["typing"], json!(0), "추출 실패 조례의 typing 후보가 섞이면 안 됨");
-    assert_eq!(rep_v["units"], json!(1), "정상 법령(GOOD_OK) 1단위만 통계에 반영돼야 함");
+    assert_eq!(
+        rep_v["cached"],
+        json!(0),
+        "추출 실패 법령이 캐시 히트로 집계되면 안 됨"
+    );
+    assert_eq!(
+        rep_v["errors"],
+        json!(3),
+        "CTX_BAD·ORD_ONLY·SEM_BAD 3건 모두 오류 집계"
+    );
+    assert_eq!(
+        rep_v["typing"],
+        json!(0),
+        "추출 실패 조례의 typing 후보가 섞이면 안 됨"
+    );
+    assert_eq!(
+        rep_v["units"],
+        json!(1),
+        "정상 법령(GOOD_OK) 1단위만 통계에 반영돼야 함"
+    );
 
     let typ_body = std::fs::read_to_string(&typ).unwrap();
-    assert!(typ_body.is_empty(), "실패 법령의 typing 행이 기록되면 안 됨: {typ_body}");
+    assert!(
+        typ_body.is_empty(),
+        "실패 법령의 typing 행이 기록되면 안 됨: {typ_body}"
+    );
     for e in std::fs::read_dir(out.join("shards")).unwrap() {
         let body = std::fs::read_to_string(e.unwrap().path()).unwrap();
-        assert!(!body.contains("ORD_ONLY"), "실패 법령의 샤드 행이 섞이면 안 됨: {body}");
+        assert!(
+            !body.contains("ORD_ONLY"),
+            "실패 법령의 샤드 행이 섞이면 안 됨: {body}"
+        );
     }
 
     let cov_raw = std::fs::read_to_string(&cov).unwrap();
     let p_ctx = cov_raw.find("\"CTX_BAD\":").expect("CTX_BAD in law_errors");
-    let p_ord = cov_raw.find("\"ORD_ONLY\":").expect("ORD_ONLY in law_errors");
+    let p_ord = cov_raw
+        .find("\"ORD_ONLY\":")
+        .expect("ORD_ONLY in law_errors");
     let p_sem = cov_raw.find("\"SEM_BAD\":").expect("SEM_BAD in law_errors");
-    assert!(p_ctx < p_ord && p_ord < p_sem, "law_errors 는 입력 법령 순서를 지켜야 함: {cov_raw}");
+    assert!(
+        p_ctx < p_ord && p_ord < p_sem,
+        "law_errors 는 입력 법령 순서를 지켜야 함: {cov_raw}"
+    );
 
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -766,15 +970,24 @@ fn snapshot_all_outputs(
     }
     let sem_manifest = out_dir.join("sem").join("_manifest.jsonl");
     if sem_manifest.is_file() {
-        map.insert("sem/_manifest.jsonl".into(), std::fs::read(sem_manifest).unwrap());
+        map.insert(
+            "sem/_manifest.jsonl".into(),
+            std::fs::read(sem_manifest).unwrap(),
+        );
     }
     let jy_audit = out_dir.join("junyong_audit.jsonl");
     if jy_audit.is_file() {
-        map.insert("junyong_audit.jsonl".into(), std::fs::read(jy_audit).unwrap());
+        map.insert(
+            "junyong_audit.jsonl".into(),
+            std::fs::read(jy_audit).unwrap(),
+        );
     }
     let ord_p = out_dir.join("ordinance_delegations.jsonl");
     if ord_p.is_file() {
-        map.insert("ordinance_delegations.jsonl".into(), std::fs::read(ord_p).unwrap());
+        map.insert(
+            "ordinance_delegations.jsonl".into(),
+            std::fs::read(ord_p).unwrap(),
+        );
     }
     for (label, p) in [
         ("coverage.json", cov),
@@ -914,7 +1127,13 @@ fn inv10_positive_law_knp_sig_recomputes_only_affected_law_with_byte_zero_diff()
     write_knp_table(&knp2_p, true, false);
     write_knp_table(&knp3_p, true, true);
 
-    let run_with_knp = |base_dir: &Path, knp_p: &Path| -> (Value, Vec<String>, std::collections::BTreeMap<String, Vec<u8>>) {
+    let run_with_knp = |base_dir: &Path,
+                        knp_p: &Path|
+     -> (
+        Value,
+        Vec<String>,
+        std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
         let out_dir = base_dir.join("out");
         let cov = base_dir.join("coverage.json");
         let typ = base_dir.join("typing.jsonl");
@@ -970,8 +1189,16 @@ fn inv10_positive_law_knp_sig_recomputes_only_affected_law_with_byte_zero_diff()
 
     // 2. knp2 증분 실행 (`특수영업자` 결과만 변경 -> LAW_A 만 재계산, LAW_B 는 Pack 히트!)
     let (rep2, todos2, inc_snap2) = run_with_knp(&inc_dir, &knp2_p);
-    assert_eq!(rep2["io"]["pack_hits"], json!(1), "무관한 LAW_B 는 Pack 히트해야 함: {rep2}");
-    assert_eq!(rep2["io"]["pack_misses"], json!(1), "해당 NP 를 포함한 LAW_A 만 재계산해야 함: {rep2}");
+    assert_eq!(
+        rep2["io"]["pack_hits"],
+        json!(1),
+        "무관한 LAW_B 는 Pack 히트해야 함: {rep2}"
+    );
+    assert_eq!(
+        rep2["io"]["pack_misses"],
+        json!(1),
+        "해당 NP 를 포함한 LAW_A 만 재계산해야 함: {rep2}"
+    );
     assert_eq!(rep2["io"]["laws_file_opens"], json!(1));
     assert_eq!(todos2, vec!["LAW_A".to_string()]);
 
@@ -1233,7 +1460,9 @@ fn inv10_streaming_cow_under_10_percent_delta_reuses_clean_chunks_zero_diff() {
     write_laws(&laws2_p, &v2);
     write_laws(&laws3_p, &v3);
 
-    let run_pack = |base: &Path, lp: &Path| -> (Value, std::collections::BTreeMap<String, Vec<u8>>) {
+    let run_pack = |base: &Path,
+                    lp: &Path|
+     -> (Value, std::collections::BTreeMap<String, Vec<u8>>) {
         let out_dir = base.join("out");
         let cov = base.join("coverage.json");
         let typ = base.join("typing.jsonl");
@@ -1290,7 +1519,10 @@ fn inv10_streaming_cow_under_10_percent_delta_reuses_clean_chunks_zero_diff() {
     let cold2_dir = d.join("cold2");
     std::fs::create_dir_all(&cold2_dir).unwrap();
     let (_, cold_snap2) = run_pack(&cold2_dir, &laws2_p);
-    assert_eq!(inc_snap2, cold_snap2, "<10% CoW 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함");
+    assert_eq!(
+        inc_snap2, cold_snap2,
+        "<10% CoW 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함"
+    );
 
     // 법령 삭제(`CW005` 제거 및 디스크 스테일 sem 제거) + 순서 역전 실행 -> 워커 재실행 0건(`sem_file_opens == 0`)으로 슬라이스 재조립 & 콜드 대비 0-Diff!
     std::fs::remove_file(inc_dir.join("out").join("sem").join("CW005.jsonl")).unwrap();
@@ -1302,7 +1534,10 @@ fn inv10_streaming_cow_under_10_percent_delta_reuses_clean_chunks_zero_diff() {
     let cold3_dir = d.join("cold3");
     std::fs::create_dir_all(&cold3_dir).unwrap();
     let (_, cold_snap3) = run_pack(&cold3_dir, &laws3_p);
-    assert_eq!(inc_snap3, cold_snap3, "법령 삭제·재정렬 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함");
+    assert_eq!(
+        inc_snap3, cold_snap3,
+        "법령 삭제·재정렬 병합 결과가 콜드 빌드와 바이트 0-Diff 여야 함"
+    );
 
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1379,12 +1614,18 @@ fn inv10_corrupt_truncated_pack_and_tampered_sem_self_heal_zero_diff() {
     let orig_len = std::fs::metadata(&pack_p).unwrap().len();
     assert!(orig_len > 64);
     {
-        let f = std::fs::OpenOptions::new().write(true).open(&pack_p).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pack_p)
+            .unwrap();
         f.set_len(orig_len - 5).unwrap();
     }
     let (rep_torn, snap_torn) = run_cmd();
     assert_eq!(rep_torn["io"]["pack_misses"], json!(2));
-    assert_eq!(snap_torn, cold_snap, "절단된 Pack 복구 결과가 콜드 빌드와 0-Diff 여야 함");
+    assert_eq!(
+        snap_torn, cold_snap,
+        "절단된 Pack 복구 결과가 콜드 빌드와 0-Diff 여야 함"
+    );
 
     // 2. 길이 유지 내부 샤드 청크 페이로드 1비트 변조 (Bitrot: 28B Pack 헤더 + 48B 첫 청크 헤더 직후 압축 바이트 변조)
     {
@@ -1395,14 +1636,24 @@ fn inv10_corrupt_truncated_pack_and_tampered_sem_self_heal_zero_diff() {
     }
     let (rep_bitrot, snap_bitrot) = run_cmd();
     assert_eq!(rep_bitrot["io"]["pack_misses"], json!(2));
-    assert_eq!(snap_bitrot, cold_snap, "비트롯 Pack 자가 치유 결과가 콜드 빌드와 0-Diff 여야 함");
+    assert_eq!(
+        snap_bitrot, cold_snap,
+        "비트롯 Pack 자가 치유 결과가 콜드 빌드와 0-Diff 여야 함"
+    );
 
     // 3. 외부에서 sem/HEAL1.jsonl 만 오염 바이트로 덮어쓰기 -> 4축 SemFileStamp 불일치로 HEAL1 만 재분석, HEAL2 는 Pack 히트!
-    std::fs::write(out_dir.join("sem").join("HEAL1.jsonl"), "{\"_meta\":true}\n").unwrap();
+    std::fs::write(
+        out_dir.join("sem").join("HEAL1.jsonl"),
+        "{\"_meta\":true}\n",
+    )
+    .unwrap();
     let (rep_tamper, snap_tamper) = run_cmd();
     assert_eq!(rep_tamper["io"]["pack_hits"], json!(1));
     assert_eq!(rep_tamper["io"]["pack_misses"], json!(1));
-    assert_eq!(snap_tamper, cold_snap, "개별 sem 파일 변조 복구 후 콜드 빌드와 0-Diff 여야 함");
+    assert_eq!(
+        snap_tamper, cold_snap,
+        "개별 sem 파일 변조 복구 후 콜드 빌드와 0-Diff 여야 함"
+    );
 
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1429,7 +1680,10 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
     });
     std::fs::write(&laws_p, format!("{l1}\n")).unwrap();
 
-    let run_dir = |base: &Path, ver: &str, rec_ver: &str| -> (Value, std::collections::BTreeMap<String, Vec<u8>>, String) {
+    let run_dir = |base: &Path,
+                   ver: &str,
+                   rec_ver: &str|
+     -> (Value, std::collections::BTreeMap<String, Vec<u8>>, String) {
         let out_dir = base.join("out");
         let cov = base.join("coverage.json");
         let typ = base.join("typing.jsonl");
@@ -1465,7 +1719,8 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
         assert_eq!(st.code(), Some(0));
         let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
         let snap = snapshot_all_outputs(&out_dir, &cov, &typ, &pen, &pen_st);
-        let ord_body = std::fs::read_to_string(out_dir.join("ordinance_delegations.jsonl")).unwrap();
+        let ord_body =
+            std::fs::read_to_string(out_dir.join("ordinance_delegations.jsonl")).unwrap();
         (rep_v, snap, ord_body)
     };
 
@@ -1498,13 +1753,19 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
         !ord_v2.contains("POISONED_ORD_LAW"),
         "--version 변경 시 구버전 line_scan_cache 의 ord_result 가 승계되면 안 됨: {ord_v2}"
     );
-    let (m_v2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
-    assert_ne!(m_v2.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+    let (m_v2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        m_v2.line_scan_cache[0].law_input_sig,
+        "POISONED_STALE_INPUT_SIG"
+    );
     assert_ne!(m_v2.laws[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
 
     let cold_v2_dir = d.join("cold_v2");
     std::fs::create_dir_all(&cold_v2_dir).unwrap();
-    let (_, cold_snap_v2, cold_ord_v2) = run_dir(&cold_v2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r1\",false]");
+    let (_, cold_snap_v2, cold_ord_v2) =
+        run_dir(&cold_v2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r1\",false]");
     assert_eq!(ord_v2, cold_ord_v2);
     assert_eq!(snap_v2, cold_snap_v2);
 
@@ -1515,12 +1776,18 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
         !ord_rv2.contains("POISONED_ORD_LAW"),
         "--rec-ver 변경 시 구버전 line_scan_cache 가 승계되면 안 됨: {ord_rv2}"
     );
-    let (m_rv2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
-    assert_ne!(m_rv2.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+    let (m_rv2, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        m_rv2.line_scan_cache[0].law_input_sig,
+        "POISONED_STALE_INPUT_SIG"
+    );
 
     let cold_rv2_dir = d.join("cold_rv2");
     std::fs::create_dir_all(&cold_rv2_dir).unwrap();
-    let (_, cold_snap_rv2, cold_ord_rv2) = run_dir(&cold_rv2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
+    let (_, cold_snap_rv2, cold_ord_rv2) =
+        run_dir(&cold_rv2_dir, "v_b1_2::symrv", "[\"v_b1_2\",\"r2\",false]");
     assert_eq!(ord_rv2, cold_ord_rv2);
     assert_eq!(snap_rv2, cold_snap_rv2);
 
@@ -1538,14 +1805,21 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
         !ord_rebind.contains("POISONED_ORD_LAW"),
         "심볼릭 rules_ver 재바인딩 축출 후 옛 line_scan_cache 가 부활하면 안 됨: {ord_rebind}"
     );
-    let (m_rebind, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
-    assert_ne!(m_rebind.line_scan_cache[0].law_input_sig, "POISONED_STALE_INPUT_SIG");
+    let (m_rebind, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        m_rebind.line_scan_cache[0].law_input_sig,
+        "POISONED_STALE_INPUT_SIG"
+    );
     assert_eq!(ord_rebind, cold_ord_rv2);
     assert_eq!(snap_rebind, cold_snap_rv2);
 
     // 4. N1(스팬 누락 매니페스트) 및 N2(`frame_len = u32::MAX` 매니페스트) 주입 시 패닉/OOM 없이 자가 치유 0-Diff 복구
     {
-        let (mut m_bad_span, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+        let (mut m_bad_span, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir)
+            .unwrap()
+            .unwrap();
         m_bad_span.stats_channel.chunks[0].spans.clear();
         let raw_bytes = {
             // encode_compressed 는 스팬 검증 없이 직렬화하므로 디스크에 직접 기록해 decode/load 자가치유 경로 검증
@@ -1558,7 +1832,9 @@ fn inv10_negative_line_scan_cache_invalidated_on_version_change_and_rules_rebind
     assert_eq!(snap_n1, cold_snap_rv2);
 
     {
-        let (mut m_huge_frame, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir).unwrap().unwrap();
+        let (mut m_huge_frame, _) = klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir)
+            .unwrap()
+            .unwrap();
         m_huge_frame.stats_channel.chunks[0].frame_len = u32::MAX;
         let raw_bytes = m_huge_frame.encode_compressed(1).unwrap();
         std::fs::write(sem_dir.join("_sem_rec_manifest.bin"), raw_bytes).unwrap();

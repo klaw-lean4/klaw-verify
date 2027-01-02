@@ -120,7 +120,8 @@ pub fn hash_file_stream(path: &Path) -> Result<(String, u64, u64), String> {
 
 /// `sem/<id>.jsonl` 파일의 `(sha256_hex, data_rows, byte_len)` 을 반환한다 (`_meta` 1행 필수 검증).
 pub fn hash_sem_file(law_id: &str, path: &Path) -> Result<SemManifestEntry, String> {
-    let (sha, total_lines, byte_len, ends_nl, first_is_meta) = hash_file_stream_detailed(path, true)?;
+    let (sha, total_lines, byte_len, ends_nl, first_is_meta) =
+        hash_file_stream_detailed(path, true)?;
     if byte_len == 0 || total_lines == 0 {
         return Err(format!(
             "{}: 빈 sem 캐시 파일은 매니페스트에 수록할 수 없습니다 (INV-03/05)",
@@ -219,7 +220,10 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// 디스크의 `sem/*.jsonl` 파일 집합이 이번 실행의 `entries` 집합과 100% 일치하는지 확인한다.
 /// 부분 입력 실행으로 디스크에 다른 법령의 `sem/*.jsonl` 이 더 남아 있는 경우 `Ok(false)` 를 반환한다.
-pub fn sem_dir_matches_entries(sem_dir: &Path, entries: &[SemManifestEntry]) -> Result<bool, String> {
+pub fn sem_dir_matches_entries(
+    sem_dir: &Path,
+    entries: &[SemManifestEntry],
+) -> Result<bool, String> {
     let expected: BTreeSet<String> = entries
         .iter()
         .map(|e| format!("{}.jsonl", e.law_id))

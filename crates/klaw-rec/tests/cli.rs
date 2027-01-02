@@ -36,7 +36,7 @@ fn write_sem(dir: &Path, id: &str, sha: &str, version: &str) {
         serde_json::to_string(&json!({"_meta": true, "sha256": sha, "version": version,
                 "ast": klaw_rec::util::law_input_sig(&l), "rows": 1,
                 "rows_sha256": klaw_rec::util::sem_rows_sha256([row_line.as_bytes()])}))
-            .unwrap(),
+        .unwrap(),
         row_line
     );
     std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
@@ -88,10 +88,22 @@ fn missing_laws_file_leaves_outputs_alone() {
     let shards = d.join("shards");
     std::fs::create_dir_all(&shards).unwrap();
     std::fs::write(shards.join("norm-00.jsonl"), b"{\"old\":true}\n").unwrap();
-    let o = run(&d, &d.join("no-such-laws.jsonl"), &["--out", out.to_str().unwrap(), "--shards", shards.to_str().unwrap()]);
+    let o = run(
+        &d,
+        &d.join("no-such-laws.jsonl"),
+        &[
+            "--out",
+            out.to_str().unwrap(),
+            "--shards",
+            shards.to_str().unwrap(),
+        ],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n");
-    assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"{\"old\":true}\n");
+    assert_eq!(
+        std::fs::read(shards.join("norm-00.jsonl")).unwrap(),
+        b"{\"old\":true}\n"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -102,10 +114,17 @@ fn unknown_option_and_positional_argument_are_errors() {
     // `--job 4` 같은 오타는 조용히 무시되던 것
     let o = run(&d, &laws, &["--job", "4"]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(stderr(&o).contains("알 수 없는 옵션 --job"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("알 수 없는 옵션 --job"),
+        "{}",
+        stderr(&o)
+    );
     // 대시 없는 `laws FILE` 도 옵션으로 인정되던 것
     let mut c = Command::new(BIN);
-    let o = c.args(["records", "laws", laws.to_str().unwrap()]).output().unwrap();
+    let o = c
+        .args(["records", "laws", laws.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(stderr(&o).contains("알 수 없는 인자"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
@@ -139,8 +158,16 @@ fn partial_failure_is_nonzero_and_marks_error_rows() {
     assert!(l[0]["err"].is_null());
     assert_eq!(l[0]["id"], json!("L1"));
     assert!(l[0]["recs"].is_array(), "정상 법령은 recs 배열: {}", l[0]);
-    assert!(l[0]["qty_dropped"].is_number(), "qty_dropped 를 줄에도 싣는다: {}", l[0]);
-    assert!(l[0]["local_reserve"].is_object(), "local_reserve 를 줄에도 싣는다: {}", l[0]);
+    assert!(
+        l[0]["qty_dropped"].is_number(),
+        "qty_dropped 를 줄에도 싣는다: {}",
+        l[0]
+    );
+    assert!(
+        l[0]["local_reserve"].is_object(),
+        "local_reserve 를 줄에도 싣는다: {}",
+        l[0]
+    );
     assert!(l[1]["err"].as_str().unwrap().contains("sem cache"));
     assert!(l[1]["recs"].is_null(), "오류 행은 recs 가 null: {}", l[1]);
     assert!(stderr(&o).contains("laws=2 errors=1"), "{}", stderr(&o));
@@ -159,7 +186,11 @@ fn duplicate_law_id_is_an_error_line() {
     let l = lines(&o);
     assert_eq!(l.len(), 2);
     assert!(l[0]["err"].is_null());
-    assert!(l[1]["err"].as_str().unwrap().contains("중복된 법령 id"), "{}", stderr(&o));
+    assert!(
+        l[1]["err"].as_str().unwrap().contains("중복된 법령 id"),
+        "{}",
+        stderr(&o)
+    );
     assert!(stderr(&o).contains("duplicates=1"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -185,9 +216,20 @@ fn wrapper_error_lines_are_skipped_and_counted() {
     assert!(l[0]["recs"].is_null());
     assert_eq!(l[1]["id"], json!("L1"));
     assert!(l[1]["err"].is_null());
-    assert!(stderr(&o).contains("skipped=1 (err=1, null=0)"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("skipped=1 (err=1, null=0)"),
+        "{}",
+        stderr(&o)
+    );
     // 오류 줄만 있으면 처리한 법령이 없으므로 0 이 아니다
-    std::fs::write(&p, format!("{}\n", serde_json::to_string(&json!({"file": "bad.xml", "law": null, "err": "boom"})).unwrap())).unwrap();
+    std::fs::write(
+        &p,
+        format!(
+            "{}\n",
+            serde_json::to_string(&json!({"file": "bad.xml", "law": null, "err": "boom"})).unwrap()
+        ),
+    )
+    .unwrap();
     let o = run(&d, &p, &[]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
@@ -204,13 +246,20 @@ fn stale_shards_are_cleared_including_uppercase_names() {
     std::fs::write(shards.join("norm-01.JSONL"), b"stale\n").unwrap();
     let o = run(&d, &laws, &["--shards", shards.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(!shards.join("norm-01.JSONL").exists(), "대문자 확장자도 지운다");
+    assert!(
+        !shards.join("norm-01.JSONL").exists(),
+        "대문자 확장자도 지운다"
+    );
     assert!(!shards.join("norm-00.jsonl").exists(), "낡은 파일은 지운다");
     let mut written = 0;
     for e in std::fs::read_dir(&shards).unwrap() {
         let p = e.unwrap().path();
         let body = std::fs::read_to_string(&p).unwrap();
-        assert!(!body.contains("stale"), "{} 에 낡은 내용이 남았다", p.display());
+        assert!(
+            !body.contains("stale"),
+            "{} 에 낡은 내용이 남았다",
+            p.display()
+        );
         written += body.lines().filter(|l| !l.trim().is_empty()).count();
     }
     assert_eq!(written, 1, "새 샤드 줄");
@@ -229,7 +278,10 @@ fn shard_name_that_is_a_directory_stops_before_deleting() {
     let o = run(&d, &laws, &["--shards", shards.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert!(stderr(&o).contains("폴더입니다"), "{}", stderr(&o));
-    assert!(shards.join("norm-00.jsonl").exists(), "일부만 지우고 멈추지 않는다");
+    assert!(
+        shards.join("norm-00.jsonl").exists(),
+        "일부만 지우고 멈추지 않는다"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -239,10 +291,23 @@ fn broken_knp_table_stops_before_touching_outputs() {
     write_sem(&d, "L1", "abc", "v1");
     let laws = write_laws(&d, &[law("L1")]);
     let knp = d.join("knp.jsonl");
-    std::fs::write(&knp, b"{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}\n").unwrap();
+    std::fs::write(
+        &knp,
+        b"{\"text\":\"t\",\"ok\":\"false\",\"truncated\":false}\n",
+    )
+    .unwrap();
     let out = d.join("recs.jsonl");
     std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
-    let o = run(&d, &laws, &["--knp", knp.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--knp",
+            knp.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert!(stderr(&o).contains("ok"), "{}", stderr(&o));
     assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n");
@@ -259,7 +324,11 @@ fn unreadable_window_is_rejected_before_writing() {
     for w in ["0", "abc", "-1"] {
         let o = run(&d, &laws, &["--window", w, "--out", out.to_str().unwrap()]);
         assert_eq!(o.status.code(), Some(2), "window={w}: {}", stderr(&o));
-        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n", "window={w}");
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"{\"id\":\"OLD\"}\n",
+            "window={w}"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -292,7 +361,12 @@ fn trailing_output_paths_are_opened_before_writing() {
     let out = d.join("recs.jsonl");
     let bad = d.join("no-such-dir").join("x.jsonl");
     for extra in [
-        vec!["--knp", knp.to_str().unwrap(), "--knp-templates", bad.to_str().unwrap()],
+        vec![
+            "--knp",
+            knp.to_str().unwrap(),
+            "--knp-templates",
+            bad.to_str().unwrap(),
+        ],
         vec!["--knp-collect", bad.to_str().unwrap()],
     ] {
         std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
@@ -324,16 +398,41 @@ fn trailing_output_same_file_as_out_or_laws_is_rejected() {
     std::fs::write(&knp, b"").unwrap();
     let out = d.join("recs.jsonl");
     for extra in [
-        vec!["--out", out.to_str().unwrap(), "--knp-collect", out.to_str().unwrap()],
+        vec![
+            "--out",
+            out.to_str().unwrap(),
+            "--knp-collect",
+            out.to_str().unwrap(),
+        ],
         vec!["--knp-collect", laws.to_str().unwrap()],
-        vec!["--out", out.to_str().unwrap(), "--knp", knp.to_str().unwrap(), "--knp-templates", out.to_str().unwrap()],
-        vec!["--knp", knp.to_str().unwrap(), "--knp-templates", laws.to_str().unwrap()],
+        vec![
+            "--out",
+            out.to_str().unwrap(),
+            "--knp",
+            knp.to_str().unwrap(),
+            "--knp-templates",
+            out.to_str().unwrap(),
+        ],
+        vec![
+            "--knp",
+            knp.to_str().unwrap(),
+            "--knp-templates",
+            laws.to_str().unwrap(),
+        ],
     ] {
         std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
         let o = run(&d, &laws, &extra);
         assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", stderr(&o));
-        assert!(stderr(&o).contains("같은 파일"), "{extra:?}: {}", stderr(&o));
-        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n", "{extra:?}");
+        assert!(
+            stderr(&o).contains("같은 파일"),
+            "{extra:?}: {}",
+            stderr(&o)
+        );
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"{\"id\":\"OLD\"}\n",
+            "{extra:?}"
+        );
         assert_eq!(std::fs::read(&laws).unwrap(), laws_body, "{extra:?}");
     }
     // 하드링크로 이름만 다른 같은 파일도 거부한다
@@ -343,7 +442,16 @@ fn trailing_output_same_file_as_out_or_laws_is_rejected() {
         let link = d.join("collect-link.jsonl");
         let _ = std::fs::remove_file(&link);
         std::fs::hard_link(&out, &link).unwrap();
-        let o = run(&d, &laws, &["--out", out.to_str().unwrap(), "--knp-collect", link.to_str().unwrap()]);
+        let o = run(
+            &d,
+            &laws,
+            &[
+                "--out",
+                out.to_str().unwrap(),
+                "--knp-collect",
+                link.to_str().unwrap(),
+            ],
+        );
         assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
         assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n");
     }
@@ -369,22 +477,64 @@ fn output_same_file_as_other_inputs_is_rejected() {
     std::fs::write(&knp, b"").unwrap();
     let rec_dir = d.join("rec");
     for (extra, input) in [
-        (vec!["--chains", chains.to_str().unwrap(), "--knp-collect", chains.to_str().unwrap()], &chains),
-        (vec!["--ord-deleg", deleg_csv.as_str(), "--out", deleg.to_str().unwrap()], &deleg),
         (
             vec![
-                "--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", "{}", "--rec-ids", ids.to_str().unwrap(),
-                "--knp-collect", ids.to_str().unwrap(),
+                "--chains",
+                chains.to_str().unwrap(),
+                "--knp-collect",
+                chains.to_str().unwrap(),
+            ],
+            &chains,
+        ),
+        (
+            vec![
+                "--ord-deleg",
+                deleg_csv.as_str(),
+                "--out",
+                deleg.to_str().unwrap(),
+            ],
+            &deleg,
+        ),
+        (
+            vec![
+                "--rec-dir",
+                rec_dir.to_str().unwrap(),
+                "--rec-ver",
+                "{}",
+                "--rec-ids",
+                ids.to_str().unwrap(),
+                "--knp-collect",
+                ids.to_str().unwrap(),
             ],
             &ids,
         ),
-        (vec!["--knp", knp.to_str().unwrap(), "--knp-collect", knp.to_str().unwrap()], &knp),
-        (vec!["--knp", knp.to_str().unwrap(), "--knp-templates", knp.to_str().unwrap()], &knp),
+        (
+            vec![
+                "--knp",
+                knp.to_str().unwrap(),
+                "--knp-collect",
+                knp.to_str().unwrap(),
+            ],
+            &knp,
+        ),
+        (
+            vec![
+                "--knp",
+                knp.to_str().unwrap(),
+                "--knp-templates",
+                knp.to_str().unwrap(),
+            ],
+            &knp,
+        ),
     ] {
         let before = std::fs::read(input).unwrap();
         let o = run(&d, &laws, &extra);
         assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", stderr(&o));
-        assert!(stderr(&o).contains("같은 파일"), "{extra:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("같은 파일"),
+            "{extra:?}: {}",
+            stderr(&o)
+        );
         assert_eq!(std::fs::read(input).unwrap(), before, "{extra:?}");
     }
     let _ = std::fs::remove_dir_all(&d);
@@ -411,15 +561,36 @@ fn output_inside_input_dirs_is_rejected() {
     let shards2 = d.join("shards2");
     let in_shards2 = shards2.join("recs.jsonl");
     for extra in [
-        vec!["--shards", shards.to_str().unwrap(), "--out", in_shards.to_str().unwrap()],
+        vec![
+            "--shards",
+            shards.to_str().unwrap(),
+            "--out",
+            in_shards.to_str().unwrap(),
+        ],
         vec!["--out", cache.to_str().unwrap()],
-        vec!["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", "{}", "--knp-collect", in_rec.to_str().unwrap()],
+        vec![
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            "{}",
+            "--knp-collect",
+            in_rec.to_str().unwrap(),
+        ],
         // 아직 없는 샤드 폴더 안 산출물도 거부한다(폴더를 만들지 않는다)
-        vec!["--shards", shards2.to_str().unwrap(), "--out", in_shards2.to_str().unwrap()],
+        vec![
+            "--shards",
+            shards2.to_str().unwrap(),
+            "--out",
+            in_shards2.to_str().unwrap(),
+        ],
     ] {
         let o = run(&d, &laws, &extra);
         assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", stderr(&o));
-        assert!(stderr(&o).contains("디렉터리 안"), "{extra:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("디렉터리 안"),
+            "{extra:?}: {}",
+            stderr(&o)
+        );
     }
     assert_eq!(std::fs::read(&in_shards).unwrap(), b"{\"id\":\"OLD\"}\n");
     assert_eq!(std::fs::read(&stale).unwrap(), b"{\"old\":true}\n");
@@ -438,7 +609,16 @@ fn output_inside_input_dirs_is_rejected() {
         std::fs::write(&target, b"{\"id\":\"OLD\"}\n").unwrap();
         let link_in = shards.join("link.jsonl");
         std::os::unix::fs::symlink(&target, &link_in).unwrap();
-        let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", link_in.to_str().unwrap()]);
+        let o = run(
+            &d,
+            &laws,
+            &[
+                "--shards",
+                shards.to_str().unwrap(),
+                "--out",
+                link_in.to_str().unwrap(),
+            ],
+        );
         assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
         assert_eq!(std::fs::read(&target).unwrap(), b"{\"id\":\"OLD\"}\n");
         assert_eq!(std::fs::read(&cache).unwrap(), cache_body);
@@ -447,7 +627,16 @@ fn output_inside_input_dirs_is_rejected() {
     let sem2 = d.join("sem2");
     std::fs::create_dir_all(&sem2).unwrap();
     let ok_out = sem2.join("recs.jsonl");
-    let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", ok_out.to_str().unwrap()]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--shards",
+            shards.to_str().unwrap(),
+            "--out",
+            ok_out.to_str().unwrap(),
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(std::fs::read_to_string(&ok_out).unwrap().contains("\"L1\""));
     let _ = std::fs::remove_dir_all(&d);
@@ -460,7 +649,11 @@ fn jobs_and_window_bounds_are_enforced_904() {
     for (flag, value) in [("--jobs", "1025"), ("--window", "1048577")] {
         let o = run(&d, &laws, &[flag, value]);
         assert_eq!(o.status.code(), Some(2), "{flag} {value}: {}", stderr(&o));
-        assert!(stderr(&o).contains("상한"), "{flag} {value}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("상한"),
+            "{flag} {value}: {}",
+            stderr(&o)
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -492,7 +685,11 @@ fn mid_run_failure_keeps_old_output_and_removes_temp_904() {
     }
     let out = d.join("recs.jsonl");
     std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
-    let o = run(&d, &laws_path, &["--out", out.to_str().unwrap(), "--window", "1"]);
+    let o = run(
+        &d,
+        &laws_path,
+        &["--out", out.to_str().unwrap(), "--window", "1"],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert_eq!(
         std::fs::read(&out).unwrap(),
@@ -542,13 +739,22 @@ fn empty_or_all_failing_laws_and_dir_out_preserve_existing_out_904() {
     let empty_laws = d.join("empty.jsonl");
     std::fs::write(&empty_laws, "\n").unwrap();
     let err_laws = d.join("err_only.jsonl");
-    std::fs::write(&err_laws, "{\"file\":\"bad.xml\",\"law\":null,\"err\":\"boom\"}\n").unwrap();
+    std::fs::write(
+        &err_laws,
+        "{\"file\":\"bad.xml\",\"law\":null,\"err\":\"boom\"}\n",
+    )
+    .unwrap();
     let fail_laws = write_laws(&d, &[law("NOPE")]);
 
     for p in [&empty_laws, &err_laws, &fail_laws] {
         let o = run(&d, p, &["--out", out.to_str().unwrap()]);
         assert_eq!(o.status.code(), Some(1), "{}: {}", p.display(), stderr(&o));
-        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n", "{}", p.display());
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"{\"id\":\"OLD\"}\n",
+            "{}",
+            p.display()
+        );
         let leftovers: Vec<String> = std::fs::read_dir(&d)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -574,9 +780,12 @@ fn write_sem_for(dir: &Path, l: &Value, version: &str) {
     let rows: Vec<String> = vec![format!("{}\n", serde_json::to_string(&sem_row()).unwrap())];
     let body = format!(
         "{}\n{}",
-        serde_json::to_string(&json!({"_meta": true, "sha256": l["sha256"], "version": version,
+        serde_json::to_string(
+            &json!({"_meta": true, "sha256": l["sha256"], "version": version,
                 "ast": klaw_rec::util::law_input_sig(l), "rows": rows.len(),
-                "rows_sha256": klaw_rec::util::sem_rows_sha256(rows.iter().map(|r| r.as_bytes()))})).unwrap(),
+                "rows_sha256": klaw_rec::util::sem_rows_sha256(rows.iter().map(|r| r.as_bytes()))})
+        )
+        .unwrap(),
         rows.concat()
     );
     std::fs::write(dir.join("sem").join(format!("{id}.jsonl")), body).unwrap();
@@ -592,11 +801,27 @@ fn partial_failure_keeps_old_shards_and_commits_error_rows() {
     std::fs::create_dir_all(&shards).unwrap();
     std::fs::write(shards.join("norm-00.jsonl"), b"OLD-SHARD\n").unwrap();
     let out = d.join("recs.jsonl");
-    let o = run(&d, &laws, &["--shards", shards.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--shards",
+            shards.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"OLD-SHARD\n", "부분 결과가 완전한 샤드를 덮으면 안 된다");
+    assert_eq!(
+        std::fs::read(shards.join("norm-00.jsonl")).unwrap(),
+        b"OLD-SHARD\n",
+        "부분 결과가 완전한 샤드를 덮으면 안 된다"
+    );
     let body = std::fs::read_to_string(&out).unwrap();
-    let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let rows: Vec<Value> = body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
     assert_eq!(rows.len(), 2, "{body}");
     assert!(rows[0]["err"].is_null());
     assert!(rows[1]["err"].as_str().unwrap().contains("sem cache"));
@@ -613,7 +838,10 @@ fn partial_failure_keeps_old_shards_and_commits_error_rows() {
     let ok_laws = write_laws(&d, &[law("L1")]);
     let o = run(&d, &ok_laws, &["--shards", shards.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(!shards.join("norm-00.jsonl").exists() || std::fs::read(shards.join("norm-00.jsonl")).unwrap() != b"OLD-SHARD\n");
+    assert!(
+        !shards.join("norm-00.jsonl").exists()
+            || std::fs::read(shards.join("norm-00.jsonl")).unwrap() != b"OLD-SHARD\n"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -627,7 +855,16 @@ fn rec_dir_writes_index_with_klaw_sem_signature() {
     let laws = write_laws(&d, &[l.clone()]);
     let rec_dir = d.join("sem").join("_rec");
     let rec_ver_json = r#"["V1","REC1",true]"#;
-    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            rec_ver_json,
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(rec_dir.join("L1.pkl").exists(), "레코드 캐시 파일");
     let ver = recpkl::ver_of(rec_ver_json).unwrap();
@@ -635,9 +872,16 @@ fn rec_dir_writes_index_with_klaw_sem_signature() {
     let opt = recpkl::opt_sig("v1", None, None, None, false, None, None).unwrap();
     let cs = recpkl::ctx_sig(&l, None, None).unwrap();
     let sig = P::Str(format!("{}|opt:{}", klaw_rec::util::law_input_sig(&l), opt));
-    assert_eq!(idx.map.get("L1"), Some(&P::Tuple(vec![P::Str("abc".into()), cs, sig])), "klaw-sem rec_hit 와 같은 항목");
+    assert_eq!(
+        idx.map.get("L1"),
+        Some(&P::Tuple(vec![P::Str("abc".into()), cs, sig])),
+        "klaw-sem rec_hit 와 같은 항목"
+    );
     // 색인 갱신은 klaw-sem 과 같은 잠금 파일 아래에서 한다 (#22 리뷰)
-    assert!(d.join("sem").join("_rec_index.lock").exists(), "색인 잠금 파일");
+    assert!(
+        d.join("sem").join("_rec_index.lock").exists(),
+        "색인 잠금 파일"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -651,14 +895,32 @@ fn corrupt_rec_index_is_reported_and_rebuilt() {
     let rec_ver_json = r#"["V1","REC1",true]"#;
     let idx_path = d.join("sem").join("_rec_index.pkl");
     std::fs::write(&idx_path, b"not a pickle").unwrap();
-    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            rec_ver_json,
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(stderr(&o).contains("rec index 경고"), "{}", stderr(&o));
     let ver = klaw_rec::recpkl::ver_of(rec_ver_json).unwrap();
     let idx = klaw_rec::recpkl::Index::try_load(&idx_path, &ver).expect("rebuilt index parses");
     assert!(idx.map.contains_key("L1"), "색인이 새로 쓰여야 한다");
     // 양성: 이제 색인이 정상이므로 경고가 없다
-    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            rec_ver_json,
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(!stderr(&o).contains("rec index 경고"), "{}", stderr(&o));
     let _ = std::fs::remove_dir_all(&d);
@@ -674,13 +936,27 @@ fn volatile_law_is_not_written_to_rec_cache_or_index() {
     let laws = write_laws(&d, &[l]);
     let rec_dir = d.join("sem").join("_rec");
     let rec_ver_json = r#"["V1","REC1",true]"#;
-    let o = run(&d, &laws, &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json]);
+    let o = run(
+        &d,
+        &laws,
+        &[
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            rec_ver_json,
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert!(!rec_dir.join("L1.pkl").exists(), "volatile 법령은 레코드 캐시를 쓰지 않는다");
+    assert!(
+        !rec_dir.join("L1.pkl").exists(),
+        "volatile 법령은 레코드 캐시를 쓰지 않는다"
+    );
     let ver = klaw_rec::recpkl::ver_of(rec_ver_json).unwrap();
-    let idx = klaw_rec::recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver).unwrap_or_else(|_| {
-        klaw_rec::recpkl::Index { ver: ver.clone(), map: Default::default() }
-    });
+    let idx = klaw_rec::recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver)
+        .unwrap_or_else(|_| klaw_rec::recpkl::Index {
+            ver: ver.clone(),
+            map: Default::default(),
+        });
     assert!(!idx.map.contains_key("L1"));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -724,7 +1000,12 @@ fn subunit_future_law_is_not_written_to_rec_cache_or_index() {
     let o = run(
         &d,
         &laws,
-        &["--rec-dir", rec_dir.to_str().unwrap(), "--rec-ver", rec_ver_json],
+        &[
+            "--rec-dir",
+            rec_dir.to_str().unwrap(),
+            "--rec-ver",
+            rec_ver_json,
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
 
@@ -742,7 +1023,10 @@ fn subunit_future_law_is_not_written_to_rec_cache_or_index() {
     let idx = klaw_rec::recpkl::Index::try_load(&d.join("sem").join("_rec_index.pkl"), &ver)
         .expect("index written for L_CUR");
     for vid in ["L_PARA", "L_ITEM", "L_SUB"] {
-        assert!(!idx.map.contains_key(vid), "{vid} must not be in _rec_index.pkl");
+        assert!(
+            !idx.map.contains_key(vid),
+            "{vid} must not be in _rec_index.pkl"
+        );
     }
     assert!(idx.map.contains_key("L_CUR"));
     let _ = std::fs::remove_dir_all(&d);
@@ -769,21 +1053,40 @@ fn stale_sem_meta_rows_or_ast_is_an_error() {
     write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 5}));
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("행 수"), "{}", lines(&o)[0]);
+    assert!(
+        lines(&o)[0]["err"].as_str().unwrap().contains("행 수"),
+        "{}",
+        lines(&o)[0]
+    );
     // 음성: ast 가 다른 입력의 서명이다
-    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": "0000000000000000", "rows": 1}));
+    write(
+        json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": "0000000000000000", "rows": 1}),
+    );
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("ast"), "{}", lines(&o)[0]);
+    assert!(
+        lines(&o)[0]["err"].as_str().unwrap().contains("ast"),
+        "{}",
+        lines(&o)[0]
+    );
     // 음성 (#19): rows·ast 가 맞아도 행 내용 해시가 없으면 거부한다
     write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1}));
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
-    assert!(lines(&o)[0]["err"].as_str().unwrap().contains("rows_sha256"), "{}", lines(&o)[0]);
+    assert!(
+        lines(&o)[0]["err"]
+            .as_str()
+            .unwrap()
+            .contains("rows_sha256"),
+        "{}",
+        lines(&o)[0]
+    );
     // 양성: rows·ast·rows_sha256 이 맞으면 처리한다
     let row_line = format!("{}\n", serde_json::to_string(&sem_row()).unwrap());
-    write(json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1,
-        "rows_sha256": klaw_rec::util::sem_rows_sha256([row_line.as_bytes()])}));
+    write(
+        json!({"_meta": true, "sha256": "abc", "version": "v1", "ast": sig, "rows": 1,
+        "rows_sha256": klaw_rec::util::sem_rows_sha256([row_line.as_bytes()])}),
+    );
     let o = run(&d, &laws, &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(lines(&o)[0]["err"].is_null());

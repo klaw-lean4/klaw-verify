@@ -15,7 +15,10 @@ fn in_ranges(c: char, rs: &[(u32, u32)]) -> bool {
 /// `str.isspace()` 한 글자 (정규식 `\s`).
 pub fn is_space(c: char) -> bool {
     if c.is_ascii() {
-        return matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f' | ' ');
+        return matches!(
+            c,
+            '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\x1c'..='\x1f' | ' '
+        );
     }
     in_ranges(c, SPACE)
 }

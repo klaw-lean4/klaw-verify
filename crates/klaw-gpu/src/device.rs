@@ -107,10 +107,12 @@ impl WgpuEngine {
         let mut req_limits = wgpu::Limits::downlevel_defaults();
         req_limits.max_storage_buffers_per_shader_stage =
             adapter_limits.max_storage_buffers_per_shader_stage.min(8);
-        req_limits.max_compute_workgroup_storage_size =
-            adapter_limits.max_compute_workgroup_storage_size.min(32_768);
-        req_limits.max_compute_invocations_per_workgroup =
-            adapter_limits.max_compute_invocations_per_workgroup.min(256);
+        req_limits.max_compute_workgroup_storage_size = adapter_limits
+            .max_compute_workgroup_storage_size
+            .min(32_768);
+        req_limits.max_compute_invocations_per_workgroup = adapter_limits
+            .max_compute_invocations_per_workgroup
+            .min(256);
         req_limits.max_compute_workgroup_size_x =
             adapter_limits.max_compute_workgroup_size_x.min(256);
         req_limits.max_storage_buffer_binding_size = adapter_limits
@@ -118,15 +120,13 @@ impl WgpuEngine {
             .min(256 * 1024 * 1024);
         req_limits.max_buffer_size = adapter_limits.max_buffer_size.min(512 * 1024 * 1024);
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("klaw-gpu-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: req_limits.clone(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            },
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("klaw-gpu-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: req_limits.clone(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
         .ok()?;
 
         let earley_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -200,10 +200,8 @@ impl GpuContext {
             GpuBackendKind::Cuda => {
                 let cuda = CudaEngine::try_new()?;
                 let max_dispatch_bytes = cuda.max_dispatch_bytes;
-                let mut adapter_info = wgpu::AdapterInfo::new(
-                    wgpu::DeviceType::DiscreteGpu,
-                    wgpu::Backend::Noop,
-                );
+                let mut adapter_info =
+                    wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Noop);
                 adapter_info.name = format!("{} [CUDA]", cuda.device_name);
                 adapter_info.vendor = 0x10de;
                 adapter_info.driver = "NVIDIA CUDA Driver API".into();
@@ -218,10 +216,8 @@ impl GpuContext {
             GpuBackendKind::Rocm => {
                 let rocm = RocmEngine::try_new()?;
                 let max_dispatch_bytes = rocm.max_dispatch_bytes;
-                let mut adapter_info = wgpu::AdapterInfo::new(
-                    wgpu::DeviceType::DiscreteGpu,
-                    wgpu::Backend::Noop,
-                );
+                let mut adapter_info =
+                    wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Noop);
                 adapter_info.name = format!("{} [ROCm/HIP]", rocm.device_name);
                 adapter_info.vendor = 0x1002;
                 adapter_info.driver = "AMD ROCm HIP + HIPRTC".into();

@@ -27,28 +27,62 @@ fn won_end_ok(text: &str, end: usize) -> bool {
         return true;
     }
     for w in [
-        "에서", "으로", "이나", "이면", "이고", "이든", "이다", "이지", "이상", "이하", "이내", "미만", "초과", "상당",
-        "정도", "가량", "부터", "까지", "마다", "짜리", "어치", "뿐", "밖에", "만큼",
+        "에서", "으로", "이나", "이면", "이고", "이든", "이다", "이지", "이상", "이하", "이내",
+        "미만", "초과", "상당", "정도", "가량", "부터", "까지", "마다", "짜리", "어치", "뿐",
+        "밖에", "만큼",
     ] {
         if rest.starts_with(w) {
             return true;
         }
     }
-    matches!(c, '은' | '는' | '이' | '가' | '을' | '를' | '의' | '에' | '도' | '만' | '과' | '와' | '로' | '씩' | '당' | '대')
+    matches!(
+        c,
+        '은' | '는'
+            | '이'
+            | '가'
+            | '을'
+            | '를'
+            | '의'
+            | '에'
+            | '도'
+            | '만'
+            | '과'
+            | '와'
+            | '로'
+            | '씩'
+            | '당'
+            | '대'
+    )
 }
 
 pub fn money() -> &'static crate::pyre::LbRe {
     static R: std::sync::OnceLock<crate::pyre::LbRe> = std::sync::OnceLock::new();
     R.get_or_init(|| crate::pyre::LbRe::new(r"[\d,.]", true, &format!(r"({})\s?원", amt())))
 }
-re!(part_rx, r"(\d[\d,]*(?:\.\d+)?)\s*(천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?");
+re!(
+    part_rx,
+    r"(\d[\d,]*(?:\.\d+)?)\s*(천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?"
+);
 /// 과태료 상한 표지. #897: `미만`, `초과하지 아니하는`, `넘지 아니하는` 을 더한다.
-const UPPER_MARK: &str = r"(?:이하|이내|까지|미만|(?:[을를]\s*)?(?:초과하지|넘지)\s*(?:아니하는|않는))";
-re!(cap_rx, format!(r"({})\s?원\s*{}\s*의?\s*과태료", amt(), UPPER_MARK));
-re!(times_rx, r"(\d+)\s*배\s*(?:이내|이하|에\s*상당하는|의|[을를]?\s*(?:초과하지|넘지)\s*(?:아니하는|않는|아니하고|않고|아니한|않은)?)");
+const UPPER_MARK: &str =
+    r"(?:이하|이내|까지|미만|(?:[을를]\s*)?(?:초과하지|넘지)\s*(?:아니하는|않는))";
+re!(
+    cap_rx,
+    format!(r"({})\s?원\s*{}\s*의?\s*과태료", amt(), UPPER_MARK)
+);
+re!(
+    times_rx,
+    r"(\d+)\s*배\s*(?:이내|이하|에\s*상당하는|의|[을를]?\s*(?:초과하지|넘지)\s*(?:아니하는|않는|아니하고|않고|아니한|않은)?)"
+);
 re!(upto_rx, format!(r"({})\s?원\s*{}", amt(), UPPER_MARK));
-re!(thresh_after, r"^\s*(?:이상|미만(?!\s*의?\s*과태료)|(?:[을를]\s*)?초과(?!하지\s*(?:아니하는|않는)\s*의?\s*과태료)|이하인|이내인|인\s*경우|인(?:\s|$)|까지(?!\s*의?\s*과태료))");
-re!(thresh_before, r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$");
+re!(
+    thresh_after,
+    r"^\s*(?:이상|미만(?!\s*의?\s*과태료)|(?:[을를]\s*)?초과(?!하지\s*(?:아니하는|않는)\s*의?\s*과태료)|이하인|이내인|인\s*경우|인(?:\s|$)|까지(?!\s*의?\s*과태료))"
+);
+re!(
+    thresh_before,
+    r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$"
+);
 re!(fixed_rx, format!(r"({})\s?원의\s*과태료", amt()));
 re!(sent_split, r"(?<=다)\.\s*");
 re!(border, r"[│┃|]");
@@ -63,33 +97,75 @@ pub fn cell_amt_end() -> &'static crate::pyre::LbRe {
     static R: std::sync::OnceLock<crate::pyre::LbRe> = std::sync::OnceLock::new();
     R.get_or_init(|| crate::pyre::LbRe::new(r"[\d,.]", true, &format!(r"({})\s*\z", amt())))
 }
-re!(cell_won_head, r"^(천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?원(?![가-힣])");
-re!(table_unit_rx, r"단위\s*[:：]\s*(천\s*억|백\s*억|십\s*억|백\s*만|십\s*만|조|억|만|천)\s*원");
+re!(
+    cell_won_head,
+    r"^(천억|백억|십억|조|억|천만|백만|십만|만|천|백|십)?원(?![가-힣])"
+);
+re!(
+    table_unit_rx,
+    r"단위\s*[:：]\s*(천\s*억|백\s*억|십\s*억|백\s*만|십\s*만|조|억|만|천)\s*원"
+);
 re!(unit_cell, r"[│┃|]\s*(\d[\d,]*(?:\.\d+)?)\s*(?=[│┃|])");
-re!(non_amount_hdr, r"(?:순번|번호|연번|구분|위반횟수|횟수|건수|인원|기간|일수|개월|연도|비고|근거|법조문|위반행위|항목|등급|점수|매출|자산|규모|거래|기준액)");
-re!(amount_hdr, r"(?:과태료|금액|백만원|십만원|만원|천원|부과|[1-9]차)");
+re!(
+    non_amount_hdr,
+    r"(?:순번|번호|연번|구분|위반횟수|횟수|건수|인원|기간|일수|개월|연도|비고|근거|법조문|위반행위|항목|등급|점수|매출|자산|규모|거래|기준액)"
+);
+re!(
+    amount_hdr,
+    r"(?:과태료|금액|백만원|십만원|만원|천원|부과|[1-9]차)"
+);
 re!(rule_rx, r"[─━┼┠┨├┤┌┐└┘]{3,}");
-re!(row_mark, r"\s*(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]|\d{1,3})(?:\.|\))\s");
-re!(cited_law, r#"「([^」]{1,80})」\s*(?:\(\s*이하\s*[\"“][^\"”]{1,20}[\"”]\s*(?:이)?라\s?한다\s*\)\s*)?제(\d+)조(?:의(\d+))?"#);
-re!(cited_parent, r"(?<![가-힣])(?:동)?법\s*제(\d+)조(?:의(\d+))?");
+re!(
+    row_mark,
+    r"\s*(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]|\d{1,3})(?:\.|\))\s"
+);
+re!(
+    cited_law,
+    r#"「([^」]{1,80})」\s*(?:\(\s*이하\s*[\"“][^\"”]{1,20}[\"”]\s*(?:이)?라\s?한다\s*\)\s*)?제(\d+)조(?:의(\d+))?"#
+);
+re!(
+    cited_parent,
+    r"(?<![가-힣])(?:동)?법\s*제(\d+)조(?:의(\d+))?"
+);
 const SUBPART: &str = r"(?:(?:\s*(?:,|[·ㆍ・]|및|또는|와|과|내지|부터|[~～∼-]))?\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)(?:\s*까지)?|\s*(?:본문|단서|전단|후단|각\s?호\s?외의\s?부분))*";
-re!(chain_next, format!(r"{}\s*(,|[·ㆍ・]|및|또는|와|과|내지|부터)\s*제(\d+)조(?:의(\d+))?", SUBPART));
+re!(
+    chain_next,
+    format!(
+        r"{}\s*(,|[·ㆍ・]|및|또는|와|과|내지|부터)\s*제(\d+)조(?:의(\d+))?",
+        SUBPART
+    )
+);
 re!(chain_until, format!(r"{}\s*까지", SUBPART));
 re!(para_lead, r"\s*제(\d+)항");
-re!(para_range_step, r"\s*(?:내지|부터|[~～∼-])\s*제(\d+)항(?:\s*까지)?");
-re!(para_list_step, r"\s*(?:,|[·ㆍ・]|및|또는|와|과)\s*제(\d+)항");
+re!(
+    para_range_step,
+    r"\s*(?:내지|부터|[~～∼-])\s*제(\d+)항(?:\s*까지)?"
+);
+re!(
+    para_list_step,
+    r"\s*(?:,|[·ㆍ・]|및|또는|와|과)\s*제(\d+)항"
+);
 re!(paras_same, r"[^.。\n]{0,40}?같은\s?조\s*제(\d+)항");
 re!(annex_ref, r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?");
-re!(alias_def, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
+re!(
+    alias_def,
+    r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#
+);
 re!(lawname, r"「([^」]{1,80})」");
 re!(art_no, r"제(\d+)조(?:의(\d+))?");
 re!(crim, r"벌금|징역|금고");
 // #754: 문장에 형벌 낱말이 있다고 문장 전체의 과태료 금액을 버리지 않는다. 금액에 붙은 형벌만 본다.
-re!(crim_after, r"^\s*(?:이하의|이상의|이하인|의)?\s*(?:벌금|징역|금고)");
+re!(
+    crim_after,
+    r"^\s*(?:이하의|이상의|이하인|의)?\s*(?:벌금|징역|금고)"
+);
 re!(crim_before, r"(?:벌금|징역|금고)\s*$");
 re!(nonfine_title, r"포상|기금|재원|보상");
 re!(nonfine_clause, r"포상금|포상|재원|기금|보상금");
-re!(clause_end, r"과태료(?:(?:를|에|는|은)?\s*[,，]|와\s|\s*및\s)");
+re!(
+    clause_end,
+    r"과태료(?:(?:를|에|는|은)?\s*[,，]|와\s|\s*및\s)"
+);
 re!(evasion, r"징수를\s*면한");
 re!(fine_and_wa_end, r"과태료\s*(?:및|와)\s*$");
 re!(facility, r"공공시설");
@@ -166,7 +242,11 @@ pub fn won_checked(s: &str) -> Result<BigInt, &'static str> {
         if last.is_some_and(|l| u >= l) {
             return Err("단위 순서");
         }
-        let k = if num.is_empty() { Frac::from_i64(1) } else { Frac::parse(&num).ok_or("숫자")? };
+        let k = if num.is_empty() {
+            Frac::from_i64(1)
+        } else {
+            Frac::parse(&num).ok_or("숫자")?
+        };
         total = total.add(&k.mul(&Frac::int(num_traits::pow(BigInt::from(10), u))));
         num.clear();
         last = Some(u);
@@ -214,9 +294,11 @@ fn neg_before(text: &str, pos: usize) -> bool {
                     Some(i) => &raw_ctx[..i],
                     None => raw_ctx,
                 };
-                ["감액", "감소", "차감", "공제", "할인", "줄인", "줄여", "깎", "삭제"]
-                    .iter()
-                    .any(|w| ctx.contains(w))
+                [
+                    "감액", "감소", "차감", "공제", "할인", "줄인", "줄여", "깎", "삭제",
+                ]
+                .iter()
+                .any(|w| ctx.contains(w))
             } else {
                 !attached_prev
             }
@@ -317,7 +399,11 @@ fn money_hits(text: &str) -> Vec<(BigInt, usize, usize)> {
                     let mut ce = g1s + p;
                     // 바로 뒤의 `원`(또는 공백+`원`)까지 금액의 끝으로 본다.
                     let rest = &text[ce..];
-                    let ws: usize = rest.chars().take_while(|&c| is_sp(c)).map(|c| c.len_utf8()).sum();
+                    let ws: usize = rest
+                        .chars()
+                        .take_while(|&c| is_sp(c))
+                        .map(|c| c.len_utf8())
+                        .sum();
                     if rest[ws..].starts_with('원') {
                         ce += ws + '원'.len_utf8();
                     }
@@ -333,7 +419,13 @@ fn money_hits(text: &str) -> Vec<(BigInt, usize, usize)> {
 pub fn amounts(text: &str) -> Vec<(BigInt, usize, usize)> {
     money_hits(text)
         .into_iter()
-        .map(|(v, s, e)| (v, crate::pyre::char_idx(text, s), crate::pyre::char_idx(text, e)))
+        .map(|(v, s, e)| {
+            (
+                v,
+                crate::pyre::char_idx(text, s),
+                crate::pyre::char_idx(text, e),
+            )
+        })
         .collect()
 }
 
@@ -354,7 +446,11 @@ fn cap_context_ok(sent: &str, m: &crate::pyre::Caps) -> bool {
     }
     let g1_end = m.e(1);
     let rest = &sent[g1_end..];
-    let ws: usize = rest.chars().take_while(|c| klaw_xml::py::is_space(*c)).map(|c| c.len_utf8()).sum();
+    let ws: usize = rest
+        .chars()
+        .take_while(|c| klaw_xml::py::is_space(*c))
+        .map(|c| c.len_utf8())
+        .sum();
     let after_start = if rest[ws..].starts_with('원') {
         g1_end + ws + '원'.len_utf8()
     } else {
@@ -401,7 +497,11 @@ fn cell_text(line: &str, k: usize) -> String {
 fn next_cell(lines: &[&str], i: usize, k: usize) -> String {
     for ln in lines.iter().skip(i + 1) {
         if !blankish().is_full(ln) {
-            return if border().is_search(ln) { cell_text(ln, k) } else { String::new() };
+            return if border().is_search(ln) {
+                cell_text(ln, k)
+            } else {
+                String::new()
+            };
         }
     }
     String::new()
@@ -411,7 +511,11 @@ fn prev_cell(lines: &[&str], i: usize, k: usize) -> String {
     for j in (0..i).rev() {
         let ln = lines[j];
         if !blankish().is_full(ln) {
-            return if border().is_search(ln) { cell_text(ln, k) } else { String::new() };
+            return if border().is_search(ln) {
+                cell_text(ln, k)
+            } else {
+                String::new()
+            };
         }
     }
     String::new()
@@ -443,10 +547,16 @@ impl<'t> Lines<'t> {
 /// kfine.table_context (start, end 는 바이트)
 pub fn table_context(table: &str, start: usize, end: usize, tl: &Lines) -> (String, String) {
     let ls = table[..start].rfind('\n').map(|x| x + 1).unwrap_or(0);
-    let le = table[end..].find('\n').map(|x| x + end).unwrap_or(table.len());
+    let le = table[end..]
+        .find('\n')
+        .map(|x| x + end)
+        .unwrap_or(table.len());
     let k = border().count(&table[ls..start]);
     if k == 0 && !border().is_search(sl(table, end, le)) {
-        return (table[back(table, start, 20)..start].to_string(), table[end..fwd(table, end, 24)].to_string());
+        return (
+            table[back(table, start, 20)..start].to_string(),
+            table[end..fwd(table, end, 24)].to_string(),
+        );
     }
     let bsplit = border().split(&table[ls..start]);
     let mut before = bsplit.last().unwrap().to_string();
@@ -520,7 +630,9 @@ fn is_non_amount_col(tl: &Lines, line_idx: usize, col_idx: usize) -> bool {
     }
     // 표 상단 경계 탐색
     let mut top = line_idx;
-    while top > 0 && (border().is_search(tl.lines[top - 1]) || rule_rx().is_search(tl.lines[top - 1])) {
+    while top > 0
+        && (border().is_search(tl.lines[top - 1]) || rule_rx().is_search(tl.lines[top - 1]))
+    {
         top -= 1;
     }
     // 표 첫 데이터 행 이전의 헤더 행들에서 col_idx 열 헤더 텍스트 수집
@@ -628,7 +740,13 @@ pub fn table_fine_hits_b(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
     let unit_spans: Vec<(usize, usize, i64)> = table_unit_rx()
         .finditer(table)
         .into_iter()
-        .map(|um| (um.start(), tl.line_of(um.start()), table_unit_mult(um.gs(1))))
+        .map(|um| {
+            (
+                um.start(),
+                tl.line_of(um.start()),
+                table_unit_mult(um.gs(1)),
+            )
+        })
         .filter(|&(_, _, mul)| mul > 0)
         .collect();
     if !unit_spans.is_empty() {
@@ -681,12 +799,18 @@ pub fn table_fine_hits_b(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
 /// 글자 위치로
 pub fn table_fine_hits(table: &str) -> Vec<(BigInt, usize)> {
     let tl = Lines::new(table);
-    table_fine_hits_b(table, &tl).into_iter().map(|(v, p)| (v, crate::pyre::char_idx(table, p))).collect()
+    table_fine_hits_b(table, &tl)
+        .into_iter()
+        .map(|(v, p)| (v, crate::pyre::char_idx(table, p)))
+        .collect()
 }
 
 pub fn table_fines(table: &str) -> Vec<BigInt> {
     let tl = Lines::new(table);
-    table_fine_hits_b(table, &tl).into_iter().map(|(v, _)| v).collect()
+    table_fine_hits_b(table, &tl)
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect()
 }
 
 fn is_sep(ln: &str) -> bool {
@@ -696,7 +820,12 @@ fn joinable(ln: &str) -> bool {
     !is_sep(ln) && (border().is_search(ln) || strip(ln).is_empty())
 }
 fn row_starts(ln: &str) -> bool {
-    let cells: Vec<&str> = border().split(ln).into_iter().map(strip).filter(|c| !c.is_empty()).collect();
+    let cells: Vec<&str> = border()
+        .split(ln)
+        .into_iter()
+        .map(strip)
+        .filter(|c| !c.is_empty())
+        .collect();
     if cells.is_empty() {
         return false;
     }
@@ -804,10 +933,14 @@ pub fn paras_at(text: &str, p: usize) -> Paras {
 /// 두 번째 값이 `true` 면 “항 지정 없음”이 아니라 “지정은 있었지만 해석 실패”다.
 /// 해석 실패를 지정 없음으로 접으면 조 전체 상한을 쓰면서 `para_fallback` 이 false 로 남는다 (#617).
 pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
-    let Some(m) = para_lead().match_at(text, p) else { return (None, false) };
+    let Some(m) = para_lead().match_at(text, p) else {
+        return (None, false);
+    };
     let mut v = Vec::new();
     // #817: 숫자가 아닌 글자·i64 밖 번호는 지정 실패로 표시한다(포화해 다른 번호와 섞이지 않게).
-    let Some(mut last) = int_sat(m.gs(1)) else { return (None, true) };
+    let Some(mut last) = int_sat(m.gs(1)) else {
+        return (None, true);
+    };
     // #754: `제0항` 은 항 지정이 아니다.
     if last <= 0 {
         return (None, true);
@@ -816,7 +949,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
     let mut cur = m.end();
     loop {
         if let Some(rm) = para_range_step().match_at(text, cur) {
-            let Some(hi) = int_sat(rm.gs(1)) else { return (None, true) };
+            let Some(hi) = int_sat(rm.gs(1)) else {
+                return (None, true);
+            };
             if hi < last || hi - last > 200 {
                 return (None, true);
             }
@@ -828,7 +963,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
             continue;
         }
         if let Some(lm) = para_list_step().match_at(text, cur) {
-            let Some(x) = int_sat(lm.gs(1)) else { return (None, true) };
+            let Some(x) = int_sat(lm.gs(1)) else {
+                return (None, true);
+            };
             last = x;
             if last <= 0 {
                 return (None, true);
@@ -840,7 +977,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
         break;
     }
     if let Some(sm) = paras_same().match_at(text, cur) {
-        let Some(mut sp) = int_sat(sm.gs(1)) else { return (None, true) };
+        let Some(mut sp) = int_sat(sm.gs(1)) else {
+            return (None, true);
+        };
         if sp <= 0 {
             return (None, true);
         }
@@ -848,7 +987,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
         let mut scur = sm.end();
         loop {
             if let Some(rm) = para_range_step().match_at(text, scur) {
-                let Some(hi) = int_sat(rm.gs(1)) else { return (None, true) };
+                let Some(hi) = int_sat(rm.gs(1)) else {
+                    return (None, true);
+                };
                 if hi < sp || hi - sp > 200 {
                     return (None, true);
                 }
@@ -860,7 +1001,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
                 continue;
             }
             if let Some(lm) = para_list_step().match_at(text, scur) {
-                let Some(x) = int_sat(lm.gs(1)) else { return (None, true) };
+                let Some(x) = int_sat(lm.gs(1)) else {
+                    return (None, true);
+                };
                 sp = x;
                 if sp <= 0 {
                     return (None, true);
@@ -880,7 +1023,9 @@ pub fn paras_at_ex(text: &str, p: usize) -> (Paras, bool) {
 fn code_of(a: &str, b: Option<&str>) -> i64 {
     use crate::laws::{encode_branch, INVALID_CODE};
     // #817: 읽지 못한 번호·표현할 수 없는 갈래는 기본 위치가 아니라 INVALID_CODE 다.
-    let Some(an) = int_sat(a) else { return INVALID_CODE };
+    let Some(an) = int_sat(a) else {
+        return INVALID_CODE;
+    };
     let bn = match b {
         None => 0,
         Some(x) => match int_sat(x) {
@@ -891,7 +1036,12 @@ fn code_of(a: &str, b: Option<&str>) -> i64 {
     encode_branch(an, bn)
 }
 
-fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) -> Vec<(i64, Paras, bool)> {
+fn chain_cites_at(
+    text: &str,
+    first_code: i64,
+    after_art: usize,
+    codes: &[i64],
+) -> Vec<(i64, Paras, bool)> {
     let mut out = Vec::new();
     let mut cur = first_code;
     let (p0, bad0) = paras_at_ex(text, after_art);
@@ -923,7 +1073,12 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
                 p = end;
                 continue;
             }
-            out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None, false)));
+            out.extend(
+                codes
+                    .iter()
+                    .filter(|&&c| cur < c && c < nxt)
+                    .map(|&c| (c, None, false)),
+            );
             out.push((nxt, end_paras, end_bad));
             cur = nxt;
             p = end;
@@ -939,14 +1094,22 @@ fn chain_cites_at(text: &str, first_code: i64, after_art: usize, codes: &[i64]) 
 
 /// kfine.parent_cites(text, codes, with_paras=True)
 pub fn parent_cites(text: &str, codes: &[i64]) -> Vec<(i64, Paras)> {
-    parent_cites_ex(text, codes).into_iter().map(|(c, p, _)| (c, p)).collect()
+    parent_cites_ex(text, codes)
+        .into_iter()
+        .map(|(c, p, _)| (c, p))
+        .collect()
 }
 
 /// `parent_cites` 와 같되, 항 범위 해석 실패 표시를 함께 낸다.
 pub fn parent_cites_ex(text: &str, codes: &[i64]) -> Vec<(i64, Paras, bool)> {
     let mut out = Vec::new();
     for m in cited_parent().finditer(text) {
-        out.extend(chain_cites_at(text, code_of(m.gs(1), m.g(2)), m.end(), codes));
+        out.extend(chain_cites_at(
+            text,
+            code_of(m.gs(1), m.g(2)),
+            m.end(),
+            codes,
+        ));
     }
     out
 }
@@ -1016,7 +1179,11 @@ fn local_fine_clause(cl: &str, out: &mut Vec<(BigInt, Kind)>) {
             return;
         }
     }
-    let kind = if facility().is_search(cl) && facility_misuse().is_search(cl) { Kind::Facility } else { Kind::Ordinance };
+    let kind = if facility().is_search(cl) && facility_misuse().is_search(cl) {
+        Kind::Facility
+    } else {
+        Kind::Ordinance
+    };
     for (v, ms, me) in money_hits(cl) {
         let after = &cl[me..fwd(cl, me, 24)];
         let before = &cl[back(cl, ms, 20)..ms];
@@ -1046,7 +1213,10 @@ pub fn local_fines(text: &str, title: &str) -> Vec<(BigInt, Kind)> {
             let mut cur = cls[idx].to_string();
             // #867: `과태료 및 수수료는 …` 처럼 앞 조각에 금액이 없고 `과태료 및/와` 로 이어진
             // 조각은 나눠서 버리지 않고 다음 조각과 합져 읽는다.
-            while idx + 1 < cls.len() && fine_and_wa_end().is_search(&cur) && money_hits(&cur).is_empty() {
+            while idx + 1 < cls.len()
+                && fine_and_wa_end().is_search(&cur)
+                && money_hits(&cur).is_empty()
+            {
                 idx += 1;
                 cur.push_str(cls[idx]);
             }
@@ -1090,12 +1260,20 @@ fn fine_para_excluded(law: &Law, a: &Article, no: i64) -> bool {
     // 합쳐진 fine_text 의 구성을 알 수 없으므로 항 전체를 버린다 (#33).
     let has_non_live_child = a.non_live_fine_paras.contains(&no)
         || law.expired.iter().any(|&(art, para, item, passed)| {
-            art == a.code && (para == 0 || para == no) && item != 0 && passed && law.expired_at(art, no, item)
+            art == a.code
+                && (para == 0 || para == no)
+                && item != 0
+                && passed
+                && law.expired_at(art, no, item)
         });
     a.paras.iter().filter(|p| p.no == no).any(|p| {
-        let has_bodies = p.items.iter().any(|it| !it.text.is_empty() || it.subs.iter().any(|s| !s.text.is_empty()));
-        let non_live = p.items.iter().any(|it| !law.item_live(a, p, it)
-            || it.subs.iter().any(|s| !law.sub_live(a, p, it, s)));
+        let has_bodies = p
+            .items
+            .iter()
+            .any(|it| !it.text.is_empty() || it.subs.iter().any(|s| !s.text.is_empty()));
+        let non_live = p.items.iter().any(|it| {
+            !law.item_live(a, p, it) || it.subs.iter().any(|s| !law.sub_live(a, p, it, s))
+        });
         has_bodies || non_live
     }) || has_non_live_child
 }
@@ -1117,12 +1295,20 @@ fn article_text(law: &Law, a: &Article) -> String {
             }
             parts.push(it.text.clone());
             // 현행 목만 상한으로 수집한다 (#33).
-            parts.extend(it.subs.iter().filter(|s| law.sub_live(a, p, it, s)).map(|s| s.text.clone()));
+            parts.extend(
+                it.subs
+                    .iter()
+                    .filter(|s| law.sub_live(a, p, it, s))
+                    .map(|s| s.text.clone()),
+            );
         }
     }
     // 본문과 `fine_text` 를 함께 쓰되 현행이 아닌 항은 뺀다 (#33).
     if let Some((all, ps)) = &a.fine_text {
-        let excluded: Vec<i64> = ps.iter().filter_map(|(no, _)| fine_para_excluded(law, a, *no).then_some(*no)).collect();
+        let excluded: Vec<i64> = ps
+            .iter()
+            .filter_map(|(no, _)| fine_para_excluded(law, a, *no).then_some(*no))
+            .collect();
         parts.push(fine_all_filtered(all, ps, &excluded));
     }
     parts.join(" ")
@@ -1145,7 +1331,12 @@ fn paras_text(law: &Law, a: &Article, paras: &[i64]) -> String {
                 continue;
             }
             parts.push(it.text.clone());
-            parts.extend(it.subs.iter().filter(|s| law.sub_live(a, p, it, s)).map(|s| s.text.clone()));
+            parts.extend(
+                it.subs
+                    .iter()
+                    .filter(|s| law.sub_live(a, p, it, s))
+                    .map(|s| s.text.clone()),
+            );
         }
     }
     // 본문이 비어 있어도 `fine_text.paras` 에서 현행이 아닌 항은 건너뛴다 (#33).
@@ -1172,13 +1363,19 @@ impl<'a> Ctx<'a> {
         let mut byname: HashMap<String, usize> = HashMap::new();
         for (i, l) in laws.iter().enumerate() {
             let k = rm_ws(&l.name);
-            let keep_existing = byname.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+            let keep_existing = byname
+                .get(&k)
+                .is_some_and(|&prev| !laws[prev].context && l.context);
             if !keep_existing {
                 byname.insert(k, i);
             }
         }
         let levels = laws.iter().map(|l| l.hierarchy_level()).collect();
-        Ctx { laws, byname, levels }
+        Ctx {
+            laws,
+            byname,
+            levels,
+        }
     }
 }
 
@@ -1213,7 +1410,13 @@ impl<'c, 'a> W<'c, 'a> {
     }
     /// 두 번째 값은 “항 지정을 지키지 못하고 조 전체 상한으로 떨어졌다”는 표시이고,
     /// 세 번째 값은 “인용 대상 조·항 번호가 법령 안에서 중복된다”는 표시다(#817).
-    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras, malformed: bool) -> (Vec<BigInt>, bool, bool) {
+    fn art_caps_f(
+        &mut self,
+        li: usize,
+        code: i64,
+        paras: &Paras,
+        malformed: bool,
+    ) -> (Vec<BigInt>, bool, bool) {
         let key = (li, code, paras.clone(), malformed);
         if let Some(v) = self.m.arts.get(&key) {
             return v.clone();
@@ -1296,7 +1499,9 @@ impl<'c, 'a> W<'c, 'a> {
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.usable(self.lookup(m.gs(1)), ctx_ok) {
                 let codes = self.law(tl).codes_sorted.clone();
-                for (code, paras, bad) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
+                for (code, paras, bad) in
+                    chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes)
+                {
                     let (c, f, d) = self.art_caps_f(tl, code, &paras, bad);
                     caps.extend(c);
                     fb |= f;
@@ -1343,7 +1548,10 @@ impl<'c, 'a> W<'c, 'a> {
         }
         out
     }
-    fn fine_articles(&mut self, li: usize) -> std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>> {
+    fn fine_articles(
+        &mut self,
+        li: usize,
+    ) -> std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>> {
         if let Some(v) = self.m.fa.get(&li) {
             return v.clone();
         }
@@ -1355,7 +1563,11 @@ impl<'c, 'a> W<'c, 'a> {
             let txt = article_text(self.law(li), a);
             let caps = fine_caps(&txt);
             if !caps.is_empty() {
-                let mut refs: HashSet<i64> = art_no().finditer(&txt).iter().map(|m| code_of(m.gs(1), m.g(2))).collect();
+                let mut refs: HashSet<i64> = art_no()
+                    .finditer(&txt)
+                    .iter()
+                    .map(|m| code_of(m.gs(1), m.g(2)))
+                    .collect();
                 refs.remove(&a.code);
                 fa.push((a.code, caps, refs));
             }
@@ -1404,7 +1616,11 @@ fn local_basis(w: &W, li: usize, ulist: &[(i64, i64, i64, String)]) -> Local {
         }
     }
     let mut basis = Vec::new();
-    let cands: Vec<Option<usize>> = names.iter().map(|n| w.c.byname.get(n).copied()).chain(std::iter::once(alias)).collect();
+    let cands: Vec<Option<usize>> = names
+        .iter()
+        .map(|n| w.c.byname.get(n).copied())
+        .chain(std::iter::once(alias))
+        .collect();
     for tl in cands.into_iter().flatten() {
         if tl != li && w.c.levels[tl] == 1 && !basis.contains(&tl) {
             basis.push(tl);
@@ -1414,7 +1630,11 @@ fn local_basis(w: &W, li: usize, ulist: &[(i64, i64, i64, String)]) -> Local {
     for a in &w.law(li).articles {
         titles.insert(a.code, a.title.clone());
     }
-    Local { basis, alias, titles }
+    Local {
+        basis,
+        alias,
+        titles,
+    }
 }
 
 fn big(v: i64) -> BigInt {
@@ -1453,7 +1673,9 @@ fn local_records(
     let cited = w.unit_caps(text, local.alias, None, Some(&mut cited_dup), true);
     let sub: Vec<&str> = ulist
         .iter()
-        .filter(|(c, p, i, _)| *c == code && (if pno != 0 { *p == pno } else { true }) && (ino == 0 || *i == ino))
+        .filter(|(c, p, i, _)| {
+            *c == code && (if pno != 0 { *p == pno } else { true }) && (ino == 0 || *i == ino)
+        })
         .map(|u| u.3.as_str())
         .collect();
     let sub = sub.join(" ");
@@ -1462,7 +1684,11 @@ fn local_records(
     let mut fallback: Vec<BigInt> = Vec::new();
     let any_basis = refs.iter().any(|(lid, _)| local.basis.contains(lid));
     for &tl in &local.basis {
-        let mine: HashSet<i64> = refs.iter().filter(|(lid, _)| *lid == tl).map(|x| x.1).collect();
+        let mine: HashSet<i64> = refs
+            .iter()
+            .filter(|(lid, _)| *lid == tl)
+            .map(|x| x.1)
+            .collect();
         for (acode, caps, arefs) in w.fine_articles(tl).iter() {
             if !mine.is_empty() && (mine.contains(acode) || !mine.is_disjoint(arefs)) {
                 bcaps.extend(caps.iter().cloned());
@@ -1563,13 +1789,19 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         return out;
     }
     let nm = rm_ws(&l.name);
-    let base = nm.strip_suffix("시행규칙").or_else(|| nm.strip_suffix("시행령"));
+    let base = nm
+        .strip_suffix("시행규칙")
+        .or_else(|| nm.strip_suffix("시행령"));
     let parent = base.and_then(|b| c.byname.get(b).copied());
     // 별표 번호 → 인용 단위들. #754: 예전에는 번호 하나로 상한을 한데 모아 최대값을 모든 행에 썼고,
     // 본문에서 인용되지 않은 별표는 통째로 건너뛰었다. 이제 인용마다 상한을 따로 두고 표시한다.
     let mut annex_ctx: HashMap<i64, Vec<AnnexCite>> = HashMap::new();
     let ulist = units(l);
-    let local = if lv == 5 { Some(local_basis(&w, li, &ulist)) } else { None };
+    let local = if lv == 5 {
+        Some(local_basis(&w, li, &ulist))
+    } else {
+        None
+    };
     for (code, pno, ino, text) in &ulist {
         let mut seen_here: Vec<i64> = Vec::new();
         for m in annex_ref().finditer(text) {
@@ -1588,7 +1820,9 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
             });
         }
         if let Some(local) = &local {
-            out.extend(local_records(&mut w, li, local, &ulist, *code, *pno, *ino, text));
+            out.extend(local_records(
+                &mut w, li, local, &ulist, *code, *pno, *ino, text,
+            ));
             continue;
         }
         let fines = sentence_fines(text);
@@ -1618,14 +1852,22 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
     }
     for ax in &l.annexes {
         // 과징금 부과기준 표도 본문을 남기지만(#224) 과태료 없는 과징금 표는 건너뛴다
-        if ax.kind != 1 || ax.text.is_empty() || (!ax.text.contains("과태료") && ax.title.contains("과징금")) {
+        if ax.kind != 1
+            || ax.text.is_empty()
+            || (!ax.text.contains("과태료") && ax.title.contains("과징금"))
+        {
             continue;
         }
         // 인용 단위가 여럿이고 상한이 갈리면 한데 섞지 않고 표시한다(#754).
         let cites: Vec<AnnexCite> = annex_ctx.get(&ax.code).cloned().unwrap_or_default();
         let art0 = cites.first().map(|x| x.art).unwrap_or(0);
         let txt0 = cites.first().map(|x| x.text.clone()).unwrap_or_default();
-        let dup_number = l.annexes.iter().filter(|x| x.kind == 1 && x.code == ax.code).count() > 1;
+        let dup_number = l
+            .annexes
+            .iter()
+            .filter(|x| x.kind == 1 && x.code == ax.code)
+            .count()
+            > 1;
         let mut caps: Vec<BigInt> = Vec::new();
         let mut caps_differ = false;
         let mut annex_cite_dup = false;
@@ -1636,7 +1878,11 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 caps_differ = true;
             }
         }
-        let pk = if caps.is_empty() { None } else { pick(&caps, lv, &txt0) };
+        let pk = if caps.is_empty() {
+            None
+        } else {
+            pick(&caps, lv, &txt0)
+        };
         let t = ax.text.as_str();
         let tl = Lines::new(t);
         for (v, p) in table_fine_hits_b(t, &tl) {
@@ -1670,7 +1916,8 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 if let Some(lj) = lj {
                     let mut why2 = false;
                     let mut dup2 = false;
-                    let new = w.unit_caps(tl.lines[lj], parent, Some(&mut why2), Some(&mut dup2), true);
+                    let new =
+                        w.unit_caps(tl.lines[lj], parent, Some(&mut why2), Some(&mut dup2), true);
                     if !new.is_empty() {
                         rcaps = new;
                         why = why2;
@@ -1737,7 +1984,10 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 ("cap", J::Int(rcap)),
                 ("src", J::Str(rsrc)),
                 ("ambiguous", J::Bool(ramb)),
-                ("amb_reason", J::Arr(reasons.into_iter().map(J::s).collect())),
+                (
+                    "amb_reason",
+                    J::Arr(reasons.into_iter().map(J::s).collect()),
+                ),
                 ("para_fallback", J::Bool(fb)),
                 ("row", J::s(crate::pyre::head(&row, 150))),
                 ("row_caps", sorted_unique_ints(&rcaps)),
@@ -1779,15 +2029,32 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            Law { expired: if expired { vec![(10000, 1, 2000, true)] } else { vec![] }, articles: vec![a], ..Default::default() }
+            Law {
+                expired: if expired {
+                    vec![(10000, 1, 2000, true)]
+                } else {
+                    vec![]
+                },
+                articles: vec![a],
+                ..Default::default()
+            }
         };
-        for (expired, deleted_sub, expected) in [(true, false, vec!["100만원"]),
+        for (expired, deleted_sub, expected) in [
+            (true, false, vec!["100만원"]),
             (false, true, vec!["100만원", "900만원"]),
-            (false, false, vec!["100만원", "900만원", "700만원"])] {
+            (false, false, vec!["100만원", "900만원", "700만원"]),
+        ] {
             let law = mk(expired, deleted_sub);
-            for text in [article_text(&law, &law.articles[0]), paras_text(&law, &law.articles[0], &[1])] {
+            for text in [
+                article_text(&law, &law.articles[0]),
+                paras_text(&law, &law.articles[0], &[1]),
+            ] {
                 for amount in ["100만원", "900만원", "700만원"] {
-                    assert_eq!(text.contains(amount), expected.contains(&amount), "{expired} {deleted_sub}: {text}");
+                    assert_eq!(
+                        text.contains(amount),
+                        expected.contains(&amount),
+                        "{expired} {deleted_sub}: {text}"
+                    );
                 }
             }
         }
@@ -1797,7 +2064,11 @@ mod tests {
     #[test]
     fn issue_33_context_skeleton_excludes_unknown_child_composition() {
         let mk = |expired: bool, deleted_sub: bool| {
-            let rows = if expired { serde_json::json!([[10000, 1, 2000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            let rows = if expired {
+                serde_json::json!([[10000, 1, 2000, [2020, 1, 1], true]])
+            } else {
+                serde_json::json!([])
+            };
             let raw = serde_json::json!({"id":"L", "name":"시험법", "context":true, "annexes":[], "expired":rows,
                 "articles":[{"code":10000, "text":"", "paras":[{"no":1, "text":"", "items":[
                     {"no":1000, "text":"", "subs":[]},
@@ -1809,7 +2080,10 @@ mod tests {
         for (expired, deleted_sub) in [(true, false), (false, true), (false, false)] {
             let law = mk(expired, deleted_sub);
             assert!(law.articles[0].paras.is_empty());
-            for text in [article_text(&law, &law.articles[0]), paras_text(&law, &law.articles[0], &[1])] {
+            for text in [
+                article_text(&law, &law.articles[0]),
+                paras_text(&law, &law.articles[0], &[1]),
+            ] {
                 assert_eq!(text.contains("900만원"), !expired && !deleted_sub, "{text}");
                 assert_eq!(text.contains("100만원"), !expired && !deleted_sub, "{text}");
             }
@@ -1824,26 +2098,53 @@ mod tests {
             code: 10000,
             title: "과태료".into(),
             paras: vec![
-                Para { no: 1, text: "100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                Para { no: 2, text: "900만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
+                Para {
+                    no: 1,
+                    text: "100만원 이하의 과태료를 부과한다.".into(),
+                    ..Default::default()
+                },
+                Para {
+                    no: 2,
+                    text: "900만원 이하의 과태료를 부과한다.".into(),
+                    ..Default::default()
+                },
             ],
             fine_text: Some((
                 "100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다.".into(),
-                vec![(1, "100만원 이하의 과태료를 부과한다.".into()), (2, "900만원 이하의 과태료를 부과한다.".into())],
+                vec![
+                    (1, "100만원 이하의 과태료를 부과한다.".into()),
+                    (2, "900만원 이하의 과태료를 부과한다.".into()),
+                ],
             )),
             ..Default::default()
         };
-        let law = Law { expired: vec![(10000, 2, 0, true)], articles: vec![a], ..Default::default() };
+        let law = Law {
+            expired: vec![(10000, 2, 0, true)],
+            articles: vec![a],
+            ..Default::default()
+        };
         let ctx = Ctx::new(std::slice::from_ref(&law));
         let mut memo = Memo::default();
-        let mut w = W { c: &ctx, m: &mut memo };
+        let mut w = W {
+            c: &ctx,
+            m: &mut memo,
+        };
         let live = fine_caps("100만원 이하의 과태료를 부과한다.");
         let expired = fine_caps("900만원 이하의 과태료를 부과한다.");
         let caps = w.art_caps(0, 10000, &None);
-        assert!(caps.iter().any(|v| live.contains(v)), "현행 항의 상한이 빠짐: {caps:?}");
-        assert!(caps.iter().all(|v| !expired.contains(v)), "만료 항의 상한이 남음: {caps:?}");
+        assert!(
+            caps.iter().any(|v| live.contains(v)),
+            "현행 항의 상한이 빠짐: {caps:?}"
+        );
+        assert!(
+            caps.iter().all(|v| !expired.contains(v)),
+            "만료 항의 상한이 남음: {caps:?}"
+        );
         assert!(paras_text(&law, &law.articles[0], &[2]).is_empty());
-        assert!(w.art_caps(0, 10000, &Some(vec![2])).iter().all(|v| !expired.contains(v)));
+        assert!(w
+            .art_caps(0, 10000, &Some(vec![2]))
+            .iter()
+            .all(|v| !expired.contains(v)));
         assert!(!w.art_caps(0, 10000, &Some(vec![1])).is_empty());
 
         // 문맥 골격에서 항 트리가 없어도 fine_text 의 만료 항은 되살리지 않는다 (#33).
@@ -1851,12 +2152,18 @@ mod tests {
             code: 10000,
             fine_text: Some((
                 "100만원 이하의 과태료를 부과한다. 900만원 이하의 과태료를 부과한다.".into(),
-                vec![(1, "100만원 이하의 과태료를 부과한다.".into()), (2, "900만원 이하의 과태료를 부과한다.".into())],
+                vec![
+                    (1, "100만원 이하의 과태료를 부과한다.".into()),
+                    (2, "900만원 이하의 과태료를 부과한다.".into()),
+                ],
             )),
             ..Default::default()
         };
         let text = article_text(&law, &skeleton);
-        assert!(text.contains("100만원") && !text.contains("900만원"), "{text}");
+        assert!(
+            text.contains("100만원") && !text.contains("900만원"),
+            "{text}"
+        );
         assert!(paras_text(&law, &skeleton, &[2]).is_empty());
     }
 
@@ -1866,22 +2173,41 @@ mod tests {
         let article = |code, future, no_sem| Article {
             code,
             title: "과태료".into(),
-            text: Some(format!("제{}조 100만원 이하의 과태료를 부과한다.", code / 1000)),
+            text: Some(format!(
+                "제{}조 100만원 이하의 과태료를 부과한다.",
+                code / 1000
+            )),
             future,
             no_sem,
             ..Default::default()
         };
         let law = Law {
-            articles: vec![article(1000, false, false), article(2000, true, false), article(3000, false, true), article(4000, false, false)],
+            articles: vec![
+                article(1000, false, false),
+                article(2000, true, false),
+                article(3000, false, true),
+                article(4000, false, false),
+            ],
             expired: vec![(4000, 0, 0, true)],
             ..Default::default()
         };
-        let old = Law { old_version: true, articles: vec![article(5000, false, false)], ..Default::default() };
+        let old = Law {
+            old_version: true,
+            articles: vec![article(5000, false, false)],
+            ..Default::default()
+        };
         let laws = [law, old];
         let ctx = Ctx::new(&laws);
         let mut memo = Memo::default();
-        let mut w = W { c: &ctx, m: &mut memo };
-        let codes: Vec<_> = w.fine_articles(0).iter().map(|(code, _, _)| *code).collect();
+        let mut w = W {
+            c: &ctx,
+            m: &mut memo,
+        };
+        let codes: Vec<_> = w
+            .fine_articles(0)
+            .iter()
+            .map(|(code, _, _)| *code)
+            .collect();
         assert_eq!(codes, [1000]);
         assert!(w.fine_articles(1).is_empty());
     }
@@ -1894,7 +2220,11 @@ mod tests {
             code: 10000,
             title: "과태료".into(),
             text: Some("제10조(과태료) 100만원 이하의 과태료를 부과한다.".into()),
-            paras: vec![Para { no: 1, text: "① 200만원 이하의 과태료를 부과한다.".into(), ..Default::default() }],
+            paras: vec![Para {
+                no: 1,
+                text: "① 200만원 이하의 과태료를 부과한다.".into(),
+                ..Default::default()
+            }],
             fine_text: Some((
                 "제10조(과태료) 300만원 이하의 과태료를 부과한다.".into(),
                 vec![(1, "300만원 이하의 과태료를 부과한다.".into())],
@@ -1902,7 +2232,10 @@ mod tests {
             ..Default::default()
         };
         let all = article_text(&Law::default(), &a);
-        assert!(all.contains("100만원") && all.contains("200만원") && all.contains("300만원"), "본문이 있으면 fine_text 상한이 사라짐: {all}");
+        assert!(
+            all.contains("100만원") && all.contains("200만원") && all.contains("300만원"),
+            "본문이 있으면 fine_text 상한이 사라짐: {all}"
+        );
 
         let ctx_art = Article {
             code: 10000,
@@ -1919,8 +2252,14 @@ mod tests {
             ..Default::default()
         };
         let all = article_text(&Law::default(), &ctx_art);
-        assert!(all.contains("100만원") && !all.contains("900만원"), "삭제된 항의 본문이 fine_text 로 되살아남: {all}");
-        assert!(!paras_text(&Law::default(), &ctx_art, &[2]).contains("900만원"), "삭제된 항을 골라 냄");
+        assert!(
+            all.contains("100만원") && !all.contains("900만원"),
+            "삭제된 항의 본문이 fine_text 로 되살아남: {all}"
+        );
+        assert!(
+            !paras_text(&Law::default(), &ctx_art, &[2]).contains("900만원"),
+            "삭제된 항을 골라 냄"
+        );
         assert!(paras_text(&Law::default(), &ctx_art, &[1]).contains("100만원"));
     }
 
@@ -1933,20 +2272,44 @@ mod tests {
             title: "과태료".into(),
             text: Some("제10조(과태료)".into()),
             paras: vec![
-                Para { no: 1, text: "① 100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                Para { no: 2, text: "② 900만원 이하의 과태료를 부과한다.".into(), deleted: true, ..Default::default() },
+                Para {
+                    no: 1,
+                    text: "① 100만원 이하의 과태료를 부과한다.".into(),
+                    ..Default::default()
+                },
+                Para {
+                    no: 2,
+                    text: "② 900만원 이하의 과태료를 부과한다.".into(),
+                    deleted: true,
+                    ..Default::default()
+                },
                 Para {
                     no: 3,
                     text: "③ 다음 각 호의 어느 하나에 해당하는 자".into(),
                     items: vec![
-                        Item { no: 1, text: "500만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                        Item { no: 2, text: "700만원 이하의 과태료를 부과한다.".into(), deleted: true, ..Default::default() },
+                        Item {
+                            no: 1,
+                            text: "500만원 이하의 과태료를 부과한다.".into(),
+                            ..Default::default()
+                        },
+                        Item {
+                            no: 2,
+                            text: "700만원 이하의 과태료를 부과한다.".into(),
+                            deleted: true,
+                            ..Default::default()
+                        },
                         Item {
                             no: 3,
                             text: "다음 목에 해당하는 자".into(),
                             subs: vec![
-                                Sub { text: "800만원 이하의 과태료를 부과한다.".into(), deleted: true },
-                                Sub { text: "600만원 이하의 과태료를 부과한다.".into(), deleted: false },
+                                Sub {
+                                    text: "800만원 이하의 과태료를 부과한다.".into(),
+                                    deleted: true,
+                                },
+                                Sub {
+                                    text: "600만원 이하의 과태료를 부과한다.".into(),
+                                    deleted: false,
+                                },
                             ],
                             ..Default::default()
                         },
@@ -1958,22 +2321,44 @@ mod tests {
         };
         let all = article_text(&Law::default(), &a);
         for gone in ["900만원", "700만원", "800만원"] {
-            assert!(!all.contains(gone), "삭제된 항·호·목의 금액이 남음: {gone} / {all}");
+            assert!(
+                !all.contains(gone),
+                "삭제된 항·호·목의 금액이 남음: {gone} / {all}"
+            );
         }
         for kept in ["100만원", "500만원", "600만원"] {
             assert!(all.contains(kept), "현행 본문이 빠짐: {kept} / {all}");
         }
         let two = paras_text(&Law::default(), &a, &[2]);
-        assert!(!two.contains("900만원"), "삭제된 항의 본문을 골라 냄: {two}");
+        assert!(
+            !two.contains("900만원"),
+            "삭제된 항의 본문을 골라 냄: {two}"
+        );
         let three = paras_text(&Law::default(), &a, &[3]);
-        assert!(!three.contains("700만원") && !three.contains("800만원"), "{three}");
-        assert!(three.contains("500만원") && three.contains("600만원"), "{three}");
+        assert!(
+            !three.contains("700만원") && !three.contains("800만원"),
+            "{three}"
+        );
+        assert!(
+            three.contains("500만원") && three.contains("600만원"),
+            "{three}"
+        );
     }
 
     #[test]
     fn ctx_byname_preserves_non_context_over_later_context_shadow() {
-        let raw = Law { id: "RAW".into(), name: "과태료시험법".into(), context: false, ..Default::default() };
-        let shadow = Law { id: "CTX".into(), name: "과태료 시험법".into(), context: true, ..Default::default() };
+        let raw = Law {
+            id: "RAW".into(),
+            name: "과태료시험법".into(),
+            context: false,
+            ..Default::default()
+        };
+        let shadow = Law {
+            id: "CTX".into(),
+            name: "과태료 시험법".into(),
+            context: true,
+            ..Default::default()
+        };
         let laws = [raw, shadow];
         let ctx = Ctx::new(&laws);
         assert_eq!(ctx.byname.get("과태료시험법"), Some(&0));
@@ -1991,7 +2376,10 @@ mod tests {
             .into_iter()
             .map(BigInt::from)
             .collect();
-        assert_eq!(fines, expected, "순번 1·2는 과태료 금액으로 오탐되면 안 됨 (#542)");
+        assert_eq!(
+            fines, expected,
+            "순번 1·2는 과태료 금액으로 오탐되면 안 됨 (#542)"
+        );
     }
 
     #[test]
@@ -2021,10 +2409,26 @@ mod tests {
                     title: "과태료".into(),
                     text: Some("제10조(과태료)".into()),
                     paras: vec![
-                        Para { no: 1, text: "① 100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                        Para { no: 2, text: "② 100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                        Para { no: 3, text: "③ 100만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
-                        Para { no: 4, text: "④ 1천만원 이하의 과태료를 부과한다.".into(), ..Default::default() },
+                        Para {
+                            no: 1,
+                            text: "① 100만원 이하의 과태료를 부과한다.".into(),
+                            ..Default::default()
+                        },
+                        Para {
+                            no: 2,
+                            text: "② 100만원 이하의 과태료를 부과한다.".into(),
+                            ..Default::default()
+                        },
+                        Para {
+                            no: 3,
+                            text: "③ 100만원 이하의 과태료를 부과한다.".into(),
+                            ..Default::default()
+                        },
+                        Para {
+                            no: 4,
+                            text: "④ 1천만원 이하의 과태료를 부과한다.".into(),
+                            ..Default::default()
+                        },
                     ],
                     ..Default::default()
                 },
@@ -2042,7 +2446,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let make_decree = || Law {
+        let make_decree = || {
+            Law {
             id: "L_DEC".into(),
             name: "과태료상한시험법 시행령".into(),
             kind: Some("대통령령".into()),
@@ -2086,6 +2491,7 @@ mod tests {
                 text: "(단위: 만원)\n┃ 순번 ┃ 위반행위 ┃ 과태료 ┃\n┃ 1 ┃ 법 제10조제1항부터 제3항까지 위반 ┃ 500 ┃\n┃ 2 ┃ 법 제10조제3항부터 제1항까지 위반 ┃ 500 ┃\n".into(),
             }],
             ..Default::default()
+        }
         };
 
         let raw_laws = [make_parent(false), make_decree()];
@@ -2094,12 +2500,24 @@ mod tests {
         let ctx_ctx = Ctx::new(&ctx_laws);
         let mut m1 = Memo::default();
         let mut m2 = Memo::default();
-        let out_raw: Vec<String> = law_fines(&raw_ctx, &mut m1, 1).into_iter().map(|j| j.dump()).collect();
-        let out_ctx: Vec<String> = law_fines(&ctx_ctx, &mut m2, 1).into_iter().map(|j| j.dump()).collect();
+        let out_raw: Vec<String> = law_fines(&raw_ctx, &mut m1, 1)
+            .into_iter()
+            .map(|j| j.dump())
+            .collect();
+        let out_ctx: Vec<String> = law_fines(&ctx_ctx, &mut m2, 1)
+            .into_iter()
+            .map(|j| j.dump())
+            .collect();
         assert_eq!(out_raw.len(), 5);
-        assert_eq!(out_raw, out_ctx, "--context 모법 전달 시에도 --raw 단독과 동일한 fines 결과가 나와야 함 (#617)");
+        assert_eq!(
+            out_raw, out_ctx,
+            "--context 모법 전달 시에도 --raw 단독과 동일한 fines 결과가 나와야 함 (#617)"
+        );
 
-        let recs: Vec<serde_json::Value> = out_ctx.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let recs: Vec<serde_json::Value> = out_ctx
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
         // 제8조제1항: 상한 100만원 < 부과 500만원
         assert_eq!(recs[0]["cap"], 1_000_000);
         // 제9조: 법 제10조제1항 및 제2항, 제20조제1항 → 상한 max(100만, 800만) = 800만원
@@ -2113,8 +2531,14 @@ mod tests {
         // 별표 1 둘째 줄: 법 제10조제3항부터 제1항까지 — 범위를 전개할 수 없으므로 조 전체 상한(1천만원)을
         // 쓰되, 항 지정을 지키지 못했다는 표시(para_fallback)가 남아야 한다 (#617).
         assert_eq!(recs[4]["cap"], 10_000_000);
-        assert_eq!(recs[4]["para_fallback"], true, "해석 실패가 표지 없이 조 전체 상한으로 접힘");
-        assert_eq!(recs[4]["row_caps"], serde_json::json!([1_000_000, 10_000_000]));
+        assert_eq!(
+            recs[4]["para_fallback"], true,
+            "해석 실패가 표지 없이 조 전체 상한으로 접힘"
+        );
+        assert_eq!(
+            recs[4]["row_caps"],
+            serde_json::json!([1_000_000, 10_000_000])
+        );
     }
 
     #[test]
@@ -2151,14 +2575,41 @@ mod tests {
         }];
         let ctx = Ctx::new(&laws);
         let mut memo = Memo::default();
-        let mut w = W { c: &ctx, m: &mut memo };
-        let caps_par = w.unit_caps("「시험법」 제10조 및 제11조에 따른 과태료", None, None, None, false);
-        assert!(caps_par.contains(&BigInt::from(1_000_000i64)), "제10조 상한 누락: {caps_par:?}");
-        assert!(caps_par.contains(&BigInt::from(5_000_000i64)), "병렬 제11조 상한 누락: {caps_par:?}");
+        let mut w = W {
+            c: &ctx,
+            m: &mut memo,
+        };
+        let caps_par = w.unit_caps(
+            "「시험법」 제10조 및 제11조에 따른 과태료",
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            caps_par.contains(&BigInt::from(1_000_000i64)),
+            "제10조 상한 누락: {caps_par:?}"
+        );
+        assert!(
+            caps_par.contains(&BigInt::from(5_000_000i64)),
+            "병렬 제11조 상한 누락: {caps_par:?}"
+        );
 
-        let caps_rng = w.unit_caps("「시험법」 제10조부터 제12조까지에 따른 과태료", None, None, None, false);
-        assert!(caps_rng.contains(&BigInt::from(5_000_000i64)), "범위 중간 제11조 상한 누락: {caps_rng:?}");
-        assert!(caps_rng.contains(&BigInt::from(10_000_000i64)), "범위 끝 제12조 상한 누락: {caps_rng:?}");
+        let caps_rng = w.unit_caps(
+            "「시험법」 제10조부터 제12조까지에 따른 과태료",
+            None,
+            None,
+            None,
+            false,
+        );
+        assert!(
+            caps_rng.contains(&BigInt::from(5_000_000i64)),
+            "범위 중간 제11조 상한 누락: {caps_rng:?}"
+        );
+        assert!(
+            caps_rng.contains(&BigInt::from(10_000_000i64)),
+            "범위 끝 제12조 상한 누락: {caps_rng:?}"
+        );
 
         let codes = w.fine_codes("「시험법」 제10조 및 제12조에 따른 과태료", None);
         assert!(

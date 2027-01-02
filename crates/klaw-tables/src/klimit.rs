@@ -16,10 +16,30 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const KINDS: &[&str] = &[
-    "death", "lifeImp", "lifeConf", "imp", "conf", "qualLoss", "qualSusp", "fine", "detention", "petty", "confisc",
+    "death",
+    "lifeImp",
+    "lifeConf",
+    "imp",
+    "conf",
+    "qualLoss",
+    "qualSusp",
+    "fine",
+    "detention",
+    "petty",
+    "confisc",
 ];
 
-const KERNEL_ORDER: &[&str] = &["사형", "징역", "금고", "자격상실", "자격정지", "벌금", "구류", "과료", "몰수"];
+const KERNEL_ORDER: &[&str] = &[
+    "사형",
+    "징역",
+    "금고",
+    "자격상실",
+    "자격정지",
+    "벌금",
+    "구류",
+    "과료",
+    "몰수",
+];
 
 fn kind_word(w: &str) -> Option<&'static str> {
     match w {
@@ -202,7 +222,10 @@ fn rxs() -> &'static RxSet {
 
 fn months(s: &str) -> i64 {
     let clean: String = s.chars().filter(|&c| c != ',' && c != ' ').collect();
-    let c = rxs().months_re.captures(&clean).unwrap_or_else(|| panic!("months: {s}"));
+    let c = rxs()
+        .months_re
+        .captures(&clean)
+        .unwrap_or_else(|| panic!("months: {s}"));
     let y: i64 = c.get(1).map_or(0, |m| m.as_str().parse().unwrap());
     let mo: i64 = c.get(2).map_or(0, |m| m.as_str().parse().unwrap());
     assert!(c.get(1).is_some() || c.get(2).is_some(), "months: {s}");
@@ -311,9 +334,16 @@ fn parse_row_desc(desc: &str) -> Option<Vec<Group>> {
     for seg in rxs().comma_split.split(strip_space(&cleaned)) {
         if let Some(m) = rxs().bound_rx.captures(seg) {
             let ks = parse_kinds(m.name("rest").unwrap().as_str())?;
-            let op = if m.name("op").unwrap().as_str() == "이상" { "ge" } else { "lt" };
+            let op = if m.name("op").unwrap().as_str() == "이상" {
+                "ge"
+            } else {
+                "lt"
+            };
             let mo = months(m.name("n").unwrap().as_str());
-            groups.push(Group { bound: Some(Bound { op, months: mo }), kinds: ks });
+            groups.push(Group {
+                bound: Some(Bound { op, months: mo }),
+                kinds: ks,
+            });
         } else {
             let ks = parse_kinds(seg)?;
             if let Some(last) = groups.last_mut() {
@@ -322,7 +352,10 @@ fn parse_row_desc(desc: &str) -> Option<Vec<Group>> {
                     continue;
                 }
             }
-            groups.push(Group { bound: None, kinds: ks });
+            groups.push(Group {
+                bound: None,
+                kinds: ks,
+            });
         }
     }
     Some(groups)
@@ -354,7 +387,9 @@ fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
                     }
                     let clean = rxs().tag.replace_all(&it.text, "");
                     let m = rxs().row_rx.captures(&clean);
-                    let gs = m.as_ref().and_then(|c| parse_row_desc(c.name("desc").unwrap().as_str()));
+                    let gs = m
+                        .as_ref()
+                        .and_then(|c| parse_row_desc(c.name("desc").unwrap().as_str()));
                     let Some(gs) = gs else {
                         failed.push(strip_space(&it.text).to_string());
                         continue;
@@ -364,7 +399,11 @@ fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
                         continue;
                     }
                     let y: i64 = m.unwrap().name("y").unwrap().as_str().parse().unwrap();
-                    rows.push(Row { item: it.no, groups: gs, years: y });
+                    rows.push(Row {
+                        item: it.no,
+                        groups: gs,
+                        years: y,
+                    });
                 }
                 // 현행 행이 0개면 정상 표가 아니며, 뒤 법령·문맥 표를 찾게 한다 (#33).
                 if rows.is_empty() && failed.is_empty() {
@@ -403,7 +442,11 @@ fn g_fits(dist: bool, g: &Group, k: &str, hi: i64) -> bool {
         return true;
     };
     if has_term(k) {
-        if b.op == "ge" { hi >= b.months } else { hi < b.months }
+        if b.op == "ge" {
+            hi >= b.months
+        } else {
+            hi < b.months
+        }
     } else {
         !dist
     }
@@ -414,7 +457,10 @@ fn row_hit<'a>(dist: bool, r: &'a Row, k: &str, hi: i64) -> Option<&'a Group> {
 }
 
 fn periods(dist: bool, rows: &[Row], k: &str, hi: i64) -> Vec<i64> {
-    rows.iter().filter(|r| row_hit(dist, r, k, hi).is_some()).map(|r| r.years).collect()
+    rows.iter()
+        .filter(|r| row_hit(dist, r, k, hi).is_some())
+        .map(|r| r.years)
+        .collect()
 }
 
 fn table_bound(rows: &[Row]) -> i64 {
@@ -442,7 +488,8 @@ fn incl_rel(dist: bool, rows: &[Row], m: i64) -> Vec<(&'static str, Group, Group
     for &k in KINDS {
         for g in &gs {
             for h in &gs {
-                if g != h && g.kinds.contains(&k) && h.kinds.contains(&k) && incl(dist, m, k, g, h) {
+                if g != h && g.kinds.contains(&k) && h.kinds.contains(&k) && incl(dist, m, k, g, h)
+                {
                     rel.push((k, g.clone(), h.clone()));
                 }
             }
@@ -451,10 +498,24 @@ fn incl_rel(dist: bool, rows: &[Row], m: i64) -> Vec<(&'static str, Group, Group
     rel
 }
 
-fn spec(rel: &[(&'static str, Group, Group)], dist: bool, rows: &[Row], k: &str, hi: i64) -> Option<i64> {
-    let ms: Vec<(&Group, i64)> = rows.iter().filter_map(|r| row_hit(dist, r, k, hi).map(|g| (g, r.years))).collect();
+fn spec(
+    rel: &[(&'static str, Group, Group)],
+    dist: bool,
+    rows: &[Row],
+    k: &str,
+    hi: i64,
+) -> Option<i64> {
+    let ms: Vec<(&Group, i64)> = rows
+        .iter()
+        .filter_map(|r| row_hit(dist, r, k, hi).map(|g| (g, r.years)))
+        .collect();
     for &(g, y) in &ms {
-        if ms.iter().all(|&(h, _)| g == h || rel.iter().any(|(rk, rg, rh)| *rk == k && rg == g && rh == h)) {
+        if ms.iter().all(|&(h, _)| {
+            g == h
+                || rel
+                    .iter()
+                    .any(|(rk, rg, rh)| *rk == k && rg == g && rh == h)
+        }) {
             return Some(y);
         }
     }
@@ -538,13 +599,22 @@ fn penal_frame(laws: &[Law]) -> PenalFrame {
             }
         }
     }
-    PenalFrame { order, imp_max, qs_max, src_order }
+    PenalFrame {
+        order,
+        imp_max,
+        qs_max,
+        src_order,
+    }
 }
 
 // ---------------------------------------------------------------- 3. 법정형
 
 fn kinds_of(k: &str) -> Vec<&'static str> {
-    rxs().imp_conf.find_iter(k).map(|m| kind_word(m.as_str()).unwrap()).collect()
+    rxs()
+        .imp_conf
+        .find_iter(k)
+        .map(|m| kind_word(m.as_str()).unwrap())
+        .collect()
 }
 
 /// ATOMS["fine"] 매칭:
@@ -612,31 +682,60 @@ fn match_atom(s: &str) -> Option<(Atom, usize)> {
         return Some((Atom::Death, m.end()));
     }
     if let Some(c) = r.atom_life_any.captures(s) {
-        return Some((Atom::LifeAny(c.name("k").map(|m| m.as_str().to_string())), c.get(0).unwrap().end()));
+        return Some((
+            Atom::LifeAny(c.name("k").map(|m| m.as_str().to_string())),
+            c.get(0).unwrap().end(),
+        ));
     }
     if let Some(c) = r.atom_imp_range.captures(s) {
         return Some((
-            Atom::ImpRange { hi: months(c.name("hi").unwrap().as_str()), k: c.name("k").unwrap().as_str().to_string() },
+            Atom::ImpRange {
+                hi: months(c.name("hi").unwrap().as_str()),
+                k: c.name("k").unwrap().as_str().to_string(),
+            },
             c.get(0).unwrap().end(),
         ));
     }
     if let Some(c) = r.atom_imp_hi.captures(s) {
         return Some((
-            Atom::ImpHi { hi: months(c.name("hi").unwrap().as_str()), k: c.name("k").unwrap().as_str().to_string() },
+            Atom::ImpHi {
+                hi: months(c.name("hi").unwrap().as_str()),
+                k: c.name("k").unwrap().as_str().to_string(),
+            },
             c.get(0).unwrap().end(),
         ));
     }
     if let Some(c) = r.atom_imp_lo.captures(s) {
-        return Some((Atom::ImpLo { k: c.name("k").unwrap().as_str().to_string() }, c.get(0).unwrap().end()));
+        return Some((
+            Atom::ImpLo {
+                k: c.name("k").unwrap().as_str().to_string(),
+            },
+            c.get(0).unwrap().end(),
+        ));
     }
     if let Some(c) = r.atom_imp_bare.captures(s) {
-        return Some((Atom::ImpBare { k: c.name("k").unwrap().as_str().to_string() }, c.get(0).unwrap().end()));
+        return Some((
+            Atom::ImpBare {
+                k: c.name("k").unwrap().as_str().to_string(),
+            },
+            c.get(0).unwrap().end(),
+        ));
     }
     if let Some(c) = r.atom_qs_range.captures(s) {
-        return Some((Atom::QsHi { hi: months(c.name("hi").unwrap().as_str()) }, c.get(0).unwrap().end()));
+        return Some((
+            Atom::QsHi {
+                hi: months(c.name("hi").unwrap().as_str()),
+            },
+            c.get(0).unwrap().end(),
+        ));
     }
     if let Some(c) = r.atom_qs_hi.captures(s) {
-        return Some((Atom::QsHi { hi: months(c.name("hi").unwrap().as_str()) }, c.get(0).unwrap().end()));
+        return Some((
+            Atom::QsHi {
+                hi: months(c.name("hi").unwrap().as_str()),
+            },
+            c.get(0).unwrap().end(),
+        ));
     }
     if let Some(c) = r.atom_qs_lo.captures(s) {
         return Some((Atom::QsLo, c.get(0).unwrap().end()));
@@ -694,7 +793,10 @@ fn parse_phrase(ph: &str, frame: &PenalFrame) -> Result<(Vec<Pen>, Vec<Pen>, boo
                     kinds_of(k)
                 } else {
                     let nxt = atoms[i + 1..].iter().find_map(|x| match x {
-                        Atom::ImpRange { k, .. } | Atom::ImpHi { k, .. } | Atom::ImpLo { k } | Atom::ImpBare { k } => Some(k.as_str()),
+                        Atom::ImpRange { k, .. }
+                        | Atom::ImpHi { k, .. }
+                        | Atom::ImpLo { k }
+                        | Atom::ImpBare { k } => Some(k.as_str()),
                         _ => None,
                     });
                     nxt.map(kinds_of).unwrap_or_else(|| vec!["imp"])
@@ -711,7 +813,9 @@ fn parse_phrase(ph: &str, frame: &PenalFrame) -> Result<(Vec<Pen>, Vec<Pen>, boo
                     a_out.push((k, *hi));
                     if j > 0 {
                         shared = true;
-                        let Some(im) = frame.imp_max else { return Err("noImpMax") };
+                        let Some(im) = frame.imp_max else {
+                            return Err("noImpMax");
+                        };
                         b_out.push((k, im));
                     } else {
                         b_out.push((k, *hi));
@@ -719,7 +823,9 @@ fn parse_phrase(ph: &str, frame: &PenalFrame) -> Result<(Vec<Pen>, Vec<Pen>, boo
                 }
             }
             Atom::ImpLo { k } | Atom::ImpBare { k } => {
-                let Some(im) = frame.imp_max else { return Err("noImpMax") };
+                let Some(im) = frame.imp_max else {
+                    return Err("noImpMax");
+                };
                 for k in kinds_of(k) {
                     a_out.push((k, im));
                     b_out.push((k, im));
@@ -730,7 +836,9 @@ fn parse_phrase(ph: &str, frame: &PenalFrame) -> Result<(Vec<Pen>, Vec<Pen>, boo
                 b_out.push(("qualSusp", *hi));
             }
             Atom::QsLo | Atom::QsBare => {
-                let Some(qm) = frame.qs_max else { return Err("noQsMax") };
+                let Some(qm) = frame.qs_max else {
+                    return Err("noQsMax");
+                };
                 a_out.push(("qualSusp", qm));
                 b_out.push(("qualSusp", qm));
             }
@@ -775,7 +883,12 @@ fn penalty_units(l: &Law) -> Vec<(i64, i64, i64, String)> {
             continue;
         }
         if a.paras.is_empty() {
-            out.push((a.code, 0, 0, rxs().art_head.replace(&a.text, "").into_owned()));
+            out.push((
+                a.code,
+                0,
+                0,
+                rxs().art_head.replace(&a.text, "").into_owned(),
+            ));
         }
         for p in &a.paras {
             if !l.para_live(a, p) {
@@ -838,7 +951,10 @@ struct PenaltyFail {
     text: String,
 }
 
-fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'static str, i64)>, Vec<PenaltyFail>) {
+fn scan_penalties(
+    laws: &[Law],
+    frame: &PenalFrame,
+) -> (Vec<Crime>, Vec<(&'static str, i64)>, Vec<PenaltyFail>) {
     let mut crimes: Vec<Crime> = Vec::new();
     let mut fails_order: Vec<&'static str> = Vec::new();
     let mut fails_map: HashMap<&'static str, i64> = HashMap::new();
@@ -900,7 +1016,11 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                     }
                 }
                 let Some((cand, (a_pens, b_pens, shared))) = res else {
-                    let reason = if rxs().ref_other.is_match(&sent) { "refOther" } else { "atom" };
+                    let reason = if rxs().ref_other.is_match(&sent) {
+                        "refOther"
+                    } else {
+                        "atom"
+                    };
                     add_fail(reason);
                     if fail_ex.len() < 200 {
                         fail_ex.push(PenaltyFail {
@@ -977,7 +1097,8 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
             }
         }
     }
-    let fails: Vec<(&'static str, i64)> = fails_order.into_iter().map(|k| (k, fails_map[k])).collect();
+    let fails: Vec<(&'static str, i64)> =
+        fails_order.into_iter().map(|k| (k, fails_map[k])).collect();
     (crimes, fails, fail_ex)
 }
 
@@ -1012,7 +1133,13 @@ fn split_after_da_dot(text: &str) -> Vec<&str> {
     out
 }
 
-fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<String, Vec<&'a Crime>>) -> (&'static str, Vec<&'a Crime>) {
+fn find_targets<'a>(
+    tgt: &str,
+    lid: &str,
+    art: i64,
+    pno: i64,
+    by_law: &HashMap<String, Vec<&'a Crime>>,
+) -> (&'static str, Vec<&'a Crime>) {
     let empty: Vec<&'a Crime> = Vec::new();
     let cs = by_law.get(lid).map(|v| v.as_slice()).unwrap_or(&empty);
     let tgt = strip_paren(tgt);
@@ -1023,7 +1150,13 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
         return ("law", cs.to_vec());
     }
     if rxs().tgt_same.is_match(&tgt) {
-        return ("same", cs.iter().copied().filter(|c| c.art == art && c.para == pno).collect());
+        return (
+            "same",
+            cs.iter()
+                .copied()
+                .filter(|c| c.art == art && c.para == pno)
+                .collect(),
+        );
     }
     let Some(m) = rxs().tgt_unit.captures(&tgt) else {
         return ("unknown", Vec::new());
@@ -1042,7 +1175,11 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
     }
     let has_art = seg.contains('조');
     let mut cur_art: i64 = if has_art { 0 } else { art };
-    let mut cur_para: i64 = if has_art || seg.contains('항') { 0 } else { pno };
+    let mut cur_para: i64 = if has_art || seg.contains('항') {
+        0
+    } else {
+        pno
+    };
     // (art, para, item, range_from_prev)
     let mut groups: Vec<(i64, i64, i64, bool)> = Vec::new();
     let mut idx = 0usize;
@@ -1086,13 +1223,20 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
                 cur_para = v;
                 v
             }
-            None => if g_art.is_some() { 0 } else { cur_para },
+            None => {
+                if g_art.is_some() {
+                    0
+                } else {
+                    cur_para
+                }
+            }
         };
         let it = g_item.unwrap_or(0);
         groups.push((a, p, it, range_next));
         if j < toks.len() {
             let between = &seg[toks[j - 1].1..toks[j].0];
-            range_next = between.contains("부터") || between.contains('~') || between.contains('～');
+            range_next =
+                between.contains("부터") || between.contains('~') || between.contains('～');
         }
         idx = j;
     }
@@ -1114,7 +1258,13 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
                         specs.push((a, mid, 0));
                     }
                 }
-            } else if pa == a && pp == p && pit % 1000 == 0 && it % 1000 == 0 && it > pit && (it - pit) / 1000 <= 100 {
+            } else if pa == a
+                && pp == p
+                && pit % 1000 == 0
+                && it % 1000 == 0
+                && it > pit
+                && (it - pit) / 1000 <= 100
+            {
                 for mid in ((pit / 1000) + 1)..(it / 1000) {
                     if !specs.contains(&(a, p, mid * 1000)) {
                         specs.push((a, p, mid * 1000));
@@ -1129,7 +1279,11 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
     let out = cs
         .iter()
         .copied()
-        .filter(|c| specs.iter().any(|&(a, p, it)| c.art == a && (p == 0 || c.para == p) && (it == 0 || c.item == it)))
+        .filter(|c| {
+            specs.iter().any(|&(a, p, it)| {
+                c.art == a && (p == 0 || c.para == p) && (it == 0 || c.item == it)
+            })
+        })
         .collect();
     (if has_art { "arts" } else { "paras" }, out)
 }
@@ -1193,7 +1347,12 @@ fn scan_overrides(
                 } else {
                     let e = e.unwrap();
                     let n: i64 = e.get(1).unwrap().as_str().parse().unwrap();
-                    (n * 12, sent[..e.get(0).unwrap().start()].to_string(), "", "extension")
+                    (
+                        n * 12,
+                        sent[..e.get(0).unwrap().start()].to_string(),
+                        "",
+                        "extension",
+                    )
                 };
                 let (tk, ts) = find_targets(&tgt, &lid, art, pno, &by_law);
                 let mut gens: HashMap<Option<i64>, i64> = HashMap::new();
@@ -1234,7 +1393,12 @@ fn lean_bound(b: &Option<Bound>) -> String {
 }
 
 fn lean_group(g: &Group) -> String {
-    let ks = g.kinds.iter().map(|k| format!(".{k}")).collect::<Vec<_>>().join(", ");
+    let ks = g
+        .kinds
+        .iter()
+        .map(|k| format!(".{k}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!("⟨{}, [{ks}]⟩", lean_bound(&g.bound))
 }
 
@@ -1256,7 +1420,11 @@ fn table_name(t: &Table) -> String {
 #[derive(Clone, Debug)]
 enum EqSide {
     Same,
-    Diff { cex: Pen, a: (Vec<i64>, Option<i64>), b: (Vec<i64>, Option<i64>) },
+    Diff {
+        cex: Pen,
+        a: (Vec<i64>, Option<i64>),
+        b: (Vec<i64>, Option<i64>),
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1267,9 +1435,18 @@ struct TableEquiv {
     r2: EqSide,
 }
 
-fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec<TableEquiv>, usize) {
+fn emit(
+    tables: &mut [Table],
+    crimes: &[Crime],
+    out: &Path,
+) -> (Vec<String>, Vec<TableEquiv>, usize) {
     let lpath = out.join("lean").join("KLawC").join("Limitations.lean");
-    let good_idx: Vec<usize> = tables.iter().enumerate().filter(|(_, t)| t.rows.is_some()).map(|(i, _)| i).collect();
+    let good_idx: Vec<usize> = tables
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.rows.is_some())
+        .map(|(i, _)| i)
+        .collect();
     if good_idx.is_empty() {
         crate::lean::remove_stale_lean_file_checked(&lpath);
         return (Vec::new(), Vec::new(), 0);
@@ -1297,23 +1474,41 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
         let n = table_name(t);
         let rows = t.rows.as_ref().unwrap();
         let m = table_bound(rows);
-        lines.push(format!("/-- {} {}제{}항 -/", lean_doc(&t.law_name), artlabel(t.art), t.para));
+        lines.push(format!(
+            "/-- {} {}제{}항 -/",
+            lean_doc(&t.law_name),
+            artlabel(t.art),
+            t.para
+        ));
         let row_s: Vec<String> = rows
             .iter()
             .map(|r| {
-                let gs = r.groups.iter().map(lean_group).collect::<Vec<_>>().join(", ");
+                let gs = r
+                    .groups
+                    .iter()
+                    .map(lean_group)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 format!("⟨[{gs}], {}⟩", r.years)
             })
             .collect();
         lines.push(format!("def {n} : Table := [{}]", row_s.join(", ")));
-        lines.push(format!("theorem {n}_bounded : {n}.bounded {m} = true := by decide"));
+        lines.push(format!(
+            "theorem {n}_bounded : {n}.bounded {m} = true := by decide"
+        ));
 
         let mut build_reading = |dist: bool| -> ReadingInfo {
             let d = if dist { "true" } else { "false" };
             let tag = if dist { "R2" } else { "R1" };
             let rel = incl_rel(dist, rows, m);
-            lines.push(format!("/-- 읽기 {tag}: 종류마다 묶음 포함 관계 (InclRel.sound 로 확인) -/"));
-            let rel_s = rel.iter().map(|(k, g, h)| format!("(.{k}, {}, {})", lean_group(g), lean_group(h))).collect::<Vec<_>>().join(", ");
+            lines.push(format!(
+                "/-- 읽기 {tag}: 종류마다 묶음 포함 관계 (InclRel.sound 로 확인) -/"
+            ));
+            let rel_s = rel
+                .iter()
+                .map(|(k, g, h)| format!("(.{k}, {}, {})", lean_group(g), lean_group(h)))
+                .collect::<Vec<_>>()
+                .join(", ");
             lines.push(format!("def {n}_L{tag} : InclRel := [{rel_s}]"));
             lines.push(format!(
                 "theorem {n}_L{tag}_ok : {n}_L{tag}.all (fun q => decide (q.2.1.bound.lim ≤ {m}) && decide (q.2.2.bound.lim ≤ {m}) && incl {d} {m} q.1 q.2.1 q.2.2) = true := by decide +kernel"
@@ -1321,25 +1516,38 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
             let undef: Vec<Pen> = KINDS
                 .iter()
                 .flat_map(|&k| (0..=m).map(move |hi| (k, hi)))
-                .filter(|&(k, hi)| !periods(dist, rows, k, hi).is_empty() && spec(&rel, dist, rows, k, hi).is_none())
+                .filter(|&(k, hi)| {
+                    !periods(dist, rows, k, hi).is_empty()
+                        && spec(&rel, dist, rows, k, hi).is_none()
+                })
                 .collect();
             if undef.is_empty() {
-                lines.push(format!("/-- 읽기 {tag}: 맞는 호가 있는 모든 형에서 가장 좁은 호가 정해진다 -/"));
+                lines.push(format!(
+                    "/-- 읽기 {tag}: 맞는 호가 있는 모든 형에서 가장 좁은 호가 정해진다 -/"
+                ));
                 lines.push(format!(
                     "theorem {n}_spec{tag} : ∀ p, specDefined {n}_L{tag} {d} {n} p = true :=\n  specDefined_all {n}_L{tag} {d} {m} {n} {n}_bounded (by decide +kernel)"
                 ));
             } else {
                 let p0 = undef[0];
-                lines.push(format!("/-- 읽기 {tag}: 맞는 호가 있는데 가장 좁은 호가 없는 형 -/"));
+                lines.push(format!(
+                    "/-- 읽기 {tag}: 맞는 호가 있는데 가장 좁은 호가 없는 형 -/"
+                ));
                 lines.push(format!(
                     "theorem {n}_nospec{tag} : (periods {d} {n} {}).isEmpty = false ∧ spec {n}_L{tag} {d} {n} {} = none := by decide",
                     lean_pen(p0),
                     lean_pen(p0)
                 ));
             }
-            let unc: Vec<&'static str> = KINDS.iter().copied().filter(|&k| (0..=m).all(|hi| periods(dist, rows, k, hi).is_empty())).collect();
+            let unc: Vec<&'static str> = KINDS
+                .iter()
+                .copied()
+                .filter(|&k| (0..=m).all(|hi| periods(dist, rows, k, hi).is_empty()))
+                .collect();
             for &k in &unc {
-                lines.push(format!("/-- 읽기 {tag}: 표가 {k} 를 어느 호에도 두지 않는다 -/"));
+                lines.push(format!(
+                    "/-- 읽기 {tag}: 표가 {k} 를 어느 호에도 두지 않는다 -/"
+                ));
                 lines.push(format!(
                     "theorem {n}_uncov{tag}_{k} : ∀ hi, uncovered {d} {n} ⟨.{k}, hi⟩ = true :=\n  uncovered_kind {d} {m} {n} {n}_bounded .{k} (by decide +kernel)"
                 ));
@@ -1353,12 +1561,21 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
                     let ps = periods(dist, rows, k, hi);
                     if ps.len() > 1 && ov_seen.insert(ps.clone()) {
                         let s = spec(&rel, dist, rows, k, hi);
-                        ov_list.push(OverlapInfo { periods: ps, witness: (k, hi), spec: s });
+                        ov_list.push(OverlapInfo {
+                            periods: ps,
+                            witness: (k, hi),
+                            spec: s,
+                        });
                     }
                 }
             }
             for (j, o) in ov_list.iter().enumerate() {
-                let ps_s = o.periods.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+                let ps_s = o
+                    .periods
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let spec_py = match o.spec {
                     None => "None".to_string(),
                     Some(x) => x.to_string(),
@@ -1374,11 +1591,22 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
                     lean_opt(o.spec)
                 ));
             }
-            ReadingInfo { undefined: undef.len(), uncovered_kinds: unc, overlaps: ov_list, rel }
+            ReadingInfo {
+                undefined: undef.len(),
+                uncovered_kinds: unc,
+                overlaps: ov_list,
+                rel,
+            }
         };
         let r1 = build_reading(false);
         let r2 = build_reading(true);
-        infos.push(Info { idx, name: n, m, r1, r2 });
+        infos.push(Info {
+            idx,
+            name: n,
+            m,
+            r1,
+            r2,
+        });
         lines.push(String::new());
     }
 
@@ -1392,14 +1620,29 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
             let rows_b = tb.rows.as_ref().unwrap();
             let m = ia.m.max(ib.m);
             let mut check_side = |dist: bool| -> EqSide {
-                let (d, tag) = if dist { ("true", "R2") } else { ("false", "R1") };
-                let (ra, rb) = if dist { (&ia.r2.rel, &ib.r2.rel) } else { (&ia.r1.rel, &ib.r1.rel) };
-                let cands: Vec<Pen> = KINDS.iter().flat_map(|&k| (0..=m).map(move |hi| (k, hi))).collect();
+                let (d, tag) = if dist {
+                    ("true", "R2")
+                } else {
+                    ("false", "R1")
+                };
+                let (ra, rb) = if dist {
+                    (&ia.r2.rel, &ib.r2.rel)
+                } else {
+                    (&ia.r1.rel, &ib.r1.rel)
+                };
+                let cands: Vec<Pen> = KINDS
+                    .iter()
+                    .flat_map(|&k| (0..=m).map(move |hi| (k, hi)))
+                    .collect();
                 let cex = cands
                     .iter()
                     .copied()
                     .find(|&(k, hi)| spec(ra, dist, rows_a, k, hi) != spec(rb, dist, rows_b, k, hi))
-                    .or_else(|| cands.iter().copied().find(|&(k, hi)| periods(dist, rows_a, k, hi) != periods(dist, rows_b, k, hi)));
+                    .or_else(|| {
+                        cands.iter().copied().find(|&(k, hi)| {
+                            periods(dist, rows_a, k, hi) != periods(dist, rows_b, k, hi)
+                        })
+                    });
                 let (na, nb) = (&ia.name, &ib.name);
                 match cex {
                     None => {
@@ -1416,22 +1659,35 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
                         EqSide::Same
                     }
                     Some(p) => {
-                        lines.push(format!("/-- 읽기 {tag}: 두 표가 다른 값을 주는 형 (반례) -/"));
+                        lines.push(format!(
+                            "/-- 읽기 {tag}: 두 표가 다른 값을 주는 형 (반례) -/"
+                        ));
                         lines.push(format!(
                             "theorem diff_{na}_{nb}_{tag} : sameAs {na}_L{tag} {nb}_L{tag} {d} {na} {nb} {} = false := by decide",
                             lean_pen(p)
                         ));
                         EqSide::Diff {
                             cex: p,
-                            a: (periods(dist, rows_a, p.0, p.1), spec(ra, dist, rows_a, p.0, p.1)),
-                            b: (periods(dist, rows_b, p.0, p.1), spec(rb, dist, rows_b, p.0, p.1)),
+                            a: (
+                                periods(dist, rows_a, p.0, p.1),
+                                spec(ra, dist, rows_a, p.0, p.1),
+                            ),
+                            b: (
+                                periods(dist, rows_b, p.0, p.1),
+                                spec(rb, dist, rows_b, p.0, p.1),
+                            ),
                         }
                     }
                 }
             };
             let r1 = check_side(false);
             let r2 = check_side(true);
-            eqs.push(TableEquiv { a: (ta.law_name.clone(), ta.art), b: (tb.law_name.clone(), tb.art), r1, r2 });
+            eqs.push(TableEquiv {
+                a: (ta.law_name.clone(), ta.art),
+                b: (tb.law_name.clone(), tb.art),
+                r1,
+                r2,
+            });
         }
     }
 
@@ -1461,16 +1717,26 @@ fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec
     let sig_rows: Vec<String> = sigs
         .iter()
         .map(|(ps, v1, v2)| {
-            let p_s = ps.iter().map(|&p| lean_pen(p)).collect::<Vec<_>>().join(", ");
+            let p_s = ps
+                .iter()
+                .map(|&p| lean_pen(p))
+                .collect::<Vec<_>>()
+                .join(", ");
             format!("([{p_s}], {}, {})", lean_opt(*v1), lean_opt(*v2))
         })
         .collect();
-    lines.push(format!("def sigs : List (List Pen × Option Nat × Option Nat) := [\n  {}]", sig_rows.join(",\n  ")));
+    lines.push(format!(
+        "def sigs : List (List Pen × Option Nat × Option Nat) := [\n  {}]",
+        sig_rows.join(",\n  ")
+    ));
     lines.push(format!(
         "theorem sigs_ok : sigs.all (fun s => crime {n0}_LR1 false {n0} s.1 == s.2.1 && crime {n0}_LR2 true {n0} s.1 == s.2.2) = true := by decide +kernel"
     ));
     lines.push("\nend KLawC.Limitations\n".into());
-    write_if_changed(&out.join("lean").join("KLawC").join("Limitations.lean"), &lines.join("\n"));
+    write_if_changed(
+        &out.join("lean").join("KLawC").join("Limitations.lean"),
+        &lines.join("\n"),
+    );
 
     let sigs_len = sigs.len();
     for info in infos {
@@ -1510,7 +1776,10 @@ fn row_to_j(r: &Row) -> J {
 fn reading_to_j(r: &ReadingInfo) -> J {
     J::Obj(vec![
         ("undefined", J::I(r.undefined as i64)),
-        ("uncovered_kinds", J::Arr(r.uncovered_kinds.iter().map(|k| J::s(k)).collect())),
+        (
+            "uncovered_kinds",
+            J::Arr(r.uncovered_kinds.iter().map(|k| J::s(k)).collect()),
+        ),
         (
             "overlaps",
             J::Arr(
@@ -1518,8 +1787,14 @@ fn reading_to_j(r: &ReadingInfo) -> J {
                     .iter()
                     .map(|o| {
                         J::Obj(vec![
-                            ("periods", J::Arr(o.periods.iter().map(|&x| J::I(x)).collect())),
-                            ("witness", J::Arr(vec![J::s(o.witness.0), J::I(o.witness.1)])),
+                            (
+                                "periods",
+                                J::Arr(o.periods.iter().map(|&x| J::I(x)).collect()),
+                            ),
+                            (
+                                "witness",
+                                J::Arr(vec![J::s(o.witness.0), J::I(o.witness.1)]),
+                            ),
                             ("spec", opt_i_j(o.spec)),
                         ])
                     })
@@ -1543,10 +1818,16 @@ fn table_to_j(t: &Table) -> J {
                 Some(rs) => J::Arr(rs.iter().map(row_to_j).collect()),
             },
         ),
-        ("failed", J::Arr(t.failed.iter().map(|s| J::Str(s.clone())).collect())),
+        (
+            "failed",
+            J::Arr(t.failed.iter().map(|s| J::Str(s.clone())).collect()),
+        ),
     ];
     if let Some(rs) = &t.readings {
-        kv.push(("readings", J::Obj(rs.iter().map(|(tag, r)| (*tag, reading_to_j(r))).collect())));
+        kv.push((
+            "readings",
+            J::Obj(rs.iter().map(|(tag, r)| (*tag, reading_to_j(r))).collect()),
+        ));
     }
     if let Some(ln) = &t.lean {
         kv.push(("lean", J::Str(ln.clone())));
@@ -1559,8 +1840,20 @@ fn eq_side_to_j(s: &EqSide) -> J {
         EqSide::Same => J::s("same"),
         EqSide::Diff { cex, a, b } => J::Obj(vec![
             ("counterexample", J::Arr(vec![J::s(cex.0), J::I(cex.1)])),
-            ("a", J::Arr(vec![J::Arr(a.0.iter().map(|&x| J::I(x)).collect()), opt_i_j(a.1)])),
-            ("b", J::Arr(vec![J::Arr(b.0.iter().map(|&x| J::I(x)).collect()), opt_i_j(b.1)])),
+            (
+                "a",
+                J::Arr(vec![
+                    J::Arr(a.0.iter().map(|&x| J::I(x)).collect()),
+                    opt_i_j(a.1),
+                ]),
+            ),
+            (
+                "b",
+                J::Arr(vec![
+                    J::Arr(b.0.iter().map(|&x| J::I(x)).collect()),
+                    opt_i_j(b.1),
+                ]),
+            ),
         ]),
     }
 }
@@ -1576,7 +1869,11 @@ fn equiv_to_j(e: &TableEquiv) -> J {
 }
 
 fn pens_to_j(ps: &[Pen]) -> J {
-    J::Arr(ps.iter().map(|&(k, hi)| J::Arr(vec![J::s(k), J::I(hi)])).collect())
+    J::Arr(
+        ps.iter()
+            .map(|&(k, hi)| J::Arr(vec![J::s(k), J::I(hi)]))
+            .collect(),
+    )
 }
 
 fn crime_to_j(c: &Crime) -> J {
@@ -1600,13 +1897,25 @@ fn crime_to_j(c: &Crime) -> J {
             "limit",
             J::Obj(vec![
                 ("R1A", opt_i_j(lim.r1a)),
-                ("R1A_literal", J::Arr(lim.r1a_lit.iter().map(|&x| J::I(x)).collect())),
+                (
+                    "R1A_literal",
+                    J::Arr(lim.r1a_lit.iter().map(|&x| J::I(x)).collect()),
+                ),
                 ("R1B", opt_i_j(lim.r1b)),
-                ("R1B_literal", J::Arr(lim.r1b_lit.iter().map(|&x| J::I(x)).collect())),
+                (
+                    "R1B_literal",
+                    J::Arr(lim.r1b_lit.iter().map(|&x| J::I(x)).collect()),
+                ),
                 ("R2A", opt_i_j(lim.r2a)),
-                ("R2A_literal", J::Arr(lim.r2a_lit.iter().map(|&x| J::I(x)).collect())),
+                (
+                    "R2A_literal",
+                    J::Arr(lim.r2a_lit.iter().map(|&x| J::I(x)).collect()),
+                ),
                 ("R2B", opt_i_j(lim.r2b)),
-                ("R2B_literal", J::Arr(lim.r2b_lit.iter().map(|&x| J::I(x)).collect())),
+                (
+                    "R2B_literal",
+                    J::Arr(lim.r2b_lit.iter().map(|&x| J::I(x)).collect()),
+                ),
             ]),
         ));
     }
@@ -1669,8 +1978,7 @@ fn override_to_j(o: &OverrideRow) -> J {
 
 pub fn main(args: &[String]) {
     use crate::cli;
-    let (mut laws_path, mut out, mut jobs) =
-        (None::<String>, None::<PathBuf>, None::<usize>);
+    let (mut laws_path, mut out, mut jobs) = (None::<String>, None::<PathBuf>, None::<usize>);
     let mut no_lean = false;
     let mut no_lean_seen = false;
     let mut i = 0;
@@ -1696,14 +2004,17 @@ pub fn main(args: &[String]) {
     let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
     cli::init_pool(jobs.unwrap_or(0));
-    std::fs::create_dir_all(&out)
-        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| {
+        crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display()))
+    });
 
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
-        .unwrap_or_else(|e| crate::die_msg(&e));
+    let (laws, _input) =
+        crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, no_lean);
     let table_missing = match &out_j {
-        J::Obj(kv) => kv.iter().any(|(k, v)| *k == "table_missing" && matches!(v, J::Bool(true))),
+        J::Obj(kv) => kv
+            .iter()
+            .any(|(k, v)| *k == "table_missing" && matches!(v, J::Bool(true))),
         _ => false,
     };
     crate::print_summary(&out_j);
@@ -1727,8 +2038,14 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
             faults.push(J::Obj(vec![
                 ("kind", J::s("kernelOrderDrift")),
                 ("grade", J::s("M")),
-                ("found", J::Arr(ord.iter().map(|s| J::Str(s.clone())).collect())),
-                ("kernel", J::Arr(KERNEL_ORDER.iter().map(|s| J::s(s)).collect())),
+                (
+                    "found",
+                    J::Arr(ord.iter().map(|s| J::Str(s.clone())).collect()),
+                ),
+                (
+                    "kernel",
+                    J::Arr(KERNEL_ORDER.iter().map(|s| J::s(s)).collect()),
+                ),
                 ("src", src),
             ]));
         }
@@ -1771,7 +2088,16 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
             if r1a != r1b {
                 *agg.entry("shared_term_differ").or_default() += 1;
             }
-            c.limit = Some(CrimeLimit { r1a, r1a_lit, r1b, r1b_lit, r2a, r2a_lit, r2b, r2b_lit });
+            c.limit = Some(CrimeLimit {
+                r1a,
+                r1a_lit,
+                r1b,
+                r1b_lit,
+                r2a,
+                r2a_lit,
+                r2b,
+                r2b_lit,
+            });
         }
         scan_overrides(laws, &crimes, |c| {
             heaviest(&c.pens).and_then(|(k, hi)| spec(&rel_r1, false, &rows0, k, hi))
@@ -1786,7 +2112,10 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
             ("tables", J::I(tables.len() as i64)),
             ("crimes", J::I(crimes.len() as i64)),
             ("overrides", J::I(overrides.len() as i64)),
-            ("msg", J::s("공소시효 일반 표를 찾지 못해 일반 공소시효 대조를 완료하지 못함")),
+            (
+                "msg",
+                J::s("공소시효 일반 표를 찾지 못해 일반 공소시효 대조를 완료하지 못함"),
+            ),
         ]));
     }
     if good_first.is_some() {
@@ -1825,7 +2154,9 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
     {
         let mut fo = BufWriter::new(File::create(out.join("limitation.jsonl")).unwrap());
         for o in &overrides {
-            let J::Str(raw) = override_to_j(o) else { unreachable!() };
+            let J::Str(raw) = override_to_j(o) else {
+                unreachable!()
+            };
             fo.write_all(raw.as_bytes()).unwrap();
             fo.write_all(b"\n").unwrap();
         }
@@ -1866,15 +2197,27 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
     let eqs_s = eqs
         .iter()
         .map(|e| {
-            let s1 = if matches!(e.r1, EqSide::Same) { "같음" } else { "반례" };
-            let s2 = if matches!(e.r2, EqSide::Same) { "같음" } else { "반례" };
+            let s1 = if matches!(e.r1, EqSide::Same) {
+                "같음"
+            } else {
+                "반례"
+            };
+            let s2 = if matches!(e.r2, EqSide::Same) {
+                "같음"
+            } else {
+                "반례"
+            };
             format!("{}·{} R1 {s1}/R2 {s2}", e.a.0, e.b.0)
         })
         .collect::<Vec<_>>()
         .join(", ");
     let mut fails_sorted = fails.clone();
     fails_sorted.sort_by_key(|&(k, _)| k);
-    let fails_s = fails_sorted.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
+    let fails_s = fails_sorted
+        .iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let ov_n = *agg.get("overrides").unwrap_or(&0);
     let line = format!(
         "[4f limit] 공소시효 표 {}개 중 {}개 형식화{}, 법정형 {}개 (못 읽음 {}), 호가 겹침 {}, 수식 읽기에 따라 다름 {}{}{}",
@@ -1898,7 +2241,10 @@ pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
         if !faults.is_empty() { format!(", 신호 {}", faults.len()) } else { String::new() }
     );
     J::Obj(vec![
-        ("mods", J::Arr(mods.iter().map(|m| J::Str(m.clone())).collect())),
+        (
+            "mods",
+            J::Arr(mods.iter().map(|m| J::Str(m.clone())).collect()),
+        ),
         ("line", J::Str(line)),
         ("table_missing", J::Bool(table_missing)),
     ])
@@ -1911,7 +2257,11 @@ mod tests {
     #[test]
     fn issue_33_expired_only_table_does_not_hide_live_table() {
         let mk = |id: &str, code: i64, expired: bool| {
-            let rows = if expired { serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            let rows = if expired {
+                serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]])
+            } else {
+                serde_json::json!([])
+            };
             crate::law::law_of(&serde_json::json!({"id":id, "name":id, "expired":rows,
                 "articles":[{"code":code, "text":"", "paras":[{"no":1,
                     "text":"공소시효는 다음 각 호의 기간으로 한다.",
@@ -1927,15 +2277,23 @@ mod tests {
         assert_eq!(tables[0].rows.as_ref().unwrap().len(), 1);
         let dir = std::env::temp_dir().join(format!("klaw_issue33_table_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(run(&[gone.clone()], &dir, true).dumps().contains(r#""table_missing": true"#));
-        assert!(run(&[gone, live], &dir, true).dumps().contains(r#""table_missing": false"#));
+        assert!(run(&[gone.clone()], &dir, true)
+            .dumps()
+            .contains(r#""table_missing": true"#));
+        assert!(run(&[gone, live], &dir, true)
+            .dumps()
+            .contains(r#""table_missing": false"#));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn issue_33_empty_kind_order_uses_later_live_list() {
         let mk = |id: &str, code: i64, expired: bool, kind: &str| {
-            let rows = if expired { serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            let rows = if expired {
+                serde_json::json!([[code, 1, 1000, [2020, 1, 1], true]])
+            } else {
+                serde_json::json!([])
+            };
             crate::law::law_of(&serde_json::json!({"id":id, "name":id, "expired":rows,
                 "articles":[{"code":code, "text":"형의 종류는 다음과 같다.", "paras":[{"no":1, "text":"",
                     "items":[{"no":1000, "text":format!("1. {kind}"), "subs":[]}]}]}]
@@ -1956,7 +2314,11 @@ mod tests {
     #[test]
     fn issue_33_find_tables_uses_live_units() {
         let mk = |id: &str, code: i64, future: bool, expired: bool| {
-            let rows = if expired { serde_json::json!([[code, 0, 0, [2020, 1, 1], true]]) } else { serde_json::json!([]) };
+            let rows = if expired {
+                serde_json::json!([[code, 0, 0, [2020, 1, 1], true]])
+            } else {
+                serde_json::json!([])
+            };
             crate::law::law_of(&serde_json::json!({
                 "id": id, "name": id, "context": false, "expired": rows,
                 "articles": [{"code": code, "text": "", "future": future, "paras": [{
@@ -1978,13 +2340,15 @@ mod tests {
     /// 연혁·보조 문서의 형종과 상한은 빠지고 현행 법령의 값은 남는다 (#33).
     #[test]
     fn issue_33_penal_frame_uses_live_units() {
-        let mk = |id: &str, code: i64, old: bool, doc: &str, years: i64| crate::law::law_of(&serde_json::json!({
+        let mk = |id: &str, code: i64, old: bool, doc: &str, years: i64| {
+            crate::law::law_of(&serde_json::json!({
             "id": id, "name": id, "old_version": old, "doc": doc,
             "articles": [{"code": code,
                 "text": format!("형의 종류는 다음과 같다. 유기는 1개월 이상 {years}년 이하의 징역으로 한다."),
                 "paras": [{"no": 1, "text": "", "items": [{"no": 1000, "text": "1. 징역", "subs": []}]}]
             }]
-        }).to_string(), false);
+        }).to_string(), false)
+        };
         let old = mk("OLD", 1000, true, "", 30);
         let auxiliary = mk("AUX", 2000, false, "eflaw_history", 20);
         let live = mk("LIVE", 3000, false, "", 10);
@@ -2021,7 +2385,8 @@ mod tests {
         ];
         let mut by_law: HashMap<String, Vec<&Crime>> = HashMap::new();
         by_law.insert("L1".into(), cs.iter().collect());
-        let (kind, matched) = find_targets("제2조, 제5조부터 제7조까지의 죄", "L1", 10000, 1, &by_law);
+        let (kind, matched) =
+            find_targets("제2조, 제5조부터 제7조까지의 죄", "L1", 10000, 1, &by_law);
         assert_eq!(kind, "arts");
         let matched_arts: Vec<i64> = matched.iter().map(|c| c.art).collect();
         assert_eq!(
@@ -2031,7 +2396,8 @@ mod tests {
         );
 
         // 같은 항에 호별로 상이한 법정형이 있을 때 제2항 준용이 모든 호의 형량을 상속해야 함 (#562)
-        let law = crate::law::law_of(r#"{
+        let law = crate::law::law_of(
+            r#"{
             "id": "L2",
             "name": "형벌시험법",
             "kind": "법률",
@@ -2055,20 +2421,32 @@ mod tests {
                     }
                 ]
             }]
-        }"#, false);
-        let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
+        }"#,
+            false,
+        );
+        let frame = PenalFrame {
+            order: None,
+            imp_max: Some(360),
+            qs_max: Some(180),
+            src_order: None,
+        };
         let (crimes, _, _) = scan_penalties(&[law], &frame);
         let inherited: Vec<i64> = crimes
             .iter()
             .filter(|c| c.para == 2 && c.ref_para == Some(1))
             .map(|c| c.pens[0].1)
             .collect();
-        assert_eq!(inherited, vec![36, 84], "제1항의 모든 호 법정형(3년·7년)이 제2항에 상속되어야 함 (#562)");
+        assert_eq!(
+            inherited,
+            vec![36, 84],
+            "제1항의 모든 호 법정형(3년·7년)이 제2항에 상속되어야 함 (#562)"
+        );
     }
 
     #[test]
     fn klimit_handles_subs_pen_end_item_targets_and_missing_table() {
-        let law = crate::law::law_of(r#"{
+        let law = crate::law::law_of(
+            r#"{
             "id": "L3",
             "name": "형벌확장법",
             "kind": "법률",
@@ -2113,14 +2491,39 @@ mod tests {
                     ]
                 }
             ]
-        }"#, false);
-        let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
+        }"#,
+            false,
+        );
+        let frame = PenalFrame {
+            order: None,
+            imp_max: Some(360),
+            qs_max: Some(180),
+            src_order: None,
+        };
         let (crimes, _, _) = scan_penalties(&[law.clone()], &frame);
-        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 24)]));
-        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 60)]));
-        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1002 && c.pens == vec![("imp", 36)]));
-        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 2000 && c.pens == vec![("qualSusp", 120)]));
-        assert_eq!(crimes.iter().filter(|c| c.art == 5000 && c.para == 2).count(), 1);
+        assert!(crimes.iter().any(|c| c.art == 5000
+            && c.para == 1
+            && c.item == 1000
+            && c.pens == vec![("imp", 24)]));
+        assert!(crimes.iter().any(|c| c.art == 5000
+            && c.para == 1
+            && c.item == 1000
+            && c.pens == vec![("imp", 60)]));
+        assert!(crimes.iter().any(|c| c.art == 5000
+            && c.para == 1
+            && c.item == 1002
+            && c.pens == vec![("imp", 36)]));
+        assert!(crimes.iter().any(|c| c.art == 5000
+            && c.para == 1
+            && c.item == 2000
+            && c.pens == vec![("qualSusp", 120)]));
+        assert_eq!(
+            crimes
+                .iter()
+                .filter(|c| c.art == 5000 && c.para == 2)
+                .count(),
+            1
+        );
 
         let mut by_law: HashMap<String, Vec<&Crime>> = HashMap::new();
         by_law.insert("L3".into(), crimes.iter().collect());
@@ -2140,9 +2543,18 @@ mod tests {
         let s = res.dumps();
         assert!(s.contains(r#""table_missing": true"#), "got: {s}");
         let jsonl = std::fs::read_to_string(dir.join("limitation.jsonl")).unwrap();
-        assert!(jsonl.contains(r#""kind": "limitationTableMissing""#), "got: {jsonl}");
-        assert!(jsonl.contains(r#""kind": "crime""#), "표가 없어도 범죄 스캔 결과는 남겨야 함");
-        assert!(jsonl.contains(r#""kind": "override""#), "표가 없어도 특례 스캔 결과는 남겨야 함");
+        assert!(
+            jsonl.contains(r#""kind": "limitationTableMissing""#),
+            "got: {jsonl}"
+        );
+        assert!(
+            jsonl.contains(r#""kind": "crime""#),
+            "표가 없어도 범죄 스캔 결과는 남겨야 함"
+        );
+        assert!(
+            jsonl.contains(r#""kind": "override""#),
+            "표가 없어도 특례 스캔 결과는 남겨야 함"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2155,6 +2567,10 @@ mod tests {
         let deep = format!("{}가{}나", "(".repeat(40_000), ")".repeat(40_000));
         let t = std::time::Instant::now();
         assert_eq!(strip_paren(&deep), "나");
-        assert!(t.elapsed() < std::time::Duration::from_secs(1), "strip_paren too slow: {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "strip_paren too slow: {:?}",
+            t.elapsed()
+        );
     }
 }

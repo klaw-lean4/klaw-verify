@@ -1165,7 +1165,16 @@ fn scan_laws_single_pass(
     laws_path: &str,
     chunk_size: usize,
     prev_line_cache: &HashMap<[u8; 32], klaw_rec::segpack::CachedLawLineScan>,
-) -> Result<(std::sync::Arc<File>, Vec<ScannedLawItem>, Vec<LawBrief>, Vec<OrdRow>, Vec<(String, String)>), String> {
+) -> Result<
+    (
+        std::sync::Arc<File>,
+        Vec<ScannedLawItem>,
+        Vec<LawBrief>,
+        Vec<OrdRow>,
+        Vec<(String, String)>,
+    ),
+    String,
+> {
     use sha2::Digest as _;
     let raw_file = File::open(laws_path).map_err(|e| format!("laws {laws_path}: {e}"))?;
     sem::record_laws_file_open();
@@ -1200,8 +1209,7 @@ fn scan_laws_single_pass(
             .into_par_iter()
             .map(|(n, off, raw)| {
                 let raw_len = raw.len();
-                let s = std::str::from_utf8(&raw)
-                    .map_err(|e| format!("laws {laws_path}: {e}"))?;
+                let s = std::str::from_utf8(&raw).map_err(|e| format!("laws {laws_path}: {e}"))?;
                 let trimmed = s.trim_end_matches(['\r', '\n']);
                 if trimmed.trim().is_empty() {
                     return Ok(SinglePassLineOut::Blank);
@@ -1224,12 +1232,7 @@ fn scan_laws_single_pass(
                             Ok(rs) => Ok(rs
                                 .into_iter()
                                 .map(|(id, a, p, v)| {
-                                    (
-                                        id,
-                                        a,
-                                        p,
-                                        serde_json::to_vec(&v).expect("ord row json"),
-                                    )
+                                    (id, a, p, serde_json::to_vec(&v).expect("ord row json"))
                                 })
                                 .collect()),
                             Err(e) => Err(e),
@@ -1370,7 +1373,13 @@ fn scan_laws_single_pass(
 /// 정규 `.jsonl` 파일의 4축 `SemFileStamp` 맵과 `_unbound_tbl_<id>.marker` 집합(깨진 심링크 포함)을 수집한다.
 fn scan_sem_dir_metadata(
     sem_dir: &Path,
-) -> Result<(HashMap<String, klaw_rec::segpack::SemFileStamp>, HashSet<String>), String> {
+) -> Result<
+    (
+        HashMap<String, klaw_rec::segpack::SemFileStamp>,
+        HashSet<String>,
+    ),
+    String,
+> {
     let mut stamps = HashMap::new();
     let mut unbound = HashSet::new();
     let rd = match std::fs::read_dir(sem_dir) {
@@ -1515,11 +1524,7 @@ fn compute_junyong_snapshot_sig(
 
 /// 구버전 `sem/_rec/<id>.pkl` 및 `sem/_rec_index.pkl` 이 디스크에 남아 있던 워크트리에서
 /// 실패·volatile 법령의 오염 캐시가 잔류하지 않도록 정리한다 (`#490`·`#816` 하위 호환).
-fn cleanup_legacy_rec_entries(
-    sem_dir: &Path,
-    rec_ver: &klaw_rec::recpkl::P,
-    drop_ids: &[String],
-) {
+fn cleanup_legacy_rec_entries(sem_dir: &Path, rec_ver: &klaw_rec::recpkl::P, drop_ids: &[String]) {
     if drop_ids.is_empty() {
         return;
     }
@@ -1551,13 +1556,16 @@ fn absorb_stats_blob_into_totals(
     total: &mut Total,
     penalty_counter: &mut Counter,
 ) -> Result<(), String> {
-    let st_val: Value = serde_json::from_slice(&blob.st_json_bytes)
-        .map_err(|e| format!("segpack st json: {e}"))?;
+    let st_val: Value =
+        serde_json::from_slice(&blob.st_json_bytes).map_err(|e| format!("segpack st json: {e}"))?;
     // st.expired 와 blob 의 expired_counts 는 같은 수의 두 사본이다. 어긋나면
     // 손상·혼합 캐시이므로 침묵으로 한쪽만 세지 않는다 (#19).
     klaw_sem::total::check_st_expired(&st_val, &blob.expired_counts)?;
     total.absorb(&st_val)?;
-    for (nm, &nx) in klaw_sem::total::EXP_KEYS.iter().zip(blob.expired_counts.iter()) {
+    for (nm, &nx) in klaw_sem::total::EXP_KEYS
+        .iter()
+        .zip(blob.expired_counts.iter())
+    {
         if nx > 0 {
             *total.expired.entry((*nm).to_string()).or_insert(0) += nx;
         }
@@ -1627,8 +1635,7 @@ fn cmd_run(o: Opts) {
     if rec_ver.is_some() {
         let old = sem_dir.join("_rec_cache.pkl");
         if old.exists() && !o.contains_key("knp-collect") {
-            std::fs::remove_file(&old)
-                .unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
+            std::fs::remove_file(&old).unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
         }
     }
 
@@ -1644,52 +1651,52 @@ fn cmd_run(o: Opts) {
     // 심볼릭 `rules_ver` 재바인딩·스냅샷 손상 시 디스크의 구버전 매니페스트/Pack 을 선축출한다 (`#54`·`#36` B1).
     let mut sem_dir_prepared = false;
     if sem_dir.is_dir() {
-        sem::prepare_sem_dir_for_run(
-            &sem_dir,
-            &version,
-            code_delta_arg.as_deref().map(Path::new),
-        )
-        .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
+        sem::prepare_sem_dir_for_run(&sem_dir, &version, code_delta_arg.as_deref().map(Path::new))
+            .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
         sem_dir_prepared = true;
     }
 
     // 0. 기존 `_sem_rec_manifest.bin` 의 줄 단위 스캔 캐시(`line_sha256`)를 읽어
     //    `laws.jsonl` 단일 패스 중 미변경 줄의 전체 JSON 파싱과 조례 위임 추출을 생략하되,
     //    `code_build_sig`, `sem_version`, `rec_ver`, `json_style` 및 기본 규칙표 바인딩이 모두 일치할 때만 허용한다 (#36 B1).
-    let pre_rec_ver_sig: Option<Vec<u8>> =
-        rec_ver.as_ref().map(klaw_rec::recpkl::P::to_canonical_sig_bytes);
-    let pre_line_cache: HashMap<[u8; 32], klaw_rec::segpack::CachedLawLineScan> =
-        if let Some(want_rv_sig) = pre_rec_ver_sig.as_ref() {
-            if sem_dir.is_dir() && sem::default_table_matches_version(&sem_dir, &version) {
-                match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
-                    Ok(Some((m, _)))
-                        if m.code_build_sig == junyong::JUNYONG_CODE_HASH
-                            && m.sem_version == version
-                            && m.rec_ver_sig == *want_rv_sig
-                            && m.json_style == style_u8 =>
-                    {
-                        m.line_scan_cache
-                            .into_iter()
-                            .map(|c| (c.line_sha256, c))
-                            .collect()
-                    }
-                    Ok(_) => HashMap::new(),
-                    Err(e) => {
-                        eprintln!(
+    let pre_rec_ver_sig: Option<Vec<u8>> = rec_ver
+        .as_ref()
+        .map(klaw_rec::recpkl::P::to_canonical_sig_bytes);
+    let pre_line_cache: HashMap<[u8; 32], klaw_rec::segpack::CachedLawLineScan> = if let Some(
+        want_rv_sig,
+    ) =
+        pre_rec_ver_sig.as_ref()
+    {
+        if sem_dir.is_dir() && sem::default_table_matches_version(&sem_dir, &version) {
+            match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
+                Ok(Some((m, _)))
+                    if m.code_build_sig == junyong::JUNYONG_CODE_HASH
+                        && m.sem_version == version
+                        && m.rec_ver_sig == *want_rv_sig
+                        && m.json_style == style_u8 =>
+                {
+                    m.line_scan_cache
+                        .into_iter()
+                        .map(|c| (c.line_sha256, c))
+                        .collect()
+                }
+                Ok(_) => HashMap::new(),
+                Err(e) => {
+                    eprintln!(
                             "klaw-sem: 경고: 세그먼트 매니페스트/Pack 선조회 검증 실패 — 손상된 Pack 을 폐기하고 안전하게 재분석합니다: {e}"
                         );
-                        if !shared_sem {
-                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
-                        }
-                        HashMap::new()
+                    if !shared_sem {
+                        klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
                     }
+                    HashMap::new()
                 }
-            } else {
-                HashMap::new()
             }
         } else {
             HashMap::new()
-        };
+        }
+    } else {
+        HashMap::new()
+    };
 
     // 1. `laws.jsonl` 단 1회 오픈 + 단일 병렬 패스: 요약(LawBrief), 조례 위임 행·추출 오류, 문맥 서명 재료를 동시 수집 (#36).
     let (laws_file, mut scanned_items, briefs, mut ord_rows, ord_errs) =
@@ -1783,12 +1790,8 @@ fn cmd_run(o: Opts) {
         .unwrap_or_else(|e| die(&format!("{}: {e}", sem_dir.display())));
     std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
     if !sem_dir_prepared {
-        sem::prepare_sem_dir_for_run(
-            &sem_dir,
-            &version,
-            code_delta_arg.as_deref().map(Path::new),
-        )
-        .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
+        sem::prepare_sem_dir_for_run(&sem_dir, &version, code_delta_arg.as_deref().map(Path::new))
+            .unwrap_or_else(|e| die(&format!("code-delta: {e}")));
     }
 
     // Pack·비-Pack 모든 `run` 경로가 공통으로 강제 종료 잔여 임시 파일을 정리한다 (`#81` validNB).
@@ -1813,221 +1816,218 @@ fn cmd_run(o: Opts) {
 
     if use_segpack {
         'segpack_retry: for segpack_attempt in 0..2usize {
-        let mut pack_hits_count: u64 = 0;
-        let mut pack_misses_count: u64 = 0;
-        let _ = std::fs::remove_dir_all(&sd);
-        std::fs::create_dir_all(&sd)
-            .unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
+            let mut pack_hits_count: u64 = 0;
+            let mut pack_misses_count: u64 = 0;
+            let _ = std::fs::remove_dir_all(&sd);
+            std::fs::create_dir_all(&sd).unwrap_or_else(|e| die(&format!("{}: {e}", sd.display())));
 
-        let ver_p = rec_ver.as_ref().unwrap();
-        let rec_ver_sig = ver_p.to_canonical_sig_bytes();
-        let prev_pair = if segpack_attempt == 0 {
-            match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!(
+            let ver_p = rec_ver.as_ref().unwrap();
+            let rec_ver_sig = ver_p.to_canonical_sig_bytes();
+            let prev_pair = if segpack_attempt == 0 {
+                match klaw_rec::segpack::SemRecManifest::try_load_pair(&sem_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!(
                         "klaw-sem: 경고: _sem_rec_manifest.bin / _rec_blobs.pack 무결성 검증 실패 — 손상된 Pack 을 폐기하고 전체 Miss 로 재구축합니다: {e}"
                     );
-                    if !shared_sem {
-                        klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                        if !shared_sem {
+                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                        }
+                        None
                     }
-                    None
+                }
+            } else {
+                None
+            };
+            let (sem_stamps, unbound_markers) =
+                scan_sem_dir_metadata(&sem_dir).unwrap_or_else(|e| die(&e));
+            let default_tbl_ok = sem::default_table_matches_version(&sem_dir, &version);
+
+            let global_compat = prev_pair.as_ref().is_some_and(|(m, _)| {
+                default_tbl_ok
+                    && m.code_build_sig == junyong::JUNYONG_CODE_HASH
+                    && m.sem_version == version
+                    && m.rec_ver_sig == rec_ver_sig
+                    && m.json_style == style_u8
+                    && m.np_enabled == knp.is_some()
+            });
+
+            let mut prev_law_by_id: HashMap<&str, (u32, &klaw_rec::segpack::ManifestLawEntry)> =
+                HashMap::new();
+            if global_compat {
+                if let Some((m, _)) = &prev_pair {
+                    for (oi, ent) in m.laws.iter().enumerate() {
+                        prev_law_by_id.insert(ent.law_id.as_str(), (oi as u32, ent));
+                    }
                 }
             }
-        } else {
-            None
-        };
-        let (sem_stamps, unbound_markers) =
-            scan_sem_dir_metadata(&sem_dir).unwrap_or_else(|e| die(&e));
-        let default_tbl_ok = sem::default_table_matches_version(&sem_dir, &version);
-
-        let global_compat = prev_pair.as_ref().is_some_and(|(m, _)| {
-            default_tbl_ok
-                && m.code_build_sig == junyong::JUNYONG_CODE_HASH
-                && m.sem_version == version
-                && m.rec_ver_sig == rec_ver_sig
-                && m.json_style == style_u8
-                && m.np_enabled == knp.is_some()
-        });
-
-        let mut prev_law_by_id: HashMap<&str, (u32, &klaw_rec::segpack::ManifestLawEntry)> =
-            HashMap::new();
-        if global_compat {
-            if let Some((m, _)) = &prev_pair {
-                for (oi, ent) in m.laws.iter().enumerate() {
-                    prev_law_by_id.insert(ent.law_id.as_str(), (oi as u32, ent));
-                }
-            }
-        }
-        let knp_env_same = prev_pair
-            .as_ref()
-            .is_some_and(|(m, _)| m.knp_env_sig == knp_env_sig);
-        let mut knp_eval_memo: HashMap<String, Result<klaw_rec::rec::Knp, String>> =
-            HashMap::new();
-
-        // 각 `scanned_items` 원소의 실행 계획 분류
-        enum ItemPlan {
-            ContextOk,
-            ContextOrdErr(String),
-            NonCtxOrdErr(String),
-            PackHit {
-                old_order_idx: u32,
-                updated_entry: klaw_rec::segpack::ManifestLawEntry,
-            },
-            Todo {
-                ctx_sig_bytes: Option<Vec<u8>>,
-            },
-        }
-
-        let mut item_plans: Vec<ItemPlan> = Vec::with_capacity(scanned_items.len());
-        let mut todo_order_ids: Vec<String> = Vec::new();
-        let mut todo_set: HashSet<String> = HashSet::new();
-        let mut todo_item_indices: Vec<usize> = Vec::new();
-        let mut all_non_ctx_ids: HashSet<String> = HashSet::new();
-        let mut legacy_drops: Vec<String> = Vec::new();
-        let mut non_ctx_total: usize = 0;
-
-        for (item_idx, item) in scanned_items.iter().enumerate() {
-            let lid = &item.line_scan.law_id;
-            if item.line_scan.context {
-                if let Some(msg) = ord_err_map.get(lid) {
-                    item_plans.push(ItemPlan::ContextOrdErr(msg.clone()));
-                } else {
-                    item_plans.push(ItemPlan::ContextOk);
-                }
-                continue;
-            }
-            non_ctx_total += 1;
-            all_non_ctx_ids.insert(lid.clone());
-
-            if let Some(msg) = ord_err_map.get(lid) {
-                if klaw_sem::check_law_id(lid).is_ok() {
-                    let _ = std::fs::remove_file(sem_dir.join(format!("{lid}.jsonl")));
-                }
-                legacy_drops.push(lid.clone());
-                todo_order_ids.push(lid.clone());
-                todo_set.insert(lid.clone());
-                item_plans.push(ItemPlan::NonCtxOrdErr(msg.clone()));
-                continue;
-            }
-
-            let ctx_sig_opt = item
-                .line_scan
-                .pre_ctx
+            let knp_env_same = prev_pair
                 .as_ref()
-                .ok()
-                .map(|pctx| {
+                .is_some_and(|(m, _)| m.knp_env_sig == knp_env_sig);
+            let mut knp_eval_memo: HashMap<String, Result<klaw_rec::rec::Knp, String>> =
+                HashMap::new();
+
+            // 각 `scanned_items` 원소의 실행 계획 분류
+            enum ItemPlan {
+                ContextOk,
+                ContextOrdErr(String),
+                NonCtxOrdErr(String),
+                PackHit {
+                    old_order_idx: u32,
+                    updated_entry: klaw_rec::segpack::ManifestLawEntry,
+                },
+                Todo {
+                    ctx_sig_bytes: Option<Vec<u8>>,
+                },
+            }
+
+            let mut item_plans: Vec<ItemPlan> = Vec::with_capacity(scanned_items.len());
+            let mut todo_order_ids: Vec<String> = Vec::new();
+            let mut todo_set: HashSet<String> = HashSet::new();
+            let mut todo_item_indices: Vec<usize> = Vec::new();
+            let mut all_non_ctx_ids: HashSet<String> = HashSet::new();
+            let mut legacy_drops: Vec<String> = Vec::new();
+            let mut non_ctx_total: usize = 0;
+
+            for (item_idx, item) in scanned_items.iter().enumerate() {
+                let lid = &item.line_scan.law_id;
+                if item.line_scan.context {
+                    if let Some(msg) = ord_err_map.get(lid) {
+                        item_plans.push(ItemPlan::ContextOrdErr(msg.clone()));
+                    } else {
+                        item_plans.push(ItemPlan::ContextOk);
+                    }
+                    continue;
+                }
+                non_ctx_total += 1;
+                all_non_ctx_ids.insert(lid.clone());
+
+                if let Some(msg) = ord_err_map.get(lid) {
+                    if klaw_sem::check_law_id(lid).is_ok() {
+                        let _ = std::fs::remove_file(sem_dir.join(format!("{lid}.jsonl")));
+                    }
+                    legacy_drops.push(lid.clone());
+                    todo_order_ids.push(lid.clone());
+                    todo_set.insert(lid.clone());
+                    item_plans.push(ItemPlan::NonCtxOrdErr(msg.clone()));
+                    continue;
+                }
+
+                let ctx_sig_opt = item.line_scan.pre_ctx.as_ref().ok().map(|pctx| {
                     pctx.eval_ctx_sig(Some(&chains), ord_deleg.as_ref())
                         .to_canonical_sig_bytes()
                 });
 
-            let mut matched_hit: Option<(u32, klaw_rec::segpack::ManifestLawEntry)> = None;
-            if global_compat
-                && !item.line_scan.volatile
-                && !unbound_markers.contains(lid)
-                && !given_todo.as_ref().is_some_and(|g| g.contains(lid))
-            {
-                if let (Some(cs_sig), Some(&(old_idx, old_ent)), Some(cur_stamp)) = (
-                    ctx_sig_opt.as_ref(),
-                    prev_law_by_id.get(lid.as_str()),
-                    sem_stamps.get(lid),
-                ) {
-                    if old_ent.law_input_sig != VOLATILE_NEVER_HIT_SIG
-                        && old_ent.law_sha256_sig == item.line_scan.law_sha256_sig
-                        && &old_ent.ctx_sig_bytes == cs_sig
-                        && old_ent.law_input_sig == item.line_scan.law_input_sig
-                        && &old_ent.sem_stamp == cur_stamp
-                    {
-                        let knp_ok = if knp_env_same {
-                            true
-                        } else {
-                            match knp.as_ref() {
-                                None => old_ent.knp_sig.np_queries.is_empty(),
-                                Some(kt) => {
-                                    kt.eval_knp_res_hash_cached(
-                                        &old_ent.knp_sig.np_queries,
-                                        &mut knp_eval_memo,
-                                    ) == Ok(old_ent.knp_sig.knp_res_hash)
+                let mut matched_hit: Option<(u32, klaw_rec::segpack::ManifestLawEntry)> = None;
+                if global_compat
+                    && !item.line_scan.volatile
+                    && !unbound_markers.contains(lid)
+                    && !given_todo.as_ref().is_some_and(|g| g.contains(lid))
+                {
+                    if let (Some(cs_sig), Some(&(old_idx, old_ent)), Some(cur_stamp)) = (
+                        ctx_sig_opt.as_ref(),
+                        prev_law_by_id.get(lid.as_str()),
+                        sem_stamps.get(lid),
+                    ) {
+                        if old_ent.law_input_sig != VOLATILE_NEVER_HIT_SIG
+                            && old_ent.law_sha256_sig == item.line_scan.law_sha256_sig
+                            && &old_ent.ctx_sig_bytes == cs_sig
+                            && old_ent.law_input_sig == item.line_scan.law_input_sig
+                            && &old_ent.sem_stamp == cur_stamp
+                        {
+                            let knp_ok = if knp_env_same {
+                                true
+                            } else {
+                                match knp.as_ref() {
+                                    None => old_ent.knp_sig.np_queries.is_empty(),
+                                    Some(kt) => {
+                                        kt.eval_knp_res_hash_cached(
+                                            &old_ent.knp_sig.np_queries,
+                                            &mut knp_eval_memo,
+                                        ) == Ok(old_ent.knp_sig.knp_res_hash)
+                                    }
                                 }
+                            };
+                            if knp_ok {
+                                matched_hit = Some((old_idx, old_ent.clone()));
                             }
-                        };
-                        if knp_ok {
-                            matched_hit = Some((old_idx, old_ent.clone()));
                         }
                     }
                 }
-            }
 
-            if let Some((old_idx, updated_entry)) = matched_hit {
-                pack_hits_count += 1;
-                item_plans.push(ItemPlan::PackHit {
-                    old_order_idx: old_idx,
-                    updated_entry,
-                });
-            } else {
-                pack_misses_count += 1;
-                if item.line_scan.volatile {
-                    legacy_drops.push(lid.clone());
+                if let Some((old_idx, updated_entry)) = matched_hit {
+                    pack_hits_count += 1;
+                    item_plans.push(ItemPlan::PackHit {
+                        old_order_idx: old_idx,
+                        updated_entry,
+                    });
+                } else {
+                    pack_misses_count += 1;
+                    if item.line_scan.volatile {
+                        legacy_drops.push(lid.clone());
+                    }
+                    todo_order_ids.push(lid.clone());
+                    todo_set.insert(lid.clone());
+                    todo_item_indices.push(item_idx);
+                    item_plans.push(ItemPlan::Todo {
+                        ctx_sig_bytes: ctx_sig_opt,
+                    });
                 }
-                todo_order_ids.push(lid.clone());
-                todo_set.insert(lid.clone());
-                todo_item_indices.push(item_idx);
-                item_plans.push(ItemPlan::Todo {
-                    ctx_sig_bytes: ctx_sig_opt,
-                });
             }
-        }
 
-        if let Some(p) = o.get("rec-todo-out") {
-            write_file(p, pyjson::std_string(&json!(todo_order_ids)).as_bytes());
-        }
-        if let Some(lv) = knp.as_mut().and_then(|k| k.live.as_mut()) {
-            if lv.keep.is_none() {
-                lv.keep = Some(todo_set.clone());
+            if let Some(p) = o.get("rec-todo-out") {
+                write_file(p, pyjson::std_string(&json!(todo_order_ids)).as_bytes());
             }
-        }
+            if let Some(lv) = knp.as_mut().and_then(|k| k.live.as_mut()) {
+                if lv.keep.is_none() {
+                    lv.keep = Some(todo_set.clone());
+                }
+            }
 
-        let new_line_scan_cache: Vec<klaw_rec::segpack::CachedLawLineScan> = scanned_items
-            .iter()
-            .map(|it| it.line_scan.clone())
-            .collect();
+            let new_line_scan_cache: Vec<klaw_rec::segpack::CachedLawLineScan> = scanned_items
+                .iter()
+                .map(|it| it.line_scan.clone())
+                .collect();
 
-        // 100% Pack 적중 고속 경로:
-        // 미스 0건, 추출 오류 0건, 이전 매니페스트와 법령 순서·개수가 1:1 일치하면 워커 및 통계 재계산을 완전히 생략하고
-        // `_rec_blobs.pack` 에서 샤드·typing·penalty 를 곧바로 스트리밍 해제한다 (`sem/<id>.jsonl` 재열람 0회!).
-        let prev_exact_order = prev_pair.as_ref().is_some_and(|(m, _)| {
-            todo_item_indices.is_empty()
-                && ord_err_map.is_empty()
-                && m.laws.len() == non_ctx_total
-                && item_plans
-                    .iter()
-                    .filter_map(|p| match p {
-                        ItemPlan::PackHit { old_order_idx, .. } => Some(*old_order_idx),
-                        _ => None,
-                    })
-                    .enumerate()
-                    .all(|(i, oi)| oi == i as u32)
-        });
+            // 100% Pack 적중 고속 경로:
+            // 미스 0건, 추출 오류 0건, 이전 매니페스트와 법령 순서·개수가 1:1 일치하면 워커 및 통계 재계산을 완전히 생략하고
+            // `_rec_blobs.pack` 에서 샤드·typing·penalty 를 곧바로 스트리밍 해제한다 (`sem/<id>.jsonl` 재열람 0회!).
+            let prev_exact_order = prev_pair.as_ref().is_some_and(|(m, _)| {
+                todo_item_indices.is_empty()
+                    && ord_err_map.is_empty()
+                    && m.laws.len() == non_ctx_total
+                    && item_plans
+                        .iter()
+                        .filter_map(|p| match p {
+                            ItemPlan::PackHit { old_order_idx, .. } => Some(*old_order_idx),
+                            _ => None,
+                        })
+                        .enumerate()
+                        .all(|(i, oi)| oi == i as u32)
+            });
 
-        if prev_exact_order {
-            let (mut prev_manifest, pack_path) = prev_pair.unwrap();
-            // `publish_shards` 로 기존 `out/shards` 를 교체하기 전에 모든 Pack 채널(샤드·typing·penalty·stats)을
-            // 임시 경로에 먼저 스트리밍 검증해, 청크 중간 비트롯 발견 시 부작용 0 으로 즉시 콜드 재구축 폴백한다 (`INV-07`).
-            let typing_tmp_opt = o
-                .get("typing")
-                .map(|tp| (PathBuf::from(format!("{tp}.tmp-{}", std::process::id())), tp.clone()));
-            let pen_fast_tmp_opt = if want_penalty {
-                o.get("penalty").map(|pp| {
+            if prev_exact_order {
+                let (mut prev_manifest, pack_path) = prev_pair.unwrap();
+                // `publish_shards` 로 기존 `out/shards` 를 교체하기 전에 모든 Pack 채널(샤드·typing·penalty·stats)을
+                // 임시 경로에 먼저 스트리밍 검증해, 청크 중간 비트롯 발견 시 부작용 0 으로 즉시 콜드 재구축 폴백한다 (`INV-07`).
+                let typing_tmp_opt = o.get("typing").map(|tp| {
                     (
-                        PathBuf::from(format!("{pp}.tmp-{}", std::process::id())),
-                        pp.clone(),
+                        PathBuf::from(format!("{tp}.tmp-{}", std::process::id())),
+                        tp.clone(),
                     )
-                })
-            } else {
-                None
-            };
+                });
+                let pen_fast_tmp_opt = if want_penalty {
+                    o.get("penalty").map(|pp| {
+                        (
+                            PathBuf::from(format!("{pp}.tmp-{}", std::process::id())),
+                            pp.clone(),
+                        )
+                    })
+                } else {
+                    None
+                };
 
-            let fast_restore_res = (|| -> Result<
+                let fast_restore_res = (|| -> Result<
                 (Vec<(String, String, u64, u64)>, Value, Value, bool),
                 String,
             > {
@@ -2104,121 +2104,474 @@ fn cmd_run(o: Opts) {
                 Ok((ws, c_v, p_v, stats_populated))
             })();
 
-            let (written_shards, mut rep, pen_stats_val, stats_populated) = match fast_restore_res {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some((ttmp, _)) = &typing_tmp_opt {
+                let (written_shards, mut rep, pen_stats_val, stats_populated) =
+                    match fast_restore_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if let Some((ttmp, _)) = &typing_tmp_opt {
+                                let _ = std::fs::remove_file(ttmp);
+                            }
+                            if let Some((ptmp, _)) = &pen_fast_tmp_opt {
+                                let _ = std::fs::remove_file(ptmp);
+                            }
+                            if segpack_attempt == 0 {
+                                eprintln!(
+                            "klaw-sem: 경고: 100% 히트 복원 중 Pack 청크 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
+                        );
+                                if !shared_sem {
+                                    klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                                }
+                                continue;
+                            }
+                            die(&format!("segpack fast restore: {e}"));
+                        }
+                    };
+
+                let n_typing = prev_manifest.typing_channel.total_rows;
+                if let Some((ttmp, tp)) = &typing_tmp_opt {
+                    std::fs::rename(ttmp, tp).unwrap_or_else(|e| {
                         let _ = std::fs::remove_file(ttmp);
-                    }
+                        die(&format!("{tp}: {e}"))
+                    });
+                }
+
+                if let Err(e) = publish_shards(&out, &sd_final, &sd) {
+                    let _ = std::fs::remove_dir_all(&sd);
                     if let Some((ptmp, _)) = &pen_fast_tmp_opt {
                         let _ = std::fs::remove_file(ptmp);
                     }
-                    if segpack_attempt == 0 {
-                        eprintln!(
-                            "klaw-sem: 경고: 100% 히트 복원 중 Pack 청크 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
-                        );
-                        if !shared_sem {
-                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                    die(&e);
+                }
+                let t_sem = t0.elapsed().as_secs_f64();
+
+                if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
+                    k.write_templates(Path::new(p))
+                        .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+                }
+
+                let mut manifest_dirty = stats_populated
+                    || prev_manifest.knp_env_sig != knp_env_sig
+                    || prev_manifest.extra_ord_deleg_sig != extra_ord_deleg_sig
+                    || prev_manifest.line_scan_cache != new_line_scan_cache;
+                if stats_populated {
+                    prev_manifest.cached_coverage_base_json =
+                        Some(serde_json::to_vec(&rep).expect("cov json"));
+                    prev_manifest.cached_penalty_stats_json =
+                        Some(serde_json::to_vec(&pen_stats_val).expect("pen json"));
+                }
+                prev_manifest.knp_env_sig = knp_env_sig.clone();
+                prev_manifest.extra_ord_deleg_sig = extra_ord_deleg_sig.clone();
+                prev_manifest.line_scan_cache = new_line_scan_cache;
+
+                // 준용 전파 (스냅샷 서명 일치 시 `sem/<dst>.jsonl` 열람 0회로 즉시 복원!)
+                let mut n_moved = 0u64;
+                if let Some(edges) = &jy_edges_opt {
+                    let ord_sig_str = ord_deleg.as_ref().map(|d| d.sig.as_str()).unwrap_or("");
+                    let law_map: HashMap<String, &klaw_rec::segpack::ManifestLawEntry> =
+                        prev_manifest
+                            .laws
+                            .iter()
+                            .map(|e| (e.law_id.clone(), e))
+                            .collect();
+                    let exp_map: HashMap<String, &[klaw_rec::rec::ExpRow]> = scanned_items
+                        .iter()
+                        .filter(|it| !it.line_scan.context)
+                        .filter_map(|it| {
+                            it.line_scan
+                                .pre_ctx
+                                .as_ref()
+                                .ok()
+                                .map(|p| (it.line_scan.law_id.clone(), p.expired_rows()))
+                        })
+                        .collect();
+                    let want_jy_sig = compute_junyong_snapshot_sig(
+                        edges,
+                        style_u8,
+                        &knp_env_sig,
+                        ord_sig_str,
+                        &law_map,
+                        &exp_map,
+                    );
+                    let cached_hit = match (&want_jy_sig, &prev_manifest.cached_junyong) {
+                        (Some(ws), Some(cj)) if &cj.edges_sig == ws => Some(cj.clone()),
+                        _ => None,
+                    };
+                    if let Some(cj) = cached_hit {
+                        junyong::apply_cached_junyong_snapshot(
+                            &out,
+                            &cj.norm_appends,
+                            cj.audit_bytes.as_deref().unwrap_or(&[]),
+                        )
+                        .unwrap_or_else(|e| die(&format!("propagate_junyong cached: {e}")));
+                        n_moved = cj.moved;
+                    } else {
+                        let mut src_laws: HashMap<String, Value> = HashMap::new();
+                        let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> =
+                            HashMap::new();
+                        for it in &mut scanned_items {
+                            if it.line_scan.context {
+                                continue;
+                            }
+                            let lid = &it.line_scan.law_id;
+                            if need_dst.contains(lid) {
+                                if let Ok(pctx) = &it.line_scan.pre_ctx {
+                                    if !pctx.expired_rows().is_empty() {
+                                        dst_expired
+                                            .insert(lid.clone(), pctx.expired_rows().to_vec());
+                                    }
+                                }
+                            }
+                            if need_src.contains(lid) {
+                                let v = match it.parsed_law.take() {
+                                    Some(v) => v,
+                                    None => read_law_slice_from_open_file(
+                                        &laws_file,
+                                        &laws_path,
+                                        it.byte_offset,
+                                        it.byte_len,
+                                    )
+                                    .unwrap_or_else(|e| die(&e)),
+                                };
+                                src_laws.insert(lid.clone(), v);
+                            }
                         }
-                        continue;
+                        let jy_cache_path: Option<PathBuf> = o
+                            .get("junyong-cache")
+                            .map(PathBuf::from)
+                            .or_else(|| Some(sem_dir.join("_junyong")));
+                        let jenv = junyong::JunyongEnv {
+                            out: &out,
+                            style,
+                            chains: Some(&chains),
+                            ord_deleg: ord_deleg.as_ref(),
+                            knp: knp.as_ref(),
+                            cache_dir: jy_cache_path.as_deref(),
+                            knp_sig: &knp_env_sig,
+                        };
+                        let snap = junyong::propagate_reported_with_snapshot(
+                            edges,
+                            &src_laws,
+                            &dst_expired,
+                            &jenv,
+                        )
+                        .unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+                        snap.stats.warn();
+                        n_moved = snap.stats.moved;
+                        if let Some(ws) = want_jy_sig {
+                            prev_manifest.cached_junyong =
+                                Some(klaw_rec::segpack::CachedJunyongSnapshot {
+                                    edges_sig: ws,
+                                    moved: n_moved,
+                                    norm_appends: snap.shard_appends,
+                                    audit_bytes: if snap.audit_bytes.is_empty() {
+                                        None
+                                    } else {
+                                        Some(snap.audit_bytes)
+                                    },
+                                });
+                            manifest_dirty = true;
+                        }
                     }
-                    die(&format!("segpack fast restore: {e}"));
+                } else {
+                    if let Err(e) = clear_stale_audit(&out) {
+                        die(&e);
+                    }
                 }
-            };
 
-            let n_typing = prev_manifest.typing_channel.total_rows;
-            if let Some((ttmp, tp)) = &typing_tmp_opt {
-                std::fs::rename(ttmp, tp).unwrap_or_else(|e| {
-                    let _ = std::fs::remove_file(ttmp);
-                    die(&format!("{tp}: {e}"))
+                if let Some(js) = &jy_edge_stats {
+                    if let Some(ro) = rep.as_object_mut() {
+                        ro.insert("junyong_edges".into(), js.clone());
+                    }
+                }
+                if let Some(p) = o.get("coverage") {
+                    write_file(p, &pyjson::indent1(&rep));
+                }
+
+                let mut pen = Value::Null;
+                if want_penalty {
+                    let n_pen = prev_manifest.penalty_channel.total_rows as usize;
+                    if let Some((ptmp, pp)) = &pen_fast_tmp_opt {
+                        std::fs::rename(ptmp, pp).unwrap_or_else(|e| {
+                            let _ = std::fs::remove_file(ptmp);
+                            die(&format!("{pp}: {e}"))
+                        });
+                    }
+                    if let Some(sp) = o.get("penalty-stats") {
+                        write_file(sp, pyjson::std_string(&pen_stats_val).as_bytes());
+                    }
+                    pen = json!({"rows": n_pen, "stats": pen_stats_val});
+                }
+
+                if manifest_dirty && !shared_sem {
+                    if let Err(e) = prev_manifest.save_manifest_only(&sem_dir, 3) {
+                        eprintln!("klaw-sem: 경고: _sem_rec_manifest.bin 메타 갱신 실패: {e}");
+                    }
+                }
+
+                let n_laws = non_ctx_total as u64;
+                let ps = sem::phase_stats();
+                let report = json!({
+                    "laws": n_laws,
+                    "cached": n_laws,
+                    "errors": 0,
+                    "typing": n_typing,
+                    "junyong_moved": n_moved,
+                    "units": rep["units"],
+                    "parsed": rep["parsed"],
+                    "penalty": pen,
+                    "sem_seconds": (t_sem * 1000.0).round() / 1000.0,
+                    "phase_ms": ps.to_json_ms(),
+                    "norm_sent_cache": {"hits": ps.norm_cache_hits, "misses": ps.norm_cache_misses},
+                    "gpu": ksem_front::gpu_earley_stats_json(),
+                    "io": {
+                        "laws_file_opens": sem::laws_file_open_count(),
+                        "sem_file_opens": sem::sem_file_open_count(),
+                        "pack_hits": pack_hits_count,
+                        "pack_misses": pack_misses_count,
+                        "cow_reused_chunks": 0,
+                        "rebuilt_chunks": 0,
+                    }
                 });
-            }
-
-            if let Err(e) = publish_shards(&out, &sd_final, &sd) {
-                let _ = std::fs::remove_dir_all(&sd);
-                if let Some((ptmp, _)) = &pen_fast_tmp_opt {
-                    let _ = std::fs::remove_file(ptmp);
+                if let Some(p) = o.get("report") {
+                    write_file(p, pyjson::std_string(&report).as_bytes());
                 }
-                die(&e);
-            }
-            let t_sem = t0.elapsed().as_secs_f64();
+                eprintln!("klaw-sem: {}", pyjson::std_string(&report));
 
-            if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
-                k.write_templates(Path::new(p))
-                    .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
-            }
-
-            let mut manifest_dirty = stats_populated
-                || prev_manifest.knp_env_sig != knp_env_sig
-                || prev_manifest.extra_ord_deleg_sig != extra_ord_deleg_sig
-                || prev_manifest.line_scan_cache != new_line_scan_cache;
-            if stats_populated {
-                prev_manifest.cached_coverage_base_json =
-                    Some(serde_json::to_vec(&rep).expect("cov json"));
-                prev_manifest.cached_penalty_stats_json =
-                    Some(serde_json::to_vec(&pen_stats_val).expect("pen json"));
-            }
-            prev_manifest.knp_env_sig = knp_env_sig.clone();
-            prev_manifest.extra_ord_deleg_sig = extra_ord_deleg_sig.clone();
-            prev_manifest.line_scan_cache = new_line_scan_cache;
-
-            // 준용 전파 (스냅샷 서명 일치 시 `sem/<dst>.jsonl` 열람 0회로 즉시 복원!)
-            let mut n_moved = 0u64;
-            if let Some(edges) = &jy_edges_opt {
-                let ord_sig_str = ord_deleg.as_ref().map(|d| d.sig.as_str()).unwrap_or("");
-                let law_map: HashMap<String, &klaw_rec::segpack::ManifestLawEntry> = prev_manifest
+                let sem_manifest_entries: Vec<klaw_sem::manifest::SemManifestEntry> = prev_manifest
                     .laws
                     .iter()
-                    .map(|e| (e.law_id.clone(), e))
-                    .collect();
-                let exp_map: HashMap<String, &[klaw_rec::rec::ExpRow]> = scanned_items
-                    .iter()
-                    .filter(|it| !it.line_scan.context)
-                    .filter_map(|it| {
-                        it.line_scan
-                            .pre_ctx
-                            .as_ref()
-                            .ok()
-                            .map(|p| (it.line_scan.law_id.clone(), p.expired_rows()))
+                    .map(|e| klaw_sem::manifest::SemManifestEntry {
+                        law_id: e.law_id.clone(),
+                        sem_sha256: e.sem_sha256_hex.clone(),
+                        rows: e.sem_rows,
+                        byte_len: e.sem_byte_len,
                     })
                     .collect();
-                let want_jy_sig = compute_junyong_snapshot_sig(
-                    edges,
-                    style_u8,
-                    &knp_env_sig,
-                    ord_sig_str,
-                    &law_map,
-                    &exp_map,
+                if shared_sem {
+                    eprintln!(
+                    "klaw-sem: 경고: 공용 심볼릭 링크 sem 디렉터리({}) 감지 — 부분 덮어쓰기 방지를 위해 sem/_manifest.jsonl 방출을 건너뜁니다",
+                    sem_dir.display()
                 );
-                let cached_hit = match (&want_jy_sig, &prev_manifest.cached_junyong) {
-                    (Some(ws), Some(cj)) if &cj.edges_sig == ws => Some(cj.clone()),
-                    _ => None,
-                };
-                if let Some(cj) = cached_hit {
-                    junyong::apply_cached_junyong_snapshot(
-                        &out,
-                        &cj.norm_appends,
-                        cj.audit_bytes.as_deref().unwrap_or(&[]),
-                    )
-                    .unwrap_or_else(|e| die(&format!("propagate_junyong cached: {e}")));
-                    n_moved = cj.moved;
                 } else {
-                    let mut src_laws: HashMap<String, Value> = HashMap::new();
-                    let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> =
-                        HashMap::new();
-                    for it in &mut scanned_items {
-                        if it.line_scan.context {
+                    match klaw_sem::manifest::sem_dir_matches_entries(
+                        &sem_dir,
+                        &sem_manifest_entries,
+                    ) {
+                        Ok(true) => {
+                            if let Err(e) = klaw_sem::manifest::write_sem_manifest(
+                                &sem_dir,
+                                sem_manifest_entries,
+                            ) {
+                                die(&format!("sem manifest: {e}"));
+                            }
+                        }
+                        Ok(false) => {
+                            let stale = sem_dir.join(klaw_sem::manifest::SEM_MANIFEST_FILE);
+                            let _ = std::fs::remove_file(&stale);
+                            eprintln!(
+                            "klaw-sem: 경고: 부분 입력 실행 감지(디스크 sem/*.jsonl 집합과 실행 {}건 불일치) — 낡은 sem/_manifest.jsonl 을 제거하고 건너뜁니다",
+                            n_laws
+                        );
+                        }
+                        Err(e) => die(&format!("sem manifest 디렉터리 대조 실패: {e}")),
+                    }
+                }
+
+                let shard_manifest_entries: Vec<klaw_sem::manifest::ShardManifestEntry> =
+                    written_shards
+                        .into_iter()
+                        .map(|(shard_file, sha256, rows, byte_len)| {
+                            klaw_sem::manifest::ShardManifestEntry {
+                                shard_file,
+                                sha256,
+                                rows,
+                                byte_len,
+                            }
+                        })
+                        .collect();
+                let final_shard_files: usize = if n_moved > 0 {
+                    match klaw_sem::manifest::build_shards_manifest_from_dir(&sd_final) {
+                        Ok((_, entries)) => entries.len(),
+                        Err(e) => die(&format!("shards manifest: {e}")),
+                    }
+                } else {
+                    let cnt = shard_manifest_entries.len();
+                    if let Err(e) =
+                        klaw_sem::manifest::write_shards_manifest(&sd_final, shard_manifest_entries)
+                    {
+                        die(&format!("shards manifest: {e}"));
+                    }
+                    cnt
+                };
+                if let Err(e) = write_shards_complete(&sd_final, n_laws, final_shard_files) {
+                    die(&e);
+                }
+                return;
+            }
+
+            // 부분 적중(CoW / 재구축) 또는 콜드 빌드 경로:
+            // 미스(`todo_item_indices`) 법령만 열린 `laws_file` 핸들에서 읽어 `sem::worker` 로 병렬 분석한다.
+            let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
+            let env = Env {
+                sem_dir: &sem_dir,
+                version: &version,
+                style,
+                chains: Some(&chains),
+                knp: knp.as_ref(),
+                ord_deleg: ord_deleg.as_ref(),
+                rec: None,
+                // 세그먼트 Pack 은 항상 `penalty` 슬라이스를 함께 보관해 차후 `--penalty` 추가 실행에서도
+                // `sem/*.jsonl` 사후 재열람이 0회가 되도록 워커 시점에 선계산한다 (#36).
+                compute_penalty: true,
+            };
+            let gpu_active = ksem_front::gpu_mode_active();
+            let mut todo_results: HashMap<
+                usize,
+                (
+                    sem::WorkOut,
+                    Result<Vec<klaw_rec::rec::ExpRow>, String>,
+                    Option<Value>,
+                ),
+            > = HashMap::with_capacity(todo_item_indices.len());
+
+            let batches = batches_by_bytes(&todo_item_indices, run_batch, RUN_BATCH_BYTES, |&ii| {
+                scanned_items[ii].byte_len
+            });
+            for batch_indices in batches {
+                let mut batch_laws: Vec<(usize, Value)> = Vec::with_capacity(batch_indices.len());
+                for &ii in batch_indices {
+                    let it = &mut scanned_items[ii];
+                    let v = match it.parsed_law.take() {
+                        Some(v) => v,
+                        None => read_law_slice_from_open_file(
+                            &laws_file,
+                            &laws_path,
+                            it.byte_offset,
+                            it.byte_len,
+                        )
+                        .unwrap_or_else(|e| die(&e)),
+                    };
+                    batch_laws.push((ii, v));
+                }
+                if gpu_active {
+                    let mut texts = Vec::new();
+                    let mut items_u = Vec::new();
+                    for (_, l) in &batch_laws {
+                        let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                        if !sem_dir.join(format!("{lid}.jsonl")).exists() {
+                            collect_cleaned_units_for_gpu(l, &mut texts, &mut items_u);
+                        }
+                    }
+                    if !texts.is_empty() || !items_u.is_empty() {
+                        let _ = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items_u);
+                    }
+                }
+                let mut outs: Vec<(
+                    usize,
+                    (sem::WorkOut, Option<sem::StagedSem>),
+                    Result<Vec<klaw_rec::rec::ExpRow>, String>,
+                    Option<Value>,
+                )> = batch_laws
+                    .into_par_iter()
+                    .map(|(ii, l)| {
+                        let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                        let w = sem::worker_staged(&l, &env);
+                        let exp_res = if need_dst.contains(&lid) {
+                            klaw_rec::rec::parse_expired(l.get("expired"))
+                        } else {
+                            Ok(Vec::new())
+                        };
+                        let src_opt = if need_src.contains(&lid) {
+                            Some(l)
+                        } else {
+                            None
+                        };
+                        (ii, w, exp_res, src_opt)
+                    })
+                    .collect();
+                // 배치의 새 `sem/*.jsonl` 을 한 번에 디스크에 확정한 뒤 최종 이름으로 바꾼다.
+                let staged = outs
+                    .iter_mut()
+                    .filter_map(|(_, (w, st), _, _)| st.take().map(|s| (w, s)))
+                    .collect();
+                sem::commit_staged(staged);
+                for (ii, (w, _), exp_res, src_opt) in outs {
+                    todo_results.insert(ii, (w, exp_res, src_opt));
+                }
+            }
+            ksem_front::shutdown_gpu_worker();
+
+            // 히트 법령들의 통계 블롭(`stats_channel`)만 한 번에 로드한다.
+            let wanted_hit_old: HashSet<u32> = item_plans
+                .iter()
+                .filter_map(|p| match p {
+                    ItemPlan::PackHit { old_order_idx, .. } => Some(*old_order_idx),
+                    _ => None,
+                })
+                .collect();
+            let hit_stats_blobs = match &prev_pair {
+                Some((m, pack_p)) if !wanted_hit_old.is_empty() => {
+                    match klaw_rec::segpack::load_hit_stats_blobs(
+                        pack_p,
+                        &m.stats_channel,
+                        &wanted_hit_old,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) if segpack_attempt == 0 => {
+                            eprintln!(
+                            "klaw-sem: 경고: 부분 히트 stats_channel 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
+                        );
+                            if !shared_sem {
+                                klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                            }
                             continue;
                         }
-                        let lid = &it.line_scan.law_id;
-                        if need_dst.contains(lid) {
-                            if let Ok(pctx) = &it.line_scan.pre_ctx {
+                        Err(e) => die(&format!("segpack hit stats load: {e}")),
+                    }
+                }
+                _ => HashMap::new(),
+            };
+
+            // 입력 법령 순서(`scanned_items` 순서) 그대로 통계(`Total`, `penalty_stats`), 오류, 준용 입력, 병합 계획(`merge_plan`)을 조립한다.
+            let mut total = Total::default();
+            let mut pen_counter = Counter::default();
+            let mut errors: IndexMap<String, String> = IndexMap::new();
+            let mut src_laws: HashMap<String, Value> = HashMap::new();
+            let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
+            let mut merge_plan: Vec<klaw_rec::segpack::LawMergeSource> =
+                Vec::with_capacity(non_ctx_total);
+            let mut sem_manifest_entries: Vec<klaw_sem::manifest::SemManifestEntry> =
+                Vec::with_capacity(non_ctx_total);
+            let mut n_laws: u64 = 0;
+            let mut cached_n: u64 = 0;
+            let mut dirty_in_plan: usize = 0;
+
+            for (ii, plan_item) in item_plans.into_iter().enumerate() {
+                let lid = scanned_items[ii].line_scan.law_id.clone();
+                match plan_item {
+                    ItemPlan::ContextOk => {}
+                    ItemPlan::ContextOrdErr(msg) => {
+                        errors.insert(lid, msg);
+                    }
+                    ItemPlan::NonCtxOrdErr(msg) => {
+                        n_laws += 1;
+                        errors.insert(lid, msg);
+                    }
+                    ItemPlan::PackHit {
+                        old_order_idx,
+                        updated_entry,
+                    } => {
+                        n_laws += 1;
+                        cached_n += 1;
+                        if need_dst.contains(&lid) {
+                            if let Ok(pctx) = &scanned_items[ii].line_scan.pre_ctx {
                                 if !pctx.expired_rows().is_empty() {
                                     dst_expired.insert(lid.clone(), pctx.expired_rows().to_vec());
                                 }
                             }
                         }
-                        if need_src.contains(lid) {
+                        if need_src.contains(&lid) {
+                            let it = &mut scanned_items[ii];
                             let v = match it.parsed_law.take() {
                                 Some(v) => v,
                                 None => read_law_slice_from_open_file(
@@ -2231,7 +2584,359 @@ fn cmd_run(o: Opts) {
                             };
                             src_laws.insert(lid.clone(), v);
                         }
+                        let Some(blob) = hit_stats_blobs.get(&old_order_idx) else {
+                            if segpack_attempt == 0 {
+                                eprintln!(
+                                "klaw-sem: 경고: 히트 법령({lid}, old_idx={old_order_idx}) 통계 슬라이스 누락 감지 — 손상된 Pack 을 폐기하고 재구축합니다"
+                            );
+                                if !shared_sem {
+                                    klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                                }
+                                continue 'segpack_retry;
+                            }
+                            die(&format!(
+                            "segpack hit stats blob missing for {lid} (old_idx={old_order_idx})"
+                        ));
+                        };
+                        if let Err(e) =
+                            absorb_stats_blob_into_totals(blob, &mut total, &mut pen_counter)
+                        {
+                            if segpack_attempt == 0 {
+                                eprintln!(
+                                "klaw-sem: 경고: 히트 법령({lid}) 통계 블롭 역직렬화 손상 감지 — 손상된 Pack 을 폐기하고 재구축합니다: {e}"
+                            );
+                                if !shared_sem {
+                                    klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                                }
+                                continue 'segpack_retry;
+                            }
+                            die(&e);
+                        }
+                        sem_manifest_entries.push(klaw_sem::manifest::SemManifestEntry {
+                            law_id: updated_entry.law_id.clone(),
+                            sem_sha256: updated_entry.sem_sha256_hex.clone(),
+                            rows: updated_entry.sem_rows,
+                            byte_len: updated_entry.sem_byte_len,
+                        });
+                        merge_plan.push(klaw_rec::segpack::LawMergeSource::Hit {
+                            old_order_idx,
+                            updated_entry,
+                        });
                     }
+                    ItemPlan::Todo { ctx_sig_bytes } => {
+                        n_laws += 1;
+                        let (w, exp_res, src_opt) = todo_results.remove(&ii).expect("todo result");
+                        match exp_res {
+                            Ok(v) => {
+                                if !v.is_empty() {
+                                    dst_expired.insert(lid.clone(), v);
+                                }
+                            }
+                            Err(e) => {
+                                legacy_drops.push(lid.clone());
+                                errors.insert(lid, e);
+                                continue;
+                            }
+                        }
+                        if let Some(sl) = src_opt {
+                            src_laws.insert(lid.clone(), sl);
+                        }
+                        if let Some(e) = w.err {
+                            legacy_drops.push(lid.clone());
+                            errors.insert(lid, e);
+                            continue;
+                        }
+                        cached_n += w.cached as u64;
+                        let Some(sm) = w.sem_meta else {
+                            legacy_drops.push(lid.clone());
+                            errors.insert(
+                                lid,
+                                "sem_meta 누락: 매니페스트 무결성 위반 (INV-02/05)".to_string(),
+                            );
+                            continue;
+                        };
+                        let Some(sem_stamp) = w.sem_stamp else {
+                            legacy_drops.push(lid.clone());
+                            errors.insert(
+                                lid,
+                                "sem 파일 스탬프 누락: 매니페스트 무결성 위반 (INV-05)".to_string(),
+                            );
+                            continue;
+                        };
+                        let st_val = w.st.expect("successful WorkOut has st");
+                        let st_json_bytes = serde_json::to_vec(&st_val).expect("st json");
+                        let mut exp_arr = [0i64; 5];
+                        for (idx_e, (_, cnt)) in w.expired.iter().enumerate() {
+                            exp_arr[idx_e] = *cnt;
+                        }
+
+                        let (pen_rows, pen_c) = w
+                            .penalty
+                            .unwrap_or_else(|| (Vec::new(), Counter::default()));
+                        let mut penalty_bytes = Vec::new();
+                        let penalty_rows = pen_rows.len() as u32;
+                        for pr in &pen_rows {
+                            penalty_bytes.extend_from_slice(&pyjson::line(pr, Style::Std));
+                        }
+                        let penalty_counter_pairs: Vec<(Vec<u8>, i64)> = pen_c
+                            .m
+                            .values()
+                            .map(|(k, v)| (serde_json::to_vec(k).expect("pen counter key"), *v))
+                            .collect();
+
+                        let stats_blob = klaw_rec::segpack::LawStatsBlob {
+                            st_json_bytes,
+                            expired_counts: exp_arr,
+                            penalty_counter_pairs,
+                        };
+                        absorb_stats_blob_into_totals(&stats_blob, &mut total, &mut pen_counter)
+                            .unwrap_or_else(|e| die(&e));
+
+                        // 법령별 샤드 줄을 256개 버킷으로 묶되 각 버킷 내부 행 순서(norms -> qtys -> defs -> dls)는 100% 보존한다.
+                        let mut by_bucket: std::collections::BTreeMap<usize, (Vec<u8>, u32)> =
+                            std::collections::BTreeMap::new();
+                        for (kind, n, b) in w.shard_lines {
+                            let b_idx = klaw_rec::segpack::shard_bucket_index(kind, n)
+                                .expect("valid shard bucket");
+                            let rows_in_b = b.iter().filter(|&&c| c == b'\n').count() as u32;
+                            let slot = by_bucket.entry(b_idx).or_insert_with(|| (Vec::new(), 0));
+                            slot.0.extend_from_slice(&b);
+                            slot.1 += rows_in_b;
+                        }
+                        let shard_slices: Vec<(usize, Vec<u8>, u32)> = by_bucket
+                            .into_iter()
+                            .filter(|(_, (bytes, _))| !bytes.is_empty())
+                            .map(|(b_idx, (bytes, rows))| (b_idx, bytes, rows))
+                            .collect();
+
+                        let mut typing_bytes = Vec::new();
+                        let typing_rows = w.typing.len() as u32;
+                        for t in &w.typing {
+                            typing_bytes.extend_from_slice(&pyjson::line(t, Style::Std));
+                        }
+
+                        let is_vol = scanned_items[ii].line_scan.volatile;
+                        let mut entry = klaw_rec::segpack::ManifestLawEntry {
+                            law_id: lid.clone(),
+                            law_sha256_sig: scanned_items[ii].line_scan.law_sha256_sig.clone(),
+                            ctx_sig_bytes: ctx_sig_bytes.unwrap_or_default(),
+                            law_input_sig: if is_vol {
+                                VOLATILE_NEVER_HIT_SIG.to_string()
+                            } else {
+                                scanned_items[ii].line_scan.law_input_sig.clone()
+                            },
+                            knp_sig: w.knp_sig,
+                            sem_sha256_hex: sm.sem_sha256.clone(),
+                            sem_rows: sm.rows,
+                            sem_byte_len: sm.byte_len,
+                            sem_stamp,
+                            shard_presence_bitmap: [0u64; 4],
+                            has_typing_slice: !typing_bytes.is_empty(),
+                            has_penalty_slice: !penalty_bytes.is_empty(),
+                        };
+                        for &(b_idx, ref bytes, _) in &shard_slices {
+                            if !bytes.is_empty() {
+                                entry.set_shard_present(b_idx);
+                            }
+                        }
+                        sem_manifest_entries.push(sm);
+                        dirty_in_plan += 1;
+                        merge_plan.push(klaw_rec::segpack::LawMergeSource::Fresh(Box::new(
+                            klaw_rec::segpack::FreshLawPackData {
+                                entry,
+                                shard_slices,
+                                typing_bytes,
+                                typing_rows,
+                                penalty_bytes,
+                                penalty_rows,
+                                stats_blob,
+                            },
+                        )));
+                    }
+                }
+            }
+            for (lid, msg) in &ord_err_map {
+                errors.entry(lid.clone()).or_insert_with(|| msg.clone());
+            }
+            cleanup_legacy_rec_entries(&sem_dir, ver_p, &legacy_drops);
+
+            let mut rep_base =
+                coverage(&total, &errors, &version, knp.is_some()).unwrap_or_else(|e| die(&e));
+            let pen_stats_val = Value::Object(
+                pen_counter
+                    .m
+                    .values()
+                    .map(|(k, v)| (klaw_sem::total::key_str(k), json!(v)))
+                    .collect(),
+            );
+            let cached_cov_bytes = if errors.is_empty() {
+                Some(serde_json::to_vec(&rep_base).expect("cov base json"))
+            } else {
+                None
+            };
+            let cached_pen_bytes = if errors.is_empty() {
+                Some(serde_json::to_vec(&pen_stats_val).expect("pen stats json"))
+            } else {
+                None
+            };
+
+            let typing_tmp_opt: Option<(PathBuf, String)> = o.get("typing").map(|p| {
+                (
+                    PathBuf::from(format!("{p}.tmp-{}", std::process::id())),
+                    p.clone(),
+                )
+            });
+            let mut typing_file_opt: Option<BufWriter<File>> =
+                typing_tmp_opt.as_ref().map(|(tmp, _)| {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(tmp)
+                        .unwrap_or_else(|e| die(&format!("{}: {e}", tmp.display())));
+                    BufWriter::new(f)
+                });
+            let pen_tmp_opt: Option<(PathBuf, String)> = if errors.is_empty() {
+                o.get("penalty").map(|pp| {
+                    (
+                        PathBuf::from(format!("{pp}.tmp-{}", std::process::id())),
+                        pp.clone(),
+                    )
+                })
+            } else {
+                None
+            };
+            let mut pen_tmp_writer: Option<BufWriter<File>> =
+                pen_tmp_opt.as_ref().map(|(tmp, _)| {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(tmp)
+                        .unwrap_or_else(|e| die(&format!("{}: {e}", tmp.display())));
+                    BufWriter::new(f)
+                });
+
+            // 변경 법령 비율이 10% 미만(`0 < dirty * 10 < total`)일 때 스트리밍 CoW 청크 병합 활성화 (#36 AC 2).
+            // `global_compat == false` 또는 히트 법령이 0건일 때는 워커가 `#54` 규칙 재바인딩으로 기존 Pack 을
+            // 축출했을 수 있으므로 `old_state` 를 열지 않고 즉시 클린 Pack 으로 커밋한다.
+            let allow_cow = global_compat
+                && pack_hits_count > 0
+                && prev_pair.is_some()
+                && dirty_in_plan > 0
+                && dirty_in_plan * 10 < merge_plan.len();
+            let old_state_ref = if global_compat && pack_hits_count > 0 {
+                prev_pair.as_ref().map(|(m, p)| (m, p.as_path()))
+            } else {
+                None
+            };
+
+            // 공용 심볼릭 링크 `out/sem` 에서 기존 매니페스트에 이번 실행 밖의 타 빌드 법령이 있는 경우에만
+            // 임시 디렉터리에 Pack 을 커밋해 공용 캐시 덮어쓰기를 방지한다 (#911).
+            let has_foreign_shared_laws = shared_sem
+                && prev_pair.as_ref().is_some_and(|(m, _)| {
+                    m.laws.iter().any(|e| !all_non_ctx_ids.contains(&e.law_id))
+                });
+            let pack_commit_dir = if has_foreign_shared_laws {
+                let scratch = out.join(format!(".segpack.shared.tmp.{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&scratch);
+                std::fs::create_dir_all(&scratch)
+                    .unwrap_or_else(|e| die(&format!("{}: {e}", scratch.display())));
+                scratch
+            } else {
+                sem_dir.clone()
+            };
+
+            let commit_out = match klaw_rec::segpack::commit_manifest_and_pack(
+                klaw_rec::segpack::CommitPackInputs {
+                    sem_dir: &pack_commit_dir,
+                    code_build_sig: junyong::JUNYONG_CODE_HASH.to_string(),
+                    sem_version: &version,
+                    rec_ver_sig,
+                    json_style: style_u8,
+                    np_enabled: knp.is_some(),
+                    knp_env_sig: knp_env_sig.clone(),
+                    extra_ord_deleg_sig: extra_ord_deleg_sig.clone(),
+                    line_scan_cache: new_line_scan_cache,
+                    plan: &merge_plan,
+                    old_state: old_state_ref,
+                    allow_cow,
+                    opts: klaw_rec::segpack::PackBuildOptions::default(),
+                    shards_out_dir: Some(&sd),
+                    typing_sink: typing_file_opt
+                        .as_mut()
+                        .map(|w| w as &mut dyn std::io::Write),
+                    penalty_sink: pen_tmp_writer
+                        .as_mut()
+                        .map(|w| w as &mut dyn std::io::Write),
+                    cached_coverage_base_json: cached_cov_bytes,
+                    cached_penalty_stats_json: cached_pen_bytes,
+                    cached_junyong: None,
+                },
+            ) {
+                Ok(co) => co,
+                Err(e) => {
+                    drop(typing_file_opt);
+                    drop(pen_tmp_writer);
+                    if let Some((ttmp, _)) = &typing_tmp_opt {
+                        let _ = std::fs::remove_file(ttmp);
+                    }
+                    if let Some((tmp, _)) = &pen_tmp_opt {
+                        let _ = std::fs::remove_file(tmp);
+                    }
+                    if has_foreign_shared_laws {
+                        let _ = std::fs::remove_dir_all(&pack_commit_dir);
+                    }
+                    if segpack_attempt == 0 && old_state_ref.is_some() {
+                        eprintln!(
+                        "klaw-sem: 경고: 병합 중 기존 Pack 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
+                    );
+                        if !shared_sem {
+                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
+                        }
+                        continue;
+                    }
+                    die(&format!("segpack commit: {e}"))
+                }
+            };
+            if has_foreign_shared_laws {
+                let _ = std::fs::remove_dir_all(&pack_commit_dir);
+            }
+
+            let pack_cow_chunks = commit_out.stats.cow_reused_chunks;
+            let pack_rebuilt_chunks = commit_out.stats.rebuilt_chunks;
+            let mut committed_manifest = commit_out.manifest;
+            let n_typing = committed_manifest.typing_channel.total_rows;
+            let n_pen_rows = committed_manifest.penalty_channel.total_rows as usize;
+
+            if let Some(mut tf) = typing_file_opt {
+                tf.flush().unwrap();
+            }
+            if let Some((ttmp, tp)) = &typing_tmp_opt {
+                std::fs::rename(ttmp, tp).unwrap_or_else(|e| {
+                    let _ = std::fs::remove_file(ttmp);
+                    die(&format!("{tp}: {e}"))
+                });
+            }
+            if let Some(mut pf) = pen_tmp_writer {
+                pf.flush().unwrap();
+            }
+            if let Err(e) = publish_shards(&out, &sd_final, &sd) {
+                let _ = std::fs::remove_dir_all(&sd);
+                if let Some((tmp, _)) = &pen_tmp_opt {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                die(&e);
+            }
+            let t_sem = t0.elapsed().as_secs_f64();
+
+            if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
+                k.write_templates(Path::new(p))
+                    .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+            }
+
+            // 3. 준용 전파
+            let mut n_moved = 0u64;
+            if errors.is_empty() {
+                if let Some(edges) = &jy_edges_opt {
                     let jy_cache_path: Option<PathBuf> = o
                         .get("junyong-cache")
                         .map(PathBuf::from)
@@ -2254,67 +2959,99 @@ fn cmd_run(o: Opts) {
                     .unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
                     snap.stats.warn();
                     n_moved = snap.stats.moved;
-                    if let Some(ws) = want_jy_sig {
-                        prev_manifest.cached_junyong =
-                            Some(klaw_rec::segpack::CachedJunyongSnapshot {
-                                edges_sig: ws,
-                                moved: n_moved,
-                                norm_appends: snap.shard_appends,
-                                audit_bytes: if snap.audit_bytes.is_empty() {
-                                    None
-                                } else {
-                                    Some(snap.audit_bytes)
-                                },
-                            });
-                        manifest_dirty = true;
+
+                    if !has_foreign_shared_laws {
+                        let ord_sig_str = ord_deleg.as_ref().map(|d| d.sig.as_str()).unwrap_or("");
+                        let law_map: HashMap<String, &klaw_rec::segpack::ManifestLawEntry> =
+                            committed_manifest
+                                .laws
+                                .iter()
+                                .map(|e| (e.law_id.clone(), e))
+                                .collect();
+                        let exp_map: HashMap<String, &[klaw_rec::rec::ExpRow]> = scanned_items
+                            .iter()
+                            .filter(|it| !it.line_scan.context)
+                            .filter_map(|it| {
+                                it.line_scan
+                                    .pre_ctx
+                                    .as_ref()
+                                    .ok()
+                                    .map(|p| (it.line_scan.law_id.clone(), p.expired_rows()))
+                            })
+                            .collect();
+                        if let Some(ws) = compute_junyong_snapshot_sig(
+                            edges,
+                            style_u8,
+                            &knp_env_sig,
+                            ord_sig_str,
+                            &law_map,
+                            &exp_map,
+                        ) {
+                            committed_manifest.cached_junyong =
+                                Some(klaw_rec::segpack::CachedJunyongSnapshot {
+                                    edges_sig: ws,
+                                    moved: n_moved,
+                                    norm_appends: snap.shard_appends,
+                                    audit_bytes: if snap.audit_bytes.is_empty() {
+                                        None
+                                    } else {
+                                        Some(snap.audit_bytes)
+                                    },
+                                });
+                            let _ = committed_manifest.save_manifest_only(&sem_dir, 3);
+                        }
                     }
-                }
-            } else {
-                if let Err(e) = clear_stale_audit(&out) {
-                    die(&e);
+                } else {
+                    if let Err(e) = clear_stale_audit(&out) {
+                        die(&e);
+                    }
                 }
             }
 
+            // 4. coverage
             if let Some(js) = &jy_edge_stats {
-                if let Some(ro) = rep.as_object_mut() {
+                if let Some(ro) = rep_base.as_object_mut() {
                     ro.insert("junyong_edges".into(), js.clone());
                 }
             }
             if let Some(p) = o.get("coverage") {
-                write_file(p, &pyjson::indent1(&rep));
+                write_file(p, &pyjson::indent1(&rep_base));
             }
 
+            // 5. penalty 산출물 원자적 마무리
             let mut pen = Value::Null;
-            if want_penalty {
-                let n_pen = prev_manifest.penalty_channel.total_rows as usize;
-                if let Some((ptmp, pp)) = &pen_fast_tmp_opt {
-                    std::fs::rename(ptmp, pp).unwrap_or_else(|e| {
-                        let _ = std::fs::remove_file(ptmp);
+            if errors.is_empty() && want_penalty {
+                if let Some((tmp, pp)) = &pen_tmp_opt {
+                    std::fs::rename(tmp, pp).unwrap_or_else(|e| {
+                        let _ = std::fs::remove_file(tmp);
                         die(&format!("{pp}: {e}"))
                     });
                 }
                 if let Some(sp) = o.get("penalty-stats") {
                     write_file(sp, pyjson::std_string(&pen_stats_val).as_bytes());
                 }
-                pen = json!({"rows": n_pen, "stats": pen_stats_val});
-            }
-
-            if manifest_dirty && !shared_sem {
-                if let Err(e) = prev_manifest.save_manifest_only(&sem_dir, 3) {
-                    eprintln!("klaw-sem: 경고: _sem_rec_manifest.bin 메타 갱신 실패: {e}");
+                pen = json!({"rows": n_pen_rows, "stats": pen_stats_val});
+            } else if !errors.is_empty() {
+                if let Some((tmp, _)) = &pen_tmp_opt {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                if let Err(e) = clear_stale_outputs(&o, &["penalty", "penalty-stats"]) {
+                    die(&e);
+                }
+                if let Err(e) = clear_stale_audit(&out) {
+                    die(&e);
                 }
             }
 
-            let n_laws = non_ctx_total as u64;
             let ps = sem::phase_stats();
             let report = json!({
                 "laws": n_laws,
-                "cached": n_laws,
-                "errors": 0,
+                "cached": cached_n,
+                "errors": errors.len(),
                 "typing": n_typing,
                 "junyong_moved": n_moved,
-                "units": rep["units"],
-                "parsed": rep["parsed"],
+                "units": rep_base["units"],
+                "parsed": rep_base["parsed"],
                 "penalty": pen,
                 "sem_seconds": (t_sem * 1000.0).round() / 1000.0,
                 "phase_ms": ps.to_json_ms(),
@@ -2325,30 +3062,40 @@ fn cmd_run(o: Opts) {
                     "sem_file_opens": sem::sem_file_open_count(),
                     "pack_hits": pack_hits_count,
                     "pack_misses": pack_misses_count,
-                    "cow_reused_chunks": 0,
-                    "rebuilt_chunks": 0,
+                    "cow_reused_chunks": pack_cow_chunks,
+                    "rebuilt_chunks": pack_rebuilt_chunks,
                 }
             });
             if let Some(p) = o.get("report") {
                 write_file(p, pyjson::std_string(&report).as_bytes());
             }
             eprintln!("klaw-sem: {}", pyjson::std_string(&report));
+            if !errors.is_empty() {
+                let sample: Vec<String> = errors
+                    .iter()
+                    .take(10)
+                    .map(|(lid, err)| format!("{lid}: {err}"))
+                    .collect();
+                eprintln!(
+                    "klaw-sem: {}개 법령 후처리 실패 (표본 {}건): {}",
+                    errors.len(),
+                    sample.len(),
+                    sample.join("; ")
+                );
+                std::process::exit(1);
+            }
 
-            let sem_manifest_entries: Vec<klaw_sem::manifest::SemManifestEntry> = prev_manifest
-                .laws
-                .iter()
-                .map(|e| klaw_sem::manifest::SemManifestEntry {
-                    law_id: e.law_id.clone(),
-                    sem_sha256: e.sem_sha256_hex.clone(),
-                    rows: e.sem_rows,
-                    byte_len: e.sem_byte_len,
-                })
-                .collect();
+            if sem_manifest_entries.len() as u64 != n_laws {
+                die(&format!(
+                    "sem manifest 건수 불일치: entries={} != n_laws={n_laws} (INV-02)",
+                    sem_manifest_entries.len()
+                ));
+            }
             if shared_sem {
                 eprintln!(
-                    "klaw-sem: 경고: 공용 심볼릭 링크 sem 디렉터리({}) 감지 — 부분 덮어쓰기 방지를 위해 sem/_manifest.jsonl 방출을 건너뜁니다",
-                    sem_dir.display()
-                );
+                "klaw-sem: 경고: 공용 심볼릭 링크 sem 디렉터리({}) 감지 — 부분 덮어쓰기 방지를 위해 sem/_manifest.jsonl 방출을 건너뜁니다",
+                sem_dir.display()
+            );
             } else {
                 match klaw_sem::manifest::sem_dir_matches_entries(&sem_dir, &sem_manifest_entries) {
                     Ok(true) => {
@@ -2362,15 +3109,15 @@ fn cmd_run(o: Opts) {
                         let stale = sem_dir.join(klaw_sem::manifest::SEM_MANIFEST_FILE);
                         let _ = std::fs::remove_file(&stale);
                         eprintln!(
-                            "klaw-sem: 경고: 부분 입력 실행 감지(디스크 sem/*.jsonl 집합과 실행 {}건 불일치) — 낡은 sem/_manifest.jsonl 을 제거하고 건너뜁니다",
-                            n_laws
-                        );
+                        "klaw-sem: 경고: 부분 입력 실행 감지(디스크 sem/*.jsonl 집합과 실행 {}건 불일치) — 낡은 sem/_manifest.jsonl 을 제거하고 건너뜁니다",
+                        n_laws
+                    );
                     }
                     Err(e) => die(&format!("sem manifest 디렉터리 대조 실패: {e}")),
                 }
             }
-
-            let shard_manifest_entries: Vec<klaw_sem::manifest::ShardManifestEntry> = written_shards
+            let shard_manifest_entries: Vec<klaw_sem::manifest::ShardManifestEntry> = commit_out
+                .written_shards
                 .into_iter()
                 .map(|(shard_file, sha256, rows, byte_len)| {
                     klaw_sem::manifest::ShardManifestEntry {
@@ -2399,742 +3146,6 @@ fn cmd_run(o: Opts) {
                 die(&e);
             }
             return;
-        }
-
-        // 부분 적중(CoW / 재구축) 또는 콜드 빌드 경로:
-        // 미스(`todo_item_indices`) 법령만 열린 `laws_file` 핸들에서 읽어 `sem::worker` 로 병렬 분석한다.
-        let _unit_cas_batch = sem::begin_unit_cas_batch(&sem_dir);
-        let env = Env {
-            sem_dir: &sem_dir,
-            version: &version,
-            style,
-            chains: Some(&chains),
-            knp: knp.as_ref(),
-            ord_deleg: ord_deleg.as_ref(),
-            rec: None,
-            // 세그먼트 Pack 은 항상 `penalty` 슬라이스를 함께 보관해 차후 `--penalty` 추가 실행에서도
-            // `sem/*.jsonl` 사후 재열람이 0회가 되도록 워커 시점에 선계산한다 (#36).
-            compute_penalty: true,
-        };
-        let gpu_active = ksem_front::gpu_mode_active();
-        let mut todo_results: HashMap<
-            usize,
-            (
-                sem::WorkOut,
-                Result<Vec<klaw_rec::rec::ExpRow>, String>,
-                Option<Value>,
-            ),
-        > = HashMap::with_capacity(todo_item_indices.len());
-
-        let batches = batches_by_bytes(&todo_item_indices, run_batch, RUN_BATCH_BYTES, |&ii| {
-            scanned_items[ii].byte_len
-        });
-        for batch_indices in batches {
-            let mut batch_laws: Vec<(usize, Value)> = Vec::with_capacity(batch_indices.len());
-            for &ii in batch_indices {
-                let it = &mut scanned_items[ii];
-                let v = match it.parsed_law.take() {
-                    Some(v) => v,
-                    None => read_law_slice_from_open_file(
-                        &laws_file,
-                        &laws_path,
-                        it.byte_offset,
-                        it.byte_len,
-                    )
-                    .unwrap_or_else(|e| die(&e)),
-                };
-                batch_laws.push((ii, v));
-            }
-            if gpu_active {
-                let mut texts = Vec::new();
-                let mut items_u = Vec::new();
-                for (_, l) in &batch_laws {
-                    let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    if !sem_dir.join(format!("{lid}.jsonl")).exists() {
-                        collect_cleaned_units_for_gpu(l, &mut texts, &mut items_u);
-                    }
-                }
-                if !texts.is_empty() || !items_u.is_empty() {
-                    let _ = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items_u);
-                }
-            }
-            let mut outs: Vec<(
-                usize,
-                (sem::WorkOut, Option<sem::StagedSem>),
-                Result<Vec<klaw_rec::rec::ExpRow>, String>,
-                Option<Value>,
-            )> = batch_laws
-                .into_par_iter()
-                .map(|(ii, l)| {
-                    let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    let w = sem::worker_staged(&l, &env);
-                    let exp_res = if need_dst.contains(&lid) {
-                        klaw_rec::rec::parse_expired(l.get("expired"))
-                    } else {
-                        Ok(Vec::new())
-                    };
-                    let src_opt = if need_src.contains(&lid) {
-                        Some(l)
-                    } else {
-                        None
-                    };
-                    (ii, w, exp_res, src_opt)
-                })
-                .collect();
-            // 배치의 새 `sem/*.jsonl` 을 한 번에 디스크에 확정한 뒤 최종 이름으로 바꾼다.
-            let staged = outs
-                .iter_mut()
-                .filter_map(|(_, (w, st), _, _)| st.take().map(|s| (w, s)))
-                .collect();
-            sem::commit_staged(staged);
-            for (ii, (w, _), exp_res, src_opt) in outs {
-                todo_results.insert(ii, (w, exp_res, src_opt));
-            }
-        }
-        ksem_front::shutdown_gpu_worker();
-
-        // 히트 법령들의 통계 블롭(`stats_channel`)만 한 번에 로드한다.
-        let wanted_hit_old: HashSet<u32> = item_plans
-            .iter()
-            .filter_map(|p| match p {
-                ItemPlan::PackHit { old_order_idx, .. } => Some(*old_order_idx),
-                _ => None,
-            })
-            .collect();
-        let hit_stats_blobs = match &prev_pair {
-            Some((m, pack_p)) if !wanted_hit_old.is_empty() => {
-                match klaw_rec::segpack::load_hit_stats_blobs(
-                    pack_p,
-                    &m.stats_channel,
-                    &wanted_hit_old,
-                ) {
-                    Ok(b) => b,
-                    Err(e) if segpack_attempt == 0 => {
-                        eprintln!(
-                            "klaw-sem: 경고: 부분 히트 stats_channel 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
-                        );
-                        if !shared_sem {
-                            klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
-                        }
-                        continue;
-                    }
-                    Err(e) => die(&format!("segpack hit stats load: {e}")),
-                }
-            }
-            _ => HashMap::new(),
-        };
-
-        // 입력 법령 순서(`scanned_items` 순서) 그대로 통계(`Total`, `penalty_stats`), 오류, 준용 입력, 병합 계획(`merge_plan`)을 조립한다.
-        let mut total = Total::default();
-        let mut pen_counter = Counter::default();
-        let mut errors: IndexMap<String, String> = IndexMap::new();
-        let mut src_laws: HashMap<String, Value> = HashMap::new();
-        let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
-        let mut merge_plan: Vec<klaw_rec::segpack::LawMergeSource> =
-            Vec::with_capacity(non_ctx_total);
-        let mut sem_manifest_entries: Vec<klaw_sem::manifest::SemManifestEntry> =
-            Vec::with_capacity(non_ctx_total);
-        let mut n_laws: u64 = 0;
-        let mut cached_n: u64 = 0;
-        let mut dirty_in_plan: usize = 0;
-
-        for (ii, plan_item) in item_plans.into_iter().enumerate() {
-            let lid = scanned_items[ii].line_scan.law_id.clone();
-            match plan_item {
-                ItemPlan::ContextOk => {}
-                ItemPlan::ContextOrdErr(msg) => {
-                    errors.insert(lid, msg);
-                }
-                ItemPlan::NonCtxOrdErr(msg) => {
-                    n_laws += 1;
-                    errors.insert(lid, msg);
-                }
-                ItemPlan::PackHit {
-                    old_order_idx,
-                    updated_entry,
-                } => {
-                    n_laws += 1;
-                    cached_n += 1;
-                    if need_dst.contains(&lid) {
-                        if let Ok(pctx) = &scanned_items[ii].line_scan.pre_ctx {
-                            if !pctx.expired_rows().is_empty() {
-                                dst_expired.insert(lid.clone(), pctx.expired_rows().to_vec());
-                            }
-                        }
-                    }
-                    if need_src.contains(&lid) {
-                        let it = &mut scanned_items[ii];
-                        let v = match it.parsed_law.take() {
-                            Some(v) => v,
-                            None => read_law_slice_from_open_file(
-                                &laws_file,
-                                &laws_path,
-                                it.byte_offset,
-                                it.byte_len,
-                            )
-                            .unwrap_or_else(|e| die(&e)),
-                        };
-                        src_laws.insert(lid.clone(), v);
-                    }
-                    let Some(blob) = hit_stats_blobs.get(&old_order_idx) else {
-                        if segpack_attempt == 0 {
-                            eprintln!(
-                                "klaw-sem: 경고: 히트 법령({lid}, old_idx={old_order_idx}) 통계 슬라이스 누락 감지 — 손상된 Pack 을 폐기하고 재구축합니다"
-                            );
-                            if !shared_sem {
-                                klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
-                            }
-                            continue 'segpack_retry;
-                        }
-                        die(&format!(
-                            "segpack hit stats blob missing for {lid} (old_idx={old_order_idx})"
-                        ));
-                    };
-                    if let Err(e) = absorb_stats_blob_into_totals(blob, &mut total, &mut pen_counter) {
-                        if segpack_attempt == 0 {
-                            eprintln!(
-                                "klaw-sem: 경고: 히트 법령({lid}) 통계 블롭 역직렬화 손상 감지 — 손상된 Pack 을 폐기하고 재구축합니다: {e}"
-                            );
-                            if !shared_sem {
-                                klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
-                            }
-                            continue 'segpack_retry;
-                        }
-                        die(&e);
-                    }
-                    sem_manifest_entries.push(klaw_sem::manifest::SemManifestEntry {
-                        law_id: updated_entry.law_id.clone(),
-                        sem_sha256: updated_entry.sem_sha256_hex.clone(),
-                        rows: updated_entry.sem_rows,
-                        byte_len: updated_entry.sem_byte_len,
-                    });
-                    merge_plan.push(klaw_rec::segpack::LawMergeSource::Hit {
-                        old_order_idx,
-                        updated_entry,
-                    });
-                }
-                ItemPlan::Todo { ctx_sig_bytes } => {
-                    n_laws += 1;
-                    let (w, exp_res, src_opt) = todo_results.remove(&ii).expect("todo result");
-                    match exp_res {
-                        Ok(v) => {
-                            if !v.is_empty() {
-                                dst_expired.insert(lid.clone(), v);
-                            }
-                        }
-                        Err(e) => {
-                            legacy_drops.push(lid.clone());
-                            errors.insert(lid, e);
-                            continue;
-                        }
-                    }
-                    if let Some(sl) = src_opt {
-                        src_laws.insert(lid.clone(), sl);
-                    }
-                    if let Some(e) = w.err {
-                        legacy_drops.push(lid.clone());
-                        errors.insert(lid, e);
-                        continue;
-                    }
-                    cached_n += w.cached as u64;
-                    let Some(sm) = w.sem_meta else {
-                        legacy_drops.push(lid.clone());
-                        errors.insert(
-                            lid,
-                            "sem_meta 누락: 매니페스트 무결성 위반 (INV-02/05)".to_string(),
-                        );
-                        continue;
-                    };
-                    let Some(sem_stamp) = w.sem_stamp else {
-                        legacy_drops.push(lid.clone());
-                        errors.insert(
-                            lid,
-                            "sem 파일 스탬프 누락: 매니페스트 무결성 위반 (INV-05)".to_string(),
-                        );
-                        continue;
-                    };
-                    let st_val = w.st.expect("successful WorkOut has st");
-                    let st_json_bytes = serde_json::to_vec(&st_val).expect("st json");
-                    let mut exp_arr = [0i64; 5];
-                    for (idx_e, (_, cnt)) in w.expired.iter().enumerate() {
-                        exp_arr[idx_e] = *cnt;
-                    }
-
-                    let (pen_rows, pen_c) = w
-                        .penalty
-                        .unwrap_or_else(|| (Vec::new(), Counter::default()));
-                    let mut penalty_bytes = Vec::new();
-                    let penalty_rows = pen_rows.len() as u32;
-                    for pr in &pen_rows {
-                        penalty_bytes.extend_from_slice(&pyjson::line(pr, Style::Std));
-                    }
-                    let penalty_counter_pairs: Vec<(Vec<u8>, i64)> = pen_c
-                        .m
-                        .values()
-                        .map(|(k, v)| (serde_json::to_vec(k).expect("pen counter key"), *v))
-                        .collect();
-
-                    let stats_blob = klaw_rec::segpack::LawStatsBlob {
-                        st_json_bytes,
-                        expired_counts: exp_arr,
-                        penalty_counter_pairs,
-                    };
-                    absorb_stats_blob_into_totals(&stats_blob, &mut total, &mut pen_counter)
-                        .unwrap_or_else(|e| die(&e));
-
-                    // 법령별 샤드 줄을 256개 버킷으로 묶되 각 버킷 내부 행 순서(norms -> qtys -> defs -> dls)는 100% 보존한다.
-                    let mut by_bucket: std::collections::BTreeMap<usize, (Vec<u8>, u32)> =
-                        std::collections::BTreeMap::new();
-                    for (kind, n, b) in w.shard_lines {
-                        let b_idx = klaw_rec::segpack::shard_bucket_index(kind, n)
-                            .expect("valid shard bucket");
-                        let rows_in_b = b.iter().filter(|&&c| c == b'\n').count() as u32;
-                        let slot = by_bucket.entry(b_idx).or_insert_with(|| (Vec::new(), 0));
-                        slot.0.extend_from_slice(&b);
-                        slot.1 += rows_in_b;
-                    }
-                    let shard_slices: Vec<(usize, Vec<u8>, u32)> = by_bucket
-                        .into_iter()
-                        .filter(|(_, (bytes, _))| !bytes.is_empty())
-                        .map(|(b_idx, (bytes, rows))| (b_idx, bytes, rows))
-                        .collect();
-
-                    let mut typing_bytes = Vec::new();
-                    let typing_rows = w.typing.len() as u32;
-                    for t in &w.typing {
-                        typing_bytes.extend_from_slice(&pyjson::line(t, Style::Std));
-                    }
-
-                    let is_vol = scanned_items[ii].line_scan.volatile;
-                    let mut entry = klaw_rec::segpack::ManifestLawEntry {
-                        law_id: lid.clone(),
-                        law_sha256_sig: scanned_items[ii].line_scan.law_sha256_sig.clone(),
-                        ctx_sig_bytes: ctx_sig_bytes.unwrap_or_default(),
-                        law_input_sig: if is_vol {
-                            VOLATILE_NEVER_HIT_SIG.to_string()
-                        } else {
-                            scanned_items[ii].line_scan.law_input_sig.clone()
-                        },
-                        knp_sig: w.knp_sig,
-                        sem_sha256_hex: sm.sem_sha256.clone(),
-                        sem_rows: sm.rows,
-                        sem_byte_len: sm.byte_len,
-                        sem_stamp,
-                        shard_presence_bitmap: [0u64; 4],
-                        has_typing_slice: !typing_bytes.is_empty(),
-                        has_penalty_slice: !penalty_bytes.is_empty(),
-                    };
-                    for &(b_idx, ref bytes, _) in &shard_slices {
-                        if !bytes.is_empty() {
-                            entry.set_shard_present(b_idx);
-                        }
-                    }
-                    sem_manifest_entries.push(sm);
-                    dirty_in_plan += 1;
-                    merge_plan.push(klaw_rec::segpack::LawMergeSource::Fresh(Box::new(
-                        klaw_rec::segpack::FreshLawPackData {
-                            entry,
-                            shard_slices,
-                            typing_bytes,
-                            typing_rows,
-                            penalty_bytes,
-                            penalty_rows,
-                            stats_blob,
-                        },
-                    )));
-                }
-            }
-        }
-        for (lid, msg) in &ord_err_map {
-            errors.entry(lid.clone()).or_insert_with(|| msg.clone());
-        }
-        cleanup_legacy_rec_entries(&sem_dir, ver_p, &legacy_drops);
-
-        let mut rep_base =
-            coverage(&total, &errors, &version, knp.is_some()).unwrap_or_else(|e| die(&e));
-        let pen_stats_val = Value::Object(
-            pen_counter
-                .m
-                .values()
-                .map(|(k, v)| (klaw_sem::total::key_str(k), json!(v)))
-                .collect(),
-        );
-        let cached_cov_bytes = if errors.is_empty() {
-            Some(serde_json::to_vec(&rep_base).expect("cov base json"))
-        } else {
-            None
-        };
-        let cached_pen_bytes = if errors.is_empty() {
-            Some(serde_json::to_vec(&pen_stats_val).expect("pen stats json"))
-        } else {
-            None
-        };
-
-        let typing_tmp_opt: Option<(PathBuf, String)> = o
-            .get("typing")
-            .map(|p| (PathBuf::from(format!("{p}.tmp-{}", std::process::id())), p.clone()));
-        let mut typing_file_opt: Option<BufWriter<File>> =
-            typing_tmp_opt.as_ref().map(|(tmp, _)| {
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(tmp)
-                    .unwrap_or_else(|e| die(&format!("{}: {e}", tmp.display())));
-                BufWriter::new(f)
-            });
-        let pen_tmp_opt: Option<(PathBuf, String)> = if errors.is_empty() {
-            o.get("penalty").map(|pp| {
-                (
-                    PathBuf::from(format!("{pp}.tmp-{}", std::process::id())),
-                    pp.clone(),
-                )
-            })
-        } else {
-            None
-        };
-        let mut pen_tmp_writer: Option<BufWriter<File>> =
-            pen_tmp_opt.as_ref().map(|(tmp, _)| {
-                let f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(tmp)
-                    .unwrap_or_else(|e| die(&format!("{}: {e}", tmp.display())));
-                BufWriter::new(f)
-            });
-
-        // 변경 법령 비율이 10% 미만(`0 < dirty * 10 < total`)일 때 스트리밍 CoW 청크 병합 활성화 (#36 AC 2).
-        // `global_compat == false` 또는 히트 법령이 0건일 때는 워커가 `#54` 규칙 재바인딩으로 기존 Pack 을
-        // 축출했을 수 있으므로 `old_state` 를 열지 않고 즉시 클린 Pack 으로 커밋한다.
-        let allow_cow = global_compat
-            && pack_hits_count > 0
-            && prev_pair.is_some()
-            && dirty_in_plan > 0
-            && dirty_in_plan * 10 < merge_plan.len();
-        let old_state_ref = if global_compat && pack_hits_count > 0 {
-            prev_pair.as_ref().map(|(m, p)| (m, p.as_path()))
-        } else {
-            None
-        };
-
-        // 공용 심볼릭 링크 `out/sem` 에서 기존 매니페스트에 이번 실행 밖의 타 빌드 법령이 있는 경우에만
-        // 임시 디렉터리에 Pack 을 커밋해 공용 캐시 덮어쓰기를 방지한다 (#911).
-        let has_foreign_shared_laws = shared_sem
-            && prev_pair.as_ref().is_some_and(|(m, _)| {
-                m.laws
-                    .iter()
-                    .any(|e| !all_non_ctx_ids.contains(&e.law_id))
-            });
-        let pack_commit_dir = if has_foreign_shared_laws {
-            let scratch = out.join(format!(".segpack.shared.tmp.{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&scratch);
-            std::fs::create_dir_all(&scratch)
-                .unwrap_or_else(|e| die(&format!("{}: {e}", scratch.display())));
-            scratch
-        } else {
-            sem_dir.clone()
-        };
-
-        let commit_out = match klaw_rec::segpack::commit_manifest_and_pack(
-            klaw_rec::segpack::CommitPackInputs {
-                sem_dir: &pack_commit_dir,
-                code_build_sig: junyong::JUNYONG_CODE_HASH.to_string(),
-                sem_version: &version,
-                rec_ver_sig,
-                json_style: style_u8,
-                np_enabled: knp.is_some(),
-                knp_env_sig: knp_env_sig.clone(),
-                extra_ord_deleg_sig: extra_ord_deleg_sig.clone(),
-                line_scan_cache: new_line_scan_cache,
-                plan: &merge_plan,
-                old_state: old_state_ref,
-                allow_cow,
-                opts: klaw_rec::segpack::PackBuildOptions::default(),
-                shards_out_dir: Some(&sd),
-                typing_sink: typing_file_opt
-                    .as_mut()
-                    .map(|w| w as &mut dyn std::io::Write),
-                penalty_sink: pen_tmp_writer
-                    .as_mut()
-                    .map(|w| w as &mut dyn std::io::Write),
-                cached_coverage_base_json: cached_cov_bytes,
-                cached_penalty_stats_json: cached_pen_bytes,
-                cached_junyong: None,
-            },
-        ) {
-            Ok(co) => co,
-            Err(e) => {
-                drop(typing_file_opt);
-                drop(pen_tmp_writer);
-                if let Some((ttmp, _)) = &typing_tmp_opt {
-                    let _ = std::fs::remove_file(ttmp);
-                }
-                if let Some((tmp, _)) = &pen_tmp_opt {
-                    let _ = std::fs::remove_file(tmp);
-                }
-                if has_foreign_shared_laws {
-                    let _ = std::fs::remove_dir_all(&pack_commit_dir);
-                }
-                if segpack_attempt == 0 && old_state_ref.is_some() {
-                    eprintln!(
-                        "klaw-sem: 경고: 병합 중 기존 Pack 손상 감지 — 손상된 Pack 을 폐기하고 클린 재구축합니다: {e}"
-                    );
-                    if !shared_sem {
-                        klaw_rec::segpack::purge_corrupt_pack_pair(&sem_dir);
-                    }
-                    continue;
-                }
-                die(&format!("segpack commit: {e}"))
-            }
-        };
-        if has_foreign_shared_laws {
-            let _ = std::fs::remove_dir_all(&pack_commit_dir);
-        }
-
-        let pack_cow_chunks = commit_out.stats.cow_reused_chunks;
-        let pack_rebuilt_chunks = commit_out.stats.rebuilt_chunks;
-        let mut committed_manifest = commit_out.manifest;
-        let n_typing = committed_manifest.typing_channel.total_rows;
-        let n_pen_rows = committed_manifest.penalty_channel.total_rows as usize;
-
-        if let Some(mut tf) = typing_file_opt {
-            tf.flush().unwrap();
-        }
-        if let Some((ttmp, tp)) = &typing_tmp_opt {
-            std::fs::rename(ttmp, tp).unwrap_or_else(|e| {
-                let _ = std::fs::remove_file(ttmp);
-                die(&format!("{tp}: {e}"))
-            });
-        }
-        if let Some(mut pf) = pen_tmp_writer {
-            pf.flush().unwrap();
-        }
-        if let Err(e) = publish_shards(&out, &sd_final, &sd) {
-            let _ = std::fs::remove_dir_all(&sd);
-            if let Some((tmp, _)) = &pen_tmp_opt {
-                let _ = std::fs::remove_file(tmp);
-            }
-            die(&e);
-        }
-        let t_sem = t0.elapsed().as_secs_f64();
-
-        if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
-            k.write_templates(Path::new(p))
-                .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
-        }
-
-        // 3. 준용 전파
-        let mut n_moved = 0u64;
-        if errors.is_empty() {
-            if let Some(edges) = &jy_edges_opt {
-                let jy_cache_path: Option<PathBuf> = o
-                    .get("junyong-cache")
-                    .map(PathBuf::from)
-                    .or_else(|| Some(sem_dir.join("_junyong")));
-                let jenv = junyong::JunyongEnv {
-                    out: &out,
-                    style,
-                    chains: Some(&chains),
-                    ord_deleg: ord_deleg.as_ref(),
-                    knp: knp.as_ref(),
-                    cache_dir: jy_cache_path.as_deref(),
-                    knp_sig: &knp_env_sig,
-                };
-                let snap = junyong::propagate_reported_with_snapshot(
-                    edges,
-                    &src_laws,
-                    &dst_expired,
-                    &jenv,
-                )
-                .unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
-                snap.stats.warn();
-                n_moved = snap.stats.moved;
-
-                if !has_foreign_shared_laws {
-                    let ord_sig_str = ord_deleg.as_ref().map(|d| d.sig.as_str()).unwrap_or("");
-                    let law_map: HashMap<String, &klaw_rec::segpack::ManifestLawEntry> =
-                        committed_manifest
-                            .laws
-                            .iter()
-                            .map(|e| (e.law_id.clone(), e))
-                            .collect();
-                    let exp_map: HashMap<String, &[klaw_rec::rec::ExpRow]> = scanned_items
-                        .iter()
-                        .filter(|it| !it.line_scan.context)
-                        .filter_map(|it| {
-                            it.line_scan
-                                .pre_ctx
-                                .as_ref()
-                                .ok()
-                                .map(|p| (it.line_scan.law_id.clone(), p.expired_rows()))
-                        })
-                        .collect();
-                    if let Some(ws) = compute_junyong_snapshot_sig(
-                        edges,
-                        style_u8,
-                        &knp_env_sig,
-                        ord_sig_str,
-                        &law_map,
-                        &exp_map,
-                    ) {
-                        committed_manifest.cached_junyong =
-                            Some(klaw_rec::segpack::CachedJunyongSnapshot {
-                                edges_sig: ws,
-                                moved: n_moved,
-                                norm_appends: snap.shard_appends,
-                                audit_bytes: if snap.audit_bytes.is_empty() {
-                                    None
-                                } else {
-                                    Some(snap.audit_bytes)
-                                },
-                            });
-                        let _ = committed_manifest.save_manifest_only(&sem_dir, 3);
-                    }
-                }
-            } else {
-                if let Err(e) = clear_stale_audit(&out) {
-                    die(&e);
-                }
-            }
-        }
-
-        // 4. coverage
-        if let Some(js) = &jy_edge_stats {
-            if let Some(ro) = rep_base.as_object_mut() {
-                ro.insert("junyong_edges".into(), js.clone());
-            }
-        }
-        if let Some(p) = o.get("coverage") {
-            write_file(p, &pyjson::indent1(&rep_base));
-        }
-
-        // 5. penalty 산출물 원자적 마무리
-        let mut pen = Value::Null;
-        if errors.is_empty() && want_penalty {
-            if let Some((tmp, pp)) = &pen_tmp_opt {
-                std::fs::rename(tmp, pp).unwrap_or_else(|e| {
-                    let _ = std::fs::remove_file(tmp);
-                    die(&format!("{pp}: {e}"))
-                });
-            }
-            if let Some(sp) = o.get("penalty-stats") {
-                write_file(sp, pyjson::std_string(&pen_stats_val).as_bytes());
-            }
-            pen = json!({"rows": n_pen_rows, "stats": pen_stats_val});
-        } else if !errors.is_empty() {
-            if let Some((tmp, _)) = &pen_tmp_opt {
-                let _ = std::fs::remove_file(tmp);
-            }
-            if let Err(e) = clear_stale_outputs(&o, &["penalty", "penalty-stats"]) {
-                die(&e);
-            }
-            if let Err(e) = clear_stale_audit(&out) {
-                die(&e);
-            }
-        }
-
-        let ps = sem::phase_stats();
-        let report = json!({
-            "laws": n_laws,
-            "cached": cached_n,
-            "errors": errors.len(),
-            "typing": n_typing,
-            "junyong_moved": n_moved,
-            "units": rep_base["units"],
-            "parsed": rep_base["parsed"],
-            "penalty": pen,
-            "sem_seconds": (t_sem * 1000.0).round() / 1000.0,
-            "phase_ms": ps.to_json_ms(),
-            "norm_sent_cache": {"hits": ps.norm_cache_hits, "misses": ps.norm_cache_misses},
-            "gpu": ksem_front::gpu_earley_stats_json(),
-            "io": {
-                "laws_file_opens": sem::laws_file_open_count(),
-                "sem_file_opens": sem::sem_file_open_count(),
-                "pack_hits": pack_hits_count,
-                "pack_misses": pack_misses_count,
-                "cow_reused_chunks": pack_cow_chunks,
-                "rebuilt_chunks": pack_rebuilt_chunks,
-            }
-        });
-        if let Some(p) = o.get("report") {
-            write_file(p, pyjson::std_string(&report).as_bytes());
-        }
-        eprintln!("klaw-sem: {}", pyjson::std_string(&report));
-        if !errors.is_empty() {
-            let sample: Vec<String> = errors
-                .iter()
-                .take(10)
-                .map(|(lid, err)| format!("{lid}: {err}"))
-                .collect();
-            eprintln!(
-                "klaw-sem: {}개 법령 후처리 실패 (표본 {}건): {}",
-                errors.len(),
-                sample.len(),
-                sample.join("; ")
-            );
-            std::process::exit(1);
-        }
-
-        if sem_manifest_entries.len() as u64 != n_laws {
-            die(&format!(
-                "sem manifest 건수 불일치: entries={} != n_laws={n_laws} (INV-02)",
-                sem_manifest_entries.len()
-            ));
-        }
-        if shared_sem {
-            eprintln!(
-                "klaw-sem: 경고: 공용 심볼릭 링크 sem 디렉터리({}) 감지 — 부분 덮어쓰기 방지를 위해 sem/_manifest.jsonl 방출을 건너뜁니다",
-                sem_dir.display()
-            );
-        } else {
-            match klaw_sem::manifest::sem_dir_matches_entries(&sem_dir, &sem_manifest_entries) {
-                Ok(true) => {
-                    if let Err(e) =
-                        klaw_sem::manifest::write_sem_manifest(&sem_dir, sem_manifest_entries)
-                    {
-                        die(&format!("sem manifest: {e}"));
-                    }
-                }
-                Ok(false) => {
-                    let stale = sem_dir.join(klaw_sem::manifest::SEM_MANIFEST_FILE);
-                    let _ = std::fs::remove_file(&stale);
-                    eprintln!(
-                        "klaw-sem: 경고: 부분 입력 실행 감지(디스크 sem/*.jsonl 집합과 실행 {}건 불일치) — 낡은 sem/_manifest.jsonl 을 제거하고 건너뜁니다",
-                        n_laws
-                    );
-                }
-                Err(e) => die(&format!("sem manifest 디렉터리 대조 실패: {e}")),
-            }
-        }
-        let shard_manifest_entries: Vec<klaw_sem::manifest::ShardManifestEntry> = commit_out
-            .written_shards
-            .into_iter()
-            .map(|(shard_file, sha256, rows, byte_len)| {
-                klaw_sem::manifest::ShardManifestEntry {
-                    shard_file,
-                    sha256,
-                    rows,
-                    byte_len,
-                }
-            })
-            .collect();
-        let final_shard_files: usize = if n_moved > 0 {
-            match klaw_sem::manifest::build_shards_manifest_from_dir(&sd_final) {
-                Ok((_, entries)) => entries.len(),
-                Err(e) => die(&format!("shards manifest: {e}")),
-            }
-        } else {
-            let cnt = shard_manifest_entries.len();
-            if let Err(e) =
-                klaw_sem::manifest::write_shards_manifest(&sd_final, shard_manifest_entries)
-            {
-                die(&format!("shards manifest: {e}"));
-            }
-            cnt
-        };
-        if let Err(e) = write_shards_complete(&sd_final, n_laws, final_shard_files) {
-            die(&e);
-        }
-        return;
         }
     }
 

@@ -21,9 +21,9 @@
 
 use klaw_resolve::{
     annex_scan, load_resolve_cache_entry, load_resolve_head_cache, resolve_cache_entry_path,
-    resolve_cache_version_dir,
-    resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic, write_annex, write_deleg,
-    write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law, LawHead,
+    resolve_cache_version_dir, resolve_one, resolve_one_tracked, store_resolve_head_cache_atomic,
+    write_annex, write_deleg, write_ref, write_resolve_cache_atomic, CachedResolveLaw, Ctx, Law,
+    LawHead,
 };
 use rayon::prelude::*;
 use serde::de::{DeserializeOwned, Deserializer, Visitor};
@@ -469,7 +469,14 @@ struct OutFile {
 
 impl OutFile {
     fn stale(target: PathBuf) -> OutFile {
-        OutFile { target, tmp: PathBuf::new(), backup: None, w: None, committed: false, remove_only: true }
+        OutFile {
+            target,
+            tmp: PathBuf::new(),
+            backup: None,
+            w: None,
+            committed: false,
+            remove_only: true,
+        }
     }
 
     fn create(dir: &Path, name: &str) -> Result<OutFile, Failure> {
@@ -917,9 +924,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                 .map(|r| {
                     let wrapped = shapes[r.file].unwrap_or(false);
                     if let Some(bdir) = bdir_pass1 {
-                        if let Some(cached_head) =
-                            load_resolve_head_cache(bdir, wrapped, &r.text)
-                        {
+                        if let Some(cached_head) = load_resolve_head_cache(bdir, wrapped, &r.text) {
                             return Ok((Some(cached_head), true));
                         }
                     }
@@ -1006,8 +1011,9 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
                         // 캐시 키는 파일별 꼴(wrapped)·별표 여부·원문 줄이다. 증인이 현재 문맥에서
                         // 유효할 때만 복원한다. 범위 증인은 `Ctx::range_labels` 를 거치므로
                         // ambiguous id 의 공통 조 규칙(#762)이 바뀌면 옛 항목은 스스로 무효화된다.
-                        let cpath = bdir_ref
-                            .map(|bdir| resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text));
+                        let cpath = bdir_ref.map(|bdir| {
+                            resolve_cache_entry_path(bdir, wrapped, opts.annex, &r.text)
+                        });
                         if let Some(cpath) = &cpath {
                             // 봉투(`KLWRL01\0`) 검증·손상 격리 퇴거는 `load_resolve_cache_entry` 가
                             // 잠금+신원 대조로 수행한다 (`#62` nb-3, `#66` PR-1b). 증인이 현재
@@ -1154,7 +1160,10 @@ fn probe() -> Result<(), Failure> {
         let line = line.map_err(|e| fail(format!("{}번째 줄: {}", k + 1, e)))?;
         if line.trim().is_empty() {
             // #861: 빈 줄을 조용히 건너뛰면 입력·출력 줄 대응이 어긋난다. JSON 문자열이 아닌 줄로 알린다.
-            return Err(fail(format!("{}번째 줄: 빈 줄입니다(JSON 문자열이어야 합니다)", k + 1)));
+            return Err(fail(format!(
+                "{}번째 줄: 빈 줄입니다(JSON 문자열이어야 합니다)",
+                k + 1
+            )));
         }
         let s: String = serde_json::from_str(&line)
             .map_err(|e| fail(format!("{}번째 줄: JSON 문자열이 아닙니다: {}", k + 1, e)))?;
@@ -1660,7 +1669,8 @@ mod tests {
     #[test]
     fn stale_annex_slot_is_removed_on_success_and_restored_when_commit_fails() {
         // #861: `--annex` 없이 다시 돌 때 옛 annex.jsonl 은 다른 산출물과 같은 백업·되돌리기로 치운다.
-        let dir = std::env::temp_dir().join(format!("klaw_resolve_861_stale_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_resolve_861_stale_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("refs.jsonl"), "옛 refs\n").unwrap();
@@ -1681,8 +1691,15 @@ mod tests {
         std::fs::remove_file(&files[1].tmp).unwrap();
         let e = commit_all(&mut files).unwrap_err();
         assert!(e.msg.contains("되돌렸습니다"), "{}", e.msg);
-        assert_eq!(std::fs::read_to_string(dir.join("annex.jsonl")).unwrap(), "옛 annex\n", "실패하면 옛 annex 가 살아나야 한다");
-        assert_eq!(std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(), "옛 refs\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("annex.jsonl")).unwrap(),
+            "옛 annex\n",
+            "실패하면 옛 annex 가 살아나야 한다"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
+            "옛 refs\n"
+        );
         drop(files);
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1690,18 +1707,34 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
             .collect();
-        assert!(leftovers.is_empty(), "임시·백업 파일이 남았다: {:?}", leftovers);
+        assert!(
+            leftovers.is_empty(),
+            "임시·백업 파일이 남았다: {:?}",
+            leftovers
+        );
 
         // 성공: refs 는 새것으로 바뀌고 옛 annex 는 사라지며 백업도 남지 않는다.
-        let mut files = vec![OutFile::create(&dir, "refs.jsonl").unwrap(), OutFile::stale(dir.join("annex.jsonl"))];
+        let mut files = vec![
+            OutFile::create(&dir, "refs.jsonl").unwrap(),
+            OutFile::stale(dir.join("annex.jsonl")),
+        ];
         files[0].write(b"new refs\n").unwrap();
         for f in files.iter_mut() {
             f.finish().unwrap();
         }
         commit_all(&mut files).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(), "new refs\n");
-        assert!(!dir.join("annex.jsonl").exists(), "옛 annex.jsonl 이 남았다");
-        assert_eq!(std::fs::read_to_string(dir.join("deleg.jsonl")).unwrap(), "옛 deleg\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
+            "new refs\n"
+        );
+        assert!(
+            !dir.join("annex.jsonl").exists(),
+            "옛 annex.jsonl 이 남았다"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("deleg.jsonl")).unwrap(),
+            "옛 deleg\n"
+        );
         drop(files);
         let leftovers: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1709,7 +1742,11 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
             .collect();
-        assert!(leftovers.is_empty(), "임시·백업 파일이 남았다: {:?}", leftovers);
+        assert!(
+            leftovers.is_empty(),
+            "임시·백업 파일이 남았다: {:?}",
+            leftovers
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1805,9 +1842,15 @@ mod tests {
         let st_neg = run_stats(&laws_neg, &out_neg_inc, Some(&cache_dir));
         assert_eq!((st_neg.head_cache_hits, st_neg.head_cache_misses), (5, 1));
         assert_eq!(st_neg.cache_hits, Some(5));
-        assert_eq!(st_neg.cache_misses, 1, "only modified non-cited law may re-resolve");
+        assert_eq!(
+            st_neg.cache_misses, 1,
+            "only modified non-cited law may re-resolve"
+        );
         let unrelated_rechecks = 5 - st_neg.cache_hits.unwrap();
-        assert_eq!(unrelated_rechecks, 0, "unrelated laws must have 0 resolve rechecks");
+        assert_eq!(
+            unrelated_rechecks, 0,
+            "unrelated laws must have 0 resolve rechecks"
+        );
 
         run_stats(&laws_neg, &out_neg_cold, None);
         for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
@@ -1937,11 +1980,23 @@ mod tests {
         head_packs.sort();
         law_packs.sort();
         assert_eq!(head_packs.len(), 3, "expected 3 LawHead .pack entries");
-        assert_eq!(law_packs.len(), 3, "expected 3 CachedResolveLaw .pack entries under laws/env1/");
-        assert!(law_jsons.is_empty(), "legacy unenveloped .json cache files must not exist: {law_jsons:?}");
+        assert_eq!(
+            law_packs.len(),
+            3,
+            "expected 3 CachedResolveLaw .pack entries under laws/env1/"
+        );
+        assert!(
+            law_jsons.is_empty(),
+            "legacy unenveloped .json cache files must not exist: {law_jsons:?}"
+        );
         for p in &law_packs {
             let bytes = fs::read(p).unwrap();
-            assert_eq!(&bytes[..8], b"KLWRL01\0", "law cache must use KLWRL01 envelope: {}", p.display());
+            assert_eq!(
+                &bytes[..8],
+                b"KLWRL01\0",
+                "law cache must use KLWRL01 envelope: {}",
+                p.display()
+            );
         }
 
         for (i, p) in head_packs.iter().enumerate() {
@@ -2005,7 +2060,10 @@ mod tests {
         }
 
         let st_rehit = run_stats(&laws_p, &root.join("out_rehit"), Some(&cache_dir));
-        assert_eq!((st_rehit.head_cache_hits, st_rehit.head_cache_misses), (3, 0));
+        assert_eq!(
+            (st_rehit.head_cache_hits, st_rehit.head_cache_misses),
+            (3, 0)
+        );
         assert_eq!((st_rehit.cache_hits, st_rehit.cache_misses), (Some(3), 0));
 
         // INV-07 등급 B LawHead(KLWRH01) 4종 표준 손상 대조:
@@ -2066,7 +2124,10 @@ mod tests {
             run_stats(&big_laws_p, &out_big_cold, None);
             let big_cache = root.join("big_cache");
             let st_big_seed = run_stats(&big_laws_p, &root.join("out_big_seed"), Some(&big_cache));
-            assert_eq!((st_big_seed.head_cache_hits, st_big_seed.head_cache_misses), (0, 2));
+            assert_eq!(
+                (st_big_seed.head_cache_hits, st_big_seed.head_cache_misses),
+                (0, 2)
+            );
 
             let big_vdir = big_cache.join(klaw_resolve::resolve_cache_version_dir());
             let big_pack = klaw_resolve::resolve_head_cache_entry_path(&big_vdir, false, &big_line);
@@ -2084,13 +2145,19 @@ mod tests {
             }
             fs::write(&big_pack, &big_zero_page).unwrap();
             assert!(klaw_resolve::load_resolve_head_cache(&big_vdir, false, &big_line).is_none());
-            assert!(!big_pack.exists(), "zeroed inner 4KiB page LawHead pack must be evicted");
+            assert!(
+                !big_pack.exists(),
+                "zeroed inner 4KiB page LawHead pack must be evicted"
+            );
 
             // 페이로드 중간 절단 -> load None + 퇴거 + end-to-end 재계산 0-Diff
             fs::write(&big_pack, &big_raw[..48 + 4096]).unwrap();
             let out_big_heal = root.join("out_big_heal");
             let st_big_heal = run_stats(&big_laws_p, &out_big_heal, Some(&big_cache));
-            assert_eq!((st_big_heal.head_cache_hits, st_big_heal.head_cache_misses), (1, 1));
+            assert_eq!(
+                (st_big_heal.head_cache_hits, st_big_heal.head_cache_misses),
+                (1, 1)
+            );
             for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
                 assert_eq!(
                     fs::read(out_big_cold.join(f)).unwrap(),
@@ -2104,7 +2171,8 @@ mod tests {
     }
 
     #[test]
-    fn inv07_tier_b_resolve_law_cache_envelope_version_separation_four_class_corruption_zero_diff() {
+    fn inv07_tier_b_resolve_law_cache_envelope_version_separation_four_class_corruption_zero_diff()
+    {
         let root = std::env::temp_dir().join(format!(
             "klaw_resolve_tier_b_pr1b_{}_{}",
             std::process::id(),
@@ -2226,9 +2294,15 @@ mod tests {
             "legacy raw CachedResolveLaw JSON must never be consumed as a hit"
         );
         assert_zero_diff(&out_cold, &out_sep, "legacy_version_separation");
-        assert!(legacy_path.is_file(), "legacy raw file is untouched, never read");
+        assert!(
+            legacy_path.is_file(),
+            "legacy raw file is untouched, never read"
+        );
         let st_sep_rehit = run_stats(&laws_p, &root.join("out_sep_rehit"), Some(&cache_dir));
-        assert_eq!((st_sep_rehit.cache_hits, st_sep_rehit.cache_misses), (Some(4), 0));
+        assert_eq!(
+            (st_sep_rehit.cache_hits, st_sep_rehit.cache_misses),
+            (Some(4), 0)
+        );
 
         // INV-07 4종 손상: 0B · 헤더 절단 · 내부 4 KiB 0x00 페이지 · 타 키 유효 봉투 치환.
         let mut packs_now = Vec::new();
@@ -2268,7 +2342,8 @@ mod tests {
 
         // INV-10 봉투 유효·증인 불일치 대조: 봉투는 정상이지만 `cited_targets_head_hash`를 비운
         // 항목을 기록하면 로더가 봉투를 통과시킨 뒤 `is_valid_in` 음성 대조로 미스·재계산해야 한다.
-        let mut entry = load_resolve_cache_entry(&cpath).expect("regenerated law envelope must load");
+        let mut entry =
+            load_resolve_cache_entry(&cpath).expect("regenerated law envelope must load");
         entry.cited_targets_head_hash.clear();
         write_resolve_cache_atomic(&cpath, &entry).unwrap();
         let out_unbound = root.join("out_unbound");
@@ -2279,8 +2354,12 @@ mod tests {
             "valid envelope with unbound cited_targets_head_hash must miss and recompute"
         );
         assert_zero_diff(&out_cold, &out_unbound, "valid_envelope_unbound_witness");
-        let st_unbound_rehit = run_stats(&laws_p, &root.join("out_unbound_rehit"), Some(&cache_dir));
-        assert_eq!((st_unbound_rehit.cache_hits, st_unbound_rehit.cache_misses), (Some(4), 0));
+        let st_unbound_rehit =
+            run_stats(&laws_p, &root.join("out_unbound_rehit"), Some(&cache_dir));
+        assert_eq!(
+            (st_unbound_rehit.cache_hits, st_unbound_rehit.cache_misses),
+            (Some(4), 0)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

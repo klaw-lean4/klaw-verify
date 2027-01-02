@@ -33,7 +33,9 @@ pub fn dec_int(s: &str) -> Result<BigInt, ValueError> {
         return Err(ValueError("int('')".into()));
     }
     if digits.len() > INT_MAX_STR_DIGITS {
-        return Err(ValueError("Exceeds the limit (4300) for integer string conversion".into()));
+        return Err(ValueError(
+            "Exceeds the limit (4300) for integer string conversion".into(),
+        ));
     }
     Ok(BigInt::parse_bytes(&digits, 10).unwrap())
 }
@@ -54,7 +56,11 @@ pub fn fraction_str(s: &str) -> Result<Q, ValueError> {
     if num.is_empty() && dec.map_or(true, |d| d.is_empty()) {
         return Err(err());
     }
-    let mut n = if num.is_empty() { BigInt::zero() } else { dec_int(num)? };
+    let mut n = if num.is_empty() {
+        BigInt::zero()
+    } else {
+        dec_int(num)?
+    };
     let mut den = BigInt::one();
     if let Some(d) = dec {
         if !d.is_empty() {
@@ -91,7 +97,11 @@ pub fn q_f64(q: &Q) -> Option<f64> {
     let b = d.clone();
     // 몫이 55~56 비트가 되게 민다
     let shift: i64 = 55 - (a.bits() as i64 - b.bits() as i64);
-    let (num, den) = if shift >= 0 { (a << shift as usize, b) } else { (a, b << (-shift) as usize) };
+    let (num, den) = if shift >= 0 {
+        (a << shift as usize, b)
+    } else {
+        (a, b << (-shift) as usize)
+    };
     let (mut qq, r) = num.div_rem(&den);
     let sticky = !r.is_zero();
     // qq 를 53 비트로 반올림 (짝수로)
@@ -153,10 +163,20 @@ pub fn f64_commas_2f(x: f64) -> String {
 /// `f"{x:g}"` (정밀도 6).
 pub fn f64_g(x: f64) -> String {
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+        return if x.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
     }
     if !x.is_finite() {
-        return if x.is_nan() { "nan".into() } else if x > 0.0 { "inf".into() } else { "-inf".into() };
+        return if x.is_nan() {
+            "nan".into()
+        } else if x > 0.0 {
+            "inf".into()
+        } else {
+            "-inf".into()
+        };
     }
     let s = format!("{:.5e}", x.abs());
     let (mant, exp) = s.split_once('e').unwrap();
@@ -170,12 +190,20 @@ pub fn f64_g(x: f64) -> String {
         } else {
             format!("0.{}{}", "0".repeat((-exp - 1) as usize), digits)
         };
-        let body = if body.contains('.') { body.trim_end_matches('0').trim_end_matches('.').to_string() } else { body };
+        let body = if body.contains('.') {
+            body.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            body
+        };
         format!("{sign}{body}")
     } else {
         let m = format!("{}.{}", &digits[..1], &digits[1..]);
         let m = m.trim_end_matches('0').trim_end_matches('.').to_string();
-        let es = if exp < 0 { format!("-{:02}", -exp) } else { format!("+{:02}", exp) };
+        let es = if exp < 0 {
+            format!("-{:02}", -exp)
+        } else {
+            format!("+{:02}", exp)
+        };
         format!("{sign}{m}e{es}")
     }
 }

@@ -107,7 +107,10 @@ fn art_parts(m: &regex::Captures) -> (i128, i128, i128) {
     let main = p(&m[1]);
     let sub = m.get(2).map_or(0, |g| p(g.as_str()));
     assert!(main >= 1, "조·호 주번호가 1 미만이다: {main}");
-    assert!(sub < 1000, "조·호 가지번호가 코드 자리(1000)를 넘는다: {sub}");
+    assert!(
+        sub < 1000,
+        "조·호 가지번호가 코드 자리(1000)를 넘는다: {sub}"
+    );
     // `제1조의0`은 가지번호 0이라 `제1조`와 같은 코드로 접힌다.
     assert!(
         m.get(2).is_none() || sub >= 1,
@@ -458,16 +461,41 @@ fn cross_org_ordin(a: &Norm, b: &Norm) -> bool {
 fn starts_with_local_gov_name(name: &str) -> bool {
     const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
     const AREA_SUFS: &[&str] = &[
-        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+        "특별자치시",
+        "특별자치도",
+        "특별시",
+        "광역시",
+        "자치도",
+        "도",
+        "시",
+        "군",
+        "구",
     ];
     // 대한민국 기초자치단체 가운데 2글자 행정구역명은 방위·중앙 자치구 5곳뿐이고,
     // 4글자 도·시·군·구는 아래 20곳뿐이며 나머지 단일 어근 도·시·군·구는 3글자다
     // (`해군…`·`반구…`·`교도…` 2글자 오탐 및 `도로의구조…`·`재판연구원…` 4글자 오탐 차단).
     const TWO_CHAR_GU: &[&str] = &["남구", "동구", "북구", "서구", "중구"];
     const FOUR_CHAR_AREA: &[&str] = &[
-        "경상남도", "경상북도", "남양주시", "남제주군", "동대문구", "동두천시", "미추홀구",
-        "부산진구", "북제주군", "서귀포시", "서대문구", "영등포구", "의정부시", "일산동구",
-        "일산서구", "전라남도", "전라북도", "충청남도", "충청북도", "해운대구",
+        "경상남도",
+        "경상북도",
+        "남양주시",
+        "남제주군",
+        "동대문구",
+        "동두천시",
+        "미추홀구",
+        "부산진구",
+        "북제주군",
+        "서귀포시",
+        "서대문구",
+        "영등포구",
+        "의정부시",
+        "일산동구",
+        "일산서구",
+        "전라남도",
+        "전라북도",
+        "충청남도",
+        "충청북도",
+        "해운대구",
     ];
     // 자치단체명 뒤에 기관 표지가 이어 붙는다: `경기도교육감 소속 … 인사규칙`,
     // `서울특별시의회 회의 규칙`. 표지를 벗긴 뒤 행정구역명인지 본다 (#605).
@@ -528,7 +556,15 @@ fn starts_with_local_gov_name(name: &str) -> bool {
 /// 국가기관(`과거사정리위원회`·`행정안전부`)은 행정구역 접미어로 끝나지 않는다.
 fn org_is_local_gov(org: &str) -> bool {
     const AREA_SUFS: &[&str] = &[
-        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+        "특별자치시",
+        "특별자치도",
+        "특별시",
+        "광역시",
+        "자치도",
+        "도",
+        "시",
+        "군",
+        "구",
     ];
     const ORG_SUFS: &[&str] = &["교육감", "교육청", "의회"];
     // `경상남도 고성군`처럼 광역+기초가 함께 실리면 마지막 낱말이 소속 자치단체다.
@@ -1467,10 +1503,24 @@ fn general_reservation(exc: &str) -> bool {
     }
     let core: String = t.chars().filter(|c| ('가'..='힣').contains(c)).collect();
     let mut rest = core.clone();
-    for w in ["관계법령", "다른법령", "다른법률", "법령", "법률", "지침", "규정", "이법", "이영", "이규칙"] {
+    for w in [
+        "관계법령",
+        "다른법령",
+        "다른법률",
+        "법령",
+        "법률",
+        "지침",
+        "규정",
+        "이법",
+        "이영",
+        "이규칙",
+    ] {
         rest = rest.replace(w, "");
     }
-    rest.len() < core.len() && rest.chars().all(|c| "및또는등에의따른하는한경우".contains(c))
+    rest.len() < core.len()
+        && rest
+            .chars()
+            .all(|c| "및또는등에의따른하는한경우".contains(c))
 }
 
 /// 일반 유보 예외 하나가 상대 규범을 가리킬 수 있는지 본다. "다른 법령·관계 법령"은
@@ -1828,7 +1878,13 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                         None
                     };
                     if let Some(why) = abstain {
-                        let line = Obj::new().s("why", why).raw("subj", &a.subj).raw("act", &a.act).raw("a", &a.brief).raw("b", &b.brief).end();
+                        let line = Obj::new()
+                            .s("why", why)
+                            .raw("subj", &a.subj)
+                            .raw("act", &a.act)
+                            .raw("a", &a.brief)
+                            .raw("b", &b.brief)
+                            .end();
                         writeln!(out.abstain, "{line}").unwrap();
                         st.abstained += 1;
                         continue;
@@ -1975,7 +2031,11 @@ mod tests {
 
     fn set_fam(n: &mut Norm, fam: &str) {
         n.fam = js(fam);
-        n.fam_base = fam.split_once('@').map(|(b, _)| b).unwrap_or(fam).to_string();
+        n.fam_base = fam
+            .split_once('@')
+            .map(|(b, _)| b)
+            .unwrap_or(fam)
+            .to_string();
         n.org = org_of_fam(fam).map(|org| org.to_string());
     }
 
@@ -2032,9 +2092,21 @@ mod tests {
         };
         // validNB-1 양성: 자치규칙(level 6, 법령명에 조례 없음)은 자치법규다.
         // 제목이 자치단체명으로 시작하는 모양과, 제목엔 없어도 기관이 지자체인 모양 모두.
-        assert!(is_ordinance(&mk(6, "성남시 공유재산 관리 규칙", "공유재산법@성남시")));
-        assert!(is_ordinance(&mk(6, "공유재산 관리 규칙", "공유재산법@성남시")));
-        assert!(is_ordinance(&mk(6, "서울특별시 조례 시행규칙", "시험법@서울특별시")));
+        assert!(is_ordinance(&mk(
+            6,
+            "성남시 공유재산 관리 규칙",
+            "공유재산법@성남시"
+        )));
+        assert!(is_ordinance(&mk(
+            6,
+            "공유재산 관리 규칙",
+            "공유재산법@성남시"
+        )));
+        assert!(is_ordinance(&mk(
+            6,
+            "서울특별시 조례 시행규칙",
+            "시험법@서울특별시"
+        )));
         // 2차 validNB-1 (M10 고정): 자치단체명 제목 접두 분기 단독 양성 — 지자체가 아닌
         // 국가기관 org·@ 없음 이어도 제목이 자치단체명으로 시작하면 자치규칙이다.
         assert!(is_ordinance(&mk(
@@ -2054,17 +2126,45 @@ mod tests {
             "공유재산법@국토교통부"
         )));
         // 2차 validNB-1 (M8 고정): 지자체명 접두·지자체 기관·doc 없이 조례시행규칙 접미만으로 판정되는 양성 및 음성 쌍
-        assert!(is_ordinance(&mk(6, "공유재산 관리 조례 시행규칙", "공유재산법")));
-        assert!(is_ordinance(&mk(6, "공유재산관리조례시행규칙", "공유재산법")));
-        assert!(!is_ordinance(&mk(4, "공유재산 관리 조례 시행규칙", "공유재산법@행정안전부")));
+        assert!(is_ordinance(&mk(
+            6,
+            "공유재산 관리 조례 시행규칙",
+            "공유재산법"
+        )));
+        assert!(is_ordinance(&mk(
+            6,
+            "공유재산관리조례시행규칙",
+            "공유재산법"
+        )));
+        assert!(!is_ordinance(&mk(
+            4,
+            "공유재산 관리 조례 시행규칙",
+            "공유재산법@행정안전부"
+        )));
         assert!(!is_ordinance(&mk(6, "공유재산 관리 규칙", "공유재산법")));
         // validNB-1 음성: level 6 국가기관 규칙은 자치법규가 아니다.
-        assert!(!is_ordinance(&mk(6, "청문회 운영규칙", "과거사정리법@과거사정리위원회")));
-        assert!(!is_ordinance(&mk(6, "도로의 구조·시설 기준에 관한 규칙", "도로법@국토교통부")));
+        assert!(!is_ordinance(&mk(
+            6,
+            "청문회 운영규칙",
+            "과거사정리법@과거사정리위원회"
+        )));
+        assert!(!is_ordinance(&mk(
+            6,
+            "도로의 구조·시설 기준에 관한 규칙",
+            "도로법@국토교통부"
+        )));
         // validNB-2 음성: 법령명에 조례가 들어간 level 4 국가기관 행정규칙은 자치법규가 아니다.
-        assert!(!is_ordinance(&mk(4, "조례안 검토 지침", "지방자치법@행정안전부")));
+        assert!(!is_ordinance(&mk(
+            4,
+            "조례안 검토 지침",
+            "지방자치법@행정안전부"
+        )));
         // validNB-2 양성 대조: level 5 조례와 doc 가 자치법규인 기록은 자치법규다.
-        assert!(is_ordinance(&mk(5, "서울특별시 임기시험 조례", "임기시험법@서울특별시")));
+        assert!(is_ordinance(&mk(
+            5,
+            "서울특별시 임기시험 조례",
+            "임기시험법@서울특별시"
+        )));
         let mut doc_ordin = mk(4, "조례안 검토 지침", "지방자치법@행정안전부");
         doc_ordin.doc = "ordin".into();
         assert!(is_ordinance(&doc_ordin));
@@ -2654,8 +2754,14 @@ mod tests {
         b.item = 1000;
         b.sent = Some(1);
         b.folded = true;
-        assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: false }));
-        assert_eq!(resolved_detail(&b, &a).map(|r| r.kind), Some(ResolvedKind::Proviso { spec_is_a: true }));
+        assert_eq!(
+            resolved_detail(&a, &b).map(|r| r.kind),
+            Some(ResolvedKind::Proviso { spec_is_a: false })
+        );
+        assert_eq!(
+            resolved_detail(&b, &a).map(|r| r.kind),
+            Some(ResolvedKind::Proviso { spec_is_a: true })
+        );
         // 펼쳐진 단서가 아닌 호 내부 단서는 항 본문을 해소하지 않는다 (#558)
         b.folded = false;
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), None);
@@ -2717,7 +2823,11 @@ mod tests {
         assert!(independent_conds(&e, &f));
         // 국소화는 특별규정 포함 검사와 배타 조건 검사에도 적용된다
         let g = mk_norm("PERM", &[("다음각호의어느하나에해당", false)], &[]);
-        let mut s = mk_norm("NOPOWER", &[("다음각호의어느하나에해당", false), ("야간", false)], &[]);
+        let mut s = mk_norm(
+            "NOPOWER",
+            &[("다음각호의어느하나에해당", false), ("야간", false)],
+            &[],
+        );
         assert!(is_specialis(&g, &s));
         s.para = "2".into();
         s.para_num = 2;
@@ -2773,31 +2883,88 @@ mod tests {
         };
 
         // 1) "다음 각 호": 제1항 PERM 과 제2항 PERM 이 같은 원문 조건을 가져도 서명 버킷이 분리되어야 한다.
-        let p1 = rec(0, 1, 0, "PERM", "[[\"다음각호의어느하나에해당\",false]]", "[]");
-        let p2 = rec(1, 2, 0, "PERM", "[[\"다음각호의어느하나에해당\",false]]", "[]");
+        let p1 = rec(
+            0,
+            1,
+            0,
+            "PERM",
+            "[[\"다음각호의어느하나에해당\",false]]",
+            "[]",
+        );
+        let p2 = rec(
+            1,
+            2,
+            0,
+            "PERM",
+            "[[\"다음각호의어느하나에해당\",false]]",
+            "[]",
+        );
         let n1 = rec(2, 1, 0, "PROH", "[]", "[\"다음각호의어느하나에해당\"]");
         let (st_fwd, cs_fwd, rs_fwd, ce_fwd, ab_fwd) =
             run_shard("ho_fwd.jsonl", &format!("{p1}{p2}{n1}"));
         let (st_rev, cs_rev, rs_rev, ce_rev, ab_rev) =
             run_shard("ho_rev.jsonl", &format!("{p2}{p1}{n1}"));
-        assert_eq!(st_fwd.resolved, 1, "제1항 쌍만 배타 해소되어야 한다: {rs_fwd}");
-        assert_eq!(st_fwd.certs, 1, "제1항 배타 인증서 1건이어야 한다: {ce_fwd}");
-        assert_eq!(st_fwd.conflicts, 1, "제2항 쌍은 제1항 배타 버킷에 묻히면 안 된다: {cs_fwd}");
+        assert_eq!(
+            st_fwd.resolved, 1,
+            "제1항 쌍만 배타 해소되어야 한다: {rs_fwd}"
+        );
+        assert_eq!(
+            st_fwd.certs, 1,
+            "제1항 배타 인증서 1건이어야 한다: {ce_fwd}"
+        );
+        assert_eq!(
+            st_fwd.conflicts, 1,
+            "제2항 쌍은 제1항 배타 버킷에 묻히면 안 된다: {cs_fwd}"
+        );
         assert_eq!(st_fwd.abstained, 0, "{ab_fwd}");
-        assert!(rs_fwd.contains("\"pairs\": 1"), "버킷 크기가 2로 합쳐지면 안 된다: {rs_fwd}");
-        assert_eq!((st_rev.resolved, st_rev.certs, st_rev.conflicts, st_rev.abstained), (1, 1, 1, 0));
-        assert_eq!((cs_fwd, rs_fwd, ce_fwd, ab_fwd), (cs_rev, rs_rev, ce_rev, ab_rev));
+        assert!(
+            rs_fwd.contains("\"pairs\": 1"),
+            "버킷 크기가 2로 합쳐지면 안 된다: {rs_fwd}"
+        );
+        assert_eq!(
+            (
+                st_rev.resolved,
+                st_rev.certs,
+                st_rev.conflicts,
+                st_rev.abstained
+            ),
+            (1, 1, 1, 0)
+        );
+        assert_eq!(
+            (cs_fwd, rs_fwd, ce_fwd, ab_fwd),
+            (cs_rev, rs_rev, ce_rev, ab_rev)
+        );
 
         // 2) "다음 각 목": 같은 항 안에서도 제1호와 제2호 서명 버킷이 분리되어야 한다.
-        let m1 = rec(10, 1, 1000, "PERM", "[[\"다음각목의어느하나에해당\",false]]", "[]");
-        let m2 = rec(11, 1, 2000, "PERM", "[[\"다음각목의어느하나에해당\",false]]", "[]");
+        let m1 = rec(
+            10,
+            1,
+            1000,
+            "PERM",
+            "[[\"다음각목의어느하나에해당\",false]]",
+            "[]",
+        );
+        let m2 = rec(
+            11,
+            1,
+            2000,
+            "PERM",
+            "[[\"다음각목의어느하나에해당\",false]]",
+            "[]",
+        );
         let mn1 = rec(12, 1, 1000, "PROH", "[]", "[\"다음각목의어느하나에해당\"]");
         let (mst_fwd, mcs_fwd, mrs_fwd, mce_fwd, _) =
             run_shard("mok_fwd.jsonl", &format!("{m1}{m2}{mn1}"));
         let (mst_rev, mcs_rev, mrs_rev, mce_rev, _) =
             run_shard("mok_rev.jsonl", &format!("{m2}{m1}{mn1}"));
-        assert_eq!((mst_fwd.resolved, mst_fwd.certs, mst_fwd.conflicts), (1, 1, 1));
-        assert_eq!((mst_rev.resolved, mst_rev.certs, mst_rev.conflicts), (1, 1, 1));
+        assert_eq!(
+            (mst_fwd.resolved, mst_fwd.certs, mst_fwd.conflicts),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (mst_rev.resolved, mst_rev.certs, mst_rev.conflicts),
+            (1, 1, 1)
+        );
         assert_eq!((mcs_fwd, mrs_fwd, mce_fwd), (mcs_rev, mrs_rev, mce_rev));
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2847,7 +3014,10 @@ mod tests {
         statute.law = "N1".into();
         statute.law_name = "시험법".into();
         statute.level = 1;
-        assert!(reserved_by_law(&statute, &ord_neg), "조례의 법령 유보는 법률 상대를 보류해야 한다");
+        assert!(
+            reserved_by_law(&statute, &ord_neg),
+            "조례의 법령 유보는 법률 상대를 보류해야 한다"
+        );
         // "법령 및 지침에 따른" 복합 유보(생산자 원자)도 같은 법령 유보다.
         let ord_neg2 = mk_norm("PROH", &[], &["및(법령,지침에따른)"]);
         assert!(reserved_by_law(&statute, &ord_neg2));
@@ -2856,14 +3026,20 @@ mod tests {
             let mut lower = mk_norm("PERM", &[], &[]);
             lower.law = format!("L{lv}");
             lower.level = lv;
-            assert!(reserved_by_law(&lower, &ord_neg), "level {lv} 국가법령 상대");
+            assert!(
+                reserved_by_law(&lower, &ord_neg),
+                "level {lv} 국가법령 상대"
+            );
         }
         // 음성: 행정규칙(level 4)은 법령이 아니다.
         let mut admin = mk_norm("PERM", &[], &[]);
         admin.law = "A1".into();
         admin.level = 4;
         admin.org = Some("국토교통부".into());
-        assert!(!reserved_by_law(&admin, &ord_neg), "행정규칙은 법령 유보에 들지 않는다");
+        assert!(
+            !reserved_by_law(&admin, &ord_neg),
+            "행정규칙은 법령 유보에 들지 않는다"
+        );
         // 음성: "지침에 따른"만 있는 유보는 법령 유보가 아니다.
         let ord_guide = mk_norm("PROH", &[], &["지침에따른"]);
         assert!(!reserved_by_law(&statute, &ord_guide));
@@ -2875,9 +3051,15 @@ mod tests {
         let mut ord_pos = mk_norm("PERM", &[], &[]);
         ord_pos.law = "O1".into();
         ord_pos.level = 5;
-        assert!(!reserved_by_law(&ord_pos, &stat_neg), "국가법령의 유보는 조례 상대를 보류하지 않는다");
+        assert!(
+            !reserved_by_law(&ord_pos, &stat_neg),
+            "국가법령의 유보는 조례 상대를 보류하지 않는다"
+        );
         // 음성: 같은 위계 조례(level 5)는 법령이 아니다. 자치규칙(level 6)의 유보는 국가법령에 든다.
-        assert!(!reserved_by_law(&ord_pos, &ord_neg), "조례 상대는 법령 유보에 들지 않는다");
+        assert!(
+            !reserved_by_law(&ord_pos, &ord_neg),
+            "조례 상대는 법령 유보에 들지 않는다"
+        );
         // verify#182 NB-2: pos_is_higher_statute 의 !is_ordinance(pos) 가드 pin —
         // 자치법규 표지(doc=ordin)가 붙은 양성은 위계가 낮아도(level 3) 국가법령이 아니다.
         let mut ord_doc3 = mk_norm("PERM", &[], &[]);
@@ -2893,13 +3075,19 @@ mod tests {
         rule6_neg.level = 6;
         rule6_neg.doc = "ordin".into();
         assert!(reserved_by_law(&statute, &rule6_neg));
-        assert!(!reserved_by_law(&ord_pos, &rule6_neg), "자치규칙 유보도 조례 상대는 보류하지 않는다");
+        assert!(
+            !reserved_by_law(&ord_pos, &rule6_neg),
+            "자치규칙 유보도 조례 상대는 보류하지 않는다"
+        );
         // 음성: 종전 동작 유지 — 국가법령(시행령) 쪽의 "법령에 따른" 유보는 다른 국가법령 상대를 보류하지 않는다.
         let mut decree_neg = mk_norm("PROH", &[], &["법령에따른"]);
         decree_neg.law = "D2".into();
         decree_neg.law_name = "시험법 시행령".into();
         decree_neg.level = 2;
-        assert!(!reserved_by_law(&statute, &decree_neg), "국가법령 상호 간 종전 동작 유지");
+        assert!(
+            !reserved_by_law(&statute, &decree_neg),
+            "국가법령 상호 간 종전 동작 유지"
+        );
     }
 
     #[test]
@@ -2912,7 +3100,10 @@ mod tests {
         statute.law = "N1".into();
         statute.law_name = "시험법".into();
         statute.level = 1;
-        assert!(reserved_by_law(&statute, &ord_law), "법률 유보는 법률 상대를 보류해야 한다");
+        assert!(
+            reserved_by_law(&statute, &ord_law),
+            "법률 유보는 법률 상대를 보류해야 한다"
+        );
         // 헌법(level 0)도 상위 국가규범이라 `다른법률` 분기와 같은 상한(level<=1)에 든다.
         let mut constitution = mk_norm("OBL", &[], &[]);
         constitution.law = "C0".into();
@@ -2958,9 +3149,15 @@ mod tests {
         let mut ord_pos = mk_norm("PERM", &[], &[]);
         ord_pos.law = "O1".into();
         ord_pos.level = 5;
-        assert!(!reserved_by_law(&ord_pos, &nat_law_neg), "국가법령의 유보는 조례 상대를 보류하지 않는다");
+        assert!(
+            !reserved_by_law(&ord_pos, &nat_law_neg),
+            "국가법령의 유보는 조례 상대를 보류하지 않는다"
+        );
         // 음성: 같은 위계의 "법률" 유보 상대 조례(level 5)는 보류하지 않는다.
-        assert!(!reserved_by_law(&ord_pos, &ord_law), "조례 상대는 법률 유보에 들지 않는다");
+        assert!(
+            !reserved_by_law(&ord_pos, &ord_law),
+            "조례 상대는 법률 유보에 들지 않는다"
+        );
     }
 
     #[test]
@@ -3289,7 +3486,16 @@ mod tests {
         );
         assert_eq!(n.deleg, vec!["위임:대통령령".to_string()]);
         assert_eq!(n.doc, "");
-        for kind in ["대통령령", "총리령", "부령", "고시", "훈령", "예규", "지침", "조례"] {
+        for kind in [
+            "대통령령",
+            "총리령",
+            "부령",
+            "고시",
+            "훈령",
+            "예규",
+            "지침",
+            "조례",
+        ] {
             let mut v = norm_record();
             v["deleg"] = serde_json::json!([format!("위임:{kind}")]);
             assert_eq!(Norm::new(v).deleg.len(), 1, "{kind}");

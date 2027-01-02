@@ -176,10 +176,7 @@ fn single_row_table_is_kept_and_reports_the_open_bottom_and_top() {
         .collect();
     assert_eq!(tables.len(), 1, "한 행 구간표가 사라지면 안 됨: {tables:?}");
     let faults = tables[0]["faults"].as_array().expect("faults");
-    let kinds: Vec<&str> = faults
-        .iter()
-        .map(|f| f["kind"].as_str().unwrap())
-        .collect();
+    let kinds: Vec<&str> = faults.iter().map(|f| f["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
         vec!["bracketOpen", "bracketOpen"],
@@ -190,8 +187,8 @@ fn single_row_table_is_kept_and_reports_the_open_bottom_and_top() {
         "커널이 확인하는 경계 결함은 A 등급: {faults:?}"
     );
     // 생성된 Lean 은 참인 `Table.ok = false` 정리를 내야 한다(예전에는 거짓인 `= true` 였다).
-    let lean = fs::read_to_string(d.path("out/lean/KLawC/Brackets/L009101.lean"))
-        .expect("brackets Lean");
+    let lean =
+        fs::read_to_string(d.path("out/lean/KLawC/Brackets/L009101.lean")).expect("brackets Lean");
     assert!(
         lean.contains("Table.ok L009101_t0 = false"),
         "경계 결함의 Lean 정리가 없음: {lean}"
@@ -296,7 +293,11 @@ fn failed_run_leaves_previous_artifacts_and_no_stage_directory() {
     // 1번째 줄은 표가 있는 정상 법령, 2번째 줄은 읽을 수 없는 법령이다.
     let body = format!(
         "{}{}\n",
-        law_with_box("009101", "소득세법", "┌──┬──┐\n│a│b│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n└──┴──┘"),
+        law_with_box(
+            "009101",
+            "소득세법",
+            "┌──┬──┐\n│a│b│\n├──┼──┤\n│1천만원 이하│과세표준의 100분의 10│\n└──┴──┘"
+        ),
         r#"{"id":"2","name":"깨진법","articles":"x"}"#
     );
     let laws = d.write("laws.jsonl", &body);
@@ -307,7 +308,10 @@ fn failed_run_leaves_previous_artifacts_and_no_stage_directory() {
         "OLD\n",
         "실패한 실행이 이전 산출물을 바꿈"
     );
-    assert_eq!(fs::read_to_string(d.path("out/equiv.jsonl")).unwrap(), "OLD\n");
+    assert_eq!(
+        fs::read_to_string(d.path("out/equiv.jsonl")).unwrap(),
+        "OLD\n"
+    );
     let leftovers: Vec<String> = fs::read_dir(d.path("out"))
         .unwrap()
         .flatten()
@@ -338,7 +342,10 @@ fn stale_lean_module_is_pruned_from_the_committed_output() {
 #[test]
 fn duplicate_no_lean_is_a_usage_error() {
     let d = Dir::new("dupnolean");
-    let laws = d.write("laws.jsonl", &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"));
+    let laws = d.write(
+        "laws.jsonl",
+        &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"),
+    );
     for sub in ["run", "all"] {
         let o = cmd(&[
             sub,
@@ -463,7 +470,8 @@ fn deleted_item_does_not_enter_a_table() {
 }
 
 #[test]
-fn unknown_key_statistics_count_every_occurrence_and_unescape_keys() {    let d = Dir::new("unknownkey");
+fn unknown_key_statistics_count_every_occurrence_and_unescape_keys() {
+    let d = Dir::new("unknownkey");
     let body = [
         r#"{"id":"1","name":"시험법","conext":true,"articles":[{"code":1000,"text":"제1조(목적) 시험.","deleted":false,"paras":[]}]}"#,
         r#"{"id":"2","name":"시험법2","\u0063onext":true,"articles":[{"code":1000,"text":"제1조(목적) 시험.","deleted":false,"paras":[]}]}"#,
@@ -506,8 +514,16 @@ fn code_problems_and_empty_laws_are_counted() {
     let s = summary(&o);
     assert_eq!(s["input"]["code_problems"], 1, "중복·음수 코드: {s}");
     assert_eq!(s["input"]["empty_law"], 1, "조문 0건 법령: {s}");
-    assert!(err(&o).contains("겹침"), "중복 코드 경고가 없음: {}", err(&o));
-    assert!(err(&o).contains("음수"), "음수 코드 경고가 없음: {}", err(&o));
+    assert!(
+        err(&o).contains("겹침"),
+        "중복 코드 경고가 없음: {}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("음수"),
+        "음수 코드 경고가 없음: {}",
+        err(&o)
+    );
     assert!(err(&o).contains("조문도 본문도 없"), "{}", err(&o));
 }
 
@@ -555,7 +571,10 @@ fn probe_exits_nonzero_when_stdin_is_not_utf8() {
 #[test]
 fn date_year_zero_is_rejected() {
     let d = Dir::new("yearzero");
-    let laws = d.write("laws.jsonl", &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"));
+    let laws = d.write(
+        "laws.jsonl",
+        &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"),
+    );
     let o = cmd(&[
         "all",
         "--laws",
@@ -574,7 +593,10 @@ fn date_year_zero_is_rejected() {
 #[test]
 fn files_list_keeps_path_spaces_and_refuses_a_fifo() {
     let d = Dir::new("fileslist");
-    let laws = d.write("laws.jsonl", &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"));
+    let laws = d.write(
+        "laws.jsonl",
+        &law_with_box("1", "시험법", "┌──┬──┐\n│a│b│\n└──┴──┘"),
+    );
     // 앞뒤 공백이 있는 실제 경로를 목록에 넣는다. 예전에는 trim 으로 경로가 바뀌었다.
     let spaced = d.write(" pad.xml ", "<x/>");
     let list = d.write("list.txt", &format!("{spaced}\n"));
@@ -687,10 +709,16 @@ fn equal_lower_bounds_keep_item_order_and_duplicate_open_ranges_report_gap() {
         .iter()
         .map(|r| r["item"].as_i64().unwrap())
         .collect();
-    assert_eq!(items, vec![1000, 2000], "같은 하한 행이 내림차순으로 뒤집히면 안 됨");
+    assert_eq!(
+        items,
+        vec![1000, 2000],
+        "같은 하한 행이 내림차순으로 뒤집히면 안 됨"
+    );
     let faults = tables[0]["faults"].as_array().unwrap();
     assert!(
-        faults.iter().any(|f| f["kind"] == "bracketGap" && f["grade"] == "A"),
+        faults
+            .iter()
+            .any(|f| f["kind"] == "bracketGap" && f["grade"] == "A"),
         "중복 열린 구간이 cumulativeThreshold 로 숨지 않고 bracketGap 결함이 되어야 함: {tables:?}"
     );
 }
@@ -713,7 +741,10 @@ fn nested_and_unclosed_boxes_preserve_outer_tail_and_following_tables() {
     assert_no_panic(&o, "미닫힘 뒤 정상 표");
     let s = summary(&o);
     assert_eq!(s["tax"]["box_problems"], 1, "{s}");
-    assert_eq!(s["tax"]["tables"], 1, "뒤따르는 정상 표가 소실되면 안 됨: {s}");
+    assert_eq!(
+        s["tax"]["tables"], 1,
+        "뒤따르는 정상 표가 소실되면 안 됨: {s}"
+    );
 }
 
 #[test]
@@ -756,24 +787,50 @@ fn deleted_sub_escaped_stray_err_and_subcommand_cli_boundaries() {
     let o = cmd(&["run", "--laws", &laws, "--out", &d.s("out"), "--no-lean"]);
     assert_no_panic(&o, "삭제 목 제외");
     let s = summary(&o);
-    assert_eq!(s["tax"]["tables"], 0, "삭제된 목의 표가 검사에 들어가면 안 됨: {s}");
+    assert_eq!(
+        s["tax"]["tables"], 0,
+        "삭제된 목의 표가 검사에 들어가면 안 됨: {s}"
+    );
 
     // 유니코드 이스케이프된 `err` 키(`\u0065rr`)도 법령 dict 에서 무시되지 않아야 한다.
     let esc_err = d.write(
         "esc_err.jsonl",
         "{\"id\":\"1\",\"name\":\"시험법\",\"articles\":[{\"code\":1000,\"text\":\"제1조 시험.\",\"deleted\":false,\"paras\":[]}],\"\\u0065rr\":\"이스케이프 실패\"}\n",
     );
-    let o = cmd(&["run", "--laws", &esc_err, "--out", &d.s("out2"), "--no-lean"]);
+    let o = cmd(&[
+        "run",
+        "--laws",
+        &esc_err,
+        "--out",
+        &d.s("out2"),
+        "--no-lean",
+    ]);
     let e = assert_explicit_error(&o, "이스케이프 err");
     assert!(e.contains("이스케이프 실패"), "{e}");
 
     // 단독 하위 명령도 값 누락·연도 0·중복 `--no-lean` 에서 패닉하지 않고 2 로 멈춘다.
     assert_explicit_error(
-        &cmd(&["deleg", "--laws", &laws, "--out", &d.s("od"), "--date", "00000229"]),
+        &cmd(&[
+            "deleg",
+            "--laws",
+            &laws,
+            "--out",
+            &d.s("od"),
+            "--date",
+            "00000229",
+        ]),
         "deleg 연도 0",
     );
     assert_explicit_error(
-        &cmd(&["deleg", "--laws", &laws, "--out", &d.s("od"), "--no-lean", "--no-lean"]),
+        &cmd(&[
+            "deleg",
+            "--laws",
+            &laws,
+            "--out",
+            &d.s("od"),
+            "--no-lean",
+            "--no-lean",
+        ]),
         "deleg 중복 --no-lean",
     );
     assert_explicit_error(&cmd(&["deleg", "--laws"]), "deleg 값 누락");

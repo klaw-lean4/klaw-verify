@@ -169,40 +169,65 @@ fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
         Err(e) => panic!("{}: {e}", manifest.display()),
     };
     if !md.file_type().is_file() {
-        panic!("샤드 매니페스트가 일반 파일이 아니다: {}", manifest.display());
+        panic!(
+            "샤드 매니페스트가 일반 파일이 아니다: {}",
+            manifest.display()
+        );
     }
-    let text = fs::read_to_string(&manifest)
-        .unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
+    let text =
+        fs::read_to_string(&manifest).unwrap_or_else(|e| panic!("{}: {e}", manifest.display()));
     let mut entries: Vec<(String, String, u64, u64)> = Vec::new();
     let mut meta: Option<serde_json::Value> = None;
     for (i, line) in text.lines().enumerate() {
         if line.is_empty() {
-            panic!("샤드 매니페스트 {}행이 비어 있다: {}", i + 1, manifest.display());
+            panic!(
+                "샤드 매니페스트 {}행이 비어 있다: {}",
+                i + 1,
+                manifest.display()
+            );
         }
         let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
-            panic!("샤드 매니페스트 {}행 JSON 오류 ({e}): {}", i + 1, manifest.display())
+            panic!(
+                "샤드 매니페스트 {}행 JSON 오류 ({e}): {}",
+                i + 1,
+                manifest.display()
+            )
         });
         if v.get("_merkle_root").is_some() {
             if meta.is_some() {
-                panic!("샤드 매니페스트 머클 메타가 중복됐다: {}", manifest.display());
+                panic!(
+                    "샤드 매니페스트 머클 메타가 중복됐다: {}",
+                    manifest.display()
+                );
             }
             meta = Some(v);
             continue;
         }
         if meta.is_some() {
-            panic!("샤드 매니페스트 머클 메타 뒤에 항목이 있다: {}", manifest.display());
+            panic!(
+                "샤드 매니페스트 머클 메타 뒤에 항목이 있다: {}",
+                manifest.display()
+            );
         }
         let get_str = |k: &str| {
             v.get(k)
                 .and_then(|x| x.as_str())
                 .unwrap_or_else(|| {
-                    panic!("샤드 매니페스트 {}행 {k} 가 문자열이 아니다: {}", i + 1, manifest.display())
+                    panic!(
+                        "샤드 매니페스트 {}행 {k} 가 문자열이 아니다: {}",
+                        i + 1,
+                        manifest.display()
+                    )
                 })
                 .to_string()
         };
         let get_u64 = |k: &str| {
             v.get(k).and_then(|x| x.as_u64()).unwrap_or_else(|| {
-                panic!("샤드 매니페스트 {}행 {k} 가 음이 아닌 정수가 아니다: {}", i + 1, manifest.display())
+                panic!(
+                    "샤드 매니페스트 {}행 {k} 가 음이 아닌 정수가 아니다: {}",
+                    i + 1,
+                    manifest.display()
+                )
             })
         };
         entries.push((
@@ -212,9 +237,8 @@ fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
             get_u64("byte_len"),
         ));
     }
-    let meta = meta.unwrap_or_else(|| {
-        panic!("샤드 매니페스트에 머클 메타가 없다: {}", manifest.display())
-    });
+    let meta = meta
+        .unwrap_or_else(|| panic!("샤드 매니페스트에 머클 메타가 없다: {}", manifest.display()));
     // 항목은 shard_file 오름차순·중복 없음·정규 이름이어야 한다 (생산자 계약).
     for w in entries.windows(2) {
         if w[0].0 >= w[1].0 {
@@ -231,13 +255,20 @@ fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
         {
             panic!("샤드 매니페스트에 비정규 샤드 이름이 있다: {name}");
         }
-        if sha.len() != 64 || !sha.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+        if sha.len() != 64
+            || !sha
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
             panic!("샤드 매니페스트 sha256 모양이 잘못됐다: {name}");
         }
     }
     let meta_u64 = |k: &str| {
         meta.get(k).and_then(|x| x.as_u64()).unwrap_or_else(|| {
-            panic!("샤드 매니페스트 메타 {k} 가 음이 아닌 정수가 아니다: {}", manifest.display())
+            panic!(
+                "샤드 매니페스트 메타 {k} 가 음이 아닌 정수가 아니다: {}",
+                manifest.display()
+            )
         })
     };
     let total_rows: u64 = entries.iter().map(|e| e.2).sum();
@@ -274,12 +305,20 @@ fn validate_shard_manifest(dir: &Path, discovered: &[PathBuf]) -> bool {
         s
     };
     if meta.get("_merkle_root").and_then(|x| x.as_str()) != Some(root.as_str()) {
-        panic!("샤드 매니페스트 머클 루트가 항목과 어긋난다: {}", manifest.display());
+        panic!(
+            "샤드 매니페스트 머클 루트가 항목과 어긋난다: {}",
+            manifest.display()
+        );
     }
     // 발견 집합과 정확히 같아야 한다. 빠진 종류·추가 파일이 침묵으로 통과하지 않는다.
     let mut found: Vec<String> = discovered
         .iter()
-        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .map(|p| {
+            p.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect();
     found.sort();
     let listed: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
@@ -394,7 +433,9 @@ const MAX_BUCKET_META_BYTES: usize = 16 * 1024 * 1024;
 
 fn bucket_channel_exts(full: bool) -> &'static [&'static str] {
     if full {
-        &["cs", "cf", "side", "rs", "rf", "ce", "ab", "qty", "def", "dl"]
+        &[
+            "cs", "cf", "side", "rs", "rf", "ce", "ab", "qty", "def", "dl",
+        ]
     } else {
         &["cs", "side", "rs", "ab", "qty", "def", "dl"]
     }
@@ -510,8 +551,7 @@ fn store_bucket_payload_streaming(
                 Some((p, expected_len)) => {
                     w.write_all(&expected_len.to_le_bytes())
                         .map_err(|e| e.to_string())?;
-                    let mut f =
-                        File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let mut f = File::open(&p).map_err(|e| format!("open {}: {e}", p.display()))?;
                     let mut copied = 0u64;
                     loop {
                         match f.read(&mut buf) {
@@ -627,7 +667,12 @@ fn decode_bucket_payload_streaming(
     res
 }
 
-fn compute_bucket_into_tmp(b: usize, bf: &BucketFiles, tmp: &Path, full: bool) -> (BucketMeta, u16) {
+fn compute_bucket_into_tmp(
+    b: usize,
+    bf: &BucketFiles,
+    tmp: &Path,
+    full: bool,
+) -> (BucketMeta, u16) {
     let mut meta = BucketMeta::default();
     if let Some(path) = &bf.norm {
         let p = path
@@ -1083,7 +1128,8 @@ pub fn run_checks_dir(
         .build()
         .unwrap_or_else(|e| panic!("스레드 풀: {e}"));
 
-    let mut buckets: Vec<BucketFiles> = vec![BucketFiles::default(); bucket_cache::EXPECTED_BUCKETS];
+    let mut buckets: Vec<BucketFiles> =
+        vec![BucketFiles::default(); bucket_cache::EXPECTED_BUCKETS];
     let mut nonstandard_reason: Option<String> = None;
     for (t, p) in &tasks {
         let pre = match t {
@@ -1119,7 +1165,18 @@ pub fn run_checks_dir(
     let mut st = norm::Stats::default();
     let (mut nq, mut nd, mut nf, mut dl_truncated) = (0u64, 0u64, 0u64, 0u64);
     let mut bstats = bucket_cache::BucketStats::default();
-    let (side_piece_paths, cs_piece_paths, cf_piece_paths, rs_piece_paths, ab_piece_paths, rf_piece_paths, ce_piece_paths, qty_piece_paths, def_piece_paths, dl_piece_paths);
+    let (
+        side_piece_paths,
+        cs_piece_paths,
+        cf_piece_paths,
+        rs_piece_paths,
+        ab_piece_paths,
+        rf_piece_paths,
+        ce_piece_paths,
+        qty_piece_paths,
+        def_piece_paths,
+        dl_piece_paths,
+    );
 
     if tasks.is_empty() {
         side_piece_paths = Vec::new();
@@ -1951,7 +2008,15 @@ mod tests {
             let s = format!(
                 "{}{}",
                 norm_row(&lid, &fam, 1000, "사업자", "보관", "OBL", (b * 2) as i64),
-                norm_row(&lid, &fam, 2000, "사업자", "보관", "PROH", (b * 2 + 1) as i64),
+                norm_row(
+                    &lid,
+                    &fam,
+                    2000,
+                    "사업자",
+                    "보관",
+                    "PROH",
+                    (b * 2 + 1) as i64
+                ),
             );
             fs::write(shards_dir.join(format!("norm-{b:02}.jsonl")), s).unwrap();
             fs::write(shards_dir.join(format!("qty-{b:02}.jsonl")), b"").unwrap();
@@ -1974,8 +2039,13 @@ mod tests {
         ];
 
         // 1) 예열 (64개 버킷 모두 미스 및 <cache>/norm/bucket_<b>_<sig>.pack 생성)
-        let (h_warm, m_warm) =
-            run_checks_dir(&shards_dir, &root.join("out_warm"), 4, true, Some(&cache_dir));
+        let (h_warm, m_warm) = run_checks_dir(
+            &shards_dir,
+            &root.join("out_warm"),
+            4,
+            true,
+            Some(&cache_dir),
+        );
         assert_eq!((h_warm, m_warm), (0, 64));
         let pack_count = fs::read_dir(cache_dir.join("norm"))
             .unwrap()
@@ -1996,12 +2066,14 @@ mod tests {
 
         let out_neg_inc = root.join("out_neg_inc");
         let out_neg_cold = root.join("out_neg_cold");
-        let (h_neg, m_neg) =
-            run_checks_dir(&shards_dir, &out_neg_inc, 4, true, Some(&cache_dir));
+        let (h_neg, m_neg) = run_checks_dir(&shards_dir, &out_neg_inc, 4, true, Some(&cache_dir));
         assert_eq!(h_neg, 63, "63 unchanged buckets (>=60) must hit cache");
         assert_eq!(m_neg, 1, "only mutated bucket 19 must recompute");
         let unchanged_rechecks = (64 - 1) - h_neg;
-        assert_eq!(unchanged_rechecks, 0, "unchanged norm buckets must have 0 rechecks");
+        assert_eq!(
+            unchanged_rechecks, 0,
+            "unchanged norm buckets must have 0 rechecks"
+        );
 
         run_checks_dir(&shards_dir, &out_neg_cold, 4, true, None);
         for fname in check_files {
@@ -2027,8 +2099,7 @@ mod tests {
 
         let out_pos_inc = root.join("out_pos_inc");
         let out_pos_cold = root.join("out_pos_cold");
-        let (h_pos, m_pos) =
-            run_checks_dir(&shards_dir, &out_pos_inc, 4, true, Some(&cache_dir));
+        let (h_pos, m_pos) = run_checks_dir(&shards_dir, &out_pos_inc, 4, true, Some(&cache_dir));
         assert_eq!((h_pos, m_pos), (62, 2));
         run_checks_dir(&shards_dir, &out_pos_cold, 4, true, None);
         assert_eq!(
@@ -2089,7 +2160,15 @@ mod tests {
             let s = format!(
                 "{}{}",
                 norm_row(&lid, &fam, 1000, "기관장", "보고", "OBL", (b * 2) as i64),
-                norm_row(&lid, &fam, 2000, "기관장", "보고", "PROH", (b * 2 + 1) as i64),
+                norm_row(
+                    &lid,
+                    &fam,
+                    2000,
+                    "기관장",
+                    "보고",
+                    "PROH",
+                    (b * 2 + 1) as i64
+                ),
             );
             fs::write(shards_dir.join(format!("norm-{b:02}.jsonl")), s).unwrap();
         }
@@ -2156,8 +2235,7 @@ mod tests {
         }
 
         let out_heal = root.join("out_heal");
-        let (h_heal, m_heal) =
-            run_checks_dir(&shards_dir, &out_heal, 2, true, Some(&cache_dir));
+        let (h_heal, m_heal) = run_checks_dir(&shards_dir, &out_heal, 2, true, Some(&cache_dir));
         assert_eq!(
             (h_heal, m_heal),
             (60, 4),
@@ -2255,5 +2333,4 @@ mod tests {
         let r = num_rational::Ratio::new(num_bigint::BigInt::from(2), num_bigint::BigInt::from(3));
         assert_eq!(fmt_ratio_parts(&r), "[2, 3]");
     }
-
 }

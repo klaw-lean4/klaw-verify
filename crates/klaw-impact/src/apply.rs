@@ -153,7 +153,9 @@ fn apply_op(ctx: &mut ApplyContext<'_>, op: &PartialAmendOp) -> Result<(), Patch
             let key = OrdUnitCoord(target.clone());
             if let Some(existing) = ctx.unit_map.get(&key) {
                 if existing.envelope.lifecycle == Lifecycle::Live {
-                    return Err(PatchApplyError::DuplicateLiveCoord(Box::new(target.clone())));
+                    return Err(PatchApplyError::DuplicateLiveCoord(Box::new(
+                        target.clone(),
+                    )));
                 }
             }
             let unit = AstUnit {

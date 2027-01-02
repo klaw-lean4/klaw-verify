@@ -163,7 +163,9 @@ pub fn decode_grammar(bytes: &[u8]) -> Result<Grammar, WireError> {
         } else if raw >= 0 {
             Ok(Some(raw as usize))
         } else {
-            Err(WireError::BadGrammar(format!("특수 기호 번호가 -1보다 작음: {raw}")))
+            Err(WireError::BadGrammar(format!(
+                "특수 기호 번호가 -1보다 작음: {raw}"
+            )))
         }
     };
     let elems_sym = parse_opt_sym(read_i32(bytes, &mut pos)?)?;
@@ -189,9 +191,15 @@ pub fn decode_grammar(bytes: &[u8]) -> Result<Grammar, WireError> {
     if pos != bytes.len() {
         return Err(WireError::TrailingBytes);
     }
-    let limits = Limits { max_rules, max_rhs, max_len };
-    Grammar::new(num_syms, nonterm, nullable, rules, elems_sym, args_sym, limits)
-        .map_err(|e| WireError::BadGrammar(format!("{e:?}")))
+    let limits = Limits {
+        max_rules,
+        max_rhs,
+        max_len,
+    };
+    Grammar::new(
+        num_syms, nonterm, nullable, rules, elems_sym, args_sym, limits,
+    )
+    .map_err(|e| WireError::BadGrammar(format!("{e:?}")))
 }
 
 /// 문법 표의 결정적 SHA-256 해시.
@@ -419,7 +427,9 @@ impl BatchEarleyResp {
             for in_node in &it.dag.item_nodes {
                 buf.extend_from_slice(&(in_node.len() as u32).to_le_bytes());
                 for &(prev, child) in in_node {
-                    buf.extend_from_slice(&prev.map(|x| x as u32).unwrap_or(NONE_U32).to_le_bytes());
+                    buf.extend_from_slice(
+                        &prev.map(|x| x as u32).unwrap_or(NONE_U32).to_le_bytes(),
+                    );
                     match child {
                         Child::Term { m, stem } => {
                             buf.push(0u8);
@@ -478,7 +488,11 @@ impl BatchEarleyResp {
                 for _ in 0..deg {
                     let ri = read_u32(body, &mut pos)? as usize;
                     let iid_raw = read_u32(body, &mut pos)?;
-                    let iid = if iid_raw == NONE_U32 { None } else { Some(iid_raw as usize) };
+                    let iid = if iid_raw == NONE_U32 {
+                        None
+                    } else {
+                        Some(iid_raw as usize)
+                    };
                     edges.push((ri, iid));
                 }
                 sym_nodes.push(edges);
@@ -490,7 +504,11 @@ impl BatchEarleyResp {
                 let mut edges = Vec::with_capacity(deg.min((body.len() - pos) / 9 + 1));
                 for _ in 0..deg {
                     let prev_raw = read_u32(body, &mut pos)?;
-                    let prev = if prev_raw == NONE_U32 { None } else { Some(prev_raw as usize) };
+                    let prev = if prev_raw == NONE_U32 {
+                        None
+                    } else {
+                        Some(prev_raw as usize)
+                    };
                     let kind = read_u8(body, &mut pos)?;
                     let child = match kind {
                         0 => {
@@ -661,7 +679,11 @@ impl BatchEarleyResp {
                 for _ in 0..deg {
                     let ri = read_var_u32(bytes, &mut pos)? as usize;
                     let iid_p1 = read_var_u32(bytes, &mut pos)?;
-                    let iid = if iid_p1 == 0 { None } else { Some((iid_p1 - 1) as usize) };
+                    let iid = if iid_p1 == 0 {
+                        None
+                    } else {
+                        Some((iid_p1 - 1) as usize)
+                    };
                     edges.push((ri, iid));
                 }
                 sym_nodes.push(edges);
@@ -673,7 +695,11 @@ impl BatchEarleyResp {
                 let mut edges = Vec::with_capacity(deg.min((bytes.len() - pos) / 2 + 1));
                 for _ in 0..deg {
                     let prev_p1 = read_var_u32(bytes, &mut pos)?;
-                    let prev = if prev_p1 == 0 { None } else { Some((prev_p1 - 1) as usize) };
+                    let prev = if prev_p1 == 0 {
+                        None
+                    } else {
+                        Some((prev_p1 - 1) as usize)
+                    };
                     let tag_val = read_var_u32(bytes, &mut pos)?;
                     let child = if (tag_val & 1) == 0 {
                         let m = (tag_val >> 1) as usize;
@@ -716,8 +742,14 @@ mod tests {
                     dag: Dag {
                         sym_nodes: vec![vec![(12, Some(0)), (45, None)], vec![(170, Some(2))]],
                         item_nodes: vec![
-                            vec![(None, Child::Term { m: 3, stem: 19 }), (Some(0), Child::Sym(1))],
-                            vec![(Some(1), Child::Term { m: 62, stem: 18 }), (None, Child::Sym(200))],
+                            vec![
+                                (None, Child::Term { m: 3, stem: 19 }),
+                                (Some(0), Child::Sym(1)),
+                            ],
+                            vec![
+                                (Some(1), Child::Term { m: 62, stem: 18 }),
+                                (None, Child::Sym(200)),
+                            ],
                         ],
                     },
                 },
@@ -738,20 +770,23 @@ mod tests {
     /// S -> A | T, A -> T 인 작은 문법. 기호 0,1 = 비단말, 2 = 단말.
     fn sample_grammar() -> Grammar {
         let rules = vec![
-            Rule { lhs: 0, rhs: vec![1], req: 0 },
-            Rule { lhs: 0, rhs: vec![2], req: 1 << 2 },
-            Rule { lhs: 1, rhs: vec![2], req: 1 << 2 },
+            Rule {
+                lhs: 0,
+                rhs: vec![1],
+                req: 0,
+            },
+            Rule {
+                lhs: 0,
+                rhs: vec![2],
+                req: 1 << 2,
+            },
+            Rule {
+                lhs: 1,
+                rhs: vec![2],
+                req: 1 << 2,
+            },
         ];
-        Grammar::new(
-            3,
-            0b011,
-            0,
-            rules,
-            Some(0),
-            Some(1),
-            Limits::default(),
-        )
-        .expect("샘플 문법")
+        Grammar::new(3, 0b011, 0, rules, Some(0), Some(1), Limits::default()).expect("샘플 문법")
     }
 
     fn sample_req(g: &Grammar) -> BatchEarleyReq {
@@ -789,7 +824,10 @@ mod tests {
     fn keb2_roundtrip_missing_grammar_and_hash_mismatch() {
         let g = sample_grammar();
         let req = sample_req(&g);
-        let payload = EarleyJobPayload { grammar: g.clone(), request: req.clone() };
+        let payload = EarleyJobPayload {
+            grammar: g.clone(),
+            request: req.clone(),
+        };
         let bytes = payload.encode().expect("KEB2 encode");
         assert_eq!(&bytes[0..4], b"KEB2");
 
@@ -824,7 +862,12 @@ mod tests {
         let mut wrong = req.clone();
         wrong.grammar_sha256[0] ^= 0xff;
         let wrong_hash = wrong.grammar_sha256;
-        let wrong_bytes = EarleyJobPayload { grammar: g.clone(), request: wrong }.encode().unwrap();
+        let wrong_bytes = EarleyJobPayload {
+            grammar: g.clone(),
+            request: wrong,
+        }
+        .encode()
+        .unwrap();
         match decode_earley_job_payload(&wrong_bytes) {
             Err(EarleyPayloadError::GrammarHashMismatch { expected, actual }) => {
                 assert_eq!(actual, grammar_sha256(&g));

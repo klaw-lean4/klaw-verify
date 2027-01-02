@@ -62,7 +62,11 @@ fn deleg(dir: &Dir, laws: &str, out_name: &str) -> (String, Vec<Value>, String) 
         .expect("klaw-tables deleg 실행");
     let e = err(&o);
     assert_ne!(o.status.code(), Some(101), "패닉으로 끝났다: {e}");
-    assert!(o.status.success(), "deleg 실패: status={:?} stderr={e}", o.status);
+    assert!(
+        o.status.success(),
+        "deleg 실패: status={:?} stderr={e}",
+        o.status
+    );
     let s = String::from_utf8_lossy(&o.stdout);
     let line = s.lines().last().unwrap_or("").trim().to_string();
     let j: Value = serde_json::from_str(&line)
@@ -140,7 +144,11 @@ fn witness_parent() -> String {
             write!(s, "{p} ").unwrap();
         }
         s.push_str("세부\",\"deleted\":false,\"items\":[]},");
-        write!(s, "{{\"no\":2,\"text\":\"② 세부 {k}\",\"deleted\":false,\"items\":[]}}").unwrap();
+        write!(
+            s,
+            "{{\"no\":2,\"text\":\"② 세부 {k}\",\"deleted\":false,\"items\":[]}}"
+        )
+        .unwrap();
         s.push_str("]}");
     }
     s.push_str("]}\n");
@@ -190,7 +198,11 @@ fn witness_pick_rules_keep_exact_verdicts_and_witness_locations_70() {
     body.push_str(&witness_child(&quotes));
     let laws = d.write("laws.jsonl", &body);
     let (line, rows, _e) = deleg(&d, &laws, "out");
-    assert_eq!(rows.len(), 12, "위임 문구 12건이 모두 레코드가 되어야 함: {line}");
+    assert_eq!(
+        rows.len(),
+        12,
+        "위임 문구 12건이 모두 레코드가 되어야 함: {line}"
+    );
     for (n, &i) in quotes.iter().enumerate() {
         let want = expected_wit(i);
         let got = rows[n]["wit_loc"].as_str().unwrap();
@@ -202,10 +214,18 @@ fn witness_pick_rules_keep_exact_verdicts_and_witness_locations_70() {
                 "증인이 없으면 misplaced 가 아니다 (문구 {i})"
             );
         } else {
-            assert_eq!(rows[n]["verdict"].as_str().unwrap(), "misplaced", "문구 {i}: {line}");
+            assert_eq!(
+                rows[n]["verdict"].as_str().unwrap(),
+                "misplaced",
+                "문구 {i}: {line}"
+            );
             assert_eq!(rows[n]["grade"].as_str().unwrap(), "M", "문구 {i}");
         }
-        assert_eq!(rows[n]["quote"].as_str().unwrap(), wphrase(i), "문구 순서 보존");
+        assert_eq!(
+            rows[n]["quote"].as_str().unwrap(),
+            wphrase(i),
+            "문구 순서 보존"
+        );
     }
 }
 
@@ -236,7 +256,9 @@ fn witness_batched_ac_path_matches_per_phrase_path_70() {
     }
     // 일괄 경로에는 문구가 겹쳐 나타나는 경우(예: 같은 문구 여러 unit)가 포함되어 있고,
     // 규칙 1·2·4 처럼 증인이 없는 경우도 그대로 없어야 한다.
-    assert!(rows_large.iter().any(|r| r["wit_loc"].as_str().unwrap().is_empty()));
+    assert!(rows_large
+        .iter()
+        .any(|r| r["wit_loc"].as_str().unwrap().is_empty()));
     assert!(rows_large.iter().any(|r| r["verdict"] == "misplaced"));
 }
 
@@ -272,7 +294,11 @@ fn location_chain_expansion_keeps_order_and_dedupes_70() {
     let (line, rows, _e) = deleg(&d, &laws, "out");
     assert_eq!(rows.len(), 6, "여섯 인용 모두 레코드가 되어야 함: {line}");
     for r in &rows {
-        assert_eq!(r["verdict"].as_str().unwrap(), "exact", "전개된 대상에 문구가 있어야 함: {r}");
+        assert_eq!(
+            r["verdict"].as_str().unwrap(),
+            "exact",
+            "전개된 대상에 문구가 있어야 함: {r}"
+        );
         assert_eq!(r["grade"].as_str().unwrap(), "", "exact 는 grade 빈 문자열");
     }
     let locs: Vec<&str> = rows.iter().map(|r| r["loc"].as_str().unwrap()).collect();
@@ -304,9 +330,13 @@ fn witness_batched_ac_path_reports_suffix_patterns_70() {
     let mut s = String::new();
     s.push_str("{\"id\":\"P70S\",\"name\":\"가상시험법\",\"kind\":\"법률\",\"context\":false,\"articles\":[");
     s.push_str("{\"code\":1000,\"text\":\"제1조(내용) 국토교통부령으로 정하는 특별기준\",\"deleted\":false,\"paras\":[]},");
-    s.push_str("{\"code\":2000,\"text\":\"제2조(인용) 가나다\",\"deleted\":false,\"paras\":[]}]}\n");
+    s.push_str(
+        "{\"code\":2000,\"text\":\"제2조(인용) 가나다\",\"deleted\":false,\"paras\":[]}]}\n",
+    );
     s.push_str("{\"id\":\"C70S\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
-    let mut quotes: Vec<String> = (0..16).map(|i| format!("대통령령으로 정하는 없음{i} 기준")).collect();
+    let mut quotes: Vec<String> = (0..16)
+        .map(|i| format!("대통령령으로 정하는 없음{i} 기준"))
+        .collect();
     quotes.push("부령으로 정하는 특별기준".to_string());
     quotes.push("국토교통부령으로 정하는 특별기준".to_string());
     for (n, q) in quotes.iter().enumerate() {
@@ -329,7 +359,11 @@ fn witness_batched_ac_path_reports_suffix_patterns_70() {
         let want = if n < 16 { "" } else { "제1조" };
         assert_eq!(r["wit_loc"].as_str().unwrap(), want, "문구 {n}: {line}");
         if n >= 16 {
-            assert_eq!(r["verdict"].as_str().unwrap(), "misplaced", "접미사 문구 {n}: {r}");
+            assert_eq!(
+                r["verdict"].as_str().unwrap(),
+                "misplaced",
+                "접미사 문구 {n}: {r}"
+            );
         }
     }
 }
@@ -352,8 +386,12 @@ fn article_range_cap_boundary_keeps_50_and_caps_51_with_stat_70() {
         } else {
             "가나다라"
         };
-        write!(s, "{{\"code\":{},\"text\":\"제{k}조(내용) {body}\",\"deleted\":false,\"paras\":[]}}", k * 1000)
-            .unwrap();
+        write!(
+            s,
+            "{{\"code\":{},\"text\":\"제{k}조(내용) {body}\",\"deleted\":false,\"paras\":[]}}",
+            k * 1000
+        )
+        .unwrap();
     }
     s.push_str("]}\n");
     s.push_str("{\"id\":\"C70C\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
@@ -378,11 +416,23 @@ fn article_range_cap_boundary_keeps_50_and_caps_51_with_stat_70() {
     let laws = d.write("laws.jsonl", &s);
     let (line, rows, _e) = deleg(&d, &laws, "out");
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "exact", "50개 전개는 정상 범위 그대로: {line}");
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "exact",
+        "50개 전개는 정상 범위 그대로: {line}"
+    );
     assert_eq!(rows[0]["wit_loc"].as_str().unwrap(), "");
     for r in &rows[1..] {
-        assert_eq!(r["verdict"].as_str().unwrap(), "misplaced", "상한 초과·역방향은 전개하지 않는다: {r}");
-        assert_eq!(r["wit_loc"].as_str().unwrap(), "제30조", "증인은 상위 법령 제30조 unit");
+        assert_eq!(
+            r["verdict"].as_str().unwrap(),
+            "misplaced",
+            "상한 초과·역방향은 전개하지 않는다: {r}"
+        );
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            "제30조",
+            "증인은 상위 법령 제30조 unit"
+        );
     }
     assert_eq!(
         line.matches("articleRangeCapped 1").count(),
@@ -407,7 +457,11 @@ fn location_chain_range_does_not_expand_on_wrong_order_or_above_bounds_70() {
         } else {
             "가나다"
         };
-        write!(s, "{{\"no\":{p},\"text\":\"{body}\",\"deleted\":false,\"items\":[]}}").unwrap();
+        write!(
+            s,
+            "{{\"no\":{p},\"text\":\"{body}\",\"deleted\":false,\"items\":[]}}"
+        )
+        .unwrap();
     }
     s.push_str("]}]}\n");
     s.push_str("{\"id\":\"C70B\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[{\"no\":1,\"text\":\"법 제1조제1항부터 제60항까지에서 “대통령령으로 정하는 항기준”에 따른다. \",\"deleted\":false,\"items\":[]}]}]}\n");
@@ -415,7 +469,11 @@ fn location_chain_range_does_not_expand_on_wrong_order_or_above_bounds_70() {
     let laws = d.write("laws.jsonl", &s);
     let (line, rows, _e) = deleg(&d, &laws, "out");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "간극 59>50 은 전개하지 않는다: {line}");
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "간극 59>50 은 전개하지 않는다: {line}"
+    );
     assert_eq!(rows[0]["wit_loc"].as_str().unwrap(), "제1조제30항");
 }
 
@@ -430,8 +488,16 @@ fn witness_multiple_hits_do_not_pick_ambiguous_witness_70() {
     let (line, rows, _e) = deleg(&d, &laws, "out");
     assert_eq!(rows.len(), 3);
     for r in &rows {
-        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "모호한 일치는 증인 없음: {r}");
-        assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "증인 없이는 misplaced 가 아니다: {r}");
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            "",
+            "모호한 일치는 증인 없음: {r}"
+        );
+        assert_ne!(
+            r["verdict"].as_str().unwrap(),
+            "misplaced",
+            "증인 없이는 misplaced 가 아니다: {r}"
+        );
     }
     assert!(
         !line.contains("articleRangeCapped"),
@@ -492,7 +558,12 @@ fn witness_same_article_two_matches_yields_no_witness_70() {
         "제4조",
         "같은 조문 일치 1개는 그 unit 이 증인(양성 대조): {line}"
     );
-    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    assert_eq!(
+        rows[1]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[1]
+    );
     assert_eq!(rows[1]["grade"].as_str().unwrap(), "M");
 }
 
@@ -540,9 +611,18 @@ fn witness_ac_path_dedupes_repeated_phrase_within_one_unit_70() {
         "제1조",
         "한 unit 안의 2회 일치는 1개로 세어 증인이 되어야 함: {line}"
     );
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[0]
+    );
     for r in &rows[1..] {
-        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "없는 문구는 증인 없음: {r}");
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            "",
+            "없는 문구는 증인 없음: {r}"
+        );
         assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
     }
 }
@@ -585,14 +665,24 @@ fn witness_cache_key_distinguishes_cited_article_70() {
         "제1조",
         "인용 조문(제1조)의 같은 조문 일치 1개를 골라야 한다: {line}"
     );
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[0]
+    );
     assert_eq!(rows[1]["quote"].as_str().unwrap(), p);
     assert_eq!(
         rows[1]["wit_loc"].as_str().unwrap(),
         "",
         "인용 조문(제3조)과 무관한 두 일치는 증인 없음: {line}"
     );
-    assert_ne!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    assert_ne!(
+        rows[1]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[1]
+    );
 }
 
 #[test]
@@ -642,14 +732,24 @@ fn witness_query_answers_follow_child_law_offsets_70() {
     assert_eq!(rows.len(), 2, "두 자식의 질의 모두 레코드: {line}");
     assert_eq!(rows[0]["dec_name"].as_str().unwrap(), "가상시험법 시행령");
     assert_eq!(rows[0]["wit_loc"].as_str().unwrap(), "제1조", "{line}");
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[0]
+    );
     assert_eq!(rows[1]["dec_name"].as_str().unwrap(), "다른시험법 시행령");
     assert_eq!(
         rows[1]["wit_loc"].as_str().unwrap(),
         "제2조",
         "두 번째 자식의 질의는 자기 오프셋의 답(제2조)을 받아야 함: {line}"
     );
-    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    assert_eq!(
+        rows[1]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[1]
+    );
 }
 
 #[test]
@@ -675,7 +775,11 @@ fn article_range_index_skips_deleted_sorts_and_dedupes_codes_70() {
             }
             first = false;
             let del = if n == 30 { "true" } else { "false" };
-            let body = if dup == 1 { "중복 기재".to_string() } else { body.clone() };
+            let body = if dup == 1 {
+                "중복 기재".to_string()
+            } else {
+                body.clone()
+            };
             write!(
                 s,
                 "{{\"code\":{},\"text\":\"제{n}조(내용) {body}\",\"deleted\":{del},\"paras\":[]}}",
@@ -699,7 +803,10 @@ fn article_range_index_skips_deleted_sorts_and_dedupes_codes_70() {
         !line.contains("articleRangeCapped"),
         "삭제 조문을 상한 수에 넣으면 안 된다: {line}"
     );
-    assert!(!line.contains("targetDeleted"), "삭제 조문은 중간 대상에 없다: {line}");
+    assert!(
+        !line.contains("targetDeleted"),
+        "삭제 조문은 중간 대상에 없다: {line}"
+    );
     assert!(!line.contains("articleMissing"), "{line}");
 }
 
@@ -712,14 +819,12 @@ fn witness_ac_failure_link_transition_finds_suffix_pattern_70() {
     //  (`s = 0` 으로 뮤테이션하면 접미 패턴을 놓쳐 증인이 사라진다.)
     let suffix = "부령으로 정하는 기준";
     let long = "국토교통부령으로 정하는 특례";
-    let parent = format!(
-        concat!(
-            r#"{{"id":"P70J","name":"가상시험법","kind":"법률","context":false,"articles":["#,
-            r#"{{"code":1000,"text":"제1조(내용) 국토교통부령으로 정하는 기준","deleted":false,"paras":[]}},"#,
-            r#"{{"code":2000,"text":"제2조(인용) 가나다","deleted":false,"paras":["#,
-            r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
-        )
-    );
+    let parent = format!(concat!(
+        r#"{{"id":"P70J","name":"가상시험법","kind":"법률","context":false,"articles":["#,
+        r#"{{"code":1000,"text":"제1조(내용) 국토교통부령으로 정하는 기준","deleted":false,"paras":[]}},"#,
+        r#"{{"code":2000,"text":"제2조(인용) 가나다","deleted":false,"paras":["#,
+        r#"{{"no":2,"text":"② 세부","deleted":false,"items":[]}}]}}]}}"#
+    ));
     let mut child = String::new();
     child.push_str("{\"id\":\"C70J\",\"name\":\"가상시험법 시행령\",\"kind\":\"대통령령\",\"context\":false,\"articles\":[{\"code\":1000,\"text\":\"제1조(위임)\",\"deleted\":false,\"paras\":[");
     write!(
@@ -751,10 +856,19 @@ fn witness_ac_failure_link_transition_finds_suffix_pattern_70() {
         "제1조",
         "실패 링크 전이로 접미 패턴을 찾아 증인을 골라야 함: {line}"
     );
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[0]
+    );
     assert_eq!(rows[1]["quote"].as_str().unwrap(), long);
     for r in &rows[1..] {
-        assert_eq!(r["wit_loc"].as_str().unwrap(), "", "없는 문구는 증인 없음: {r}");
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            "",
+            "없는 문구는 증인 없음: {r}"
+        );
         assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
     }
 }
@@ -773,7 +887,11 @@ fn article_range_cap_deleted_endpoints_keep_record_70() {
         if n > 1 {
             s.push(',');
         }
-        let del = if n == 1 || n == 52 || n == 60 { "true" } else { "false" };
+        let del = if n == 1 || n == 52 || n == 60 {
+            "true"
+        } else {
+            "false"
+        };
         let body = if n == 30 { p } else { "가나다" };
         write!(
             s,
@@ -797,15 +915,28 @@ fn article_range_cap_deleted_endpoints_keep_record_70() {
     let d = Dir::new("range_cap_deleted_ends");
     let laws = d.write("laws.jsonl", &s);
     let (line, rows, _e) = deleg(&d, &laws, "out");
-    assert_eq!(rows.len(), 2, "삭제 양 끝 + 상한 초과에서도 레코드가 유지되어야 함: {line}");
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "exact", "50개 전개는 제30조에 도달: {line}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "삭제 양 끝 + 상한 초과에서도 레코드가 유지되어야 함: {line}"
+    );
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "exact",
+        "50개 전개는 제30조에 도달: {line}"
+    );
     assert_eq!(
         rows[1]["verdict"].as_str().unwrap(),
         "misplaced",
         "상한 초과는 대체 경계(제2조·제59조)로 비교하고 레코드를 버리지 않는다: {}",
         rows[1]
     );
-    assert_eq!(rows[1]["wit_loc"].as_str().unwrap(), "제30조", "{}", rows[1]);
+    assert_eq!(
+        rows[1]["wit_loc"].as_str().unwrap(),
+        "제30조",
+        "{}",
+        rows[1]
+    );
     assert_eq!(rows[1]["grade"].as_str().unwrap(), "M");
     assert_eq!(
         line.matches("articleRangeCapped 1").count(),
@@ -891,7 +1022,11 @@ fn article_range_cap_each_substitute_endpoint_matches_exact_phrase_70() {
     let d = Dir::new("range_cap_each_substitute_exact");
     let laws = d.write("laws.jsonl", &laws_txt);
     let (line, rows, _e) = deleg(&d, &laws, "out");
-    assert_eq!(rows.len(), 8, "2x2x2 대조 8건 모두 레코드로 남아야 함: {line}");
+    assert_eq!(
+        rows.len(),
+        8,
+        "2x2x2 대조 8건 모두 레코드로 남아야 함: {line}"
+    );
     let expected: [(&str, &str, &str, &str); 8] = [
         ("C70L1", p_first, "exact", ""),
         ("C70L1", p_last, "exact", ""),
@@ -912,7 +1047,11 @@ fn article_range_cap_each_substitute_endpoint_matches_exact_phrase_70() {
             *want_verdict,
             "case {idx} 삭제된 끝만 exact 이고 생존 끝 쪽 중간 조문은 misplaced 여야 함(M11/M12/N1/N2 대조): {r}"
         );
-        assert_eq!(r["wit_loc"].as_str().unwrap(), *want_wit, "case {idx} 증인 위치 불일치: {r}");
+        assert_eq!(
+            r["wit_loc"].as_str().unwrap(),
+            *want_wit,
+            "case {idx} 증인 위치 불일치: {r}"
+        );
     }
     assert!(
         line.contains("articleRangeCapped 8"),
@@ -1080,10 +1219,20 @@ fn witness_ac_new_multihop_failure_link_inherits_suffix_output_70() {
         "Ac::new 다중 홉 실패 링크(f = ac.fail[f])로 P2 출력이 상속되어야 제1조 증인을 찾는다: {}",
         rows[0]
     );
-    assert_eq!(rows[0]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[0]);
+    assert_eq!(
+        rows[0]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[0]
+    );
     assert_eq!(rows[1]["quote"].as_str().unwrap(), p_long);
     assert_eq!(rows[1]["wit_loc"].as_str().unwrap(), "제1조", "{}", rows[1]);
-    assert_eq!(rows[1]["verdict"].as_str().unwrap(), "misplaced", "{}", rows[1]);
+    assert_eq!(
+        rows[1]["verdict"].as_str().unwrap(),
+        "misplaced",
+        "{}",
+        rows[1]
+    );
     for r in &rows[2..] {
         assert_eq!(r["wit_loc"].as_str().unwrap(), "", "{r}");
         assert_ne!(r["verdict"].as_str().unwrap(), "misplaced", "{r}");
@@ -1129,7 +1278,11 @@ fn h2_laws(p: usize, q: usize) -> String {
         let no = pi / per + 1;
         let mut chunk = String::new();
         for i in pi..end {
-            write!(chunk, "법 제2조에서 “대통령령으로 정하는 기준{i}”에 따른다. ").unwrap();
+            write!(
+                chunk,
+                "법 제2조에서 “대통령령으로 정하는 기준{i}”에 따른다. "
+            )
+            .unwrap();
         }
         write!(
             s,
@@ -1208,7 +1361,10 @@ fn witness_lookup_time_scales_linearly_with_input_70() {
     // 벤치 입력이 실제로 증인 검색 경로를 타는지 먼저 확인한다(800/1600건 모두 다른 위치).
     let (line1, rows1, _) = deleg(&d, &laws1, "check1");
     assert_eq!(rows1.len(), 800);
-    assert!(line1.contains("다른 위치 800"), "증인 검색이 일어나야 벤치가 유효하다: {line1}");
+    assert!(
+        line1.contains("다른 위치 800"),
+        "증인 검색이 일어나야 벤치가 유효하다: {line1}"
+    );
     let (line2, rows2, _) = deleg(&d, &laws2, "check2");
     assert_eq!(rows2.len(), 1600);
     assert!(line2.contains("다른 위치 1600"), "{line2}");
@@ -1231,7 +1387,10 @@ fn article_range_expansion_time_scales_linearly_with_input_70() {
     let (line1, rows1, _) = deleg(&d, &laws1, "check1");
     assert_eq!(rows1.len(), 1);
     assert_eq!(rows1[0]["verdict"].as_str().unwrap(), "exact", "{line1}");
-    assert!(!line1.contains("articleRangeCapped"), "상한 이내 범위만 써야 벤치가 유효하다: {line1}");
+    assert!(
+        !line1.contains("articleRangeCapped"),
+        "상한 이내 범위만 써야 벤치가 유효하다: {line1}"
+    );
     let (_l2, rows2, _) = deleg(&d, &laws2, "check2");
     assert_eq!(rows2.len(), 1);
     let t1 = best_seconds(&laws1, &d.s("out1"), 3);

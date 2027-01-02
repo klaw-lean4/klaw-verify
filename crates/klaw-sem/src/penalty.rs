@@ -71,8 +71,8 @@ fn itemlabel(code: i64) -> String {
 
 /// 목 번호는 28자(가..하, 거..허) 표를 쓴다 (#621).
 const GANADA: [char; 28] = [
-    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
-    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
+    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하', '거', '너',
+    '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
 ];
 
 fn mok_no(s: &str) -> Option<i64> {
@@ -90,7 +90,12 @@ fn moklabel(m: i64) -> String {
 
 /// 공백이 제거된 인용 라벨에서 같은 법 내 대상 `(조, 항, 호, 목)` 목록을 엄격히 해석한다.
 /// 타법 인용·수식 꼬리(`에따른명령` 등)가 있으면 `None`(out_of_scope)을 돌려준다.
-fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>> {
+fn parse_targets(
+    lab: &str,
+    r_art: i64,
+    recs: &[Value],
+    x: &Rx,
+) -> Option<Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>> {
     if lab.is_empty()
         || lab.contains('「')
         || lab.contains('」')
@@ -100,7 +105,16 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         return None;
     }
     for foreign in [
-        "다른", "관계", "같은법", "같은영", "같은규칙", "같은조례", "법", "영", "규칙", "조례",
+        "다른",
+        "관계",
+        "같은법",
+        "같은영",
+        "같은규칙",
+        "같은조례",
+        "법",
+        "영",
+        "규칙",
+        "조례",
     ] {
         if lab.starts_with(foreign) {
             return None;
@@ -112,29 +126,52 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
     let mut cur_item: Option<i64> = Some(0);
     // klaw-resolve의 self_doc_tail_rx와 같은 자기 법령 지시어 집합(최장 일치 순: `이조례`/`이조약`이 `이조`보다 앞).
     const SELF_DOC_PREFIXES: &[&str] = &[
-        "이시행규칙", "본시행규칙",
-        "이시행령", "본시행령",
-        "이의정서", "본의정서",
-        "이조례", "본조례",
-        "이조약", "본조약",
-        "이규칙", "본규칙",
-        "이규정", "본규정",
-        "이규약", "본규약",
-        "이지침", "본지침",
-        "이요령", "본요령",
-        "이세칙", "본세칙",
-        "이강령", "본강령",
-        "이학칙", "본학칙",
-        "이정관", "본정관",
-        "이훈령", "본훈령",
-        "이예규", "본예규",
-        "이고시", "본고시",
-        "이협약", "본협약",
-        "이협정", "본협정",
-        "이헌장", "본헌장",
-        "이약정", "본약정",
-        "이법", "본법",
-        "이영", "본영",
+        "이시행규칙",
+        "본시행규칙",
+        "이시행령",
+        "본시행령",
+        "이의정서",
+        "본의정서",
+        "이조례",
+        "본조례",
+        "이조약",
+        "본조약",
+        "이규칙",
+        "본규칙",
+        "이규정",
+        "본규정",
+        "이규약",
+        "본규약",
+        "이지침",
+        "본지침",
+        "이요령",
+        "본요령",
+        "이세칙",
+        "본세칙",
+        "이강령",
+        "본강령",
+        "이학칙",
+        "본학칙",
+        "이정관",
+        "본정관",
+        "이훈령",
+        "본훈령",
+        "이예규",
+        "본예규",
+        "이고시",
+        "본고시",
+        "이협약",
+        "본협약",
+        "이협정",
+        "본협정",
+        "이헌장",
+        "본헌장",
+        "이약정",
+        "본약정",
+        "이법",
+        "본법",
+        "이영",
+        "본영",
     ];
     for p in SELF_DOC_PREFIXES {
         if let Some(s) = rest.strip_prefix(p) {
@@ -231,7 +268,11 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         };
         let ta = cur_art.unwrap();
         // `제2조제0항`·`제1호의0` 처럼 적힌 0 은 "전체" 와일드카드가 아니라 잘못된 인용이다 (#760, #19)
-        if unit_invalid || (has_para && tp == Some(0)) || (has_item && ti == Some(0)) || (has_mok && tm == Some(0)) {
+        if unit_invalid
+            || (has_para && tp == Some(0))
+            || (has_item && ti == Some(0))
+            || (has_mok && tm == Some(0))
+        {
             return None;
         }
         let cur = (ta, tp, ti, tm);
@@ -239,8 +280,20 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         if is_range {
             // 범위의 가운데를 채우지 못하는 인용(역방향·100개 초과·단위 불일치)은 양끝만 검사하지 않고 범위 밖으로 돌린다 (#760)
             let mut span_ok = false;
-            if let (Some((Some(a1), Some(p1), Some(i1), Some(m1))), (Some(a2), Some(p2), Some(i2), Some(m2))) = (prev, cur) {
-                if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && a2 > a1 && (a2 - a1) / 1000 <= 100 {
+            if let (
+                Some((Some(a1), Some(p1), Some(i1), Some(m1))),
+                (Some(a2), Some(p2), Some(i2), Some(m2)),
+            ) = (prev, cur)
+            {
+                if p1 == 0
+                    && p2 == 0
+                    && i1 == 0
+                    && i2 == 0
+                    && m1 == 0
+                    && m2 == 0
+                    && a2 > a1
+                    && (a2 - a1) / 1000 <= 100
+                {
                     let mut mids: BTreeSet<i64> = recs
                         .iter()
                         .filter_map(|r| r.get("art").and_then(|v| v.as_i64()))
@@ -255,7 +308,15 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                     for c in mids {
                         out.push((Some(c), Some(0), Some(0), Some(0)));
                     }
-                } else if a1 == a2 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && p1 > 0 && p2 > p1 && p2 - p1 <= 100 {
+                } else if a1 == a2
+                    && i1 == 0
+                    && i2 == 0
+                    && m1 == 0
+                    && m2 == 0
+                    && p1 > 0
+                    && p2 > p1
+                    && p2 - p1 <= 100
+                {
                     span_ok = true;
                     for p in (p1 + 1)..p2 {
                         out.push((Some(a1), Some(p), Some(0), Some(0)));
@@ -274,7 +335,14 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                     for n in (i1 / 1000 + 1)..(i2 / 1000) {
                         out.push((Some(a1), Some(p1), Some(n * 1000), Some(0)));
                     }
-                } else if a1 == a2 && p1 == p2 && i1 == i2 && i1 > 0 && m1 > 0 && m2 > m1 && m2 <= GANADA.len() as i64 {
+                } else if a1 == a2
+                    && p1 == p2
+                    && i1 == i2
+                    && i1 > 0
+                    && m1 > 0
+                    && m2 > m1
+                    && m2 <= GANADA.len() as i64
+                {
                     span_ok = true;
                     for m in (m1 + 1)..m2 {
                         out.push((Some(a1), Some(p1), Some(i1), Some(m)));
@@ -341,7 +409,9 @@ pub fn law_targets_from_rows(recs: &[Value], id: &Value, name: &Value) -> R<(Vec
     for r in recs {
         let m = r.get("mod").and_then(|v| v.as_str());
         // `ok: "false"` 같은 문자열은 참이 아니다 (#760)
-        if !m.map(|m| PEN_MODS.contains(&m)).unwrap_or(false) || r.get("ok") != Some(&Value::Bool(true)) {
+        if !m.map(|m| PEN_MODS.contains(&m)).unwrap_or(false)
+            || r.get("ok") != Some(&Value::Bool(true))
+        {
             continue;
         }
         let mut idxs: BTreeSet<i64> = BTreeSet::new();
@@ -382,13 +452,20 @@ pub fn law_targets_from_rows(recs: &[Value], id: &Value, name: &Value) -> R<(Vec
             Some(Value::Array(a)) => a.iter().collect(),
             _ => vec![],
         };
-        let r_art = r.get("art").and_then(|v| v.as_i64()).ok_or("KeyError: 'art'")?;
+        let r_art = r
+            .get("art")
+            .and_then(|v| v.as_i64())
+            .ok_or("KeyError: 'art'")?;
         for k in idxs {
             if k < 0 || k as usize >= refs.len() {
                 st.incr("ref_out_of_range");
                 continue;
             }
-            let lab: String = refs[k as usize].as_str().ok_or("ref is not a str")?.split(klaw_xml::py::is_space).collect();
+            let lab: String = refs[k as usize]
+                .as_str()
+                .ok_or("ref is not a str")?
+                .split(klaw_xml::py::is_space)
+                .collect();
             st.incr("penalty_refs");
             let Some(targets) = parse_targets(&lab, r_art, recs, x) else {
                 st.incr("out_of_scope");
@@ -430,16 +507,18 @@ pub fn law_targets_from_rows(recs: &[Value], id: &Value, name: &Value) -> R<(Vec
                             }
                             for rd in irs {
                                 if truthy(rd.get("mod")) {
-                                    mods.insert(rd["mod"].as_str().ok_or("mod is not a str")?.to_string());
+                                    mods.insert(
+                                        rd["mod"].as_str().ok_or("mod is not a str")?.to_string(),
+                                    );
                                 }
                             }
                         }
                         Some(other) => {
                             return Err(format!(
-                                "TypeError: 대상 행의 ir 이 배열이 아닙니다(art {}, para {}): {other}",
-                                t.get("art").and_then(|v| v.as_i64()).unwrap_or(0),
-                                t.get("para").and_then(|v| v.as_i64()).unwrap_or(0)
-                            ))
+                            "TypeError: 대상 행의 ir 이 배열이 아닙니다(art {}, para {}): {other}",
+                            t.get("art").and_then(|v| v.as_i64()).unwrap_or(0),
+                            t.get("para").and_then(|v| v.as_i64()).unwrap_or(0)
+                        ))
                         }
                         None => ir_missing = true,
                     }
@@ -467,16 +546,31 @@ pub fn law_targets_from_rows(recs: &[Value], id: &Value, name: &Value) -> R<(Vec
                     label.push_str(&moklabel(tm));
                 }
                 let mods: Vec<String> = mods.into_iter().collect();
-                let quote: String = r.get("text").and_then(|v| v.as_str()).unwrap_or("").chars().take(160).collect();
-                let msg = format!("벌칙 조문이 인용한 {label}의 IR에 의무·금지 양상이 없다 (양상: {})", mods.join(", "));
+                let quote: String = r
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect();
+                let msg = format!(
+                    "벌칙 조문이 인용한 {label}의 IR에 의무·금지 양상이 없다 (양상: {})",
+                    mods.join(", ")
+                );
                 let mut o = Map::new();
                 o.insert("grade".into(), json!("M"));
                 o.insert("kind".into(), json!("penaltyTargetNoDuty"));
                 o.insert("law".into(), id.clone());
                 o.insert("law_name".into(), name.clone());
                 o.insert("art".into(), r["art"].clone());
-                o.insert("para".into(), r.get("para").cloned().ok_or("KeyError: 'para'")?);
-                o.insert("item".into(), r.get("item").cloned().ok_or("KeyError: 'item'")?);
+                o.insert(
+                    "para".into(),
+                    r.get("para").cloned().ok_or("KeyError: 'para'")?,
+                );
+                o.insert(
+                    "item".into(),
+                    r.get("item").cloned().ok_or("KeyError: 'item'")?,
+                );
                 o.insert("target_art".into(), json!(ta));
                 o.insert("target_para".into(), json!(tp));
                 if ti != 0 {
@@ -504,7 +598,10 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "klaw_sem_760_pen_{tag}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -538,7 +635,11 @@ mod tests {
                 "text": "제2조제0항을 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
         assert!(out.is_empty(), "`제0항` 이 전체 대상으로 넓어짐: {out:?}");
         assert_eq!(count(&st, "out_of_scope"), 1);
@@ -566,11 +667,22 @@ mod tests {
             json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "삼조."}),
         ];
         for (i, lab) in [
-            "제0조", "제2조의0", "제2조의1000",
-            "제2조제1항제0호의2", "제2조제1항제1호의0", "제2조제1항제1호의1000",
-            "제2조의1", "제2조의2", "제2조의999",
-            "제2조제1항제1호의1", "제2조제1항제1호의2", "제2조제1항제1호의999",
-        ].iter().enumerate() {
+            "제0조",
+            "제2조의0",
+            "제2조의1000",
+            "제2조제1항제0호의2",
+            "제2조제1항제1호의0",
+            "제2조제1항제1호의1000",
+            "제2조의1",
+            "제2조의2",
+            "제2조의999",
+            "제2조제1항제1호의1",
+            "제2조제1항제1호의2",
+            "제2조제1항제1호의999",
+        ]
+        .iter()
+        .enumerate()
+        {
             rows.push(json!({
                 "art": 10000 + (i as i64) * 1000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
                 "refs": [lab],
@@ -578,16 +690,49 @@ mod tests {
                 "text": format!("{lab}을 위반한 자는 과태료에 처한다.")
             }));
         }
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
-        assert_eq!(count(&st, "out_of_scope"), 6, "0·넘침 가지가 접혀 통과함: {out:?} {:?}", st.m);
+        assert_eq!(
+            count(&st, "out_of_scope"),
+            6,
+            "0·넘침 가지가 접혀 통과함: {out:?} {:?}",
+            st.m
+        );
         assert_eq!(out.len(), 6, "정상 가지 인용 6건만 후보여야 함: {out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2001) && o.get("target_item").is_none()), "{out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2002) && o.get("target_item").is_none()), "{out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2999) && o.get("target_item").is_none()), "{out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1001)), "{out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1002)), "{out:?}");
-        assert!(out.iter().any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1999)), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2001) && o.get("target_item").is_none()),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2002) && o.get("target_item").is_none()),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2999) && o.get("target_item").is_none()),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1001)),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1002)),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|o| o["target_art"] == json!(2000) && o["target_item"] == json!(1999)),
+            "{out:?}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -606,9 +751,16 @@ mod tests {
                 "text": "제5조부터 제3조까지를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
-        assert!(out.is_empty(), "역방향 범위의 양끝을 대상으로 썼음: {out:?}");
+        assert!(
+            out.is_empty(),
+            "역방향 범위의 양끝을 대상으로 썼음: {out:?}"
+        );
         assert_eq!(count(&st, "out_of_scope"), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -629,10 +781,23 @@ mod tests {
                 "text": "제2조부터 제3조까지를 위반하거나 제2조부터 제150조까지를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
-        assert_eq!(out.len(), 2, "인접 조문 범위(제2조~제3조) 2건이 후보여야 함: {out:?}");
-        assert_eq!(count(&st, "out_of_scope"), 1, "100조 초과 범위는 out_of_scope 여야 함: {:?}", st.m);
+        assert_eq!(
+            out.len(),
+            2,
+            "인접 조문 범위(제2조~제3조) 2건이 후보여야 함: {out:?}"
+        );
+        assert_eq!(
+            count(&st, "out_of_scope"),
+            1,
+            "100조 초과 범위는 out_of_scope 여야 함: {:?}",
+            st.m
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -647,9 +812,18 @@ mod tests {
             "ir": [{"mod": "PENALTY", "subj": "⟦R3⟧를 위반한 자"}],
             "text": "제2조를 위반한 자는 과태료에 처한다."
         })];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (_out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
-        assert_eq!(count(&st, "ref_out_of_range"), 1, "범위 밖 ref 색인이 집계되지 않음: {:?}", st.m);
+        assert_eq!(
+            count(&st, "ref_out_of_range"),
+            1,
+            "범위 밖 ref 색인이 집계되지 않음: {:?}",
+            st.m
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -674,9 +848,16 @@ mod tests {
                 "text": "제2조 또는 제3조를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
-        assert!(out.is_empty(), "ok 문자열 false·ir 없는 행이 후보가 됨: {out:?}");
+        assert!(
+            out.is_empty(),
+            "ok 문자열 false·ir 없는 행이 후보가 됨: {out:?}"
+        );
         assert_eq!(count(&st, "held_failed"), 2, "보류 집계가 틀림: {:?}", st.m);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -695,9 +876,17 @@ mod tests {
                 "text": "제2조를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let r = law_targets(&p, &json!("000001"), &json!("시험법"));
-        assert!(r.is_err(), "대상 행의 비배열 `ir` 은 오류여야 함: {:?}", r.err());
+        assert!(
+            r.is_err(),
+            "대상 행의 비배열 `ir` 은 오류여야 함: {:?}",
+            r.err()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -738,16 +927,26 @@ mod tests {
                 "text": "제2조제1항제1호·제2호 또는 제3조를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &sem_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&sem_p, &json!("000001"), &json!("시험법")).unwrap();
-        assert_eq!(out.len(), 3, "DECL(2조1항1호), PERM(2조1항2호), EXEMPT(3조) 3건 검출: {out:?}");
         assert_eq!(
-            st.m.get(&json!("out_of_scope").to_string()).map_or(0, |v| v.1),
+            out.len(),
+            3,
+            "DECL(2조1항1호), PERM(2조1항2호), EXEMPT(3조) 3건 검출: {out:?}"
+        );
+        assert_eq!(
+            st.m.get(&json!("out_of_scope").to_string())
+                .map_or(0, |v| v.1),
             2,
             "타법 인용 및 '에 따른 명령'은 out_of_scope"
         );
         assert_eq!(
-            st.m.get(&json!("has_duty_or_other").to_string()).map_or(0, |v| v.1),
+            st.m.get(&json!("has_duty_or_other").to_string())
+                .map_or(0, |v| v.1),
             1,
             "제4조(OBL)는 의무 있음"
         );
@@ -794,12 +993,24 @@ mod tests {
                 "text": "이 영 제2조제1항, 이 규칙 제3조, 이 조례 제4조, 본 규정 제5조를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &sem_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, st) = law_targets(&sem_p, &json!("000002"), &json!("시험시행령")).unwrap();
-        let target_arts: Vec<i64> = out.iter().filter_map(|v| v["target_art"].as_i64()).collect();
-        assert_eq!(target_arts, vec![2000, 3000, 4000, 5000], "이 영/이 규칙/이 조례/본 규정 모두 검출: {out:?}");
+        let target_arts: Vec<i64> = out
+            .iter()
+            .filter_map(|v| v["target_art"].as_i64())
+            .collect();
         assert_eq!(
-            st.m.get(&json!("out_of_scope").to_string()).map_or(0, |v| v.1),
+            target_arts,
+            vec![2000, 3000, 4000, 5000],
+            "이 영/이 규칙/이 조례/본 규정 모두 검출: {out:?}"
+        );
+        assert_eq!(
+            st.m.get(&json!("out_of_scope").to_string())
+                .map_or(0, |v| v.1),
             3,
             "이 법 시행령/법/같은 영은 상위·타법이므로 out_of_scope 유지"
         );
@@ -838,15 +1049,26 @@ mod tests {
                 "text": "이 영 제2조제1항제1호가목 또는 가목부터 다목까지를 위반한 자는 과태료에 처한다."
             }),
         ];
-        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &sem_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
         let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
-        let moks: BTreeSet<i64> = out.iter().filter_map(|v| v["target_mok"].as_i64()).collect();
+        let moks: BTreeSet<i64> = out
+            .iter()
+            .filter_map(|v| v["target_mok"].as_i64())
+            .collect();
         assert_eq!(
             moks.into_iter().collect::<Vec<_>>(),
             vec![1, 2, 3],
             "가목·나목·다목(범위 전개 포함) 검출: {out:?}"
         );
-        assert!(out.iter().any(|o| o["msg"].as_str().unwrap_or("").contains("가목")), "목 라벨 누락: {out:?}");
+        assert!(
+            out.iter()
+                .any(|o| o["msg"].as_str().unwrap_or("").contains("가목")),
+            "목 라벨 누락: {out:?}"
+        );
         // `거목`(28자 표 15번째)은 단독 지정으로도 해석되어야 한다.
         let single = json!({
             "art": 20000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
@@ -854,10 +1076,20 @@ mod tests {
             "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
             "text": "이 영 제2조제1항제1호거목을 위반한 자는 과태료에 처한다."
         });
-        std::fs::write(&sem_p, format!("{single}\n") + &rows[..4].iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            &sem_p,
+            format!("{single}\n")
+                + &rows[..4]
+                    .iter()
+                    .map(|r| format!("{r}\n"))
+                    .collect::<String>(),
+        )
+        .unwrap();
         let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
         assert_eq!(
-            out.iter().filter_map(|v| v["target_mok"].as_i64()).collect::<Vec<_>>(),
+            out.iter()
+                .filter_map(|v| v["target_mok"].as_i64())
+                .collect::<Vec<_>>(),
             vec![15],
             "거목(15) 누락: {out:?}"
         );

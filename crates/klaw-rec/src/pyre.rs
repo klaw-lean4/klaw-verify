@@ -129,7 +129,11 @@ fn build(p: &str) -> Regex {
 impl PyRe {
     fn mk(p: &str, wrap: fn(&str) -> String) -> PyRe {
         let plain = build(&wrap(&translate(p, r"\z")));
-        let nl = if p.contains('$') { Some(build(&wrap(&translate(p, r"(?=\n?\z)")))) } else { None };
+        let nl = if p.contains('$') {
+            Some(build(&wrap(&translate(p, r"(?=\n?\z)"))))
+        } else {
+            None
+        };
         PyRe { plain, nl }
     }
     /// `re.compile(p)` 의 search·finditer·sub 용
@@ -163,7 +167,10 @@ impl PyRe {
     }
     /// finditer (빈 일치가 없는 식에만 쓴다)
     pub fn captures_all<'h>(&self, h: &'h str) -> Vec<Captures<'h, str>> {
-        self.pick(h).captures_iter(h).map(|c| c.expect("regex")).collect()
+        self.pick(h)
+            .captures_iter(h)
+            .map(|c| c.expect("regex"))
+            .collect()
     }
     pub fn count(&self, h: &str) -> usize {
         self.pick(h).find_iter(h).count()

@@ -44,7 +44,11 @@ fn exprs(a: &[J], i: usize) -> Result<Vec<Parsed>, String> {
         .iter()
         .map(|x| match x {
             J::Arr(p) if p.len() == 2 => {
-                let e = if p[0] == J::Null { None } else { Some(E::from_j(&p[0]).ok_or("식 트리")?) };
+                let e = if p[0] == J::Null {
+                    None
+                } else {
+                    Some(E::from_j(&p[0]).ok_or("식 트리")?)
+                };
                 let r = match &p[1] {
                     J::Str(s) => Some(s.clone()),
                     J::Null => None,
@@ -82,7 +86,9 @@ fn loc_j(l: &Option<kcap::Loc>) -> J {
 /// 함수 이름 → 받는 인자 개수.
 fn arity(name: &str) -> Option<usize> {
     Some(match name {
-        "karith.number" | "karith.tokens" | "karith.sane" | "karith.unwrap" | "karith.is_arith" => 1,
+        "karith.number" | "karith.tokens" | "karith.sane" | "karith.unwrap" | "karith.is_arith" => {
+            1
+        }
         "karith.box_lines" | "karith.formulas" | "karith.has_table" | "karith.krw" => 1,
         "karith.parse_expr" => 3,
         "karith.phrases" => 2,
@@ -107,7 +113,12 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
     // #817: 여분 인자를 조용히 버리지 않고, 받는 인자 개수를 맞추게 한다.
     let need = arity(name).ok_or_else(|| format!("모르는 함수: {}", name))?;
     if a.len() != need {
-        return Err(format!("{} 는 인자 {}개가 필요하다: {}개 받음", name, need, a.len()));
+        return Err(format!(
+            "{} 는 인자 {}개가 필요하다: {}개 받음",
+            name,
+            need,
+            a.len()
+        ));
     }
     Ok(match name {
         "karith.number" => opt_e(&karith::number(s(a, 0)?)),
@@ -126,9 +137,19 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
             None => J::Null,
             Some(v) => J::Arr(v.into_iter().map(J::Str).collect()),
         },
-        "karith.formulas" => J::Arr(karith::formulas(s(a, 0)?).iter().map(|f| f.to_j()).collect()),
+        "karith.formulas" => J::Arr(
+            karith::formulas(s(a, 0)?)
+                .iter()
+                .map(|f| f.to_j())
+                .collect(),
+        ),
         "karith.has_table" => J::Bool(karith::has_table(s(a, 0)?)),
-        "karith.phrases" => J::Arr(karith::phrases(s(a, 0)?, &exprs(a, 1)?).iter().map(|c| c.to_j()).collect()),
+        "karith.phrases" => J::Arr(
+            karith::phrases(s(a, 0)?, &exprs(a, 1)?)
+                .iter()
+                .map(|c| c.to_j())
+                .collect(),
+        ),
         "karith.show" => {
             // #817: 인자가 없거나 null 이면 `?` 를 성공으로 내지 않는다(개수는 위에서, null 은 from_j 가 거른다).
             let e = Some(E::from_j(&a[0]).ok_or("식 트리")?);
@@ -164,7 +185,8 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
         "kfine.table_context" => {
             let t = s(a, 0)?;
             let tl = kfine::Lines::new(t);
-            let (b, f) = kfine::table_context(t, byte_idx(t, usz(a, 1)?), byte_idx(t, usz(a, 2)?), &tl);
+            let (b, f) =
+                kfine::table_context(t, byte_idx(t, usz(a, 1)?), byte_idx(t, usz(a, 2)?), &tl);
             J::Arr(vec![J::Str(b), J::Str(f)])
         }
         "kfine.row_span" => {
@@ -193,13 +215,22 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 .collect::<Result<_, _>>()?;
             let r = kfine::parent_cites(s(a, 0)?, &codes);
             if boolean(a, 2)? {
-                J::Arr(r.iter().map(|(c, p)| J::Arr(vec![J::i(*c), paras_j(p)])).collect())
+                J::Arr(
+                    r.iter()
+                        .map(|(c, p)| J::Arr(vec![J::i(*c), paras_j(p)]))
+                        .collect(),
+                )
             } else {
                 J::Arr(r.iter().map(|(c, _)| J::i(*c)).collect())
             }
         }
         "kfine.sentence_fines" => ints(kfine::sentence_fines(s(a, 0)?)),
-        "kfine.fine_clauses" => J::Arr(kfine::fine_clauses(s(a, 0)?).into_iter().map(J::s).collect()),
+        "kfine.fine_clauses" => J::Arr(
+            kfine::fine_clauses(s(a, 0)?)
+                .into_iter()
+                .map(J::s)
+                .collect(),
+        ),
         "kfine.local_fines" => J::Arr(
             kfine::local_fines(s(a, 0)?, s(a, 1)?)
                 .into_iter()
@@ -220,12 +251,18 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 CC.with(|c| kcap::caps_for(t0, t1, &mut c.borrow_mut()))
             };
             J::Arr(
-                r
-                    .into_iter()
+                r.into_iter()
                     .map(|c| {
                         J::Arr(vec![
                             J::s(c.kind),
-                            J::Arr(c.bounds.iter().map(|(u, st, q)| J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])).collect()),
+                            J::Arr(
+                                c.bounds
+                                    .iter()
+                                    .map(|(u, st, q)| {
+                                        J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])
+                                    })
+                                    .collect(),
+                            ),
                             J::Str(c.ctext),
                             J::Str(c.pre),
                         ])
@@ -242,14 +279,25 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 })
                 .collect::<Result<_, _>>()?;
             match kcap::values(s(a, 0)?, s(a, 1)?, &kids, None)? {
-                Ok(v) => J::Arr(v.iter().map(|(k, q, t)| J::Arr(vec![J::s(k), frac(q), J::s(t)])).collect()),
+                Ok(v) => J::Arr(
+                    v.iter()
+                        .map(|(k, q, t)| J::Arr(vec![J::s(k), frac(q), J::s(t)]))
+                        .collect(),
+                ),
                 Err(w) => J::Arr(vec![J::Null, J::s(w)]),
             }
         }
         "kcap.definitions" => J::Arr(
             kcap::definitions(s(a, 0)?)
                 .into_iter()
-                .map(|(w, l, v, b)| J::Arr(vec![J::Str(w), loc_j(&l), J::opt_s(v.as_deref()), J::opt_s(b)]))
+                .map(|(w, l, v, b)| {
+                    J::Arr(vec![
+                        J::Str(w),
+                        loc_j(&l),
+                        J::opt_s(v.as_deref()),
+                        J::opt_s(b),
+                    ])
+                })
                 .collect(),
         ),
         "kcap.loc" => loc_j(&Some(kcap::loc(s(a, 0)?))),

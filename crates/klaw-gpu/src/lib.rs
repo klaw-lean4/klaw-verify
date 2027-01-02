@@ -14,9 +14,7 @@ pub mod remote;
 pub mod rocm;
 pub mod wire;
 
-pub use device::{
-    global_gpu_context, release_global_gpu_context, GpuBackendKind, GpuContext,
-};
+pub use device::{global_gpu_context, release_global_gpu_context, GpuBackendKind, GpuContext};
 pub use earley::{
     earley_parse_batch, earley_parse_wire_req, earley_parse_wire_req_with_backends,
     lattice_to_pos_masks, EarleyBackend, EarleyOutcome,

@@ -59,7 +59,9 @@ fn find_or_build_bin(pkg_and_bin: &str) -> PathBuf {
 }
 
 fn bin() -> String {
-    find_or_build_bin("klaw-resolve").to_string_lossy().into_owned()
+    find_or_build_bin("klaw-resolve")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// 조 셋짜리 작은 말뭉치. `A` 는 자기 제2조를, `C` 는 문맥 전용 `을법`(B)의 제1조를 인용한다.
@@ -86,7 +88,8 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Tmp {
-        let p = std::env::temp_dir().join(format!("klaw_resolve_762_{}_{}", tag, std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("klaw_resolve_762_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).expect("임시 디렉터리");
         Tmp(p)
@@ -116,10 +119,19 @@ fn run(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     let mut child = c.spawn().expect("klaw-resolve 실행");
     if let Some(data) = stdin {
-        child.stdin.as_mut().expect("stdin").write_all(data).expect("stdin 쓰기");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(data)
+            .expect("stdin 쓰기");
     }
     child.wait_with_output().expect("종료 코드")
 }
@@ -157,7 +169,10 @@ fn stdin_input_is_read_once_and_resolved_instead_of_coming_out_empty() {
     );
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(read(&t.path("stdin_out/refs.jsonl")), want);
-    assert_eq!(read(&t.path("stdin_out/deleg.jsonl")), read(&t.path("out/deleg.jsonl")));
+    assert_eq!(
+        read(&t.path("stdin_out/deleg.jsonl")),
+        read(&t.path("out/deleg.jsonl"))
+    );
 }
 
 #[test]
@@ -184,7 +199,10 @@ fn fifo_input_is_read_once_and_fully_used() {
         .stdin(Stdio::null())
         .spawn()
         .expect("klaw-resolve 실행");
-    let mut w = fs::OpenOptions::new().write(true).open(&fifo).expect("FIFO 열기");
+    let mut w = fs::OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .expect("FIFO 열기");
     w.write_all(body.as_bytes()).expect("FIFO 쓰기");
     drop(w);
     let o = child.wait_with_output().expect("종료 코드");
@@ -302,7 +320,11 @@ fn option_value_cannot_be_swallowed_and_jobs_out_of_range_is_rejected() {
         vec!["--out", "a", "--jobs", "99999999999", &inp],
         vec!["--out", "a", "-x", &inp],
     ] {
-        let o = run(t.dir(), &args.iter().map(|s| *s).collect::<Vec<&str>>(), None);
+        let o = run(
+            t.dir(),
+            &args.iter().map(|s| *s).collect::<Vec<&str>>(),
+            None,
+        );
         assert_eq!(o.status.code(), Some(2), "{:?}: {}", args, stderr(&o));
     }
 }
@@ -414,7 +436,10 @@ fn context_key_typo_is_rejected_instead_of_unmarking_context_law() {
         "\"articles\"",
         "\"junk\":[\"a]b\"],\"contex\":true,\"articles\"",
     );
-    let input = t.write("junk_bracket.jsonl", &format!("{}\n", wrapped(&junk_bracket)));
+    let input = t.write(
+        "junk_bracket.jsonl",
+        &format!("{}\n", wrapped(&junk_bracket)),
+    );
     let o = resolve(t.dir(), &[input.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     assert!(stderr(&o).contains("contex"), "{}", stderr(&o));

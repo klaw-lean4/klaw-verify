@@ -497,7 +497,9 @@ mod tests {
 
     struct TempFileGuard(std::path::PathBuf);
     impl Drop for TempFileGuard {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
     fn write_temp_shard(tag: &str, body: &str) -> TempFileGuard {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -505,7 +507,10 @@ mod tests {
             "klaw_norm_shard_{tag}_{}_{}_{}.jsonl",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::write(&p, body).unwrap();
         TempFileGuard(p)
@@ -549,12 +554,22 @@ mod tests {
         assert_eq!((ol.groups.len(), ol.groups[0].len()), (2, 2));
 
         for bad in [r#""false""#, "0", "null", "[]", "{}"] {
-            let bd = format!(r#"{{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":{bad}}}"#);
+            let bd = format!(
+                r#"{{"fam":"건축법@서울특별시","term":"건축물","scope":"조례","scope_key":"","law":"O1","art":2000,"para":1,"ordinance":{bad}}}"#
+            );
             let f1 = write_temp_shard("def_bad", &format!("{bd}\n"));
-            assert!(std::panic::catch_unwind(|| Grouped::open(f1.0.to_str().unwrap(), Kind::Def)).is_err());
-            let bl = format!(r#"{{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":{bad}}}"#);
+            assert!(
+                std::panic::catch_unwind(|| Grouped::open(f1.0.to_str().unwrap(), Kind::Def))
+                    .is_err()
+            );
+            let bl = format!(
+                r#"{{"fam":"건축법@서울특별시","law":"O1","art":4000,"para":1,"ordinance":{bad}}}"#
+            );
             let f2 = write_temp_shard("dl_bad", &format!("{bl}\n"));
-            assert!(std::panic::catch_unwind(|| Grouped::open(f2.0.to_str().unwrap(), Kind::Dl)).is_err());
+            assert!(
+                std::panic::catch_unwind(|| Grouped::open(f2.0.to_str().unwrap(), Kind::Dl))
+                    .is_err()
+            );
         }
     }
 
@@ -580,7 +595,8 @@ mod tests {
         ];
         for (idx, (kind, row)) in bad_rows.iter().enumerate() {
             let f = write_temp_shard(&format!("ws_org_bad_{idx}"), &format!("{row}\n"));
-            let err = match std::panic::catch_unwind(|| Grouped::open(f.0.to_str().unwrap(), *kind)) {
+            let err = match std::panic::catch_unwind(|| Grouped::open(f.0.to_str().unwrap(), *kind))
+            {
                 Ok(_) => panic!("공백뿐인 기관 접미는 거부돼야 한다"),
                 Err(e) => e,
             };
@@ -601,6 +617,9 @@ mod tests {
         ];
         let gd = write_temp_shard("ws_org_pos_def", &format!("{}\n", def_admin.join("\n")));
         let od = Grouped::open(gd.0.to_str().unwrap(), Kind::Def);
-        assert_eq!((od.groups.len(), od.groups[0].len(), od.groups[1].len()), (2, 2, 1));
+        assert_eq!(
+            (od.groups.len(), od.groups[0].len(), od.groups[1].len()),
+            (2, 2, 1)
+        );
     }
 }

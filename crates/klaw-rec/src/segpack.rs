@@ -937,7 +937,9 @@ impl SemRecManifest {
         }
         let ver = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         if ver != FORMAT_VERSION {
-            return Err(format!("segpack manifest version mismatch ({ver} != {FORMAT_VERSION})"));
+            return Err(format!(
+                "segpack manifest version mismatch ({ver} != {FORMAT_VERSION})"
+            ));
         }
         let raw_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
         let comp_len = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
@@ -1054,12 +1056,8 @@ impl SemRecManifest {
             let sem_rows = r.read_u64()?;
             let sem_byte_len = r.read_u64()?;
             let sem_stamp = read_stamp(&mut r)?;
-            let shard_presence_bitmap = [
-                r.read_u64()?,
-                r.read_u64()?,
-                r.read_u64()?,
-                r.read_u64()?,
-            ];
+            let shard_presence_bitmap =
+                [r.read_u64()?, r.read_u64()?, r.read_u64()?, r.read_u64()?];
             let has_typing_slice = r.read_bool()?;
             let has_penalty_slice = r.read_bool()?;
             laws.push(ManifestLawEntry {
@@ -1157,7 +1155,8 @@ impl SemRecManifest {
             let mut seen = vec![false; n_laws];
             let mut prev_last: Option<u32> = None;
             for c in &ch.chunks {
-                if (c.frame_len as usize) < FRAME_HEADER_LEN || c.frame_len > MAX_CHUNK_FRAME_BYTES {
+                if (c.frame_len as usize) < FRAME_HEADER_LEN || c.frame_len > MAX_CHUNK_FRAME_BYTES
+                {
                     return Err(format!(
                         "segpack {label}: 손상된 frame_len={} (허용 범위 {FRAME_HEADER_LEN}..={MAX_CHUNK_FRAME_BYTES})",
                         c.frame_len
@@ -1203,9 +1202,7 @@ impl SemRecManifest {
                         ));
                     }
                     if seen[li] {
-                        return Err(format!(
-                            "segpack {label}: 중복 스팬 감지 (law_idx={li})"
-                        ));
+                        return Err(format!("segpack {label}: 중복 스팬 감지 (law_idx={li})"));
                     }
                     seen[li] = true;
                 }
@@ -1274,12 +1271,19 @@ impl SemRecManifest {
             .map_err(|e| format!("{}: {e}", m_path.display()))?;
         let manifest = Self::decode_compressed(&buf)?;
 
-        let mut pf = File::open(&p_path)
-            .map_err(|e| format!("{}: 매니페스트와 짝인 Pack 열기 실패: {e}", p_path.display()))?;
+        let mut pf = File::open(&p_path).map_err(|e| {
+            format!(
+                "{}: 매니페스트와 짝인 Pack 열기 실패: {e}",
+                p_path.display()
+            )
+        })?;
         let p_md = pf
             .metadata()
             .map_err(|e| format!("{}: {e}", p_path.display()))?;
-        if !p_md.is_file() || p_md.len() != manifest.pack_file_len || p_md.len() < PACK_HEADER_LEN as u64 {
+        if !p_md.is_file()
+            || p_md.len() != manifest.pack_file_len
+            || p_md.len() < PACK_HEADER_LEN as u64
+        {
             return Err(format!(
                 "{}: Pack 파일 길이 불일치 (expected={}B, actual={}B)",
                 p_path.display(),
@@ -1351,11 +1355,7 @@ pub fn read_and_verify_chunk(pack_path: &Path, meta: &ChunkFrameMeta) -> R<Vec<u
     read_and_verify_chunk_from_file(&mut f, pack_path, meta)
 }
 
-fn validate_chunk_bounds_against_file(
-    f: &File,
-    pack_path: &Path,
-    meta: &ChunkFrameMeta,
-) -> R<()> {
+fn validate_chunk_bounds_against_file(f: &File, pack_path: &Path, meta: &ChunkFrameMeta) -> R<()> {
     if (meta.frame_len as usize) < FRAME_HEADER_LEN || meta.frame_len > MAX_CHUNK_FRAME_BYTES {
         return Err(format!(
             "{}: 손상된 frame_len={} (허용 범위 {FRAME_HEADER_LEN}..={MAX_CHUNK_FRAME_BYTES})",
@@ -1417,7 +1417,10 @@ pub fn read_and_verify_chunk_from_file(
     }
     let digest: [u8; 32] = Sha256::digest(&raw).into();
     if digest != meta.raw_sha256 {
-        return Err(format!("{}: 청크 SHA-256 불일치 (손상 감지)", pack_path.display()));
+        return Err(format!(
+            "{}: 청크 SHA-256 불일치 (손상 감지)",
+            pack_path.display()
+        ));
     }
     Ok(raw)
 }
@@ -1485,7 +1488,10 @@ impl PackFrameWriter {
         spans: Vec<LawSliceSpan>,
     ) -> R<ChunkFrameMeta> {
         if raw.len() as u64 > MAX_CHUNK_RAW_BYTES as u64 {
-            return Err(format!("segpack chunk raw size exceeds cap: {}B", raw.len()));
+            return Err(format!(
+                "segpack chunk raw size exceeds cap: {}B",
+                raw.len()
+            ));
         }
         let raw_sha256: [u8; 32] = Sha256::digest(raw).into();
         let comp = zstd::bulk::compress(raw, self.zstd_level)
@@ -1546,9 +1552,7 @@ impl PackFrameWriter {
     }
 
     fn finish_and_sync(mut self) -> R<u64> {
-        self.w
-            .flush()
-            .map_err(|e| format!("segpack flush: {e}"))?;
+        self.w.flush().map_err(|e| format!("segpack flush: {e}"))?;
         let file = self
             .w
             .into_inner()
@@ -1724,7 +1728,8 @@ where
                             )
                         });
                         if all_match {
-                            matched_cow = Some((ci, cur as u32, (cur + span_len - 1) as u32, span_len));
+                            matched_cow =
+                                Some((ci, cur as u32, (cur + span_len - 1) as u32, span_len));
                         }
                     }
                 }
@@ -1752,7 +1757,11 @@ where
     // RebuildRange 에 속한 히트 법령들의 기존 슬라이스만 기존 Pack 에서 필요한 청크만 열어 추출한다.
     let mut wanted_hits = std::collections::HashSet::new();
     for sp in &seg_plans {
-        if let SegmentPlan::RebuildRange { new_first, new_last } = sp {
+        if let SegmentPlan::RebuildRange {
+            new_first,
+            new_last,
+        } = sp
+        {
             for item in &plan[*new_first..=*new_last] {
                 if let LawMergeSource::Hit { old_order_idx, .. } = item {
                     wanted_hits.insert(*old_order_idx);
@@ -1776,15 +1785,16 @@ where
                 new_first,
                 new_last,
             } => {
-                let (old_f, old_p, old_ch) = old_pack
-                    .as_mut()
-                    .expect("CowReuse requires old_pack");
+                let (old_f, old_p, old_ch) = old_pack.as_mut().expect("CowReuse requires old_pack");
                 let oc = &old_ch.chunks[old_chunk_idx];
                 // sink 가 있으면 출력 파일에도 써야 하므로 청크 해제를 1회 수행하되,
                 // 새 Pack 에는 재압축을 완전히 생략하고 검증된 원시 Zstd 프레임 바이트를 그대로 CoW 복사한다!
                 let raw_frame = read_verified_raw_frame_for_cow(*old_f, *old_p, oc)?;
-                let raw = zstd::bulk::decompress(&raw_frame[FRAME_HEADER_LEN..], oc.raw_len as usize)
-                    .map_err(|e| format!("{}: CoW zstd 검증 해제 실패: {e}", old_p.display()))?;
+                let raw =
+                    zstd::bulk::decompress(&raw_frame[FRAME_HEADER_LEN..], oc.raw_len as usize)
+                        .map_err(|e| {
+                            format!("{}: CoW zstd 검증 해제 실패: {e}", old_p.display())
+                        })?;
                 let got_sha: [u8; 32] = Sha256::digest(&raw).into();
                 if raw.len() != oc.raw_len as usize || got_sha != oc.raw_sha256 {
                     return Err(format!("{}: CoW 청크 무결성 불일치", old_p.display()));
@@ -1816,7 +1826,10 @@ where
                 out_chunks.push(cm);
                 stats.cow_reused_chunks += 1;
             }
-            SegmentPlan::RebuildRange { new_first, new_last } => {
+            SegmentPlan::RebuildRange {
+                new_first,
+                new_last,
+            } => {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk_rows: u32 = 0;
                 let mut spans: Vec<LawSliceSpan> = Vec::new();
@@ -2002,9 +2015,9 @@ pub fn commit_manifest_and_pack(inp: CommitPackInputs<'_>) -> R<CommitPackOutcom
     }
 
     let mut old_file_opt: Option<File> = match inp.old_state {
-        Some((_, old_p)) => Some(
-            File::open(old_p).map_err(|e| format!("{}: {e}", old_p.display()))?,
-        ),
+        Some((_, old_p)) => {
+            Some(File::open(old_p).map_err(|e| format!("{}: {e}", old_p.display()))?)
+        }
         None => None,
     };
 
@@ -2352,7 +2365,8 @@ mod tests {
     /// 해시 모양이 깨진 캐시는 침묵 복원하지 않고 거부한다(음성 대조).
     #[test]
     fn line_scan_cache_roundtrips_record_id_and_rejects_malformed_hash() {
-        let record_id = "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b".to_string();
+        let record_id =
+            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b".to_string();
         let manifest = |rid: String| SemRecManifest {
             pack_generation_nonce: [7; 16],
             pack_file_len: 28,
@@ -2388,7 +2402,10 @@ mod tests {
         let enc = manifest(record_id.clone()).encode_compressed(1).unwrap();
         let dec = SemRecManifest::decode_compressed(&enc).unwrap();
         assert_eq!(dec.line_scan_cache.len(), 1);
-        assert_eq!(dec.line_scan_cache[0].record_id, record_id, "캐시 복원 정체성이 원본과 다르다");
+        assert_eq!(
+            dec.line_scan_cache[0].record_id, record_id,
+            "캐시 복원 정체성이 원본과 다르다"
+        );
         assert_eq!(dec.line_scan_cache[0].law_id, "L1");
         for bad in ["", "xyz", &"g".repeat(64)] {
             let enc = manifest(bad.to_string()).encode_compressed(1).unwrap();
@@ -2626,7 +2643,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(typ2, typ_cold, "CoW typing stream must be byte 0-Diff vs cold");
+        assert_eq!(
+            typ2, typ_cold,
+            "CoW typing stream must be byte 0-Diff vs cold"
+        );
         for sno in 0..4 {
             let fnm = format!("norm-{sno:02}.jsonl");
             assert_eq!(
@@ -2771,7 +2791,10 @@ mod tests {
             cached_penalty_stats_json: None,
             cached_junyong: None,
         });
-        assert!(merge_err.is_err(), "missing non-empty hit span must fail closed");
+        assert!(
+            merge_err.is_err(),
+            "missing non-empty hit span must fail closed"
+        );
 
         // N1-b: stats_channel 스팬 누락 시 load_hit_stats_blobs 가 패닉 없이 Err 반환
         let mut bad_stats_ch = orig_m.stats_channel.clone();
@@ -2791,7 +2814,10 @@ mod tests {
         let rv = ver_of(r#"["sem-v3","rec-v1",false]"#).unwrap();
         let rv_sig = rv.to_canonical_sig_bytes();
         assert!(rv_sig.starts_with(b"KSIG1"));
-        assert!(!rv_sig.starts_with(&[0x80, 0x04]), "must not emit Python pickle protocol header");
+        assert!(
+            !rv_sig.starts_with(&[0x80, 0x04]),
+            "must not emit Python pickle protocol header"
+        );
 
         let dict_ab = P::Dict(vec![
             (P::Str("alpha".into()), P::Int(1)),
@@ -2814,7 +2840,11 @@ mod tests {
 
         // 음성 1 (INV-10 단사성): 서로 다른 타입·컨테이너·문자열 경계가 절대 같은 서명으로 충돌하지 않는다.
         let distinct_pairs: &[(P, P, &str)] = &[
-            (P::List(vec![P::Int(1)]), P::Tuple(vec![P::Int(1)]), "List vs Tuple"),
+            (
+                P::List(vec![P::Int(1)]),
+                P::Tuple(vec![P::Int(1)]),
+                "List vs Tuple",
+            ),
             (P::Int(1), P::UInt(1), "Int vs UInt"),
             (P::Int(1), P::Float(1.0), "Int vs Float"),
             (P::Int(1), P::Str("1".into()), "Int vs Str"),
@@ -2852,7 +2882,8 @@ mod tests {
             entry: ManifestLawEntry {
                 law_id: "L000".into(),
                 law_sha256_sig: P::Str("sha0".into()).to_canonical_sig_bytes(),
-                ctx_sig_bytes: P::Tuple(vec![P::Str("fam".into()), P::Int(1)]).to_canonical_sig_bytes(),
+                ctx_sig_bytes: P::Tuple(vec![P::Str("fam".into()), P::Int(1)])
+                    .to_canonical_sig_bytes(),
                 law_input_sig: "sig0".into(),
                 knp_sig: LawKnpSig::default(),
                 sem_sha256_hex: "aa".repeat(32),

@@ -202,9 +202,7 @@ pub fn evict_corrupt_cache_file(path: &std::path::Path, opened_md: &std::fs::Met
 /// Windows는 경로상의 reparse point를 따라가지 않고 캐시 미스로 처리한다.
 /// 직접 놓인 디렉터리는 지우지 않고 미스만 반환한다. 선확인~`open` 사이 교체 경합은
 /// `open_regular_cache_file`의 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인이 닫는다.
-fn precheck_regular_cache_file_info(
-    path: &std::path::Path,
-) -> Option<(std::fs::Metadata, bool)> {
+fn precheck_regular_cache_file_info(path: &std::path::Path) -> Option<(std::fs::Metadata, bool)> {
     let link_md = std::fs::symlink_metadata(path).ok()?;
     if link_md.file_type().is_symlink() {
         #[cfg(windows)]
@@ -336,9 +334,7 @@ fn open_regular_cache_file_after_precheck(
 }
 
 #[cfg(test)]
-fn open_regular_cache_file(
-    path: &std::path::Path,
-) -> Option<(std::fs::File, std::fs::Metadata)> {
+fn open_regular_cache_file(path: &std::path::Path) -> Option<(std::fs::File, std::fs::Metadata)> {
     let (precheck_md, was_symlink) = precheck_regular_cache_file_info(path)?;
     open_regular_cache_file_after_precheck(path, was_symlink, &precheck_md)
 }
@@ -394,7 +390,10 @@ pub fn load_resolve_head_cache(
 ) -> Option<LawHead> {
     use std::io::Read as _;
     let hkey = head_cache_key_hex(wrapped, line);
-    let path = version_dir.join("heads").join(&hkey[0..2]).join(format!("{hkey}.pack"));
+    let path = version_dir
+        .join("heads")
+        .join(&hkey[0..2])
+        .join(format!("{hkey}.pack"));
     let (precheck_md, was_symlink) = precheck_regular_cache_file_info(&path)?;
     // 선확인~open 교체 경합은 `O_NONBLOCK` open + 디스크립터 `is_file()` 재확인 및 open 실패 퇴거가 닫는다.
     let (mut f, opened_md) = open_regular_cache_file_checked(&path, was_symlink, &precheck_md)?;
@@ -482,7 +481,8 @@ pub fn store_resolve_head_cache_atomic(
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("head cache open tmp: {e}"))?;
-        f.write_all(HEAD_ENVELOPE_MAGIC).map_err(|e| e.to_string())?;
+        f.write_all(HEAD_ENVELOPE_MAGIC)
+            .map_err(|e| e.to_string())?;
         f.write_all(&(payload.len() as u64).to_le_bytes())
             .map_err(|e| e.to_string())?;
         f.write_all(&digest).map_err(|e| e.to_string())?;
@@ -602,7 +602,10 @@ pub fn write_resolve_cache_atomic(
     static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let ckey = law_cache_key_from_path(dst).ok_or_else(|| {
-        format!("resolve cache path has no 64-hex key stem: {}", dst.display())
+        format!(
+            "resolve cache path has no 64-hex key stem: {}",
+            dst.display()
+        )
     })?;
     let parent = dst
         .parent()
@@ -745,7 +748,13 @@ fn valid_date(y: i64, m: i64, d: i64) -> bool {
     let dim = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        _ => if leap { 29 } else { 28 },
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
     };
     d <= dim
 }
@@ -754,21 +763,33 @@ fn parse_expired_value(v: &serde_json::Value) -> Result<Vec<ExpRow>, String> {
     if v.is_null() {
         return Ok(Vec::new());
     }
-    let arr = v.as_array().ok_or_else(|| format!("`expired` 는 목록이어야 합니다 (받은 값: {v})"))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("`expired` 는 목록이어야 합니다 (받은 값: {v})"))?;
     let mut out = Vec::with_capacity(arr.len());
     for r in arr {
-        let a = r.as_array().ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
+        let a = r
+            .as_array()
+            .ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
         if a.len() != 5 {
-            return Err(format!("`expired` 행의 원소가 {}개입니다 (5개여야 합니다)", a.len()));
+            return Err(format!(
+                "`expired` 행의 원소가 {}개입니다 (5개여야 합니다)",
+                a.len()
+            ));
         }
         let int = |i: usize| -> Result<i64, String> {
-            a[i].as_i64().ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
+            a[i].as_i64()
+                .ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
         };
         let (art, para, item) = (int(0)?, int(1)?, int(2)?);
         if art < 0 || para < 0 || item < 0 {
-            return Err(format!("`expired` 행 좌표가 음수입니다: [{art}, {para}, {item}]"));
+            return Err(format!(
+                "`expired` 행 좌표가 음수입니다: [{art}, {para}, {item}]"
+            ));
         }
-        let da = a[3].as_array().ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
+        let da = a[3]
+            .as_array()
+            .ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
         if da.len() != 3 {
             return Err(format!("`expired` 날짜 원소가 {}개입니다", da.len()));
         }
@@ -780,8 +801,15 @@ fn parse_expired_value(v: &serde_json::Value) -> Result<Vec<ExpRow>, String> {
         if !valid_date(y, m, d) {
             return Err(format!("`expired` 날짜가 달력에 없습니다: {y}-{m}-{d}"));
         }
-        let passed = a[4].as_bool().ok_or_else(|| format!("`expired` passed 가 참거짓이 아닙니다: {}", a[4]))?;
-        out.push(ExpRow { art, para, item, passed });
+        let passed = a[4]
+            .as_bool()
+            .ok_or_else(|| format!("`expired` passed 가 참거짓이 아닙니다: {}", a[4]))?;
+        out.push(ExpRow {
+            art,
+            para,
+            item,
+            passed,
+        });
     }
     Ok(out)
 }
@@ -828,7 +856,6 @@ pub struct Law {
     pub articles: Vec<Art>,
 }
 
-
 /// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
 pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
 const LAW_RECORD_TYPE: &str = "Law";
@@ -865,7 +892,9 @@ fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     match v {
         serde_json::Value::Null => Ok(String::new()),
         serde_json::Value::String(s) => Ok(s),
-        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+        other => Err(D::Error::custom(format!(
+            "정체성 칸이 문자열이 아니다: {other}"
+        ))),
     }
 }
 
@@ -876,7 +905,9 @@ fn de_null_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     match v {
         serde_json::Value::Null => Ok(false),
         serde_json::Value::Bool(b) => Ok(b),
-        other => Err(D::Error::custom(format!("정체성 칸이 참거짓이 아니다: {other}"))),
+        other => Err(D::Error::custom(format!(
+            "정체성 칸이 참거짓이 아니다: {other}"
+        ))),
     }
 }
 
@@ -889,9 +920,13 @@ fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         serde_json::Value::String(s) => Ok(s),
         serde_json::Value::Number(n) => match n.as_i64() {
             Some(i) => Ok(i.to_string()),
-            None => Err(D::Error::custom(format!("판본 칸이 문자열도 정수도 아니다: {n}"))),
+            None => Err(D::Error::custom(format!(
+                "판본 칸이 문자열도 정수도 아니다: {n}"
+            ))),
         },
-        other => Err(D::Error::custom(format!("판본 칸이 문자열이 아니다: {other}"))),
+        other => Err(D::Error::custom(format!(
+            "판본 칸이 문자열이 아니다: {other}"
+        ))),
     }
 }
 
@@ -1053,17 +1088,44 @@ impl CachedLawHead {
 /// 생산자가 내는 칸이 20여 개라 `deny_unknown_fields` 는 못 쓰므로,
 /// 알려진 칸이 아니면서 이 칸들과 근접한 이름만 오타로 보고 거부한다.
 const LAW_IDENTITY_KEYS: &[&str] = &[
-    "context", "old_version", "kind", "doc", "org", "own_name", "annex_known",
-    "alias_text", "effective", "doc_date", "mst", "prom_date", "expired",
+    "context",
+    "old_version",
+    "kind",
+    "doc",
+    "org",
+    "own_name",
+    "annex_known",
+    "alias_text",
+    "effective",
+    "doc_date",
+    "mst",
+    "prom_date",
+    "expired",
 ];
 
 /// 생산자(`klaw-xml parse`)가 내는 그 밖의 알려진 법령 칸. 오타 판정에서 제외한다.
 /// `expiry` 는 `expired` 와 거리 2라 이 목록이 없으면 정상 입력이 거부된다.
 const LAW_KNOWN_EXTRA_KEYS: &[&str] = &[
-    "id", "name", "articles", "annexes", "annex_unsure", "addendum",
-    "addendum_date", "base_date", "add_signals", "eff_clause", "expiry",
-    "reg_date", "file", "sha256", "amendment", "level", "structure",
-    "ratified", "doc_stats", "case_atom",
+    "id",
+    "name",
+    "articles",
+    "annexes",
+    "annex_unsure",
+    "addendum",
+    "addendum_date",
+    "base_date",
+    "add_signals",
+    "eff_clause",
+    "expiry",
+    "reg_date",
+    "file",
+    "sha256",
+    "amendment",
+    "level",
+    "structure",
+    "ratified",
+    "doc_stats",
+    "case_atom",
 ];
 
 /// 두 이름의 Damerau–Levenshtein(인접 전위 포함) 거리.
@@ -1081,7 +1143,9 @@ fn key_edit_distance(a: &str, b: &str) -> usize {
     for i in 1..=la {
         for j in 1..=lb {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
             }
@@ -1131,7 +1195,8 @@ fn scan_json_string(b: &[u8], i: &mut usize) -> Option<String> {
                             if b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
                                 *i += 2;
                                 let lo = hex(b, i)?;
-                                let cp = 0x10000 + ((hi - 0xD800) << 10) + lo.checked_sub(0xDC00)?;
+                                let cp =
+                                    0x10000 + ((hi - 0xD800) << 10) + lo.checked_sub(0xDC00)?;
                                 out.push(char::from_u32(cp)?);
                             } else {
                                 return None;
@@ -1192,7 +1257,8 @@ fn skip_json_value(b: &[u8], i: &mut usize) -> bool {
                     Some(_) => {
                         // 숫자·true·false·null: 구분자까지 읽는다.
                         let start = *i;
-                        while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b':' | b' ' | b'\t' | b'\n' | b'\r')) {
+                        while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b':' | b' ' | b'\t' | b'\n' | b'\r'))
+                        {
                             *i += 1;
                         }
                         if *i == start {
@@ -1205,7 +1271,8 @@ fn skip_json_value(b: &[u8], i: &mut usize) -> bool {
         }
         Some(_) => {
             let start = *i;
-            while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')) {
+            while matches!(b.get(*i), Some(c) if !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+            {
                 *i += 1;
             }
             *i > start
@@ -1327,7 +1394,9 @@ impl Ctx {
         let codes: Vec<i64> = l
             .articles
             .iter()
-            .filter(|a| !a.deleted && !a.future && !l.expired_article(a.code.v) && a.code.big.is_none())
+            .filter(|a| {
+                !a.deleted && !a.future && !l.expired_article(a.code.v) && a.code.big.is_none()
+            })
             .map(|a| a.code.v)
             .collect();
         self.add_parts(&l.id, &l.kind, &l.name, &l.org, l.context, codes);
@@ -1361,10 +1430,8 @@ impl Ctx {
             Some((_, _, _, prev_non_ctx)) => !*prev_non_ctx && !context,
         };
         if replace_head_meta {
-            self.head_meta.insert(
-                id.to_string(),
-                (k.clone(), n, org.to_string(), !context),
-            );
+            self.head_meta
+                .insert(id.to_string(), (k.clone(), n, org.to_string(), !context));
         }
         match self.id_kind.get(id) {
             Some(prev) => {
@@ -2088,7 +2155,10 @@ fn gap_opens_qualifier_paren(gap: &str) -> bool {
         return false;
     };
     let head: String = head.chars().filter(|c| !is_space(*c)).collect();
-    matches!(head.as_str(), "" | "각호" | "각목" | "각항" | "호" | "목" | "항")
+    matches!(
+        head.as_str(),
+        "" | "각호" | "각목" | "각항" | "호" | "목" | "항"
+    )
 }
 
 rx!(
@@ -4642,10 +4712,7 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
                 }
                 depth -= 1;
             }
-            '제' if depth == 0
-                && excl_at.is_none()
-                && chars.get(i + 1) == Some(&'외') =>
-            {
+            '제' if depth == 0 && excl_at.is_none() && chars.get(i + 1) == Some(&'외') => {
                 excl_at = Some(i);
             }
             _ => {}
@@ -4709,8 +4776,19 @@ fn in_exclusion_paren(t: &T, m_start: usize, m_end: usize) -> bool {
 /// 조사 자리로 볼 수 있는 형태소 (#230 validNB3): 한 글자 조사와 복수
 /// 글자 조사(`만으로는`·`에서는`·`까지`·`조차`)를 모두 인정한다.
 const PARTICLE_FORMS: &[&str] = &[
-    "을", "를", "은", "는", "이", "가", "에", "도", "만",
-    "만으로는", "에서는", "까지", "조차",
+    "을",
+    "를",
+    "은",
+    "는",
+    "이",
+    "가",
+    "에",
+    "도",
+    "만",
+    "만으로는",
+    "에서는",
+    "까지",
+    "조차",
 ];
 
 /// 간격 전체가 조사 사슬인가. 백트래킹으로 한 글자·복수 글자 조합을 확인
@@ -5588,8 +5666,16 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                 if wi_prefix
                     && matches!(
                         r.as_str(),
-                        "법" | "영" | "규칙" | "조례" | "규정" | "고시" | "훈령" | "예규"
-                            | "지침" | "시행령" | "시행규칙"
+                        "법" | "영"
+                            | "규칙"
+                            | "조례"
+                            | "규정"
+                            | "고시"
+                            | "훈령"
+                            | "예규"
+                            | "지침"
+                            | "시행령"
+                            | "시행규칙"
                     )
                 {
                     let key = match r.as_str() {
@@ -5599,8 +5685,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                     };
                     let tg = last_sub.get(key).cloned().or_else(|| {
                         last_explicit.clone().filter(|le| {
-                            le.ends_with(key)
-                                || (key == "법" && ends_any(le, LAW_ONLY_SUF))
+                            le.ends_with(key) || (key == "법" && ends_any(le, LAW_ONLY_SUF))
                         })
                     });
                     match tg {
@@ -6330,8 +6415,7 @@ fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
                 .filter(|(_, a)| a.e <= m_start && a.tgt.is_some())
                 .max_by_key(|(_, a)| a.e)
                 .map(|(k, _)| k);
-            let from_prev =
-                (!same.is_empty() && same_gd && prev_real.is_some()) || chained;
+            let from_prev = (!same.is_empty() && same_gd && prev_real.is_some()) || chained;
             if from_prev {
                 let a = if chained {
                     &anchors[prev.unwrap()]
@@ -7503,9 +7587,15 @@ mod tests {
         std::fs::create_dir(&lock_path).unwrap();
         let valid_md = std::fs::metadata(&entry).unwrap();
         evict_corrupt_cache_file(&entry, &valid_md);
-        assert!(entry.exists(), "eviction without repair lock must be skipped");
+        assert!(
+            entry.exists(),
+            "eviction without repair lock must be skipped"
+        );
         std::fs::write(&tmp, b"MUST_NOT_PUBLISH").unwrap();
-        assert!(publish_cache_file(&tmp, &entry).is_err(), "publishing without repair lock must fail closed");
+        assert!(
+            publish_cache_file(&tmp, &entry).is_err(),
+            "publishing without repair lock must fail closed"
+        );
         assert_eq!(std::fs::read(&entry).unwrap(), b"VALID_FROM_B");
         std::fs::remove_dir(&lock_path).unwrap();
         #[cfg(unix)]
@@ -7516,7 +7606,10 @@ mod tests {
             std::os::unix::fs::symlink(&target, &entry).unwrap();
             let target_md = std::fs::metadata(&entry).unwrap();
             evict_corrupt_cache_file(&entry, &target_md);
-            assert!(std::fs::symlink_metadata(&entry).is_err(), "corrupt symlink must be evicted");
+            assert!(
+                std::fs::symlink_metadata(&entry).is_err(),
+                "corrupt symlink must be evicted"
+            );
             assert!(target.exists(), "eviction must remove only the link");
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -7603,11 +7696,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(1000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(2000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "001234".into(),
             kind: "법률".into(),
@@ -7616,7 +7715,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // 나중에 적재된 문맥(context: true) 구 현행법이 비문맥(!context) 시행예정법 바인딩을 덮어쓰면 안 되며,
@@ -7637,7 +7740,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         octx.add(&LawHead {
             id: "ORD_BUSAN".into(),
             kind: "C0001".into(),
@@ -7646,7 +7753,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         octx.finish();
         assert!(octx.dup_names.contains(&norm("행정기구 설치 조례")));
         assert_eq!(
@@ -7675,7 +7786,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), };
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         // 기관이 둘 다 비어 구분할 수 없는 동명 법령 둘: 등록 순서와 무관하게
         // 마지막 등록이 침묵으로 이기면 안 된다 (#21). 이름 존재(inb)는 유지돼
         // 인용이 외부 인용으로 새지 않고 해소 불가로 남아야 한다.
@@ -7688,7 +7803,11 @@ mod tests {
             assert_eq!(ctx.lookup_law(&norm("시험·법")), None, "order={order:?}");
             assert_eq!(ctx.lookup_law_for(&norm("시험·법"), "어느기관"), None);
             // 가운뎃점 변형(fold) 질의도 같은 모호함을 우회하면 안 된다.
-            assert_eq!(ctx.lookup_law(&norm("시험ㆍ법")), None, "fold order={order:?}");
+            assert_eq!(
+                ctx.lookup_law(&norm("시험ㆍ법")),
+                None,
+                "fold order={order:?}"
+            );
             assert!(ctx.has_bare_name(&norm("시험·법")));
             assert!(ctx.dup_names.contains(&norm("시험·법")));
         }
@@ -7763,7 +7882,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt { v: 3000, big: None },
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "DEC200".into(),
             kind: "대통령령".into(),
@@ -7772,7 +7895,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt { v: 5000, big: None },
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // 문서 수준 own_name (별표/신구법비교) 및 조 수준 own_name (삼단비교/연계조문)
@@ -7805,7 +7932,9 @@ mod tests {
                         deleted: false,
                         items: vec![],
                     }],
-                    own_name: None, future: false, },
+                    own_name: None,
+                    future: false,
+                },
                 Art {
                     code: PInt {
                         v: 100_000_002,
@@ -7819,7 +7948,9 @@ mod tests {
                         deleted: false,
                         items: vec![],
                     }],
-                    own_name: Some("테스트법 시행령".into()), future: false, },
+                    own_name: Some("테스트법 시행령".into()),
+                    future: false,
+                },
                 Art {
                     code: PInt {
                         v: 100_000_003,
@@ -7833,8 +7964,12 @@ mod tests {
                         deleted: false,
                         items: vec![],
                     }],
-                    own_name: Some("컨텍스트없는법".into()), future: false, },
-            ], expired: Vec::new(), };
+                    own_name: Some("컨텍스트없는법".into()),
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        };
         let out = resolve_one(&doc, &ctx);
         assert_eq!(out.refs.len(), 4);
         assert_eq!(out.refs[0].dst.as_deref(), Some("LAW100"));
@@ -7856,7 +7991,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt { v: 2000, big: None },
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx2.add(&LawHead {
             id: "LAW_B".into(),
             kind: "법률".into(),
@@ -7865,7 +8004,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt { v: 2000, big: None },
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx2.finish();
         let composite = Law {
             id: "LSTRM_1".into(),
@@ -7925,7 +8068,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "DEC1".into(),
             kind: "대통령령".into(),
@@ -7934,7 +8081,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(8000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // 1) 조약(trty): '이 협정 제5조 가목' → explicit:true 및 mok->dst_item(1000) 보정, '빈 협약 제9조' 스킵, 독립절 '제2조'는 explicit 없음
@@ -8073,7 +8224,11 @@ mod tests {
                         items: vec![],
                     },
                 ],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let aout = resolve_one(&annex, &ctx);
         assert_eq!(aout.refs[0].dst.as_deref(), Some("DEC1"));
         assert!(!aout.refs[0].extra.iter().any(|e| matches!(e, Extra::Bare)));
@@ -8123,7 +8278,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(1000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // #557: 40자 초과 괄호 주석 뒤 인용 + 결정례의 "다음과 같이 개정한다" 본문 미탈락
@@ -8249,11 +8408,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(1000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(2000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.finish();
         let law = Law {
             id: "L621".into(),
@@ -8300,14 +8465,22 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(3000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(4000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(5000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "001002".into(),
             kind: "대통령령".into(),
@@ -8317,11 +8490,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(10000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(13000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.finish();
         let para = |t: &str| Para {
             no: PInt::small(1),
@@ -8418,7 +8597,11 @@ mod tests {
                 text: String::new(),
                 deleted: false,
                 paras: vec![para("「미등록법」 제3조제1항 및 제2항을 준용한다.")],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let out_unres = resolve_one(&unres, &ctx);
         assert!(
             out_unres.junyong.is_empty(),
@@ -8447,7 +8630,11 @@ mod tests {
                 text: String::new(),
                 deleted: false,
                 paras: vec![para("「미등록법」 제4조제1항제1호가목 및 나목을 준용한다.")],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let out_um = resolve_one(&unres_mok, &ctx);
         assert!(
             out_um.junyong.is_empty(),
@@ -8477,7 +8664,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(32000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
         let para = |t: &str| Para {
             no: PInt::small(1),
@@ -8505,7 +8696,11 @@ mod tests {
                 text: "[별표 1] 기준표".into(),
                 deleted: false,
                 paras: vec![para("종전의 제32조제1항제1호가목 및 나목·다목을 준용한다.")],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let out = resolve_one(&annex, &ctx);
         assert_eq!(
             out.junyong.len(),
@@ -8559,11 +8754,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(11000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(14000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "D_ARCH".into(),
             kind: "대통령령".into(),
@@ -8573,11 +8774,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(8000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(9000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // 1) (이하 "법"/"영"이라 한다) 후속 인용 해소 (#580)
@@ -8666,7 +8873,11 @@ mod tests {
                     deleted: false,
                     items: vec![],
                 }],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let eout = resolve_one(&expc, &ctx);
         assert_eq!(eout.refs.len(), 1);
         assert_eq!(eout.refs[0].dst.as_deref(), Some("L_ARCH"));
@@ -8685,17 +8896,27 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(1000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(2000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(10002),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(10000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "L_EXT".into(),
             kind: "법률".into(),
@@ -8704,7 +8925,11 @@ mod tests {
             context: true,
             articles: vec![ArtHead {
                 code: PInt::small(11000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         let law = Law {
@@ -8846,11 +9071,17 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(1000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(5000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "D_ENV".into(),
             kind: "대통령령".into(),
@@ -8859,7 +9090,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(3000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "R_ENV".into(),
             kind: "부령".into(),
@@ -8868,7 +9103,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(4000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "L_CIV".into(),
             kind: "법률".into(),
@@ -8877,7 +9116,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(46000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.add(&LawHead {
             id: "L_LOC".into(),
             kind: "법률".into(),
@@ -8886,7 +9129,11 @@ mod tests {
             context: false,
             articles: vec![ArtHead {
                 code: PInt::small(45000),
-                deleted: false, future: false, }], expired: Vec::new(), });
+                deleted: false,
+                future: false,
+            }],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         // 1) 병렬/선택 위임, 에서 정하는, 별표 위임, 행정규칙 위임(고시/훈령/예규/지침, 정하여 고시), 복합 상대 인용, *부령
@@ -8984,7 +9231,11 @@ mod tests {
                     deleted: false,
                     items: vec![],
                 }],
-                own_name: None, future: false, }], expired: Vec::new(), };
+                own_name: None,
+                future: false,
+            }],
+            expired: Vec::new(),
+        };
         let dout = resolve_one(&dec, &ctx);
         let dtargets: Vec<(Option<&str>, i64)> = dout
             .refs
@@ -9015,14 +9266,20 @@ mod tests {
                     text: "이 영은 「국가공무원법」에서 위임된 보수에 관한 사항을 규정한다.".into(),
                     deleted: false,
                     paras: vec![],
-                    own_name: None, future: false, },
+                    own_name: None,
+                    future: false,
+                },
                 Art {
                     code: PInt::small(2000),
                     text: "법 제46조에 따라 보수를 지급한다.".into(),
                     deleted: false,
                     paras: vec![],
-                    own_name: None, future: false, },
-            ], expired: Vec::new(), };
+                    own_name: None,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        };
         let pout = resolve_one(&pay_reg, &ctx);
         assert_eq!(pout.refs.len(), 1);
         assert_eq!(pout.refs[0].dst.as_deref(), Some("L_CIV"));
@@ -9050,14 +9307,20 @@ mod tests {
                         .into(),
                     deleted: false,
                     paras: vec![],
-                    own_name: None, future: false, },
+                    own_name: None,
+                    future: false,
+                },
                 Art {
                     code: PInt::small(2000),
                     text: "법 제46조에 따른다.".into(),
                     deleted: false,
                     paras: vec![],
-                    own_name: None, future: false, },
-            ], expired: Vec::new(), };
+                    own_name: None,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        };
         let aout = resolve_one(&ambig_reg, &ctx);
         assert!(
             aout.refs.is_empty(),
@@ -9076,8 +9339,12 @@ mod tests {
                 .iter()
                 .map(|&c| ArtHead {
                     code: PInt::small(c),
-                    deleted: false, future: false, })
-                .collect(), expired: Vec::new(), }
+                    deleted: false,
+                    future: false,
+                })
+                .collect(),
+            expired: Vec::new(),
+        }
     }
 
     fn build_ctx(heads: &[LawHead]) -> Ctx {
@@ -9164,17 +9431,27 @@ mod tests {
             articles: vec![
                 ArtHead {
                     code: PInt::small(1000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(5000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(6000),
-                    deleted: false, future: false, },
+                    deleted: false,
+                    future: false,
+                },
                 ArtHead {
                     code: PInt::small(7000),
-                    deleted: false, future: false, },
-            ], expired: Vec::new(), });
+                    deleted: false,
+                    future: false,
+                },
+            ],
+            expired: Vec::new(),
+        });
         ctx.finish();
 
         let law = Law {
@@ -9358,8 +9635,12 @@ mod tests {
                 .iter()
                 .map(|&c| ArtHead {
                     code: PInt::small(c),
-                    deleted: false, future: false, })
-                .collect(), expired: Vec::new(), }
+                    deleted: false,
+                    future: false,
+                })
+                .collect(),
+            expired: Vec::new(),
+        }
     }
 
     fn law_with(id: &str, name: &str, articles: Vec<Art>) -> Law {
@@ -9378,7 +9659,9 @@ mod tests {
             doc_date: String::new(),
             mst: String::new(),
             prom_date: String::new(),
-            articles, expired: Vec::new(), }
+            articles,
+            expired: Vec::new(),
+        }
     }
 
     fn art(code: i64, text: &str, paras: Vec<Para>) -> Art {
@@ -9387,7 +9670,9 @@ mod tests {
             text: text.into(),
             deleted: false,
             paras,
-            own_name: None, future: false, }
+            own_name: None,
+            future: false,
+        }
     }
 
     fn para(no: i64, text: &str, items: Vec<Item>) -> Para {
@@ -9620,10 +9905,22 @@ mod tests {
     #[test]
     fn issue_840_units_skip_future_and_expired() {
         let l: Law = serde_json::from_str(&law_840_json().to_string()).expect("law");
-        let got: Vec<(i64, i64)> = units(&l).into_iter().map(|(a, p, _, _, _, _)| (a.v, p.v)).collect();
-        assert!(got.contains(&(1000, 0)) && got.contains(&(1000, 1)), "{got:?}");
-        assert!(!got.iter().any(|(a, _)| *a == 2000), "future 조 제외: {got:?}");
-        assert!(!got.iter().any(|(a, _)| *a == 3000), "만료 조 제외: {got:?}");
+        let got: Vec<(i64, i64)> = units(&l)
+            .into_iter()
+            .map(|(a, p, _, _, _, _)| (a.v, p.v))
+            .collect();
+        assert!(
+            got.contains(&(1000, 0)) && got.contains(&(1000, 1)),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|(a, _)| *a == 2000),
+            "future 조 제외: {got:?}"
+        );
+        assert!(
+            !got.iter().any(|(a, _)| *a == 3000),
+            "만료 조 제외: {got:?}"
+        );
         assert!(!got.contains(&(4000, 1)), "만료 항 제외: {got:?}");
         assert!(got.contains(&(4000, 2)), "현행 항 유지: {got:?}");
         // 양성 대조: expired·future 표지가 없으면 모두 살아 있다
@@ -9631,8 +9928,13 @@ mod tests {
         ok.as_object_mut().unwrap().remove("expired");
         ok["articles"][1].as_object_mut().unwrap().remove("future");
         let l2: Law = serde_json::from_str(&ok.to_string()).expect("law");
-        let got2: Vec<(i64, i64)> = units(&l2).into_iter().map(|(a, p, _, _, _, _)| (a.v, p.v)).collect();
-        assert!(got2.contains(&(2000, 0)) && got2.contains(&(3000, 0)) && got2.contains(&(4000, 1)));
+        let got2: Vec<(i64, i64)> = units(&l2)
+            .into_iter()
+            .map(|(a, p, _, _, _, _)| (a.v, p.v))
+            .collect();
+        assert!(
+            got2.contains(&(2000, 0)) && got2.contains(&(3000, 0)) && got2.contains(&(4000, 1))
+        );
     }
 
     /// #840: live_labels 가 future 조와 조 전체가 만료된 조를 빼고, 호·항만 만료된 조는 살린다.
@@ -9647,17 +9949,27 @@ mod tests {
         .expect("head");
         ctx.add(&head);
         ctx.finish();
-        assert_eq!(ctx.live_labels.get("L1"), Some(&vec![1000, 4000]), "future·전체 만료 조 제외");
+        assert_eq!(
+            ctx.live_labels.get("L1"),
+            Some(&vec![1000, 4000]),
+            "future·전체 만료 조 제외"
+        );
         // 양성 대조: 만료·future 표지가 없으면 네 조 모두 살아 있다
         let mut ctx2 = Ctx::default();
-        let h2: LawHead = serde_json::from_str(&serde_json::json!({
-            "id": "L1", "name": "시험법", "kind": "률",
-            "articles": [{"code": 1000}, {"code": 2000}, {"code": 3000}, {"code": 4000}]
-        }).to_string())
+        let h2: LawHead = serde_json::from_str(
+            &serde_json::json!({
+                "id": "L1", "name": "시험법", "kind": "률",
+                "articles": [{"code": 1000}, {"code": 2000}, {"code": 3000}, {"code": 4000}]
+            })
+            .to_string(),
+        )
         .expect("head");
         ctx2.add(&h2);
         ctx2.finish();
-        assert_eq!(ctx2.live_labels.get("L1"), Some(&vec![1000, 2000, 3000, 4000]));
+        assert_eq!(
+            ctx2.live_labels.get("L1"),
+            Some(&vec![1000, 2000, 3000, 4000])
+        );
     }
 
     /// #840: 모양·달력 오류 expired 는 역직렬화에서 오류다.
@@ -9672,7 +9984,10 @@ mod tests {
         ] {
             let mut v = law_840_json();
             v["expired"] = bad.clone();
-            assert!(serde_json::from_str::<Law>(&v.to_string()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_str::<Law>(&v.to_string()).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -9705,7 +10020,10 @@ mod tests {
         write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
         let valid_bytes = std::fs::read(&law_path).unwrap();
         let exact_len = valid_bytes.len() as u64;
-        assert_eq!(load_resolve_cache_entry(&law_path), Some(valid_entry.clone()));
+        assert_eq!(
+            load_resolve_cache_entry(&law_path),
+            Some(valid_entry.clone())
+        );
         assert_eq!(
             load_resolve_cache_entry_with_max(&law_path, exact_len),
             Some(valid_entry.clone()),
@@ -9734,7 +10052,10 @@ mod tests {
 
         std::fs::create_dir_all(&law_path).unwrap();
         assert_eq!(load_resolve_cache_entry(&law_path), None);
-        assert!(law_path.is_dir(), "non-regular directory entry must not be unlinked");
+        assert!(
+            law_path.is_dir(),
+            "non-regular directory entry must not be unlinked"
+        );
         std::fs::remove_dir(&law_path).unwrap();
 
         let mut bad_magic = valid_bytes.clone();
@@ -9761,7 +10082,10 @@ mod tests {
         ] {
             std::fs::write(&law_path, corrupt_bytes).unwrap();
             assert_eq!(load_resolve_cache_entry(&law_path), None, "{label}");
-            assert!(!law_path.exists(), "corrupt branch `{label}` must evict pack");
+            assert!(
+                !law_path.exists(),
+                "corrupt branch `{label}` must evict pack"
+            );
         }
 
         let h = head("000100", "법률", "기본법", "", false, &[1000]);
@@ -9775,10 +10099,14 @@ mod tests {
             f.set_len(MAX_RESOLVE_HEAD_ENVELOPE_BYTES + 1).unwrap();
         }
         assert!(load_resolve_head_cache(&dir, false, line).is_none());
-        assert!(!head_path.exists(), "oversize LawHead envelope must be evicted");
+        assert!(
+            !head_path.exists(),
+            "oversize LawHead envelope must be evicted"
+        );
 
         let hkey = head_cache_key_hex(false, line);
-        let mut head_bad_json = Vec::with_capacity(HEAD_ENVELOPE_HEADER_LEN + bad_json_payload.len());
+        let mut head_bad_json =
+            Vec::with_capacity(HEAD_ENVELOPE_HEADER_LEN + bad_json_payload.len());
         head_bad_json.extend_from_slice(HEAD_ENVELOPE_MAGIC);
         head_bad_json.extend_from_slice(&(bad_json_payload.len() as u64).to_le_bytes());
         head_bad_json.extend_from_slice(&head_envelope_digest(&hkey, bad_json_payload));
@@ -9944,25 +10272,23 @@ mod tests {
             let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         };
-        let open_with_timeout = |p: &std::path::Path,
-                                 was_symlink: bool,
-                                 precheck_md: &std::fs::Metadata|
-         -> bool {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let path = p.to_path_buf();
-            let precheck_md = precheck_md.clone();
-            let worker = std::thread::spawn(move || {
-                let _ = tx.send(
-                    open_regular_cache_file_after_precheck(&path, was_symlink, &precheck_md)
-                        .is_some(),
-                );
-            });
-            let opened = rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("FIFO open must return immediately via O_NONBLOCK");
-            worker.join().unwrap();
-            opened
-        };
+        let open_with_timeout =
+            |p: &std::path::Path, was_symlink: bool, precheck_md: &std::fs::Metadata| -> bool {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let path = p.to_path_buf();
+                let precheck_md = precheck_md.clone();
+                let worker = std::thread::spawn(move || {
+                    let _ = tx.send(
+                        open_regular_cache_file_after_precheck(&path, was_symlink, &precheck_md)
+                            .is_some(),
+                    );
+                });
+                let opened = rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("FIFO open must return immediately via O_NONBLOCK");
+                worker.join().unwrap();
+                opened
+            };
 
         // 선확인 시점엔 정규 파일을 통과시키고, open 직전 FIFO로 교체한 상태.
         let entry = dir.join("entry.pack");
@@ -10043,7 +10369,10 @@ mod tests {
     #[cfg(unix)]
     fn collect_residual_sun_fallback_symlinks(prefix: &str) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
-        for root in [std::path::Path::new("/tmp"), std::path::Path::new("/var/tmp")] {
+        for root in [
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/var/tmp"),
+        ] {
             if let Ok(rd) = std::fs::read_dir(root) {
                 for ent in rd.flatten() {
                     if ent.file_name().to_string_lossy().starts_with(prefix) {
@@ -10088,7 +10417,10 @@ mod tests {
             target,
             mode,
             std::path::Path::new("/proc/self/fd"),
-            &[std::path::Path::new("/tmp"), std::path::Path::new("/var/tmp")],
+            &[
+                std::path::Path::new("/tmp"),
+                std::path::Path::new("/var/tmp"),
+            ],
         )
     }
 
@@ -10217,7 +10549,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shard = dir.join("01");
         std::fs::create_dir_all(&shard).unwrap();
-        let law_path = shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+        let law_path =
+            shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
 
         // 1) TOCTOU AF_UNIX socket + symlink-to-socket (target preserved, link evicted)
         std::fs::write(&law_path, b"placeholder").unwrap();
@@ -10231,15 +10564,24 @@ mod tests {
             &socket_precheck_md,
         )
         .is_none());
-        assert!(std::fs::symlink_metadata(&law_path).is_err(), "AF_UNIX socket must be evicted");
+        assert!(
+            std::fs::symlink_metadata(&law_path).is_err(),
+            "AF_UNIX socket must be evicted"
+        );
         drop(sock);
 
         let sock_target = dir.join("ext_sock");
         let _sock2 = bind_unix_listener_sun_safe(&sock_target).unwrap();
         std::os::unix::fs::symlink(&sock_target, &law_path).unwrap();
         assert!(open_regular_cache_file(&law_path).is_none());
-        assert!(std::fs::symlink_metadata(&law_path).is_err(), "symlink to socket must be evicted");
-        assert!(std::fs::symlink_metadata(&sock_target).is_ok(), "external socket target must be preserved");
+        assert!(
+            std::fs::symlink_metadata(&law_path).is_err(),
+            "symlink to socket must be evicted"
+        );
+        assert!(
+            std::fs::symlink_metadata(&sock_target).is_ok(),
+            "external socket target must be preserved"
+        );
         drop(_sock2);
 
         // 2) TOCTOU dangling & ELOOP self-symlink
@@ -10254,7 +10596,9 @@ mod tests {
             &link_precheck_md,
         )
         .is_none());
-        assert!(std::fs::symlink_metadata(&law_path).is_err(), "dangling symlink must be evicted"
+        assert!(
+            std::fs::symlink_metadata(&law_path).is_err(),
+            "dangling symlink must be evicted"
         );
 
         std::fs::write(&law_path, b"placeholder").unwrap();
@@ -10268,7 +10612,10 @@ mod tests {
             &loop_precheck_md,
         )
         .is_none());
-        assert!(std::fs::symlink_metadata(&law_path).is_err(), "ELOOP self-symlink must be evicted");
+        assert!(
+            std::fs::symlink_metadata(&law_path).is_err(),
+            "ELOOP self-symlink must be evicted"
+        );
 
         // 3) 0o000 unreadable regular file via full public load_resolve_cache_entry (klaw-g1-gate read-only path)
         let valid_entry = CachedResolveLaw {
@@ -10283,7 +10630,10 @@ mod tests {
         write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
         std::fs::set_permissions(&law_path, std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(load_resolve_cache_entry(&law_path), None);
-        assert!(std::fs::symlink_metadata(&law_path).is_err(), "0o000 unreadable entry must be evicted on first miss");
+        assert!(
+            std::fs::symlink_metadata(&law_path).is_err(),
+            "0o000 unreadable entry must be evicted on first miss"
+        );
 
         // 4) Concurrent full-reader swap race (load_resolve_cache_entry vs atomic swaps)
         write_resolve_cache_atomic(&law_path, &valid_entry).unwrap();
@@ -10328,7 +10678,9 @@ mod tests {
             }
             let _ = tx.send(reads);
         });
-        let reads = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("concurrent load_resolve_cache_entry must not block");
+        let reads = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent load_resolve_cache_entry must not block");
         assert!(reads >= 40);
         writer.join().unwrap();
         reader.join().unwrap();
@@ -10340,8 +10692,8 @@ mod tests {
             .join(format!("sun_len_guard_{}", "x".repeat(110)))
             .join("01");
         std::fs::create_dir_all(&long_shard).unwrap();
-        let long_law =
-            long_shard.join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
+        let long_law = long_shard
+            .join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json");
         assert!(
             long_law.as_os_str().as_bytes().len() > 180,
             "regression path must exceed SUN_LEN"
@@ -10363,7 +10715,8 @@ mod tests {
             );
         }
         if std::path::Path::new("/tmp").is_dir() && std::path::Path::new("/var/tmp").is_dir() {
-            let probe_tmp = std::path::Path::new("/tmp").join(format!("{fallback_prefix}probe_tmp"));
+            let probe_tmp =
+                std::path::Path::new("/tmp").join(format!("{fallback_prefix}probe_tmp"));
             let probe_vartmp =
                 std::path::Path::new("/var/tmp").join(format!("{fallback_prefix}probe_vartmp"));
             let _ = std::fs::remove_file(&probe_tmp);
@@ -10413,12 +10766,10 @@ mod tests {
             );
             assert!(!vartmp_retried);
             assert!(std::fs::symlink_metadata(&vartmp_link_path).is_err());
-            assert!(
-                std::fs::symlink_metadata(&vartmp_sock_path)
-                    .unwrap()
-                    .file_type()
-                    .is_socket()
-            );
+            assert!(std::fs::symlink_metadata(&vartmp_sock_path)
+                .unwrap()
+                .file_type()
+                .is_socket());
             assert!(
                 collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
                 "/var/tmp fallback bind must leave zero residual symlinks (#265 validNB-A)"
@@ -10538,7 +10889,9 @@ mod tests {
                 &retry_sock_path,
                 SunSafeBindMode::SimulateProcFdBindError,
             )
-            .expect("/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)");
+            .expect(
+                "/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)",
+            );
             let SunSafeBindRoute::ShortSymlinkFallback {
                 link_path: retry_link_path,
                 link_ino: retry_link_ino,
@@ -10611,8 +10964,7 @@ mod tests {
         let no_proc_sim_sock = long_shard.join("no_proc_sim_err_sock");
         let er_before_noproc =
             SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
-        let fb_before_noproc =
-            SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
+        let fb_before_noproc = SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
         let no_proc_err = match bind_unix_listener_sun_safe_with_roots(
             &no_proc_sim_sock,
             SunSafeBindMode::SimulateProcFdBindError,
@@ -10697,12 +11049,10 @@ mod tests {
                 SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed) - fb_before_wx,
                 1
             );
-            assert!(
-                std::fs::symlink_metadata(&wx_sock_path)
-                    .unwrap()
-                    .file_type()
-                    .is_socket()
-            );
+            assert!(std::fs::symlink_metadata(&wx_sock_path)
+                .unwrap()
+                .file_type()
+                .is_socket());
             assert!(
                 collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
                 "0o300 kernel fallback must leave zero residual /tmp symlinks"
@@ -10812,7 +11162,8 @@ mod tests {
     /// #2: record_id KAT(klaw-num #83과 동일 해시)와 INV-10 양성·음성 대조.
     #[test]
     fn record_id_matches_num_kat_and_edition_rules() {
-        let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "articles": []});
+        let base =
+            serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률", "articles": []});
         let mk = |v: serde_json::Value| -> Law { serde_json::from_value(v).expect("law") };
         let a = mk(base.clone());
         assert_eq!(
@@ -10831,24 +11182,41 @@ mod tests {
         ] {
             let mut v = base.clone();
             v[key] = val;
-            assert_ne!(mk(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
+            assert_ne!(
+                mk(v).record_id(),
+                a.record_id(),
+                "{key} 변경은 정체성을 가른다"
+            );
         }
         for key in ["effective", "doc_date", "mst", "prom_date"] {
             for val in [serde_json::Value::Null, serde_json::json!("")] {
                 let mut v = base.clone();
                 v[key] = val;
-                assert_eq!(mk(v).record_id(), a.record_id(), "{key} null/빈값은 누락과 같다");
+                assert_eq!(
+                    mk(v).record_id(),
+                    a.record_id(),
+                    "{key} null/빈값은 누락과 같다"
+                );
             }
         }
         let mut eff_int = base.clone();
         eff_int["effective"] = serde_json::json!(20260101);
         let mut eff_str = base.clone();
         eff_str["effective"] = serde_json::json!("20260101");
-        assert_eq!(mk(eff_int).record_id(), mk(eff_str).record_id(), "effective 정수=십진 문자열");
+        assert_eq!(
+            mk(eff_int).record_id(),
+            mk(eff_str).record_id(),
+            "effective 정수=십진 문자열"
+        );
         let mut nfd = base.clone();
-        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["name"] =
+            serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
         nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
-        assert_eq!(mk(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        assert_eq!(
+            mk(nfd).record_id(),
+            a.record_id(),
+            "NFD 이름·종류는 NFC 원본과 같다"
+        );
         // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
         // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
         let mut full = base.clone();
@@ -10865,11 +11233,19 @@ mod tests {
         let empty = serde_json::json!({"id": "L1", "name": "시험법", "kind": "", "doc": "",
             "old_version": false, "context": false, "articles": []});
         let missing = serde_json::json!({"id": "L1", "name": "시험법", "articles": []});
-        assert_eq!(mk(empty.clone()).record_id(), mk(missing).record_id(), "빈값·거짓은 누락과 같다");
+        assert_eq!(
+            mk(empty.clone()).record_id(),
+            mk(missing).record_id(),
+            "빈값·거짓은 누락과 같다"
+        );
         for key in ["kind", "doc", "old_version", "context"] {
             let mut v = empty.clone();
             v[key] = serde_json::Value::Null;
-            assert_eq!(mk(v).record_id(), mk(empty.clone()).record_id(), "{key} null은 빈값·거짓과 같다");
+            assert_eq!(
+                mk(v).record_id(),
+                mk(empty.clone()).record_id(),
+                "{key} null은 빈값·거짓과 같다"
+            );
         }
         // 음성 대조: null 접기가 다른 형까지 삼키면 안 된다.
         for (key, val) in [
@@ -10880,12 +11256,18 @@ mod tests {
         ] {
             let mut v = empty.clone();
             v[key] = val;
-            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 비문자열·비참거짓은 오류다");
+            assert!(
+                serde_json::from_value::<Law>(v).is_err(),
+                "{key} 비문자열·비참거짓은 오류다"
+            );
         }
         for key in ["effective", "doc_date", "mst", "prom_date"] {
             let mut v = empty.clone();
             v[key] = serde_json::json!(1.5);
-            assert!(serde_json::from_value::<Law>(v).is_err(), "{key} 실수 판본 값은 오류다");
+            assert!(
+                serde_json::from_value::<Law>(v).is_err(),
+                "{key} 실수 판본 값은 오류다"
+            );
         }
         // 1차 패스 LawHead도 Law와 같은 kind/context null 접기 규약을 따른다 (#90 validNB-1).
         let mut head_null = empty.clone();
@@ -10915,22 +11297,27 @@ mod tests {
     #[test]
     fn law_out_record_id_binds_source_law_identity() {
         // PInt 는 RawValue 역직렬화라 from_value 가 아닌 실제 입력 모양(from_str)으로 읽는다.
-        let mk = |v: serde_json::Value| -> Law {
-            serde_json::from_str(&v.to_string()).expect("law")
-        };
+        let mk =
+            |v: serde_json::Value| -> Law { serde_json::from_str(&v.to_string()).expect("law") };
         let ctx = Ctx::default();
         let base = serde_json::json!({"id": "L1", "name": "시험법", "kind": "법률",
             "articles": [{"code": 1000, "text": "제1조(목적) 이 법은 시험을 목적으로 한다.", "paras": []}]});
         let law = mk(base.clone());
         let out = resolve_one(&law, &ctx);
-        assert_eq!(out.record_id, law.record_id(), "LawOut은 원본 Law의 RecordId를 싣는다");
         assert_eq!(
-            out.record_id.0,
-            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            out.record_id,
+            law.record_id(),
+            "LawOut은 원본 Law의 RecordId를 싣는다"
+        );
+        assert_eq!(
+            out.record_id.0, "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
             "LawOut 정체성은 klaw-num KAT와 같은 해시여야 한다"
         );
         let (tracked, _witness) = resolve_one_tracked(&law, &ctx);
-        assert_eq!(tracked.record_id, out.record_id, "tracked 경로도 같은 정체성을 싣는다");
+        assert_eq!(
+            tracked.record_id, out.record_id,
+            "tracked 경로도 같은 정체성을 싣는다"
+        );
         // 양성 대조: 조 본문만 바뀌어도 결과 정체성은 유지된다.
         let mut body = base.clone();
         body["articles"][0]["text"] = serde_json::json!("제1조(목적) 전혀 다른 본문이다.");
@@ -10969,8 +11356,9 @@ mod tests {
             )
         };
         let out = |file: &str, prom: &str, body: &str| -> String {
-            let law = klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
-                .expect("klaw-xml parse");
+            let law =
+                klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                    .expect("klaw-xml parse");
             serde_json::to_string(&law).expect("klaw-xml json")
         };
         let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
@@ -10979,24 +11367,42 @@ mod tests {
         let ja: serde_json::Value = serde_json::from_str(&a).unwrap();
         let jb: serde_json::Value = serde_json::from_str(&b).unwrap();
         for j in [&ja, &jb] {
-            assert_eq!(j["effective"], "", "klaw-xml 행정규칙은 effective 가 빈다: {j}");
-            assert!(j.get("mst").is_none(), "klaw-xml 출력에는 mst 키가 없다: {j}");
-            assert!(j.get("doc_date").is_none(), "klaw-xml 출력에는 doc_date 키가 없다: {j}");
+            assert_eq!(
+                j["effective"], "",
+                "klaw-xml 행정규칙은 effective 가 빈다: {j}"
+            );
+            assert!(
+                j.get("mst").is_none(),
+                "klaw-xml 출력에는 mst 키가 없다: {j}"
+            );
+            assert!(
+                j.get("doc_date").is_none(),
+                "klaw-xml 출력에는 doc_date 키가 없다: {j}"
+            );
         }
         assert_eq!(ja["id"], jb["id"], "두 입력은 같은 행정규칙ID 다");
-        assert_ne!(ja["prom_date"], jb["prom_date"], "두 판본은 공포일만 다르다");
+        assert_ne!(
+            ja["prom_date"], jb["prom_date"],
+            "두 판본은 공포일만 다르다"
+        );
         let ra = mk(&a).record_id();
         let rb = mk(&b).record_id();
-        assert_ne!(ra, rb, "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다");
-        let a2 = out("renamed.xml", "20260326", "제1조(목적) 이 훈령은 다른 조문이다.");
+        assert_ne!(
+            ra, rb,
+            "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다"
+        );
+        let a2 = out(
+            "renamed.xml",
+            "20260326",
+            "제1조(목적) 이 훈령은 다른 조문이다.",
+        );
         assert_eq!(
             mk(&a2).record_id(),
             ra,
             "같은 판본은 파일 이름·본문에 결합하지 않는다"
         );
         assert_eq!(
-            ra.0,
-            "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            ra.0, "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
             "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
         );
     }
@@ -11009,10 +11415,19 @@ mod tests {
             (r#"{"id":"B","conetxt":true,"articles":[]}"#, "context"),
             (r#"{"id":"B","Context":true,"articles":[]}"#, "context"),
             (r#"{"id":"B","CONTEXT":true,"articles":[]}"#, "context"),
-            (r#"{"id":"B","old_versoin":true,"articles":[]}"#, "old_version"),
+            (
+                r#"{"id":"B","old_versoin":true,"articles":[]}"#,
+                "old_version",
+            ),
             (r#"{"id":"B","knd":"법률","articles":[]}"#, "kind"),
-            (r#"{"id":"B","prom_dat":"20260101","articles":[]}"#, "prom_date"),
-            ("{\"id\":\"B\",\"conte\\u0078\":true,\"articles\":[]}", "context"),
+            (
+                r#"{"id":"B","prom_dat":"20260101","articles":[]}"#,
+                "prom_date",
+            ),
+            (
+                "{\"id\":\"B\",\"conte\\u0078\":true,\"articles\":[]}",
+                "context",
+            ),
             // 짧은 칸(한계 1)은 인접 전위 오타도 거부된다.
             (r#"{"id":"B","dco":"x","articles":[]}"#, "doc"),
             (r#"{"id":"B","odc":"x","articles":[]}"#, "doc"),
@@ -11075,7 +11490,13 @@ mod tests {
             expired: Vec::new(),
         };
         let mut ctx = Ctx::default();
-        ctx.add(&head("CRIM", "형법", &[283000, 284000, 285000, 286000, 347000, 349000, 350000, 351000, 355000, 356000]));
+        ctx.add(&head(
+            "CRIM",
+            "형법",
+            &[
+                283000, 284000, 285000, 286000, 347000, 349000, 350000, 351000, 355000, 356000,
+            ],
+        ));
         ctx.add(&head("PAR", "시험산업법", &[51000]));
         ctx.add(&head("OWN", "시험산업법 시행령", &[3000, 4000, 5000, 6000]));
         ctx.add(&head("RULE", "민사소송규칙", &[9000, 10000, 13000, 16000]));
@@ -11139,11 +11560,21 @@ mod tests {
             out.refs
                 .iter()
                 .filter(|r| r.src_art.v == src)
-                .map(|r| (r.dst_name.clone(), r.dst_art, r.dst_para, r.dst_item, r.dst_mok))
+                .map(|r| {
+                    (
+                        r.dst_name.clone(),
+                        r.dst_art,
+                        r.dst_para,
+                        r.dst_item,
+                        r.dst_mok,
+                    )
+                })
                 .collect()
         };
         let e3000 = by_src(3000);
-        for art in [286000, 283000, 284000, 285000, 347000, 351000, 349000, 350000, 355000, 356000] {
+        for art in [
+            286000, 283000, 284000, 285000, 347000, 351000, 349000, 350000, 355000, 356000,
+        ] {
             assert!(
                 e3000.iter().any(|r| r.0 == "형법" && r.1 == art),
                 "형법 제{}조 열거 귀속 실패: {e3000:?}",
@@ -11164,7 +11595,9 @@ mod tests {
         // 호가 자법 호로 오해소되지도 않는다.
         let e5000 = by_src(5000);
         assert!(
-            e5000.iter().any(|r| r.0 == "시험산업법" && r.1 == 51000 && r.2 == 1),
+            e5000
+                .iter()
+                .any(|r| r.0 == "시험산업법" && r.1 == 51000 && r.2 == 1),
             "모법 본 인용 소실: {e5000:?}"
         );
         for item in [4002, 4003, 6000] {
@@ -11175,11 +11608,15 @@ mod tests {
         }
         let e6000 = by_src(6000);
         assert!(
-            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 99000),
+            e6000
+                .iter()
+                .any(|r| r.0 == "시험산업법시행령" && r.1 == 99000),
             "자법 없는 조 정탐이 사라짐: {e6000:?}"
         );
         assert!(
-            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 3000 && r.2 == 1),
+            e6000
+                .iter()
+                .any(|r| r.0 == "시험산업법시행령" && r.1 == 3000 && r.2 == 1),
             "자법 본 인용 소실: {e6000:?}"
         );
         assert!(
@@ -11187,7 +11624,9 @@ mod tests {
             "자법 제외 괄호 호가 전개됨: {e6000:?}"
         );
         assert!(
-            e6000.iter().any(|r| r.0 == "시험산업법시행령" && r.1 == 6000 && r.3 == 2000),
+            e6000
+                .iter()
+                .any(|r| r.0 == "시험산업법시행령" && r.1 == 6000 && r.3 == 2000),
             "별표 언급 뒤 자법 호가 억제됨: {e6000:?}"
         );
 
@@ -11202,10 +11641,22 @@ mod tests {
             "HEADLESS",
             "시험법",
             vec![
-                (6000, "별표 1 제2호의 기준에 따르고, 같은 항 제9호의 사항을 본다."),
-                (7000, "별표 1 제2호의 기준에 따르고, 이 조 제9호의 사항을 본다."),
-                (8000, "제3조제2항에 따르고, 별표 1 제2호의 기준과 같은 항 제9호의 사항을 본다."),
-                (9000, "법 제51조제1항(제4호의2의 경우만 해당한다)에 따른 수수료"),
+                (
+                    6000,
+                    "별표 1 제2호의 기준에 따르고, 같은 항 제9호의 사항을 본다.",
+                ),
+                (
+                    7000,
+                    "별표 1 제2호의 기준에 따르고, 이 조 제9호의 사항을 본다.",
+                ),
+                (
+                    8000,
+                    "제3조제2항에 따르고, 별표 1 제2호의 기준과 같은 항 제9호의 사항을 본다.",
+                ),
+                (
+                    9000,
+                    "법 제51조제1항(제4호의2의 경우만 해당한다)에 따른 수수료",
+                ),
             ],
         );
         let out = resolve_one(&headless, &ctx);
@@ -11216,23 +11667,60 @@ mod tests {
                 .map(|r| (r.dst_name.clone(), r.dst_art, r.dst_para, r.dst_item))
                 .collect()
         };
-        assert!(hsrc(6000).iter().any(|r| r.1 == 6000 && r.2 == 1 && r.3 == 9000), "같은 항 탈락: {:?}", hsrc(6000));
-        assert!(hsrc(7000).iter().any(|r| r.1 == 7000 && r.2 == 1 && r.3 == 9000), "이 조 탈락: {:?}", hsrc(7000));
-        assert!(hsrc(8000).iter().any(|r| r.1 == 3000 && r.2 == 2 && r.3 == 9000), "실체 앵커 기준 같은 항 탈락: {:?}", hsrc(8000));
+        assert!(
+            hsrc(6000)
+                .iter()
+                .any(|r| r.1 == 6000 && r.2 == 1 && r.3 == 9000),
+            "같은 항 탈락: {:?}",
+            hsrc(6000)
+        );
+        assert!(
+            hsrc(7000)
+                .iter()
+                .any(|r| r.1 == 7000 && r.2 == 1 && r.3 == 9000),
+            "이 조 탈락: {:?}",
+            hsrc(7000)
+        );
+        assert!(
+            hsrc(8000)
+                .iter()
+                .any(|r| r.1 == 3000 && r.2 == 2 && r.3 == 9000),
+            "실체 앵커 기준 같은 항 탈락: {:?}",
+            hsrc(8000)
+        );
         // validNB 핀: 비제외 자격 괄호 안 호는 모법으로 귀속된다.
-        assert!(hsrc(9000).iter().any(|r| r.1 == 51000 && r.2 == 1 && r.3 == 4002), "자격 괄호 호 귀속 실패: {:?}", hsrc(9000));
+        assert!(
+            hsrc(9000)
+                .iter()
+                .any(|r| r.1 == 51000 && r.2 == 1 && r.3 == 4002),
+            "자격 괄호 호 귀속 실패: {:?}",
+            hsrc(9000)
+        );
         // validNB 핀: 후보 없는 위 규칙은 자기 규칙으로 되돌리지 않고 억제한다.
-        let nocand = mk_law("NOCAND", "민사소송비용규칙", vec![(4000, "위 규칙 제10조에 따른 금액")]);
+        let nocand = mk_law(
+            "NOCAND",
+            "민사소송비용규칙",
+            vec![(4000, "위 규칙 제10조에 따른 금액")],
+        );
         let out = resolve_one(&nocand, &ctx);
-        assert!(out.refs.is_empty(), "후보 없는 위 규칙이 전개됨: {:?}", out.refs.len());
+        assert!(
+            out.refs.is_empty(),
+            "후보 없는 위 규칙이 전개됨: {:?}",
+            out.refs.len()
+        );
 
         let out = resolve_one(&cost, &ctx);
         for art in [10000, 13000, 16000] {
             assert!(
-                out.refs.iter().any(|r| r.dst_name == "민사소송규칙" && r.dst_art == art),
+                out.refs
+                    .iter()
+                    .any(|r| r.dst_name == "민사소송규칙" && r.dst_art == art),
                 "위 규칙 제{}조 귀속 실패: {:?}",
                 art / 1000,
-                out.refs.iter().map(|r| (r.dst_name.clone(), r.dst_art)).collect::<Vec<_>>()
+                out.refs
+                    .iter()
+                    .map(|r| (r.dst_name.clone(), r.dst_art))
+                    .collect::<Vec<_>>()
             );
         }
     }

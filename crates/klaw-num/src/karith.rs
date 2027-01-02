@@ -37,7 +37,11 @@ fn small(t: &str) -> Result<Frac, ()> {
             if last.is_some_and(|l| u >= l) {
                 return Err(());
             }
-            let f = if num.is_empty() { Frac::from_i64(1) } else { Frac::parse(&num).ok_or(())? };
+            let f = if num.is_empty() {
+                Frac::from_i64(1)
+            } else {
+                Frac::parse(&num).ok_or(())?
+            };
             v = v.add(&f.mul_i(u));
             num.clear();
             last = Some(u);
@@ -73,9 +77,7 @@ pub(crate) fn uncomma(s: &str) -> Result<String, ()> {
             if run.contains(',') {
                 let parts: Vec<&str> = run.split(',').collect();
                 let width = |p: &str| p.chars().count();
-                if !(1..=3).contains(&width(parts[0]))
-                    || parts[1..].iter().any(|p| width(p) != 3)
-                {
+                if !(1..=3).contains(&width(parts[0])) || parts[1..].iter().any(|p| width(p) != 3) {
                     return Err(());
                 }
             }
@@ -100,8 +102,11 @@ pub(crate) fn uncomma(s: &str) -> Result<String, ()> {
 
 /// ktax.krw: 한국어 금액 → 원(정수). 정수가 아니거나 읽지 못하면 Err (ValueError)
 pub fn krw(s: &str) -> Result<BigInt, ()> {
-    let mut s: String =
-        uncomma(&s.chars().filter(|&c| !klaw_xml::py::is_space(c)).collect::<String>())?;
+    let mut s: String = uncomma(
+        &s.chars()
+            .filter(|&c| !klaw_xml::py::is_space(c))
+            .collect::<String>(),
+    )?;
     // 빈 금액은 0 이 아니다(#754).
     if s.is_empty() {
         return Err(());
@@ -111,7 +116,11 @@ pub fn krw(s: &str) -> Result<BigInt, ()> {
         if let Some(k) = s.find(unit) {
             let head = s[..k].to_string();
             let rest = s[k + unit.len()..].to_string();
-            let h = if head.is_empty() { Frac::from_i64(1) } else { small(&head)? };
+            let h = if head.is_empty() {
+                Frac::from_i64(1)
+            } else {
+                small(&head)?
+            };
             total = total.add(&h.mul(&Frac::int(num_traits::pow(BigInt::from(10), p))));
             s = rest;
         }
@@ -136,7 +145,12 @@ pub enum E {
 impl E {
     pub fn to_j(&self) -> J {
         match self {
-            E::Num(n, d, u) => J::Arr(vec![J::s("num"), J::Int(n.clone()), J::Int(d.clone()), J::s(u)]),
+            E::Num(n, d, u) => J::Arr(vec![
+                J::s("num"),
+                J::Int(n.clone()),
+                J::Int(d.clone()),
+                J::s(u),
+            ]),
             E::Var(v) => J::Arr(vec![J::s("var"), J::s(v)]),
             E::Bin(op, a, b) => J::Arr(vec![J::s(op), a.to_j(), b.to_j()]),
         }
@@ -164,7 +178,9 @@ impl E {
                 };
                 // #817: 음수 분모와 약분되지 않은 분수는 받지 않는다(E::Num 은 기약분수만 갖는다).
                 match (&xs[1], &xs[2]) {
-                    (J::Int(n), J::Int(d)) if d.is_positive() && n.gcd(d).is_one() => Some(E::Num(n.clone(), d.clone(), u)),
+                    (J::Int(n), J::Int(d)) if d.is_positive() && n.gcd(d).is_one() => {
+                        Some(E::Num(n.clone(), d.clone(), u))
+                    }
                     _ => None,
                 }
             }
@@ -183,7 +199,11 @@ impl E {
                     return None;
                 }
                 let op = OPNAMES.iter().find(|o| **o == op)?;
-                Some(E::Bin(op, Box::new(E::from_j(&xs[1])?), Box::new(E::from_j(&xs[2])?)))
+                Some(E::Bin(
+                    op,
+                    Box::new(E::from_j(&xs[1])?),
+                    Box::new(E::from_j(&xs[2])?),
+                ))
             }
         }
     }
@@ -229,16 +249,25 @@ pub type Parsed = (Option<E>, Option<String>);
 pub const RATE_TOK: &str = r"(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
 fn num_tok() -> String {
     // #867: `만원` 처럼 숫자 없이 단위만 붙은 금액도 숫자 토큰으로 읽는다(number("만원")=10000원).
-    format!(r"(?:{}|[십백천만조억]+\s*원|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))", RATE_TOK, NUMK)
+    format!(
+        r"(?:{}|[십백천만조억]+\s*원|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))",
+        RATE_TOK, NUMK
+    )
 }
 
-re!(split_rx, r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)");
+re!(
+    split_rx,
+    r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)"
+);
 re!(eref, r"⟦E(\d+)⟧");
 re!(eref_end, r"⟦E(\d+)⟧$");
 // tokens 는 NUM_TOK 를 fullmatch 로만 쓴다. 끝의 `(?![\d,.])` 는 문자열 끝에서 늘 참이므로 떼어 regex 크레이트(선형)로 돌린다
 // (NUMK 의 겹친 반복이 fancy-regex 역추적에서 지수 시간이 들지 않게)
 re!(num_tok_rx, num_tok().replace(r"(?![\d,.])", ""));
-re!(rate_full, r"(\d[\d,]*[십백천만]?|[십백천만])분의(\d+(?:\.\d+)?)");
+re!(
+    rate_full,
+    r"(\d[\d,]*[십백천만]?|[십백천만])분의(\d+(?:\.\d+)?)"
+);
 re!(pct_full, r"(\d+(?:\.\d+)?)(?:퍼센트|%|％)");
 re!(won_full, r"(.+)원");
 re!(eq_sign, r"[=＝]");
@@ -250,8 +279,14 @@ re!(unwrap1, r"(?<=[가-힣])│\s*│(?=[가-힣])");
 re!(unwrap2, r"\s*│\s*│\s*");
 re!(arith_sent, r"(?:한다|말한다|본다|같다|이다)\s*$");
 re!(arith_op, r"[＋+×÷Ｘ]");
-re!(arith_minus, r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])");
-re!(legend_rx, r"^\s*([A-Za-z][A-Za-z0-9]{0,2})\s*[:：]\s*(.+?)\s*$");
+re!(
+    arith_minus,
+    r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])"
+);
+re!(
+    legend_rx,
+    r"^\s*([A-Za-z][A-Za-z0-9]{0,2})\s*[:：]\s*(.+?)\s*$"
+);
 re!(eq_rx, r"^\s*([^=＝:：]{1,60}?)\s*[=＝]\s*(.+)$");
 re!(box_rx, r"(?s)┌.*?┘");
 re!(box_split, r"(?=[│├])");
@@ -360,7 +395,8 @@ pub fn tokens_ex(s: &str, exprs: Option<&[Parsed]>) -> Result<Vec<Tok>, &'static
         } else if eq_sign().is_search(t) {
             return Err("token");
         } else if t.chars().any(|c| c.is_ascii_digit())
-            && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | '%'))
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '_' | '%'))
         {
             // #867: `1.2.3`·`1,2,3` 같은 깨진 숫자 토큰을 변수명으로 승격하지 않는다.
             return Err("token");
@@ -484,7 +520,15 @@ impl<'a> P<'a> {
                 if da + 1 > MAX_EXPR_DEPTH || na + 2 > MAX_EXPR_NODES {
                     return Err("depth");
                 }
-                Ok((E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)), da + 1, na + 2))
+                Ok((
+                    E::Bin(
+                        "sub",
+                        Box::new(E::Num(BigInt::zero(), BigInt::one(), "")),
+                        Box::new(a),
+                    ),
+                    da + 1,
+                    na + 2,
+                ))
             }
             _ => Err("operand"),
         }
@@ -499,7 +543,11 @@ impl<'a> P<'a> {
             if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
             }
-            e = E::Bin(if op == "*" { "mul" } else { "div" }, Box::new(e), Box::new(b));
+            e = E::Bin(
+                if op == "*" { "mul" } else { "div" },
+                Box::new(e),
+                Box::new(b),
+            );
             d = nd;
             n = nn;
         }
@@ -515,7 +563,11 @@ impl<'a> P<'a> {
             if nd > MAX_EXPR_DEPTH || nn > MAX_EXPR_NODES {
                 return Err("depth");
             }
-            e = E::Bin(if op == "+" { "add" } else { "sub" }, Box::new(e), Box::new(b));
+            e = E::Bin(
+                if op == "+" { "add" } else { "sub" },
+                Box::new(e),
+                Box::new(b),
+            );
             d = nd;
             n = nn;
         }
@@ -537,7 +589,13 @@ pub fn parse_expr(s: &str, exprs: &[Parsed], wrap: bool) -> Parsed {
     if !ts.iter().any(|t| matches!(t, Tok::Op(_))) && !ts.iter().any(|t| matches!(t, Tok::Ref(_))) {
         return fail("noOperator");
     }
-    let mut p = P { ts: &ts, pos: 0, exprs, nest: 0, sizes: vec![None; exprs.len()] };
+    let mut p = P {
+        ts: &ts,
+        pos: 0,
+        exprs,
+        nest: 0,
+        sizes: vec![None; exprs.len()],
+    };
     let e = match p.add() {
         Ok((e, _, _)) => e,
         Err(w) => return fail(w),
@@ -620,7 +678,23 @@ pub fn box_lines(bx: &str) -> Option<Vec<String>> {
             // #871 재리뷰: 공백이 섞인 구분선과 굵은 선 `┃` 도 테두리로 본다.
             if ln.chars().all(|c| {
                 c.is_whitespace()
-                    || matches!(c, '─' | '━' | '┐' | '┘' | '┌' | '└' | '├' | '┤' | '┬' | '┴' | '┼' | '│' | '┃' | '┠' | '┨')
+                    || matches!(
+                        c,
+                        '─' | '━'
+                            | '┐'
+                            | '┘'
+                            | '┌'
+                            | '└'
+                            | '├'
+                            | '┤'
+                            | '┬'
+                            | '┴'
+                            | '┼'
+                            | '│'
+                            | '┃'
+                            | '┠'
+                            | '┨'
+                    )
             }) {
                 continue;
             }
@@ -630,9 +704,15 @@ pub fn box_lines(bx: &str) -> Option<Vec<String>> {
         let inner = strip(&inner0).trim_matches(['│', '┃']);
         // #871 재리뷰: 굵은 구분선(`┃━━━┃`)은 식 본문이 아니라 절 구분자다.
         if inner.chars().filter(|c| matches!(c, '━' | '─')).count() >= 3
-            && inner.chars().all(|c| matches!(c, '━' | '─') || c.is_whitespace())
+            && inner
+                .chars()
+                .all(|c| matches!(c, '━' | '─') || c.is_whitespace())
         {
-            lines.push(if inner.contains('━') { "├".to_string() } else { "─".to_string() });
+            lines.push(if inner.contains('━') {
+                "├".to_string()
+            } else {
+                "─".to_string()
+            });
             continue;
         }
         if frac_line().is_full(inner) {
@@ -660,9 +740,20 @@ impl Formula {
     pub fn to_j(&self) -> J {
         J::obj(vec![
             ("name", J::s(&self.name)),
-            ("expr", self.expr.as_ref().map(|e| e.to_j()).unwrap_or(J::Null)),
+            (
+                "expr",
+                self.expr.as_ref().map(|e| e.to_j()).unwrap_or(J::Null),
+            ),
             ("text", J::s(&self.text)),
-            ("legend", J::Obj(self.legend.iter().map(|(k, v)| (k.clone(), J::s(v))).collect())),
+            (
+                "legend",
+                J::Obj(
+                    self.legend
+                        .iter()
+                        .map(|(k, v)| (k.clone(), J::s(v)))
+                        .collect(),
+                ),
+            ),
             ("vars", J::Arr(self.vars.iter().map(|v| J::s(v)).collect())),
             ("reason", J::opt_s(self.reason.as_deref())),
         ])
@@ -758,7 +849,12 @@ pub fn formulas(text: &str) -> Vec<Formula> {
             } else if let Some(q) = &q {
                 in_remark = false;
                 // #754: 범례는 그 식 앞에 선 것만 붙인다(뒤에 선 범례가 소급하지 않는다).
-                eqs.push((strip(q.gs(1)).to_string(), strip(q.gs(2)).to_string(), false, legend.clone()));
+                eqs.push((
+                    strip(q.gs(1)).to_string(),
+                    strip(q.gs(2)).to_string(),
+                    false,
+                    legend.clone(),
+                ));
                 cur = Some(eqs.len() - 1);
                 last = None;
             } else if in_remark {
@@ -802,7 +898,17 @@ pub fn formulas(text: &str) -> Vec<Formula> {
                 }
                 None => vec![],
             };
-            out.push((*a, Formula { name, expr: e, text: rhs, legend, vars, reason: why }));
+            out.push((
+                *a,
+                Formula {
+                    name,
+                    expr: e,
+                    text: rhs,
+                    legend,
+                    vars,
+                    reason: why,
+                },
+            ));
         }
         if !remarks.is_empty() {
             out.push((
@@ -830,7 +936,11 @@ pub fn formulas(text: &str) -> Vec<Formula> {
     while k < chars.len() {
         let (pos, c) = chars[k];
         if c == '┌' && !covered[pos] {
-            let end = chars[k + 1..].iter().find(|(_, c2)| *c2 == '┌').map(|(p, _)| *p).unwrap_or(text.len());
+            let end = chars[k + 1..]
+                .iter()
+                .find(|(_, c2)| *c2 == '┌')
+                .map(|(p, _)| *p)
+                .unwrap_or(text.len());
             out.push((
                 pos,
                 Formula {
@@ -842,7 +952,10 @@ pub fn formulas(text: &str) -> Vec<Formula> {
                     reason: Some("unclosed".into()),
                 },
             ));
-            k = chars.iter().position(|(p, _)| *p >= end).unwrap_or(chars.len());
+            k = chars
+                .iter()
+                .position(|(p, _)| *p >= end)
+                .unwrap_or(chars.len());
             continue;
         }
         k += 1;
@@ -852,7 +965,10 @@ pub fn formulas(text: &str) -> Vec<Formula> {
 }
 
 pub fn has_table(text: &str) -> bool {
-    box_rx().spans(text).into_iter().any(|(a, b)| box_lines(&text[a..b]).is_none())
+    box_rx()
+        .spans(text)
+        .into_iter()
+        .any(|(a, b)| box_lines(&text[a..b]).is_none())
 }
 
 pub fn variables(e: Option<&E>) -> Vec<String> {
@@ -916,7 +1032,11 @@ pub struct Calc {
 
 impl Calc {
     pub fn to_j(&self) -> J {
-        J::obj(vec![("op", J::s(self.op)), ("expr", self.expr.to_j()), ("text", J::s(&self.text))])
+        J::obj(vec![
+            ("op", J::s(self.op)),
+            ("expr", self.expr.to_j()),
+            ("text", J::s(&self.text)),
+        ])
     }
 }
 
@@ -941,7 +1061,10 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
         return Vec::new();
     }
     for (pi, (op, flip, rx)) in phrase_rxs().iter().enumerate() {
-        if !PHRASE_NEED[pi].iter().all(|alts| alts.iter().any(|a| s.contains(a))) {
+        if !PHRASE_NEED[pi]
+            .iter()
+            .all(|alts| alts.iter().any(|a| s.contains(a)))
+        {
             continue;
         }
         let (ni, xi) = (rx.idx("n"), rx.idx("x"));
@@ -958,7 +1081,8 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
             // #754: 끝에 붙은 `⟦E0⟧` 참조가 범위 밖이거나 참조 식이 실패했으면 이 계산식은 만들지 않는다.
             // 예전에는 앞말을 변수로 대체해 `(금액 × 1/5)` 같은 없는 계산식을 냈다.
             let left = if let Some(r) = eref_end().search(x) {
-                let k = num_traits::ToPrimitive::to_usize(&crate::frac::dec_int(r.gs(1))).unwrap_or(usize::MAX);
+                let k = num_traits::ToPrimitive::to_usize(&crate::frac::dec_int(r.gs(1)))
+                    .unwrap_or(usize::MAX);
                 match exprs.get(k).and_then(|p| p.0.clone()) {
                     Some(e) => e,
                     None => continue,
@@ -984,7 +1108,14 @@ pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
             } else {
                 E::Bin(op, Box::new(left), Box::new(n))
             };
-            out.push((ms, Calc { op, expr, text: m.all().to_string() }));
+            out.push((
+                ms,
+                Calc {
+                    op,
+                    expr,
+                    text: m.all().to_string(),
+                },
+            ));
             taken.push((ms, me));
         }
     }
@@ -1055,11 +1186,21 @@ pub fn arith_of(raw: &str, lexed: &str, arith: &[String]) -> J {
     }
     let calc = phrases(lexed, &exprs);
     if !calc.is_empty() {
-        out.push(("calc".to_string(), J::Arr(calc.iter().map(|c| c.to_j()).collect())));
+        out.push((
+            "calc".to_string(),
+            J::Arr(calc.iter().map(|c| c.to_j()).collect()),
+        ));
     }
-    let fs = if raw.contains('┌') { formulas(raw) } else { vec![] };
+    let fs = if raw.contains('┌') {
+        formulas(raw)
+    } else {
+        vec![]
+    };
     if !fs.is_empty() {
-        out.push(("formulas".to_string(), J::Arr(fs.iter().map(|f| f.to_j()).collect())));
+        out.push((
+            "formulas".to_string(),
+            J::Arr(fs.iter().map(|f| f.to_j()).collect()),
+        ));
     }
     J::Obj(out)
 }
@@ -1079,11 +1220,21 @@ mod tests {
         assert_eq!(why, None);
         assert_eq!(
             e,
-            Some(E::Bin("sub", Box::new(E::Var("산출세액".into())), Box::new(E::Var("기납부세액".into()))))
+            Some(E::Bin(
+                "sub",
+                Box::new(E::Var("산출세액".into())),
+                Box::new(E::Var("기납부세액".into()))
+            ))
         );
 
-        assert_eq!(number("백분의 20"), Some(E::Num(BigInt::from(1), BigInt::from(5), "rate")));
-        assert_eq!(number("천분의 5"), Some(E::Num(BigInt::from(1), BigInt::from(200), "rate")));
+        assert_eq!(
+            number("백분의 20"),
+            Some(E::Num(BigInt::from(1), BigInt::from(5), "rate"))
+        );
+        assert_eq!(
+            number("천분의 5"),
+            Some(E::Num(BigInt::from(1), BigInt::from(200), "rate"))
+        );
 
         let inner = parse_expr("총수입금액-필요경비", &[], false);
         let ps = phrases("금액⟦E0⟧의 백분의 20", &[inner.clone()]);

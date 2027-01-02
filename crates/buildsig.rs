@@ -1245,8 +1245,7 @@ fn skip_annotated_item(
                             Some(
                                 Tok::Ident("else" | "as")
                                     | Tok::Punct(
-                                        "."
-                                            | "?"
+                                        "." | "?"
                                             | "=>"
                                             | "+"
                                             | "/"

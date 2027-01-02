@@ -148,7 +148,15 @@ fn try_compile_ptx_nvrtc(major: i32, minor: i32) -> Option<CString> {
         let src = CString::new(KERNELS_CU).ok()?;
         let name = CString::new("kernels.cu").ok()?;
         let mut prog: *mut c_void = ptr::null_mut();
-        if create(&mut prog, src.as_ptr(), name.as_ptr(), 0, ptr::null(), ptr::null()) != 0 {
+        if create(
+            &mut prog,
+            src.as_ptr(),
+            name.as_ptr(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        ) != 0
+        {
             return None;
         }
         let sm = (major.max(5) * 10 + minor.max(0)).min(90);
@@ -264,9 +272,8 @@ impl<'a> CudaBuf<'a> {
         let mut out = vec![0u32; word_count];
         let byte_len = word_count * 4;
         if byte_len > 0 {
-            let rc = unsafe {
-                (self.api.cu_memcpy_dtoh)(out.as_mut_ptr().cast(), self.dptr, byte_len)
-            };
+            let rc =
+                unsafe { (self.api.cu_memcpy_dtoh)(out.as_mut_ptr().cast(), self.dptr, byte_len) };
             if rc != 0 {
                 return Err(format!("cuMemcpyDtoH({byte_len}) failed: rc={rc}"));
             }
@@ -331,15 +338,15 @@ impl CudaEngine {
                 }
 
                 let mut name_buf = [0 as c_char; 256];
-                let device_name = if (api.cu_device_get_name)(name_buf.as_mut_ptr(), 255, device) == 0
-                {
-                    CStr::from_ptr(name_buf.as_ptr())
-                        .to_string_lossy()
-                        .trim()
-                        .to_string()
-                } else {
-                    format!("CUDA Device #{req_ord}")
-                };
+                let device_name =
+                    if (api.cu_device_get_name)(name_buf.as_mut_ptr(), 255, device) == 0 {
+                        CStr::from_ptr(name_buf.as_ptr())
+                            .to_string_lossy()
+                            .trim()
+                            .to_string()
+                    } else {
+                        format!("CUDA Device #{req_ord}")
+                    };
 
                 let mut total_mem: usize = 0;
                 let _ = (api.cu_device_total_mem)(&mut total_mem, device);
@@ -364,7 +371,8 @@ impl CudaEngine {
                     } else {
                         (api.cu_module_load_data)(&mut module, embedded_ptx.as_ptr().cast()) == 0
                     }
-                } else if (api.cu_module_load_data)(&mut module, embedded_ptx.as_ptr().cast()) == 0 {
+                } else if (api.cu_module_load_data)(&mut module, embedded_ptx.as_ptr().cast()) == 0
+                {
                     true
                 } else if let Some(nv_ptx) = try_compile_ptx_nvrtc(major, minor) {
                     (api.cu_module_load_data)(&mut module, nv_ptx.as_ptr().cast()) == 0
@@ -486,7 +494,9 @@ impl CudaEngine {
         }
         let sync_rc = unsafe { (self.api.cu_ctx_synchronize)() };
         if sync_rc != 0 {
-            return Err(format!("cuCtxSynchronize(earley_main) failed: rc={sync_rc}"));
+            return Err(format!(
+                "cuCtxSynchronize(earley_main) failed: rc={sync_rc}"
+            ));
         }
 
         let meta = d_meta.download_u32(count as usize)?;
@@ -494,7 +504,6 @@ impl CudaEngine {
         let comp = d_comp.download_u32(comp_words_len)?;
         Ok((meta, chart, comp))
     }
-
 }
 
 impl Drop for CudaEngine {

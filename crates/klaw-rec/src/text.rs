@@ -3416,11 +3416,26 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
 
 fn sec_name_of(k: i128) -> &'static str {
     match k {
-        1 => "주문", 2 => "판결요지", 3 => "결정요지", 4 => "재결요지", 5 => "회답",
-        6 => "별표", 7 => "서식", 8 => "부록", 9 => "구조문", 10 => "신조문",
-        11 => "삼단비교", 12 => "위임정보", 13 => "관련법령", 14 => "체계도",
-        15 => "용어정의", 16 => "용어연계", 17 => "목록", 18 => "판시사항",
-        19 => "이유", 20 => "전문",
+        1 => "주문",
+        2 => "판결요지",
+        3 => "결정요지",
+        4 => "재결요지",
+        5 => "회답",
+        6 => "별표",
+        7 => "서식",
+        8 => "부록",
+        9 => "구조문",
+        10 => "신조문",
+        11 => "삼단비교",
+        12 => "위임정보",
+        13 => "관련법령",
+        14 => "체계도",
+        15 => "용어정의",
+        16 => "용어연계",
+        17 => "목록",
+        18 => "판시사항",
+        19 => "이유",
+        20 => "전문",
         _ => "",
     }
 }
@@ -3513,11 +3528,26 @@ mod tests {
     use serde_json::{json, Value};
 
     const CANON_SECS: [(i64, &str); 20] = [
-        (1, "주문"), (2, "판결요지"), (3, "결정요지"), (4, "재결요지"), (5, "회답"),
-        (6, "별표"), (7, "서식"), (8, "부록"), (9, "구조문"), (10, "신조문"),
-        (11, "삼단비교"), (12, "위임정보"), (13, "관련법령"), (14, "체계도"),
-        (15, "용어정의"), (16, "용어연계"), (17, "목록"), (18, "판시사항"),
-        (19, "이유"), (20, "전문"),
+        (1, "주문"),
+        (2, "판결요지"),
+        (3, "결정요지"),
+        (4, "재결요지"),
+        (5, "회답"),
+        (6, "별표"),
+        (7, "서식"),
+        (8, "부록"),
+        (9, "구조문"),
+        (10, "신조문"),
+        (11, "삼단비교"),
+        (12, "위임정보"),
+        (13, "관련법령"),
+        (14, "체계도"),
+        (15, "용어정의"),
+        (16, "용어연계"),
+        (17, "목록"),
+        (18, "판시사항"),
+        (19, "이유"),
+        (20, "전문"),
     ];
 
     #[test]
@@ -3529,8 +3559,14 @@ mod tests {
                 ksem_label(&json!({ "art": base, "para": 2, "item": Value::Null })).unwrap(),
                 format!("{expected} 문단 2")
             );
-            assert_eq!(ksem_label(&json!({ "art": base + 1 })).unwrap(), format!("{expected} 1"));
-            assert_eq!(ksem_label(&json!({ "art": base + 1000 })).unwrap(), format!("{expected} 1"));
+            assert_eq!(
+                ksem_label(&json!({ "art": base + 1 })).unwrap(),
+                format!("{expected} 1")
+            );
+            assert_eq!(
+                ksem_label(&json!({ "art": base + 1000 })).unwrap(),
+                format!("{expected} 1")
+            );
             assert_eq!(
                 ksem_label(&json!({ "art": base + 1002, "para": 3 })).unwrap(),
                 format!("{expected} 1의2 문단 3")
@@ -3540,10 +3576,22 @@ mod tests {
             ksem_label(&json!({ "art": 2_099_999_999i64, "para": 4, "item": 3000 })).unwrap(),
             "전문 99999의999 문단 4"
         );
-        assert_eq!(ksem_label(&json!({ "art": 2_100_000_000i64, "para": 1 })).unwrap(), "제2100000조 제1항");
-        assert_eq!(ksem_label(&json!({ "art": 9_900_000_000i64 })).unwrap(), "제9900000조");
-        assert_eq!(ksem_label(&json!({ "art": 19_000_000_000i64 })).unwrap(), "제19000000조");
-        assert_eq!(ksem_label(&json!({ "art": 99_999_000i64 })).unwrap(), "제99999조");
+        assert_eq!(
+            ksem_label(&json!({ "art": 2_100_000_000i64, "para": 1 })).unwrap(),
+            "제2100000조 제1항"
+        );
+        assert_eq!(
+            ksem_label(&json!({ "art": 9_900_000_000i64 })).unwrap(),
+            "제9900000조"
+        );
+        assert_eq!(
+            ksem_label(&json!({ "art": 19_000_000_000i64 })).unwrap(),
+            "제19000000조"
+        );
+        assert_eq!(
+            ksem_label(&json!({ "art": 99_999_000i64 })).unwrap(),
+            "제99999조"
+        );
         assert_eq!(
             ksem_label(&json!({ "art": 1002, "para": 1, "item": 2003 })).unwrap(),
             "제1조의2 제1항 제2호의3"

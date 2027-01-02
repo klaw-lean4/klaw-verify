@@ -90,7 +90,11 @@ fn framed(h: &mut Sha256, tag: &[u8], bytes: &[u8]) {
 
 pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
     let mut h = Sha256::new();
-    framed(&mut h, b"ksem.py", &std::fs::read(ksem_dir.join("ksem.py"))?);
+    framed(
+        &mut h,
+        b"ksem.py",
+        &std::fs::read(ksem_dir.join("ksem.py"))?,
+    );
     // 없는 것(NotFound)과 읽지 못하는 것(권한 등)을 구분한다: 뒤엣것은 캐시 버전을 조용히 바꾼다 (#760).
     // 부재와 빈 파일도 구분한다: 둘 다 아무것도 넣지 않으면 같은 버전이 된다 (#19).
     match std::fs::read(ksem_dir.join("_ksem_fast.c")) {

@@ -157,7 +157,10 @@ fn eval_line(line: &str) -> J {
             return J::s(VE);
         }
         Some(n) if a.len() != n => {
-            eprintln!("probe: 인자 수가 맞지 않습니다 (f={f}, {n}개여야 하는데 {}개)", a.len());
+            eprintln!(
+                "probe: 인자 수가 맞지 않습니다 (f={f}, {n}개여야 하는데 {}개)",
+                a.len()
+            );
             return J::s(VE);
         }
         Some(_) => {}

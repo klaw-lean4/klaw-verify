@@ -52,7 +52,12 @@ struct Opts {
 /// 명령마다 받는 옵션을 고정한다(#754). 예전에는 `fines --out`, `call --laws`, `caps check --no-lean` 처럼
 /// 명령과 무관한 옵션을 조용히 받았고, 마지막 값이 이기고, 값 자리의 다음 옵션을 파일명으로 읽었다.
 fn parse_args(cmd: &str, args: Vec<String>) -> Opts {
-    let mut o = Opts { jobs: 0, laws: None, out: None, no_lean: false };
+    let mut o = Opts {
+        jobs: 0,
+        laws: None,
+        out: None,
+        no_lean: false,
+    };
     let mut seen: Vec<&'static str> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -124,7 +129,9 @@ fn canon_ish(p: &std::path::Path) -> std::path::PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
     };
     // 남은 조각 큐: 링크를 풀면 그 대상 조각을 앞에 다시 넣는다.
     let mut queue: VecDeque<std::ffi::OsString> = abs
@@ -197,7 +204,10 @@ fn reject_empty_articles(ls: &[Law], path: &str) {
         eprintln!("경고: {}: 조문이 빈 비문맥 법령이 {}건 있다", path, empty);
     }
     if !non_ctx.is_empty() && non_ctx.iter().all(|l| l.articles.is_empty()) {
-        eprintln!("{}: 비문맥 법령의 조문이 하나도 없다(입력이 잘렸을 수 있다)", path);
+        eprintln!(
+            "{}: 비문맥 법령의 조문이 하나도 없다(입력이 잘렸을 수 있다)",
+            path
+        );
         std::process::exit(1);
     }
 }
@@ -215,7 +225,10 @@ fn main() {
     let mut args = std::env::args_os().skip(1).map(|a| match a.into_string() {
         Ok(s) => s,
         Err(os) => {
-            eprintln!("klaw-num: 인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy());
+            eprintln!(
+                "klaw-num: 인자가 UTF-8 이 아닙니다: {}",
+                os.to_string_lossy()
+            );
             usage()
         }
     });
@@ -411,14 +424,20 @@ fn main() {
             }
             // #867: 문맥 골격(context)만 있으면 대상 법령이 없는 것이다.
             if !ls.iter().any(|l| !l.context) {
-                eprintln!("{}: 문맥 골격이 아닌 대상 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                eprintln!(
+                    "{}: 문맥 골격이 아닌 대상 법령이 하나도 없다",
+                    o.laws.as_deref().unwrap()
+                );
                 std::process::exit(1);
             }
             let ctx = kfine::Ctx::new(&ls);
             let idx: Vec<usize> = (0..ls.len()).collect();
             for win in idx.chunks(512) {
-                let res: Vec<Vec<J>> = pool
-                    .install(|| win.par_iter().map_init(kfine::Memo::default, |m, &i| kfine::law_fines(&ctx, m, i)).collect());
+                let res: Vec<Vec<J>> = pool.install(|| {
+                    win.par_iter()
+                        .map_init(kfine::Memo::default, |m, &i| kfine::law_fines(&ctx, m, i))
+                        .collect()
+                });
                 for recs in res {
                     for r in recs {
                         write_line(&mut w, &r.dump());
@@ -439,7 +458,10 @@ fn main() {
             }
             // #867: 문맥 골격만 있는 입력도 대상 법령이 없는 것이다.
             if !ls.iter().any(|l| !l.context) {
-                eprintln!("{}: 문맥 골격이 아닌 대상 법령이 하나도 없다", o.laws.as_deref().unwrap());
+                eprintln!(
+                    "{}: 문맥 골격이 아닌 대상 법령이 하나도 없다",
+                    o.laws.as_deref().unwrap()
+                );
                 std::process::exit(1);
             }
             reject_empty_articles(&ls, o.laws.as_deref().unwrap());
@@ -458,7 +480,11 @@ fn main() {
             let mut mods = vec![];
             let cpath = dir.join("lean").join("KLawC").join("Caps.lean");
             // #754: `--no-lean` 이거나 짝이 없으면 낡은 Caps.lean 이 새 결과와 함께 남지 않게 지운다.
-            let lean_text = if o.no_lean { None } else { kcap::lean_text(&pairs) };
+            let lean_text = if o.no_lean {
+                None
+            } else {
+                kcap::lean_text(&pairs)
+            };
             if lean_text.is_some() {
                 mods.push(J::s("KLawC.Caps"));
             }
@@ -468,14 +494,25 @@ fn main() {
                 caps_text.push('\n');
             }
             let caps_path = dir.join("caps.jsonl");
-            kcap::write_outputs(&cpath, lean_text.as_deref(), &caps_path, &caps_text).unwrap_or_else(|e| {
-                eprintln!("{}: {}", dir.display(), e);
-                std::process::exit(1);
-            });
+            kcap::write_outputs(&cpath, lean_text.as_deref(), &caps_path, &caps_text)
+                .unwrap_or_else(|e| {
+                    eprintln!("{}: {}", dir.display(), e);
+                    std::process::exit(1);
+                });
             let summary = J::obj(vec![
                 ("pairs", J::i(pairs.len() as i64)),
-                ("violations", J::i(pairs.iter().filter(|p| !p.ok).count() as i64)),
-                ("why", J::Obj(why.into_iter().map(|(k, v)| (k.to_string(), J::i(v))).collect())),
+                (
+                    "violations",
+                    J::i(pairs.iter().filter(|p| !p.ok).count() as i64),
+                ),
+                (
+                    "why",
+                    J::Obj(
+                        why.into_iter()
+                            .map(|(k, v)| (k.to_string(), J::i(v)))
+                            .collect(),
+                    ),
+                ),
                 ("mods", J::Arr(mods)),
             ]);
             write_line(&mut w, &summary.dump());
@@ -490,7 +527,11 @@ fn main() {
 }
 
 /// `call` 한 묶음을 병렬로 처리해 차례로 쓴다 (#910).
-fn process_call_batch(pool: &rayon::ThreadPool, win: &[Result<String, String>], w: &mut impl Write) {
+fn process_call_batch(
+    pool: &rayon::ThreadPool,
+    win: &[Result<String, String>],
+    w: &mut impl Write,
+) {
     let res: Vec<String> = pool.install(|| {
         win.par_iter()
             .map(|line| match line {
@@ -530,7 +571,8 @@ fn call_one(line: &str) -> String {
     };
     let args = match v.get("args") {
         None | Some(serde_json::Value::Null) => vec![],
-        Some(serde_json::Value::Array(a)) => match from_serde(&serde_json::Value::Array(a.clone())) {
+        Some(serde_json::Value::Array(a)) => match from_serde(&serde_json::Value::Array(a.clone()))
+        {
             Ok(J::Arr(a)) => a,
             Ok(_) => unreachable!(),
             Err(e) => return err_json(&e),
