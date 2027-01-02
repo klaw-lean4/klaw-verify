@@ -11,7 +11,7 @@ use crate::{
     basename, char_bytes, ci_of, detc_addenda_rx, detc_art_rx, detc_elem_text, detc_gu_rx,
     detc_mask, detc_old_rx, detc_partial_rx, detc_phrases, detc_qual_rx, detc_rel_head_rx,
     detc_same_law_before, detc_sub_gone, detc_take_mok, detc_unit_rx, frx, obj,
-    parse_detc_subunits, phrase_key, rx, s, ymd, Art, Checker, Law, Obj, R,
+    parse_detc_subunits, phrase_key, rx, s, ymd, Art, Checker, Law, MAX_XML_INPUT_BYTES, Obj, R,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -1439,7 +1439,20 @@ pub struct ExpcFileOut {
 
 pub fn expc_file(ck: &Checker, f: &str) -> R<ExpcFileOut> {
     match std::fs::metadata(f) {
-        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_file() => {
+            // #24 §5: detc_file·prec_file 과 동일한 입력 크기 상한 — 초과 XML 은 skip.
+            if m.len() > MAX_XML_INPUT_BYTES {
+                return Ok(ExpcFileOut {
+                    seen: false,
+                    skip: Some(format!(
+                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                        m.len()
+                    )),
+                    explicit_case: false,
+                    faults: vec![],
+                });
+            }
+        }
         Ok(_) => {
             return Ok(ExpcFileOut {
                 seen: false,
