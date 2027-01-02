@@ -1,0 +1,3 @@
+# Pure formatting commit (cargo fmt --all, rustfmt 1.11.0-stable / toolchain 1.100.1)
+# Refs klaw-lean4/klaw-verify#259
+bd9c80dcc4b8022f00f7103b95a204de068d49f1
