@@ -176,7 +176,7 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
     loop {
         let ev = match reader.read_event_into(&mut buf) {
             Ok(ev) => ev,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(xmltext::error_chain(&e)),
         };
         if text_run.push_event(&ev) {
             buf.clear();
@@ -1166,6 +1166,71 @@ A &amp;nbsp; B[/본문]</조약내용></TrtyService>"#;
         let outside = r#"<TrtyService><기타>A&nbsp;B &</기타><조약일련번호>7</조약일련번호></TrtyService>"#;
         let t3 = parse_treaty_bytes(outside.as_bytes()).unwrap().unwrap();
         assert_eq!(t3.id, "7");
+    }
+
+    #[test]
+    fn inv10_issue257_quick_xml_error_cause_restored() {
+        // 양성 대조: 정상 문자 참조·엔티티는 그대로 해석되고 Ok 로 남는다 (INV-10, #257).
+        assert_eq!(crate::xmltext::unescape("A&#65;&amp;B").unwrap(), "AA&B");
+        let ok = r#"<TrtyService><조약일련번호>601</조약일련번호><조약명_한글>A &amp; B</조약명_한글></TrtyService>"#;
+        let t = parse_treaty_bytes(ok.as_bytes()).unwrap().unwrap();
+        assert_eq!(t.id, "601");
+        assert_eq!(t.name, "A & B");
+
+        // 음성 대조 1: 잘못된 문자 참조 `&#0;` — 0.43 `EscapeError::Display` 의 총칭 문자열
+        // (`invalid character reference`)만으로는 잃는 원인(`0x0 character is not permitted in XML`)이
+        // `source()` 사슬에서 복원되어야 한다.
+        let e = crate::xmltext::unescape("&#0;").unwrap_err();
+        assert!(
+            e.contains("invalid character reference")
+                && e.contains("0x0 character is not permitted in XML"),
+            "escape 원인 누락: {e:?}"
+        );
+        // 같은 입력이 `parse_treaty_bytes` 경유로도 Err 이고 원인을 보존한다 (Ok/Err 판정 불변).
+        let bad_ref = r#"<TrtyService><조약일련번호>602</조약일련번호><조약명_한글>&#0;</조약명_한글></TrtyService>"#;
+        let e = parse_treaty_bytes(bad_ref.as_bytes()).unwrap_err();
+        assert!(
+            e.contains("0x0 character is not permitted in XML"),
+            "parse 경유 원인 누락: {e:?}"
+        );
+
+        // `quick_xml::Error` 와 `EscapeError` 양쪽의 `source()` 사슬을 끝까지 따라가되,
+        // 범위가 있는 바깥 `Display` 문구는 유지한다.
+        let esc = quick_xml::escape::EscapeError::InvalidCharRef(
+            quick_xml::escape::ParseCharRefError::UnexpectedSign,
+        );
+        assert_eq!(
+            crate::xmltext::error_chain(&esc),
+            "invalid character reference: unexpected number sign"
+        );
+        let nested = quick_xml::Error::Escape(esc);
+        let s = crate::xmltext::error_chain(&nested);
+        assert!(
+            s.starts_with("ill-formed XML: invalid character reference: "),
+            "Error -> EscapeError -> ParseCharRefError 사슬 누락: {s:?}"
+        );
+        assert!(s.ends_with("unexpected number sign"), "원인 누락: {s:?}");
+
+        // 음성 대조 2: 대상 태그 안의 미종결 `&`(`A & B`) — 바깥 `Display` 의 범위(`at 2..5:`)와
+        // 원인(`entity or character reference not closed`)이 모두 남는다.
+        let dangling = r#"<TrtyService><조약명_한글>A & B</조약명_한글></TrtyService>"#;
+        let e = parse_treaty_bytes(dangling.as_bytes()).unwrap_err();
+        assert!(e.contains("at 2..5:"), "미종결 & 범위 누락: {e:?}");
+        assert!(
+            e.contains("entity or character reference not closed"),
+            "미종결 & 원인 누락: {e:?}"
+        );
+
+        // 음성 대조 3: reader 오류 arm(ktrty.rs:179) — `ill-formed XML` 총칭 표시 뒤에
+        // 태그 불일치 원인이 붙는다.
+        let bad_reader = r#"<TrtyService><조약명_한글>a</조약번호></TrtyService>"#;
+        let e = parse_treaty_bytes(bad_reader.as_bytes()).unwrap_err();
+        assert!(
+            e.contains("ill-formed XML")
+                && e.contains("expected `</조약명_한글>`")
+                && e.contains("`</조약번호>` was found"),
+            "reader 오류 원인 누락: {e:?}"
+        );
     }
 
     #[test]
