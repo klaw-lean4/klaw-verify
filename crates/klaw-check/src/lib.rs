@@ -27,6 +27,12 @@ use unicode_normalization::UnicodeNormalization;
 pub type R<T> = Result<T, String>;
 pub(crate) type Obj = Map<String, Value>;
 
+/// 입력 XML 파일 크기 상한 (#24 §5). XML 을 통째로 읽는 `detc_file`·`prec_file`·
+/// `expc_file` 세 리더가 함께 쓴다. 값은 캐시 봉투 상한(`MAX_DETC_ENVELOPE_BYTES`
+/// 등, #68 validNB-2)과 같은 64 MiB 로 맞췄다: 증인 봉투보다 큰 입력은 어차피
+/// 캐시에 들어갈 수 없으므로 통째로 읽지 않고 skip 으로 가시화한다.
+pub(crate) const MAX_XML_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
 const GANADA: &[&str] = &[
     "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하", "거", "너",
     "더", "러", "머", "버", "서", "어", "저", "처", "커", "터", "퍼", "허",
@@ -6266,7 +6272,20 @@ pub struct DetcFileOut {
 pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
     // FIFO 등을 읽으면 무기한 멈출 수 있다: 일반 파일이 아니면 읽지 않는다.
     match std::fs::metadata(f) {
-        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_file() => {
+            // #24 §5: 상한(`MAX_XML_INPUT_BYTES`)을 넘는 XML 은 통째로 읽지 않고
+            // skip 으로 가시화한다 — 64 MiB 초과 입력은 봉투 캐시(#68)에도 못 들어간다.
+            if m.len() > MAX_XML_INPUT_BYTES {
+                return Ok(DetcFileOut {
+                    seen: false,
+                    skip: Some(format!(
+                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                        m.len()
+                    )),
+                    faults: vec![],
+                });
+            }
+        }
         Ok(_) => {
             return Ok(DetcFileOut {
                 seen: false,
@@ -7801,7 +7820,19 @@ pub struct PrecFileOut {
 
 pub fn prec_file(ck: &Checker, f: &str) -> R<PrecFileOut> {
     match std::fs::metadata(f) {
-        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_file() => {
+            // #24 §5: detc_file 과 동일한 입력 크기 상한 — 초과 XML 은 skip (#24 §5).
+            if m.len() > MAX_XML_INPUT_BYTES {
+                return Ok(PrecFileOut {
+                    seen: false,
+                    skip: Some(format!(
+                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                        m.len()
+                    )),
+                    faults: vec![],
+                });
+            }
+        }
         Ok(_) => {
             return Ok(PrecFileOut {
                 seen: false,
@@ -10676,6 +10707,48 @@ mod tests {
             let (o, _) = prec_bytes_tracked(&ck, name, xml.as_bytes()).unwrap();
             assert!(o.seen && o.skip.is_none() && o.faults.is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn issue_24_xml_input_size_cap_skips_oversized_files() {
+        // #24 §5: XML 을 통째로 읽는 세 리더(detc_file·prec_file·expc_file)는
+        // `MAX_XML_INPUT_BYTES`(64 MiB, 봉투 캐시 상한과 일치)를 넘는 입력을
+        // 읽지 않고 skip 으로 가시화해야 한다. 상한 가드가 없으면 거대 파일이
+        // 통째로 읽힌 뒤 "XML 파싱 실패" skip 으로 흐려져 진짜 파싱 오류와
+        // 구분되지 않는다 (#24 §5).
+        let dir =
+            std::env::temp_dir().join(format!("klaw_check_24_sizecap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.xml");
+        {
+            // 스파스 파일: 디스크를 다 쓰지 않고 상한+1바이트 길이를 만든다.
+            let f = std::fs::File::create(&big).unwrap();
+            f.set_len(MAX_XML_INPUT_BYTES + 1).unwrap();
+        }
+        let ck = Checker::new(vec![], "20260101".into());
+        let path = big.to_str().unwrap();
+        let d = detc_file(&ck, path, "20260101").unwrap();
+        assert!(!d.seen, "detc_file seen={}", d.seen);
+        assert!(
+            d.skip.as_deref().unwrap_or("").contains("입력 크기 상한 초과"),
+            "detc_file skip={:?}",
+            d.skip
+        );
+        let p = prec_file(&ck, path).unwrap();
+        assert!(!p.seen, "prec_file seen={}", p.seen);
+        assert!(
+            p.skip.as_deref().unwrap_or("").contains("입력 크기 상한 초과"),
+            "prec_file skip={:?}",
+            p.skip
+        );
+        let e = expc_file(&ck, path).unwrap();
+        assert!(!e.seen, "expc_file seen={}", e.seen);
+        assert!(
+            e.skip.as_deref().unwrap_or("").contains("입력 크기 상한 초과"),
+            "expc_file skip={:?}",
+            e.skip
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
