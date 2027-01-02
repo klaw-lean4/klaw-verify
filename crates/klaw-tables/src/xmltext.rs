@@ -49,10 +49,27 @@ impl TextRun {
     }
 }
 
+/// quick-xml 0.43 은 `Error`·`EscapeError` 의 `Display` 에서 범주만 적고
+/// 구체적 원인(`0x0 character is not permitted in XML`, `unexpected number sign` 등)을
+/// `std::error::Error::source()` 사슬로 옮겼다. `Display` 문자열 뒤에 `source()` 사슬의
+/// 원인을 `: ` 로 이어 붙여 0.42 수준의 진단 정보를 복원한다 (#257).
+///
+/// 바깥 `Display` 에 남은 범위 정보(`at 2..5:`)는 그대로 두고 원인만 덧붙인다.
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src = e.source();
+    while let Some(cause) = src {
+        msg.push_str(": ");
+        msg.push_str(&cause.to_string());
+        src = cause.source();
+    }
+    msg
+}
+
 /// 0.37 `BytesText::unescape()` 와 같은 규칙으로 원문 텍스트 덩어리를 해석한다.
-/// 미지 엔티티·잘못된 문자 참조·미종결 `&` 는 오류 문자열로 돌려준다.
+/// 미지 엔티티·잘못된 문자 참조·미종결 `&` 는 원인을 포함한 오류 문자열로 돌려준다.
 pub(crate) fn unescape(raw: &str) -> Result<String, String> {
     quick_xml::escape::unescape(raw)
         .map(|c| c.into_owned())
-        .map_err(|e| e.to_string())
+        .map_err(|e| error_chain(&e))
 }
