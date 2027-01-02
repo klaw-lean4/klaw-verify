@@ -1610,6 +1610,18 @@ struct PendingStep {
     misplaced_persist_lines: Vec<usize>,
     with_paths: Vec<(usize, String)>,
     misplaced_paths: Vec<(usize, String)>,
+    job: Option<String>,
+    rust_cache_uses_line: Option<usize>,
+    with_key_values: Vec<(usize, String)>,
+    with_key_malformed_lines: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct RustCacheKeyObservation {
+    uses_line: usize,
+    job: Option<String>,
+    keys: Vec<(usize, String)>,
+    malformed: bool,
 }
 
 impl PendingStep {
@@ -1629,6 +1641,18 @@ impl PendingStep {
                 self.malformed_with = true;
             }
             self.with_paths.push((line_no, wv.to_string()));
+        } else if wk.eq_ignore_ascii_case("key") {
+            if wk != "key" {
+                self.with_key_malformed_lines.push(line_no);
+            } else {
+                let decoded = decode_yaml_double_quoted_line(wt);
+                let unquoted = unquote_yaml_scalar(&decoded);
+                if unquoted.starts_with('{') || unquoted.starts_with('[') {
+                    self.with_key_malformed_lines.push(line_no);
+                } else {
+                    self.with_key_values.push((line_no, unquoted));
+                }
+            }
         } else if wt.starts_with('{') {
             let mut nested = Vec::new();
             let mut dummy_errs = Vec::new();
@@ -1639,6 +1663,9 @@ impl PendingStep {
                 }
                 if nk.eq_ignore_ascii_case("path") {
                     self.misplaced_paths.push((line_no, nv));
+                }
+                if nk.eq_ignore_ascii_case("key") {
+                    self.with_key_malformed_lines.push(line_no);
                 }
             }
         }
@@ -1652,6 +1679,9 @@ impl PendingStep {
             if k.eq_ignore_ascii_case("path") {
                 self.misplaced_paths.push((line_no, v.clone()));
             }
+            if k.eq_ignore_ascii_case("key") {
+                self.with_key_malformed_lines.push(line_no);
+            }
         }
     }
 }
@@ -1660,11 +1690,22 @@ fn finalize_step(
     name: &str,
     check_non_root_path: bool,
     pending: &mut Option<PendingStep>,
+    rust_cache_obs: &mut Vec<RustCacheKeyObservation>,
     errs: &mut Vec<String>,
 ) {
     let Some(ps) = pending.take() else {
         return;
     };
+    if name == "ci.yml" {
+        if let Some(uses_line) = ps.rust_cache_uses_line {
+            rust_cache_obs.push(RustCacheKeyObservation {
+                uses_line,
+                job: ps.job.clone(),
+                keys: ps.with_key_values.clone(),
+                malformed: ps.malformed_with || !ps.with_key_malformed_lines.is_empty(),
+            });
+        }
+    }
     let Some(uses_line) = ps.checkout_line else {
         return;
     };
@@ -1711,11 +1752,12 @@ fn close_step_if_exited(
     name: &str,
     check_non_root_path: bool,
     pending: &mut Option<PendingStep>,
+    rust_cache_obs: &mut Vec<RustCacheKeyObservation>,
     indent: usize,
     errs: &mut Vec<String>,
 ) {
     if pending.as_ref().is_some_and(|ps| indent <= ps.dash_indent) {
-        finalize_step(name, check_non_root_path, pending, errs);
+        finalize_step(name, check_non_root_path, pending, rust_cache_obs, errs);
     }
 }
 
@@ -1916,12 +1958,14 @@ fn audit_local_action_file(
                 }
                 if is_run_block {
                     let mut dummy_rev = false;
+                    let mut dummy_gov_rev = None;
                     let mut dummy_supply = false;
                     audit_ci_run_script_line(
                         &rel,
                         line_no,
                         raw,
                         &mut dummy_rev,
+                        &mut dummy_gov_rev,
                         &mut dummy_supply,
                         &mut run_ctl,
                         true,
@@ -1952,7 +1996,7 @@ fn audit_local_action_file(
             ));
             continue;
         }
-        close_step_if_exited(&rel, true, &mut pending_step, indent, errs);
+        close_step_if_exited(&rel, true, &mut pending_step, &mut Vec::new(), indent, errs);
         if let Some(e_indent) = in_env_block_indent {
             if indent <= e_indent {
                 in_env_block_indent = None;
@@ -2046,6 +2090,7 @@ fn audit_local_action_file(
                         ..Default::default()
                     };
                     let mut dummy_rev = false;
+                    let mut dummy_gov_rev = None;
                     let mut dummy_supply = false;
                     for sub_line in u_run.lines() {
                         audit_ci_run_script_line(
@@ -2053,6 +2098,7 @@ fn audit_local_action_file(
                             line_no,
                             sub_line,
                             &mut dummy_rev,
+                            &mut dummy_gov_rev,
                             &mut dummy_supply,
                             &mut inline_ctl,
                             true,
@@ -2114,7 +2160,7 @@ fn audit_local_action_file(
             flush_unterminated_run_continuation(&rel, &mut run_ctl, errs);
         }
     }
-    finalize_step(&rel, true, &mut pending_step, errs);
+    finalize_step(&rel, true, &mut pending_step, &mut Vec::new(), errs);
     if !saw_using || !saw_using_composite {
         errs.push(format!(
             "{rel}: local action must declare `runs.using: composite` (unauditable local actions are forbidden)"
@@ -2198,6 +2244,13 @@ fn act_is_checkout(target: &str) -> bool {
     lower == "actions/checkout"
         || lower.starts_with("actions/checkout@")
         || lower.starts_with("actions/checkout/")
+}
+
+fn act_is_rust_cache(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower == "swatinem/rust-cache"
+        || lower.starts_with("swatinem/rust-cache@")
+        || lower.starts_with("swatinem/rust-cache/")
 }
 
 fn audit_cargo_config(path: &Path, rel: &str, errs: &mut Vec<String>) {
@@ -3302,6 +3355,7 @@ fn audit_ci_run_script_line(
     line_no: usize,
     raw_line: &str,
     saw_klaw_gov_rev: &mut bool,
+    klaw_gov_rev: &mut Option<String>,
     saw_klaw_gov_supply_chain: &mut bool,
     ctl: &mut ShellControlState,
     strict_persistent: bool,
@@ -4144,6 +4198,21 @@ fn audit_ci_run_script_line(
                 && rev_ok
             {
                 *saw_klaw_gov_rev = true;
+                if let Some(pin) = argv_words
+                    .windows(2)
+                    .find(|pair| pair[0] == "--rev" && is_lower_hex_40(&pair[1]))
+                {
+                    if let Some(prev) = klaw_gov_rev.as_deref() {
+                        if prev != pin[1] {
+                            errs.push(format!(
+                                "{name}:{line_no}: conflicting `klaw-gov` `--rev` pins (`{prev}` vs `{}`)",
+                                pin[1]
+                            ));
+                        }
+                    } else {
+                        *klaw_gov_rev = Some(pin[1].clone());
+                    }
+                }
             } else if !simple_ok {
                 let detail = ctl
                     .hijacked_reason
@@ -4449,7 +4518,11 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
         let mut pending_step: Option<PendingStep> = None;
         let mut uses_count = 0usize;
         let mut saw_klaw_gov_rev = false;
+        let mut klaw_gov_rev: Option<String> = None;
         let mut saw_klaw_gov_supply_chain = false;
+        let mut rust_cache_obs: Vec<RustCacheKeyObservation> = Vec::new();
+        let mut in_jobs_block = false;
+        let mut current_job: Option<String> = None;
         let mut local_wf_calls: BTreeSet<PathBuf> = BTreeSet::new();
         let mut run_ctl = ShellControlState::default();
         let mut block_expr_state = false;
@@ -4477,6 +4550,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                             line_no,
                             raw,
                             &mut saw_klaw_gov_rev,
+                            &mut klaw_gov_rev,
                             &mut saw_klaw_gov_supply_chain,
                             &mut run_ctl,
                             name == "ci.yml",
@@ -4522,6 +4596,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 &name,
                 name == "ci.yml",
                 &mut pending_step,
+                &mut rust_cache_obs,
                 indent,
                 &mut errs,
             );
@@ -4577,6 +4652,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
             let is_step_dash = trimmed == "-" || trimmed.starts_with("- ");
             if is_step_dash && pending_step.is_none() {
                 open_pending_step(indent, clean, &mut pending_step);
+                if let Some(ps) = pending_step.as_mut() {
+                    ps.job = current_job.clone();
+                }
             }
             let mut cur = trimmed;
             while cur == "-" || cur.starts_with("- ") {
@@ -4689,8 +4767,17 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 }
             }
 
+            if let Some((fk, _)) = line_kvs.first() {
+                if indent == 0 {
+                    in_jobs_block = fk == "jobs";
+                    current_job = None;
+                } else if in_jobs_block && indent == 2 {
+                    current_job = Some(fk.clone());
+                }
+            }
             let line_kvs_for_step = line_kvs.clone();
             let mut checkout_on_line = false;
+            let mut rust_cache_on_line = false;
             for (k, v) in line_kvs {
                 if indent == 0 && k == "on" {
                     let vt = v.trim();
@@ -4845,6 +4932,7 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                                 line_no,
                                 sub_line,
                                 &mut saw_klaw_gov_rev,
+                                &mut klaw_gov_rev,
                                 &mut saw_klaw_gov_supply_chain,
                                 &mut inline_ctl,
                                 name == "ci.yml",
@@ -4908,6 +4996,9 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     if is_checkout {
                         checkout_on_line = true;
                     }
+                    if act_is_rust_cache(&uses_target) {
+                        rust_cache_on_line = true;
+                    }
                 } else if k == "container" {
                     if v.is_empty() {
                         container_or_services_indent = Some(indent);
@@ -4925,6 +5016,23 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                     errs.push(format!(
                         "{name}:{line_no}: unpinned container/service image `{v}` (expected `@sha256:<64-hex>`)"
                     ));
+                }
+            }
+
+            if rust_cache_on_line {
+                match &mut pending_step {
+                    Some(ps) => {
+                        if ps.rust_cache_uses_line.is_some() {
+                            errs.push(format!(
+                                "{name}:{line_no}: duplicate `uses:` on `Swatinem/rust-cache` step is forbidden"
+                            ));
+                        } else {
+                            ps.rust_cache_uses_line = Some(line_no);
+                        }
+                    }
+                    None => errs.push(format!(
+                        "{name}:{line_no}: `Swatinem/rust-cache` step must be a `-` list entry"
+                    )),
                 }
             }
 
@@ -4963,7 +5071,13 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 flush_unterminated_run_continuation(&name, &mut run_ctl, &mut errs);
             }
         }
-        finalize_step(&name, name == "ci.yml", &mut pending_step, &mut errs);
+        finalize_step(
+            &name,
+            name == "ci.yml",
+            &mut pending_step,
+            &mut rust_cache_obs,
+            &mut errs,
+        );
         let mut disallowed_triggers: Vec<String> = triggers
             .iter()
             .filter(|t| !ALLOWED_SELF_HOSTED_TRIGGERS.contains(&t.as_str()))
@@ -5015,6 +5129,46 @@ fn audit_supply_chain(root: &Path) -> Vec<String> {
                 errs.push(
                     "ci.yml: governance job must invoke `klaw-gov supply-chain-check`".into(),
                 );
+            }
+            if let Some(rev) = klaw_gov_rev.as_deref() {
+                let expected_key = format!("klaw-gov-{}", &rev[..12]);
+                let mut saw_governance_cache_step = false;
+                for obs in &rust_cache_obs {
+                    let job = obs.job.as_deref().unwrap_or("<unknown>");
+                    let is_governance = obs.job.as_deref() == Some("governance");
+                    if is_governance {
+                        saw_governance_cache_step = true;
+                    }
+                    if obs.malformed {
+                        errs.push(format!(
+                            "ci.yml:{}: `Swatinem/rust-cache` step in job `{job}` has malformed `with.key` mapping (expected `with.key: {expected_key}`)",
+                            obs.uses_line
+                        ));
+                        continue;
+                    }
+                    if is_governance {
+                        match obs.keys.as_slice() {
+                            [(_, key)] if key == &expected_key => {}
+                            [(line, key)] => errs.push(format!(
+                                "ci.yml:{line}: governance job `Swatinem/rust-cache` `with.key` must equal the `klaw-gov` `--rev` 12-char prefix (`{expected_key}`), got `{key}`"
+                            )),
+                            [] => errs.push(format!(
+                                "ci.yml:{}: governance job `Swatinem/rust-cache` step must set `with.key: {expected_key}`",
+                                obs.uses_line
+                            )),
+                            many => errs.push(format!(
+                                "ci.yml:{}: duplicate `with.key` on governance job `Swatinem/rust-cache` step is forbidden ({} values)",
+                                obs.uses_line,
+                                many.len()
+                            )),
+                        }
+                    }
+                }
+                if !saw_governance_cache_step {
+                    errs.push(format!(
+                        "ci.yml: governance job must include a `Swatinem/rust-cache` step with `with.key: {expected_key}`"
+                    ));
+                }
             }
         }
     }
@@ -6234,6 +6388,234 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     assert!(
         e6_restored.is_empty(),
         "restored Cargo.lock must pass audit: {e6_restored:#?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
+    let real_root = workspace_root();
+    let baseline_errs = audit_supply_chain(&real_root);
+    assert!(
+        baseline_errs.is_empty(),
+        "workspace root failed supply-chain audit: {baseline_errs:#?}"
+    );
+
+    let tmp_base =
+        std::env::temp_dir().join(format!("klaw_verify_sc_inv10_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let p = tmp_base.join("cache_key_controls");
+    copy_fixture(&real_root, &p);
+
+    let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
+    let rev = "279ada60fc04653824f82a2191eab00d3f2f5e2d";
+    let key_line = "          key: klaw-gov-279ada60fc04";
+    let key_value = "klaw-gov-279ada60fc04";
+    let expected_key = format!("klaw-gov-{}", &rev[..12]);
+    assert_eq!(expected_key, key_value);
+    assert_eq!(
+        ci_original.matches(rev).count(),
+        1,
+        "ci.yml must carry exactly one klaw-gov --rev pin"
+    );
+    assert_eq!(
+        ci_original.matches(key_value).count(),
+        1,
+        "ci.yml must carry exactly one klaw-gov cache key"
+    );
+
+    // POS-1: baseline fixture passes.
+    let clean = audit_supply_chain(&p);
+    assert!(
+        clean.is_empty(),
+        "baseline fixture must pass audit: {clean:#?}"
+    );
+
+    // POS-2: quoted scalar and flow mapping normalize to the same cache key value.
+    for (label, mutated) in [
+        (
+            "double-quoted-value",
+            ci_original.replacen(key_value, "\"klaw-gov-279ada60fc04\"", 1),
+        ),
+        (
+            "single-quoted-value",
+            ci_original.replacen(key_value, "'klaw-gov-279ada60fc04'", 1),
+        ),
+        (
+            "flow-with-mapping",
+            ci_original.replacen(
+                "        with:\n          key: klaw-gov-279ada60fc04",
+                "        with: { key: klaw-gov-279ada60fc04 }",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(mutated, ci_original, "POS `{label}` mutation did not apply");
+        fs::write(p.join(".github/workflows/ci.yml"), &mutated).unwrap();
+        let e = audit_supply_chain(&p);
+        assert!(e.is_empty(), "POS `{label}` must pass audit: {e:#?}");
+    }
+
+    // POS-3: moving the --rev pin and the 12-char key prefix together passes:
+    // the gate derives the expected key from the pinned rev instead of a hardcoded literal.
+    let moved_rev = "0123456789abcdef0123456789abcdef01234567";
+    let moved_pair =
+        ci_original
+            .replacen(rev, moved_rev, 1)
+            .replacen(key_value, "klaw-gov-0123456789ab", 1);
+    assert_ne!(moved_pair, ci_original);
+    assert_eq!(moved_pair.matches(moved_rev).count(), 1);
+    assert!(moved_pair.contains("key: klaw-gov-0123456789ab"));
+    fs::write(p.join(".github/workflows/ci.yml"), &moved_pair).unwrap();
+    let e_pair = audit_supply_chain(&p);
+    assert!(
+        e_pair.is_empty(),
+        "POS moved rev+key pair must pass audit: {e_pair:#?}"
+    );
+
+    // NEG: any disagreement between the governance rust-cache key and the pinned rev prefix fails.
+    let check_cache_uses =
+        "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n";
+    let gov_cache_with = "        with:\n          key: klaw-gov-279ada60fc04\n";
+    let gov_cache_step = "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n        with:\n          key: klaw-gov-279ada60fc04\n";
+    assert!(ci_original.contains(check_cache_uses));
+    assert!(ci_original.contains(gov_cache_with));
+    assert!(ci_original.contains(gov_cache_step));
+    let moved_key_to_check_job = ci_original.replacen(gov_cache_with, "", 1).replacen(
+        check_cache_uses,
+        &format!("{check_cache_uses}        with:\n          key: klaw-gov-279ada60fc04\n"),
+        1,
+    );
+    assert_ne!(moved_key_to_check_job, ci_original);
+    let mismatch_msg = "must equal the `klaw-gov` `--rev` 12-char prefix";
+    let neg_cases: Vec<(&str, String, &str)> = vec![
+        (
+            "stale-old-prefix",
+            ci_original.replacen(key_value, "klaw-gov-928209874929", 1),
+            mismatch_msg,
+        ),
+        (
+            "one-char-off-prefix",
+            ci_original.replacen(key_value, "klaw-gov-279ada60fc05", 1),
+            mismatch_msg,
+        ),
+        (
+            "short-prefix",
+            ci_original.replacen(key_value, "klaw-gov-279ada60fc0", 1),
+            mismatch_msg,
+        ),
+        (
+            "full-40-hex-key",
+            ci_original.replacen(
+                key_value,
+                "klaw-gov-279ada60fc04653824f82a2191eab00d3f2f5e2d",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "empty-key",
+            ci_original.replacen(key_line, "          key:", 1),
+            mismatch_msg,
+        ),
+        (
+            "case-variant-key-name",
+            ci_original.replacen(key_line, "          Key: klaw-gov-279ada60fc04", 1),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "missing-key-line",
+            ci_original.replacen(gov_cache_with, "", 1),
+            "step must set `with.key:",
+        ),
+        (
+            "commented-out-key",
+            ci_original.replacen(key_line, "          # key: klaw-gov-279ada60fc04", 1),
+            "step must set `with.key:",
+        ),
+        (
+            "duplicate-key",
+            ci_original.replacen(
+                &format!("{key_line}\n"),
+                "          key: klaw-gov-279ada60fc04\n          key: klaw-gov-928209874929\n",
+                1,
+            ),
+            "duplicate `with.key` on governance job",
+        ),
+        (
+            "key-outside-with",
+            ci_original.replacen(gov_cache_with, "        key: klaw-gov-279ada60fc04\n", 1),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "key-under-env",
+            ci_original.replacen(
+                gov_cache_with,
+                "        env:\n          key: klaw-gov-279ada60fc04\n",
+                1,
+            ),
+            "malformed `with.key` mapping",
+        ),
+        (
+            "with-before-uses-mismatch",
+            ci_original.replacen(
+                gov_cache_step,
+                "      - with:\n          key: klaw-gov-928209874929\n        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "flow-with-mismatch",
+            ci_original.replacen(
+                gov_cache_with,
+                "        with: { key: klaw-gov-928209874929 }\n",
+                1,
+            ),
+            mismatch_msg,
+        ),
+        (
+            "rev-only-moved",
+            ci_original.replacen(rev, moved_rev, 1),
+            mismatch_msg,
+        ),
+        (
+            "key-only-moved",
+            ci_original.replacen(key_value, "klaw-gov-0123456789ab", 1),
+            mismatch_msg,
+        ),
+        (
+            "key-moved-to-check-job",
+            moved_key_to_check_job,
+            "step must set `with.key:",
+        ),
+        (
+            "governance-cache-step-removed",
+            ci_original.replacen(gov_cache_step, "", 1),
+            "governance job must include a `Swatinem/rust-cache` step with `with.key:",
+        ),
+    ];
+    for (label, mutated, want) in &neg_cases {
+        assert_ne!(
+            *mutated, ci_original,
+            "NEG `{label}` mutation did not apply"
+        );
+        fs::write(p.join(".github/workflows/ci.yml"), mutated).unwrap();
+        let e = audit_supply_chain(&p);
+        assert!(
+            e.iter()
+                .any(|x| x.contains("Swatinem/rust-cache") && x.contains(want)),
+            "NEG `{label}` must fail cache-key gate with `{want}`: {e:#?}"
+        );
+    }
+
+    // POS-4: restoring the baseline makes the fixture pass again.
+    fs::write(p.join(".github/workflows/ci.yml"), &ci_original).unwrap();
+    let restored = audit_supply_chain(&p);
+    assert!(
+        restored.is_empty(),
+        "restored baseline must pass audit: {restored:#?}"
     );
 
     let _ = fs::remove_dir_all(&tmp_base);
