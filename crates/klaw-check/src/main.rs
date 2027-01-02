@@ -5046,6 +5046,73 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `TMPDIR` 경로 길이가 `sockaddr_un.sun_path` 상한(`SUN_LEN`: Linux 108B, BSD/macOS 104B)을
+    /// 넘더라도 `target`이 놓인 동일 파일시스템·동일 부모 디렉터리 안에 실제 `AF_UNIX` 소켓을
+    /// 원자적으로 바인드·배치한다 (#258, INV-06/INV-07).
+    #[cfg(unix)]
+    fn bind_unix_listener_sun_safe(
+        target: &Path,
+    ) -> std::io::Result<std::os::unix::net::UnixListener> {
+        bind_unix_listener_sun_safe_with_mode(target, true)
+    }
+
+    #[cfg(unix)]
+    fn bind_unix_listener_sun_safe_with_mode(
+        target: &Path,
+        allow_proc_fd: bool,
+    ) -> std::io::Result<std::os::unix::net::UnixListener> {
+        use std::os::unix::io::AsRawFd as _;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let parent = target.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "AF_UNIX target must have a parent directory",
+            )
+        })?;
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage_name = format!(".s{seq:x}");
+        let stage_real = parent.join(&stage_name);
+        let _ = fs::remove_file(&stage_real);
+
+        let listener = (|| -> std::io::Result<std::os::unix::net::UnixListener> {
+            if allow_proc_fd {
+                if let Ok(dir_fd) = File::open(parent) {
+                    let proc_dir =
+                        PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+                    if proc_dir.exists() {
+                        return std::os::unix::net::UnixListener::bind(proc_dir.join(&stage_name));
+                    }
+                }
+            }
+            let short_root = if Path::new("/tmp").is_dir() {
+                Path::new("/tmp")
+            } else {
+                Path::new("/var/tmp")
+            };
+            let link_dir = short_root.join(format!(".k68c_{}_{seq:x}", std::process::id()));
+            let _ = fs::remove_file(&link_dir);
+            std::os::unix::fs::symlink(parent, &link_dir)?;
+            let bind_res = std::os::unix::net::UnixListener::bind(link_dir.join(&stage_name));
+            let _ = fs::remove_file(&link_dir);
+            bind_res
+        })();
+
+        let listener = match listener {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_file(&stage_real);
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::rename(&stage_real, target) {
+            drop(listener);
+            let _ = fs::remove_file(&stage_real);
+            return Err(e);
+        }
+        Ok(listener)
+    }
+
     #[cfg(unix)]
     #[test]
     fn open_error_eviction_and_concurrent_reader_race_68() {
@@ -5099,7 +5166,7 @@ mod tests {
         let (socket_precheck_md, socket_was_symlink) =
             precheck_regular_cache_file_info(&pack).unwrap();
         fs::remove_file(&pack).unwrap();
-        let sock = std::os::unix::net::UnixListener::bind(&pack).unwrap();
+        let sock = bind_unix_listener_sun_safe(&pack).unwrap();
         assert!(open_regular_cache_file_after_precheck(
             &pack,
             socket_was_symlink,
@@ -5162,7 +5229,7 @@ mod tests {
                         unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
                     }
                     2 => {
-                        let _s = std::os::unix::net::UnixListener::bind(&stage).unwrap();
+                        let _s = bind_unix_listener_sun_safe(&stage).unwrap();
                     }
                     _ => {
                         let _ = std::os::unix::fs::symlink(shard_w.join("nonexistent"), &stage);
@@ -5194,6 +5261,106 @@ mod tests {
         assert!(reads >= 40);
         writer.join().unwrap();
         reader.join().unwrap();
+
+        // 5) INV-10 (#258): 기본 짧은 TMPDIR(/tmp) 실행에서도 SUN_LEN(>108B) 초과 장문 경로를
+        //    직접 구성해 소켓·심링크·0o000 비정규 엔트리 즉시 퇴거(음성)와 정상 엔트리 보존(양성)을 검증한다.
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::FileTypeExt as _;
+        let long_shard = dir
+            .join(format!("sun_len_guard_{}", "x".repeat(110)))
+            .join("ab");
+        fs::create_dir_all(&long_shard).unwrap();
+        let long_pack = long_shard.join("entry.pack");
+        assert!(
+            long_pack.as_os_str().as_bytes().len() > 160,
+            "regression path must exceed SUN_LEN"
+        );
+        let raw_err = std::os::unix::net::UnixListener::bind(&long_pack)
+            .expect_err("raw UnixListener::bind must reject >SUN_LEN path");
+        assert_eq!(raw_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        fs::write(&long_pack, b"placeholder").unwrap();
+        let (long_sock_md, long_sock_sym) = precheck_regular_cache_file_info(&long_pack).unwrap();
+        fs::remove_file(&long_pack).unwrap();
+        let long_sock = bind_unix_listener_sun_safe(&long_pack).unwrap();
+        assert!(
+            fs::symlink_metadata(&long_pack)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "bind_unix_listener_sun_safe must materialize a real AF_UNIX socket at >SUN_LEN path"
+        );
+        assert!(
+            open_regular_cache_file_after_precheck(&long_pack, long_sock_sym, &long_sock_md)
+                .is_none()
+        );
+        assert!(
+            fs::symlink_metadata(&long_pack).is_err(),
+            "AF_UNIX socket at >SUN_LEN path must be evicted on open error"
+        );
+        drop(long_sock);
+
+        let long_ext_sock = long_shard.join("ext_sock");
+        let _long_sock2 = bind_unix_listener_sun_safe_with_mode(&long_ext_sock, false).unwrap();
+        std::os::unix::fs::symlink(&long_ext_sock, &long_pack).unwrap();
+        assert!(open_regular_cache_file(&long_pack).is_none());
+        assert!(
+            fs::symlink_metadata(&long_pack).is_err(),
+            "symlink-to-socket at >SUN_LEN path must be evicted"
+        );
+        assert!(
+            fs::symlink_metadata(&long_ext_sock).is_ok(),
+            "external socket target at >SUN_LEN path must be preserved"
+        );
+        drop(_long_sock2);
+
+        std::os::unix::fs::symlink(long_shard.join("missing"), &long_pack).unwrap();
+        let dangling_miss: Option<Value> = read_cache_envelope_json_streaming(
+            &long_pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            MAX_COMPACT_ENVELOPE_BYTES,
+        );
+        assert_eq!(dangling_miss, None);
+        assert!(
+            fs::symlink_metadata(&long_pack).is_err(),
+            "dangling symlink at >SUN_LEN path must be evicted"
+        );
+
+        if unsafe { libc::geteuid() } != 0 {
+            write_cache_envelope_json_tier_b(&long_pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
+            fs::set_permissions(&long_pack, fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_miss: Option<Value> = read_cache_envelope_json_streaming(
+                &long_pack,
+                COMPACT_ENVELOPE_MAGIC,
+                key,
+                MAX_COMPACT_ENVELOPE_BYTES,
+            );
+            assert_eq!(perm_miss, None);
+            assert!(
+                fs::symlink_metadata(&long_pack).is_err(),
+                "0o000 unreadable entry at >SUN_LEN path must be evicted"
+            );
+        }
+
+        // 양성 대조: 동일 >SUN_LEN 장문 경로의 정상 캐시 엔트리는 퇴거되지 않고 정확히 읽힌다.
+        write_cache_envelope_json_tier_b(&long_pack, COMPACT_ENVELOPE_MAGIC, key, &expected);
+        let pos_hit: Option<Value> = read_cache_envelope_json_streaming(
+            &long_pack,
+            COMPACT_ENVELOPE_MAGIC,
+            key,
+            MAX_COMPACT_ENVELOPE_BYTES,
+        );
+        assert_eq!(
+            pos_hit,
+            Some(expected.clone()),
+            "valid cache entry at >SUN_LEN path must be read cleanly"
+        );
+        assert!(
+            long_pack.is_file(),
+            "valid cache entry at >SUN_LEN path must remain intact"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 
