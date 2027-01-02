@@ -733,7 +733,7 @@ dependencies = [
  "num-integer",
  "num-rational",
  "num-traits",
- "quick-xml 0.42.0",
+ "quick-xml",
  "rayon",
  "regex",
  "serde",
@@ -750,7 +750,7 @@ dependencies = [
  "encoding_rs",
  "klaw-spec",
  "md-5",
- "quick-xml 0.43.0",
+ "quick-xml",
  "rayon",
  "regex",
  "roxmltree",
@@ -1165,15 +1165,6 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
-
-[[package]]
-name = "quick-xml"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "quick-xml"
