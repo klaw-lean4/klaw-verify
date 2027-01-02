@@ -3250,3 +3250,96 @@ fn cache_dir_does_not_bypass_xml_input_size_cap() {
     assert_eq!(no_cache, cache_miss, "캐시 미스 통계가 캐시 없음과 달라야 한다");
     assert_eq!(no_cache, cache_hit, "캐시 적중 통계가 캐시 없음과 달라야 한다");
 }
+
+/// #273 validNB: `--cache-dir` 경로의 64 MiB 상한이 `--prec`/`--expc` 에도
+/// 대칭으로 적용되어야 하고, 경계(정확히 MAX 바이트) 파일은 읽혀야 한다.
+///
+/// [`cache_dir_does_not_bypass_xml_input_size_cap`] 은 `--detc` MAX+1 만 실행해
+/// prec/expc 캐시 가드(main.rs:2651/2791)와 캐시 분기 `>` 경계를 미피복한다.
+/// 이 시험은 prec/expc 대칭 + 경계(MAX 정밀) 파일을 추가해 P6/P7(가드 제거)·
+/// P8(`>`→`>=`) 뮤턴트를 각각 죽인다.
+#[test]
+fn cache_dir_prec_expc_xml_input_size_cap_and_boundary() {
+    let cap = klaw_check::MAX_XML_INPUT_BYTES as usize;
+    // head + "<!--" + 'a' * n + "-->" + tail 이 정확히 cap 바이트가 되도록 채운다.
+    let pad = |head: &str, tail: &str| -> String {
+        let fixed = head.len() + tail.len() + 7; // "<!--"(4) + "-->"(3)
+        assert!(fixed < cap, "fixture 골격이 상한을 초과: {fixed}");
+        format!("{head}<!--{}-->{tail}", "a".repeat(cap - fixed))
+    };
+
+    let prec_ok = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>";
+    let expc_ok = "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
+    let prec_bnd_head = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>민법 제750조는 불법행위의 성립요건으로 고의를 요한다.</판결요지>";
+    let expc_bnd_head = "<ExpcService><사건번호>2020다123</사건번호><판결유형>전원합의체</판결유형><이유>법원공시대상회부사건의 기준은 독립적인 판단기준이다.</이유>";
+
+    for (name, flag, ok, bnd_head, bnd_tail, field) in [
+        ("prec", "--prec", prec_ok, prec_bnd_head, "</PrecService>", "prec"),
+        ("expc", "--expc", expc_ok, expc_bnd_head, "</ExpcService>", "expc"),
+    ] {
+        let c = Case::new(&format!("cache_cap_{name}"));
+        let dir = c.mkdir("d");
+        let d = Path::new(&dir);
+        std::fs::write(d.join("ok.xml"), ok).unwrap();
+        let big = std::fs::File::create(d.join("big.xml")).unwrap();
+        big.set_len(klaw_check::MAX_XML_INPUT_BYTES + 1).unwrap();
+        drop(big);
+        assert_eq!(
+            std::fs::metadata(d.join("big.xml")).unwrap().len(),
+            klaw_check::MAX_XML_INPUT_BYTES + 1
+        );
+        let bnd = pad(bnd_head, bnd_tail);
+        std::fs::write(d.join("bnd.xml"), bnd.as_bytes()).unwrap();
+        assert_eq!(
+            std::fs::metadata(d.join("bnd.xml")).unwrap().len() as usize,
+            cap
+        );
+
+        let cache = c.mkdir("cache");
+        let run = |tag: &str, use_cache: bool| {
+            let mut args = with_stats(c.base(), &c);
+            arg(&mut args, flag, &dir);
+            if use_cache {
+                arg(&mut args, "--cache-dir", &cache);
+            }
+            let o = c.run(&args);
+            let err = stderr(&o);
+            assert_eq!(code(&o), 0, "{tag} stderr={err}");
+            let st = stats(&c);
+            // ok.xml + bnd.xml 이 읽히고, big.xml 만 크기 상한으로 스킵된다.
+            // P8(`>`→`>=`) 뮤턴트는 bnd.xml 을 스킵해 seen 이 1 로 무너진다.
+            assert!(st.contains(&format!("\"{field}_seen\": 2, ")), "{tag} stats={st}");
+            assert!(
+                st.contains(&format!("\"{field}_unreadable\": 1, ")),
+                "{tag} stats={st}"
+            );
+            assert!(
+                st.contains(&format!("\"{field}_skipped\": 0, ")),
+                "{tag} stats={st}"
+            );
+            // P6/P7(가드 제거) 뮤턴트는 big.xml 이 bytes_tracked 로 읽혀 파싱 실패하므로
+            // 스킵 사유가 "입력 크기 상한 초과" 가 아니다 → 이 단정이 뮤턴트를 죽인다.
+            assert!(
+                err.contains(&format!(
+                    "big.xml (입력 크기 상한 초과: {} bytes > {} bytes)",
+                    klaw_check::MAX_XML_INPUT_BYTES + 1,
+                    klaw_check::MAX_XML_INPUT_BYTES
+                )),
+                "{tag} stderr={err}"
+            );
+            st
+        };
+
+        let no_cache = run("no-cache", false);
+        let cache_miss = run("cache-miss", true);
+        let cache_hit = run("cache-hit", true);
+        assert_eq!(
+            no_cache, cache_miss,
+            "캐시 미스 통계가 캐시 없음과 달라야 한다"
+        );
+        assert_eq!(
+            no_cache, cache_hit,
+            "캐시 적중 통계가 캐시 없음과 달라야 한다"
+        );
+    }
+}
