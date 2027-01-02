@@ -3191,3 +3191,62 @@ fn detc_seen_false_warm_hit_restores_skip_reasons_and_rechecks_on_edit_248() {
     );
     assert_eq!(detc_counts("warm2"), (2, 2));
 }
+
+/// #264 validNB-1: `--cache-dir` 경로가 64 MiB 입력 크기 상한을 우회하면 안 된다.
+///
+/// 캐시 미스(첫 실행)는 파일을 통째로 읽고, 캐시 적중(둘째 실행)은 캐시를 쓴다.
+/// 두 경로 모두 상한을 같은 기준으로 적용해야 하므로 세 실행의 통계·사유가
+/// 완전히 같아야 한다. 캐시 경로만 상한을 잃으면 상한 초과 파일이 통째로 읽혀
+/// `detc_unreadable` 이 0으로 무너진다(스킵 사유도 사라져 무성 통과).
+#[test]
+fn cache_dir_does_not_bypass_xml_input_size_cap() {
+    let c = Case::new("cache_cap");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
+    // 상한 초과 파일: 스파스로 정확히 MAX+1 바이트만 만든다(디스크 비용 0).
+    let big = std::fs::File::create(d.join("big.xml")).unwrap();
+    big.set_len(klaw_check::MAX_XML_INPUT_BYTES + 1).unwrap();
+    drop(big);
+    assert_eq!(
+        std::fs::metadata(d.join("big.xml")).unwrap().len(),
+        klaw_check::MAX_XML_INPUT_BYTES + 1
+    );
+
+    let cache = c.mkdir("cache");
+    let run = |tag: &str, use_cache: bool| {
+        let mut args = with_stats(c.base(), &c);
+        arg(&mut args, "--detc", &dir);
+        arg(&mut args, "--snapshot", "20260101");
+        if use_cache {
+            arg(&mut args, "--cache-dir", &cache);
+        }
+        let o = c.run(&args);
+        let err = stderr(&o);
+        assert_eq!(code(&o), 0, "{tag} stderr={err}");
+        let st = stats(&c);
+        // 크기 상한 스킵은 `detc_unreadable` 로 계상된다(main.rs:2586 `if o.seen {..} else
+        // {unreadable += 1}`). `detc_skipped` 는 prepare 단계 중복 카운트(main.rs:2497)라
+        // 여기선 0 이어야 한다 — 두 카운트를 뒤바꾸면 이 단정이 실패한다.
+        assert!(st.contains("\"detc_seen\": 1, "), "{tag} stats={st}");
+        assert!(st.contains("\"detc_unreadable\": 1, "), "{tag} stats={st}");
+        assert!(st.contains("\"detc_skipped\": 0, "), "{tag} stats={st}");
+        // 사유 문자열에 실제 바이트 수가 박혀 있어야 한다(상한 초과가 아니라 다른 사유로
+        // 밀려난 것 구별 = INV-10 양성 대조).
+        assert!(
+            err.contains(&format!(
+                "big.xml (입력 크기 상한 초과: {} bytes > {} bytes)",
+                klaw_check::MAX_XML_INPUT_BYTES + 1,
+                klaw_check::MAX_XML_INPUT_BYTES
+            )),
+            "{tag} stderr={err}"
+        );
+        st
+    };
+
+    let no_cache = run("no-cache", false);
+    let cache_miss = run("cache-miss", true);
+    let cache_hit = run("cache-hit", true);
+    assert_eq!(no_cache, cache_miss, "캐시 미스 통계가 캐시 없음과 달라야 한다");
+    assert_eq!(no_cache, cache_hit, "캐시 적중 통계가 캐시 없음과 달라야 한다");
+}

@@ -31,7 +31,12 @@ pub(crate) type Obj = Map<String, Value>;
 /// `expc_file` 세 리더가 함께 쓴다. 값은 캐시 봉투 상한(`MAX_DETC_ENVELOPE_BYTES`
 /// 등, #68 validNB-2)과 같은 64 MiB 로 맞췄다: 증인 봉투보다 큰 입력은 어차피
 /// 캐시에 들어갈 수 없으므로 통째로 읽지 않고 skip 으로 가시화한다.
-pub(crate) const MAX_XML_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+///
+/// `pub` 인 이유(#264 validNB-1): `--cache-dir` 경로는 위 세 `*_file` 을 거치지
+/// 않고 `main.rs` 에서 `fs::read` 로 읽은 뒤 `*_bytes_tracked` 로 바로 넘긴다.
+/// 그 경로가 같은 상수로 통째 읽기를 막아야 상한이 우회되지 않으므로, 값은
+/// 여기 한 곳만 진리원으로 둔다(복사 상수 금지).
+pub const MAX_XML_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 const GANADA: &[&str] = &[
     "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하", "거", "너",
@@ -10748,6 +10753,73 @@ mod tests {
             "expc_file skip={:?}",
             e.skip
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 경계 대조(#264 validNB-2, INV-10): 정확히 `MAX_XML_INPUT_BYTES` 바이트인
+    /// *유효* XML 3종은 크기 스킵되지 않고 실제로 읽혀야 한다.
+    ///
+    /// [`issue_24_xml_input_size_cap_skips_oversized_files`] 는 `MAX + 1` 스파스
+    /// 파일 하나만 검사하므로 `>` 를 `>=` 로 바꿔도 두 테스트가 모두 통과한다(그
+    /// 뮤턴트가 SURVIVED 로 남은 이유). 이 경계 파일은 `>=` 뮤턴트와 "무조건
+    /// 스킵" 뮤턴트를 각각 죽인다.
+    #[test]
+    fn issue_24_xml_input_size_cap_boundary_is_read_not_skipped() {
+        let cap = MAX_XML_INPUT_BYTES as usize;
+        let ck = Checker::new(vec![], "20260101".into());
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_check_24_sizecap_bnd_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // head + "<!--" + 'a' * n + "-->" + tail 이 정확히 cap 바이트가 되도록 채운다.
+        let pad = |head: &str, tail: &str| -> String {
+            let fixed = head.len() + tail.len() + 7; // "<!--"(4) + "-->"(3)
+            assert!(fixed < cap, "fixture 골격이 상한을 초과: {fixed}");
+            format!("{head}<!--{}-->{tail}", "a".repeat(cap - fixed))
+        };
+        let detc = pad(
+            "<DetcService><사건번호>2024헌바24</사건번호><종국일자>20240601</종국일자><주문><p>시한시험법 제2조는 헌법에 합치되지 아니한다. 2027년 12월 31일까지 개선입법을 하여야 한다.</p></주문>",
+            "</DetcService>",
+        );
+        let prec = pad(
+            "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>민법 제750조는 불법행위의 성립요건으로 고의를 요한다.</판결요지>",
+            "</PrecService>",
+        );
+        let expc = pad(
+            "<ExpcService><사건번호>2020다123</사건번호><판결유형>전원합의체</판결유형><이유>법원공시대상회부사건의 기준은 독립적인 판단기준이다.</이유>",
+            "</ExpcService>",
+        );
+        for (name, xml, who) in [
+            ("bnd_detc.xml", detc, "detc_file"),
+            ("bnd_prec.xml", prec, "prec_file"),
+            ("bnd_expc.xml", expc, "expc_file"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, xml.as_bytes()).unwrap();
+            let len = std::fs::metadata(&path).unwrap().len() as usize;
+            assert_eq!(len, cap, "{name} 경계 파일 길이");
+            let (seen, skip) = match who {
+                "detc_file" => {
+                    let o = detc_file(&ck, path.to_str().unwrap(), "20260101").unwrap();
+                    (o.seen, o.skip)
+                }
+                "prec_file" => {
+                    let o = prec_file(&ck, path.to_str().unwrap()).unwrap();
+                    (o.seen, o.skip)
+                }
+                _ => {
+                    let o = expc_file(&ck, path.to_str().unwrap()).unwrap();
+                    (o.seen, o.skip)
+                }
+            };
+            assert!(
+                !skip.as_deref().unwrap_or("").contains("입력 크기 상한 초과"),
+                "{who} 경계 파일이 크기 스킵됨 skip={skip:?}"
+            );
+            assert!(seen, "{who} 경계 파일이 읽히지 않음 seen={seen} skip={skip:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

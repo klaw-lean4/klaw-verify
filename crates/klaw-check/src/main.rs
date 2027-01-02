@@ -15,8 +15,8 @@ use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
     compact_law, detc_bytes_tracked, detc_file, dup_key, expc_bytes_tracked, expc_file, glob_xml,
     jun_nodes, parse_basis_date, parse_date_arg, prec_bytes_tracked, prec_file, CachedLaw, Checker,
-    DelegOutcome, DetcFileOut, DetcWitness, ExpcFileOut, ExpcWitness, Law, LawIn, PrecFileOut,
-    PrecWitness, Wrapped,
+    DelegOutcome, DetcFileOut, DetcWitness, ExpcFileOut, ExpcWitness, Law, LawIn,
+    MAX_XML_INPUT_BYTES, PrecFileOut, PrecWitness, Wrapped,
 };
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
@@ -2511,6 +2511,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                             Ok((DetcFileOut { seen: false, skip: Some(skip), faults: vec![] }, false, None))
                         };
                         match fs::metadata(f) {
+                            Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
+                                return skip_out(format!(
+                                    "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                                    m.len()
+                                ));
+                            }
                             Ok(m) if m.is_file() => {}
                             Ok(_) => return skip_out("일반 파일이 아님".into()),
                             Err(e) => return skip_out(format!("읽기 실패: {e}")),
@@ -2642,6 +2648,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 ))
                             };
                             match fs::metadata(f) {
+                                Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
+                                    return skip_out(format!(
+                                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                                        m.len()
+                                    ));
+                                }
                                 Ok(m) if m.is_file() => {}
                                 Ok(_) => return skip_out("일반 파일이 아님".into()),
                                 Err(e) => return skip_out(format!("읽기 실패: {e}")),
@@ -2776,6 +2788,12 @@ fn run_check(a: &Args) -> R<CheckCacheStats> {
                                 ))
                             };
                             match fs::metadata(f) {
+                                Ok(m) if m.is_file() && m.len() > MAX_XML_INPUT_BYTES => {
+                                    return skip_out(format!(
+                                        "입력 크기 상한 초과: {} bytes > {MAX_XML_INPUT_BYTES} bytes",
+                                        m.len()
+                                    ));
+                                }
                                 Ok(m) if m.is_file() => {}
                                 Ok(_) => return skip_out("일반 파일이 아님".into()),
                                 Err(e) => return skip_out(format!("읽기 실패: {e}")),
