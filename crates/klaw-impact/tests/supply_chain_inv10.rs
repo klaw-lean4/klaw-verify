@@ -6474,6 +6474,27 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
         "POS moved rev+key pair must pass audit: {e_pair:#?}"
     );
 
+    // POS-4: repeating the `klaw-gov` install line with the same 40-hex `--rev` pin is not
+    // a conflict (positive contrast for `conflicting-gov-rev-pins` below).
+    let install_line = format!(
+        "        run: cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev {rev} klaw-gov\n"
+    );
+    assert!(ci_original.contains(&install_line));
+    let duplicate_same_rev = ci_original.replacen(
+        &install_line,
+        &format!(
+            "        run: |\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev {rev} klaw-gov\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev {rev} klaw-gov\n"
+        ),
+        1,
+    );
+    assert_ne!(duplicate_same_rev, ci_original);
+    fs::write(p.join(".github/workflows/ci.yml"), &duplicate_same_rev).unwrap();
+    let e_dup = audit_supply_chain(&p);
+    assert!(
+        e_dup.is_empty(),
+        "POS duplicate identical `--rev` install must pass audit: {e_dup:#?}"
+    );
+
     // NEG: any disagreement between the governance rust-cache key and the pinned rev prefix fails.
     let check_cache_uses =
         "      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2\n";
@@ -6488,6 +6509,17 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
         1,
     );
     assert_ne!(moved_key_to_check_job, ci_original);
+    // Two install lines pinned to different 40-hex `--rev` values must be rejected by the
+    // `conflicting klaw-gov --rev pins` branch, naming both pins.
+    let conflicting_pins = ci_original.replacen(
+        &install_line,
+        &format!(
+            "        run: |\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev {rev} klaw-gov\n          cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev {moved_rev} klaw-gov\n"
+        ),
+        1,
+    );
+    assert_ne!(conflicting_pins, ci_original);
+    assert!(conflicting_pins.contains(moved_rev));
     let mismatch_msg = "must equal the `klaw-gov` `--rev` 12-char prefix";
     let neg_cases: Vec<(&str, String, &str)> = vec![
         (
@@ -6595,6 +6627,11 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
             ci_original.replacen(gov_cache_step, "", 1),
             "governance job must include a `Swatinem/rust-cache` step with `with.key:",
         ),
+        (
+            "conflicting-gov-rev-pins",
+            conflicting_pins,
+            "conflicting `klaw-gov` `--rev` pins",
+        ),
     ];
     for (label, mutated, want) in &neg_cases {
         assert_ne!(
@@ -6603,14 +6640,23 @@ fn inv10_ci_gov_cache_key_matches_rev_prefix_controls() {
         );
         fs::write(p.join(".github/workflows/ci.yml"), mutated).unwrap();
         let e = audit_supply_chain(&p);
-        assert!(
-            e.iter()
+        let matched = match *label {
+            // Label branch: the pin-conflict gate itself (not the cache-key gate) must fire and
+            // name both conflicting 40-hex pins.
+            "conflicting-gov-rev-pins" => e
+                .iter()
+                .any(|x| x.contains(want) && x.contains(&format!("(`{rev}` vs `{moved_rev}`)"))),
+            _ => e
+                .iter()
                 .any(|x| x.contains("Swatinem/rust-cache") && x.contains(want)),
-            "NEG `{label}` must fail cache-key gate with `{want}`: {e:#?}"
+        };
+        assert!(
+            matched,
+            "NEG `{label}` must fail its gate with `{want}`: {e:#?}"
         );
     }
 
-    // POS-4: restoring the baseline makes the fixture pass again.
+    // POS-5: restoring the baseline makes the fixture pass again.
     fs::write(p.join(".github/workflows/ci.yml"), &ci_original).unwrap();
     let restored = audit_supply_chain(&p);
     assert!(
