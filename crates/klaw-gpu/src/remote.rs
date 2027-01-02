@@ -8,7 +8,9 @@
 //! Any transport error, timeout, or verification mismatch returns `Err`, and callers fall back
 //! to local execution. A mismatch also disables remote dispatch for the rest of the process.
 
-use crate::earley::{cpu_parse_one_pub, is_canonical_mask_lattice, lattice_to_pos_masks, EarleyBackend};
+use crate::earley::{
+    cpu_parse_one_pub, is_canonical_mask_lattice, lattice_to_pos_masks, EarleyBackend,
+};
 use crate::wire::{BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, EarleyJobPayload};
 use ksem_earley::Grammar;
 use std::io::{Read, Write};
@@ -28,7 +30,10 @@ pub static REMOTE_BACKEND_CODE: AtomicU64 = AtomicU64::new(0);
 static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Remote base URL if remote dispatch is configured and currently allowed.
@@ -54,8 +59,15 @@ fn note_mismatch(msg: &str) {
 
 // ----------------------------------------------------------------------------- HTTP
 
-fn http(base: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
-    let rest = base.strip_prefix("http://").ok_or("only http:// is supported")?;
+fn http(
+    base: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or("only http:// is supported")?;
     let (hostport, prefix) = match rest.split_once('/') {
         Some((hp, p)) => (hp, format!("/{}", p.trim_end_matches('/'))),
         None => (rest, String::new()),
@@ -66,7 +78,8 @@ fn http(base: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u1
         .map_err(|e| format!("resolve {hostport}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {hostport}"))?;
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("connect: {e}"))?;
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
     let body = body.unwrap_or(&[]);
@@ -74,11 +87,19 @@ fn http(base: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u1
         "{method} {prefix}{path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    s.write_all(hdr.as_bytes()).and_then(|_| s.write_all(body)).and_then(|_| s.flush())
+    s.write_all(hdr.as_bytes())
+        .and_then(|_| s.write_all(body))
+        .and_then(|_| s.flush())
         .map_err(|e| format!("write: {e}"))?;
     let mut resp = Vec::new();
-    (&mut s).take(MAX_HTTP_RESP_BYTES).read_to_end(&mut resp).map_err(|e| format!("read: {e}"))?;
-    let end = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad http response")?;
+    (&mut s)
+        .take(MAX_HTTP_RESP_BYTES)
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("read: {e}"))?;
+    let end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("bad http response")?;
     let head = String::from_utf8_lossy(&resp[..end]).to_string();
     let status = head
         .lines()
@@ -87,7 +108,8 @@ fn http(base: &str, method: &str, path: &str, body: Option<&[u8]>) -> Result<(u1
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or("bad http status")?;
     let chunked = head.lines().any(|l| {
-        l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked")
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
     });
     let raw = &resp[end + 4..];
     let body = if chunked { dechunk(raw)? } else { raw.to_vec() };
@@ -98,7 +120,10 @@ fn dechunk(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
-        let rel = raw[pos..].windows(2).position(|w| w == b"\r\n").ok_or("bad chunk")?;
+        let rel = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("bad chunk")?;
         let size_txt = String::from_utf8_lossy(&raw[pos..pos + rel]).to_string();
         let size = usize::from_str_radix(size_txt.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|e| format!("chunk size: {e}"))?;
@@ -129,11 +154,21 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -168,7 +203,8 @@ fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
 fn ensure_online_gpu(base: &str) -> Result<(), String> {
     let w = get_json(base, "/v1/workers")?;
     let node = w["nodes"].as_array().and_then(|ns| {
-        ns.iter().find(|n| n["online"].as_bool() == Some(true) && n["gpu"].as_bool() == Some(true))
+        ns.iter()
+            .find(|n| n["online"].as_bool() == Some(true) && n["gpu"].as_bool() == Some(true))
     });
     let Some(node) = node else {
         return Err("no online GPU worker".into());
@@ -196,7 +232,10 @@ fn submit(base: &str, kind: &str, payload: &[u8]) -> Result<String, String> {
         return Err(format!("enqueue HTTP {st}"));
     }
     let v: serde_json::Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
-    v["job_id"].as_str().map(str::to_string).ok_or_else(|| "enqueue: missing job_id".into())
+    v["job_id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| "enqueue: missing job_id".into())
 }
 
 /// Waits for a job to finish; returns `(result_bytes, ran_on_gpu)`.
@@ -206,17 +245,27 @@ fn wait(base: &str, job_id: &str, started: Instant) -> Result<(Vec<u8>, bool), S
         let j = get_json(base, &format!("/v1/workers/jobs/{job_id}"))?;
         match j["status"].as_str().unwrap_or("") {
             "completed" => {
-                let r = j["result_b64"].as_str().ok_or("completed job without result_b64")?;
+                let r = j["result_b64"]
+                    .as_str()
+                    .ok_or("completed job without result_b64")?;
                 let gpu = j["backend"].as_str().is_some_and(|b| b.starts_with("gpu"));
                 return Ok((b64_decode(r)?, gpu));
             }
             "failed" | "cancelled" => {
-                return Err(format!("job {job_id}: {}", j["summary"].as_str().unwrap_or("failed")));
+                return Err(format!(
+                    "job {job_id}: {}",
+                    j["summary"].as_str().unwrap_or("failed")
+                ));
             }
             _ => {}
         }
         if started.elapsed() > JOB_TIMEOUT {
-            let _ = http(base, "POST", &format!("/v1/workers/jobs/{job_id}/cancel"), Some(b"{}"));
+            let _ = http(
+                base,
+                "POST",
+                &format!("/v1/workers/jobs/{job_id}/cancel"),
+                Some(b"{}"),
+            );
             return Err(format!("job {job_id} timed out"));
         }
         std::thread::sleep(Duration::from_millis(sleep_ms));
@@ -227,14 +276,22 @@ fn wait(base: &str, job_id: &str, started: Instant) -> Result<(Vec<u8>, bool), S
 fn run_jobs(base: &str, kind: &str, payloads: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, bool)>, String> {
     ensure_online_gpu(base)?;
     let started = Instant::now();
-    let ids: Vec<String> = payloads.iter().map(|p| submit(base, kind, p)).collect::<Result<_, _>>()?;
+    let ids: Vec<String> = payloads
+        .iter()
+        .map(|p| submit(base, kind, p))
+        .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(ids.len());
     for (i, id) in ids.iter().enumerate() {
         match wait(base, id, started) {
             Ok(r) => out.push(r),
             Err(e) => {
                 for rest in &ids[i + 1..] {
-                    let _ = http(base, "POST", &format!("/v1/workers/jobs/{rest}/cancel"), Some(b"{}"));
+                    let _ = http(
+                        base,
+                        "POST",
+                        &format!("/v1/workers/jobs/{rest}/cancel"),
+                        Some(b"{}"),
+                    );
                 }
                 return Err(e);
             }
@@ -268,7 +325,10 @@ pub fn earley_remote(
     let mut groups: Vec<(BucketLen, Vec<usize>)> = Vec::new();
     for bucket in [BucketLen::B16, BucketLen::B32, BucketLen::B63] {
         let idx: Vec<usize> = (0..lattices.len())
-            .filter(|&i| remote_eligible(&lattices[i]) && BucketLen::for_len(lattices[i].len()) == Some(bucket))
+            .filter(|&i| {
+                remote_eligible(&lattices[i])
+                    && BucketLen::for_len(lattices[i].len()) == Some(bucket)
+            })
             .collect();
         for chunk in idx.chunks(EARLEY_JOB_SENTENCES) {
             groups.push((bucket, chunk.to_vec()));
@@ -284,9 +344,15 @@ pub fn earley_remote(
             bucket_max_len: *bucket as u8,
             start_sym: start as u8,
             grammar_sha256: gsha,
-            sentences: idx.iter().map(|&i| lattice_to_pos_masks(&lattices[i])).collect(),
+            sentences: idx
+                .iter()
+                .map(|&i| lattice_to_pos_masks(&lattices[i]))
+                .collect(),
         };
-        let job = EarleyJobPayload { grammar: g.clone(), request: req };
+        let job = EarleyJobPayload {
+            grammar: g.clone(),
+            request: req,
+        };
         payloads.push(job.encode().map_err(|e| format!("KEB2 encode: {e:?}"))?);
     }
     let results = run_jobs(base, "gpu_earley_batch", &payloads).map_err(|e| {
@@ -302,10 +368,19 @@ pub fn earley_remote(
         }
         // Deterministic sample: one sentence per job, chosen by job size.
         let probe = idx.len() / 2;
-        let local = cpu_parse_one_pub(g, &lattices[idx[probe]], start, prune, EarleyBackend::CpuFallback)
-            .map_err(|e| format!("local audit parse: {e:?}"))?;
+        let local = cpu_parse_one_pub(
+            g,
+            &lattices[idx[probe]],
+            start,
+            prune,
+            EarleyBackend::CpuFallback,
+        )
+        .map_err(|e| format!("local audit parse: {e:?}"))?;
         let r = &resp.items[probe];
-        if r.parsed != local.parsed || r.best_prefix as usize != local.best_prefix || r.dag != local.dag {
+        if r.parsed != local.parsed
+            || r.best_prefix as usize != local.best_prefix
+            || r.dag != local.dag
+        {
             note_mismatch("earley audit sentence differs from CPU");
             return Err("earley audit mismatch".into());
         }
@@ -325,7 +400,14 @@ mod tests {
 
     #[test]
     fn b64_roundtrip() {
-        for raw in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0u8, 255, 128, 7, 9]] {
+        for raw in [
+            &b""[..],
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            &[0u8, 255, 128, 7, 9],
+        ] {
             assert_eq!(b64_decode(&b64_encode(raw)).unwrap(), raw);
         }
     }

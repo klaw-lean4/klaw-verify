@@ -104,7 +104,11 @@ pub struct Caps<'t> {
 
 impl<'t> Caps<'t> {
     pub fn g(&self, i: usize) -> Option<&'t str> {
-        self.pos.get(i).copied().flatten().map(|(a, b)| &self.text[a..b])
+        self.pos
+            .get(i)
+            .copied()
+            .flatten()
+            .map(|(a, b)| &self.text[a..b])
     }
     /// 그룹이 없으면 "" (파이썬 findall 의 빈 그룹, `m.group(i) or ""`).
     pub fn gs(&self, i: usize) -> &'t str {
@@ -139,14 +143,28 @@ impl Re {
     pub fn new(py: &str) -> Re {
         let t = tr(py);
         let r = build(&t);
-        let names = r.capture_names().map(|n| n.map(|s| s.to_string())).collect();
-        Re { src: t, r, anch: OnceLock::new(), full: OnceLock::new(), names }
+        let names = r
+            .capture_names()
+            .map(|n| n.map(|s| s.to_string()))
+            .collect();
+        Re {
+            src: t,
+            r,
+            anch: OnceLock::new(),
+            full: OnceLock::new(),
+            names,
+        }
     }
     pub fn idx(&self, name: &str) -> usize {
-        self.names.iter().position(|n| n.as_deref() == Some(name)).expect("그룹 이름")
+        self.names
+            .iter()
+            .position(|n| n.as_deref() == Some(name))
+            .expect("그룹 이름")
     }
     fn caps<'t>(c: fancy_regex::Captures<'t, str>, text: &'t str, base: usize) -> Caps<'t> {
-        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
+        let pos = (0..c.len())
+            .map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base)))
+            .collect();
         Caps { text, pos }
     }
     /// `re.search`
@@ -158,15 +176,21 @@ impl Re {
     }
     /// `re.match(s, pos)` (뒤보기 없는 패턴만)
     pub fn match_at<'t>(&self, s: &'t str, pos: usize) -> Option<Caps<'t>> {
-        let a = self.anch.get_or_init(|| build(&format!("^(?:{})", self.src)));
-        a.captures(&s[pos..]).unwrap().map(|c| Self::caps(c, s, pos))
+        let a = self
+            .anch
+            .get_or_init(|| build(&format!("^(?:{})", self.src)));
+        a.captures(&s[pos..])
+            .unwrap()
+            .map(|c| Self::caps(c, s, pos))
     }
     pub fn is_match(&self, s: &str) -> bool {
         self.match_at(s, 0).is_some()
     }
     /// `re.fullmatch`
     pub fn fullmatch<'t>(&self, s: &'t str) -> Option<Caps<'t>> {
-        let a = self.full.get_or_init(|| build(&format!("^(?:{})\\z", self.src)));
+        let a = self
+            .full
+            .get_or_init(|| build(&format!("^(?:{})\\z", self.src)));
         a.captures(s).unwrap().map(|c| Self::caps(c, s, 0))
     }
     pub fn is_full(&self, s: &str) -> bool {
@@ -174,14 +198,20 @@ impl Re {
     }
     /// `re.finditer`
     pub fn finditer<'t>(&self, s: &'t str) -> Vec<Caps<'t>> {
-        self.r.captures_iter(s).map(|c| Self::caps(c.unwrap(), s, 0)).collect()
+        self.r
+            .captures_iter(s)
+            .map(|c| Self::caps(c.unwrap(), s, 0))
+            .collect()
     }
     /// 일치 (시작, 끝) 만
     pub fn spans(&self, s: &str) -> Vec<(usize, usize)> {
-        self.r.find_iter(s).map(|m| {
-            let m = m.unwrap();
-            (m.start(), m.end())
-        }).collect()
+        self.r
+            .find_iter(s)
+            .map(|m| {
+                let m = m.unwrap();
+                (m.start(), m.end())
+            })
+            .collect()
     }
     /// `re.sub(p, lit, s)`: 바꿀 글은 글자 그대로(역참조 없음)
     pub fn sub(&self, s: &str, lit: &str) -> String {
@@ -361,7 +391,8 @@ impl LbRe {
             class: regex::Regex::new(&format!("^(?:{})$", c)).unwrap(),
             // #910: 자리마다 `^(?:BODY)` 로 맞추면 맞지 않을 때마다 접미사 전체를 다시 훑어 이차가 된다.
             // 앞에 고정하지 않은 검색으로 다음 후보 자리를 한 번에 찾고, 그 자리에서만 뒤보기를 본다.
-            body: regex::Regex::new(&format!("(?:{})", b)).unwrap_or_else(|e| panic!("{}: {}", b, e)),
+            body: regex::Regex::new(&format!("(?:{})", b))
+                .unwrap_or_else(|e| panic!("{}: {}", b, e)),
         }
     }
     fn lb_ok(&self, s: &str, p: usize) -> bool {
@@ -372,7 +403,9 @@ impl LbRe {
         hit != self.neg
     }
     fn caps_at<'t>(&self, c: regex::Captures<'t>, s: &'t str, base: usize) -> Caps<'t> {
-        let pos = (0..c.len()).map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base))).collect();
+        let pos = (0..c.len())
+            .map(|i| c.get(i).map(|m| (m.start() + base, m.end() + base)))
+            .collect();
         Caps { text: s, pos }
     }
     /// `from` 이상에서 뒤보기를 통과할 수 있는 첫 자리. 뒤보기 판정은 바로 앞 글자만으로
@@ -397,7 +430,9 @@ impl LbRe {
         let mut out = Vec::new();
         let mut p = 0usize;
         while p <= s.len() {
-            let Some(c) = self.body.captures(&s[p..]) else { break };
+            let Some(c) = self.body.captures(&s[p..]) else {
+                break;
+            };
             let m0 = c.get(0).unwrap();
             let start = p + m0.start();
             if self.lb_ok(s, start) {
@@ -414,7 +449,9 @@ impl LbRe {
             if start >= s.len() {
                 break;
             }
-            let Some(q) = self.next_candidate(s, fwd(s, start, 1)) else { break };
+            let Some(q) = self.next_candidate(s, fwd(s, start, 1)) else {
+                break;
+            };
             p = q;
         }
         out

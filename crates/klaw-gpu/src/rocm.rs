@@ -129,7 +129,11 @@ fn register_windows_dll_dir(dir: &Path) {
     extern "system" {
         fn AddDllDirectory(NewDirectory: *const u16) -> *mut c_void;
     }
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let _ = AddDllDirectory(wide.as_ptr());
     }
@@ -242,8 +246,12 @@ fn open_hip_and_rtc_libs() -> Option<(Library, Library, Vec<Library>)> {
             "hiprtc0602.dll",
             "hiprtc.dll",
         ];
-        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
-        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let hip_lib = hip_names
+            .iter()
+            .find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let rtc_lib = rtc_names
+            .iter()
+            .find_map(|n| unsafe { Library::new(*n) }.ok())?;
         Some((hip_lib, rtc_lib, Vec::new()))
     }
 
@@ -296,8 +304,12 @@ fn open_hip_and_rtc_libs() -> Option<(Library, Library, Vec<Library>)> {
             }
         }
 
-        let hip_lib = hip_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
-        let rtc_lib = rtc_names.iter().find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let hip_lib = hip_names
+            .iter()
+            .find_map(|n| unsafe { Library::new(*n) }.ok())?;
+        let rtc_lib = rtc_names
+            .iter()
+            .find_map(|n| unsafe { Library::new(*n) }.ok())?;
         Some((hip_lib, rtc_lib, helpers))
     }
 }
@@ -418,9 +430,8 @@ impl<'a> HipBuf<'a> {
         let mut out = vec![0u32; word_count];
         let byte_len = word_count * 4;
         if byte_len > 0 {
-            let rc = unsafe {
-                (self.api.hip_memcpy_dtoh)(out.as_mut_ptr().cast(), self.dptr, byte_len)
-            };
+            let rc =
+                unsafe { (self.api.hip_memcpy_dtoh)(out.as_mut_ptr().cast(), self.dptr, byte_len) };
             if rc != 0 {
                 return Err(format!("hipMemcpyDtoH({byte_len}) failed: rc={rc}"));
             }
@@ -588,7 +599,9 @@ impl RocmEngine {
             )
         };
         if rc != 0 {
-            return Err(format!("hipModuleLaunchKernel(earley_main) failed: rc={rc}"));
+            return Err(format!(
+                "hipModuleLaunchKernel(earley_main) failed: rc={rc}"
+            ));
         }
         let sync_rc = unsafe { (self.api.hip_device_synchronize)() };
         if sync_rc != 0 {
@@ -602,7 +615,6 @@ impl RocmEngine {
         let comp = d_comp.download_u32(comp_words_len)?;
         Ok((meta, chart, comp))
     }
-
 }
 
 impl Drop for RocmEngine {

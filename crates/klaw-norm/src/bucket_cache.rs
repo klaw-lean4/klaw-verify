@@ -449,7 +449,9 @@ where
     }
     for (b, sig) in keys.iter().enumerate() {
         if !is_valid_sig(sig) {
-            return Err(format!("bucket_cache: invalid hex signature at bucket {b:02}: {sig:?}"));
+            return Err(format!(
+                "bucket_cache: invalid hex signature at bucket {b:02}: {sig:?}"
+            ));
         }
     }
     let mut out = Vec::new();
@@ -477,16 +479,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_norm_bcache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let keys_v1: Vec<String> = (0..64)
-            .map(|b| bucket_key("src_v1", false, &format!("n{b}"), &format!("q{b}"), &format!("d{b}"), &format!("l{b}")))
+            .map(|b| {
+                bucket_key(
+                    "src_v1",
+                    false,
+                    &format!("n{b}"),
+                    &format!("q{b}"),
+                    &format!("d{b}"),
+                    &format!("l{b}"),
+                )
+            })
             .collect();
 
         // 콜드 실행: 64개 모두 미스
-        let (cold, st1) = run_buckets_cached(&dir, &keys_v1, |b| Ok(format!("b{b:02}\n").into_bytes())).unwrap();
-        assert_eq!(st1, BucketStats { hits: 0, misses: 64 });
+        let (cold, st1) =
+            run_buckets_cached(&dir, &keys_v1, |b| Ok(format!("b{b:02}\n").into_bytes())).unwrap();
+        assert_eq!(
+            st1,
+            BucketStats {
+                hits: 0,
+                misses: 64
+            }
+        );
 
         // 무변경 재실행: 64개 모두 히트, 재계산 0회
-        let (warm, st2) = run_buckets_cached(&dir, &keys_v1, |_| panic!("무변경 버킷 재계산 금지")).unwrap();
-        assert_eq!(st2, BucketStats { hits: 64, misses: 0 });
+        let (warm, st2) =
+            run_buckets_cached(&dir, &keys_v1, |_| panic!("무변경 버킷 재계산 금지")).unwrap();
+        assert_eq!(
+            st2,
+            BucketStats {
+                hits: 64,
+                misses: 0
+            }
+        );
         assert_eq!(cold, warm);
 
         // 버킷 17번만 입력 해시 변경: 63개 히트, 1개 미스
@@ -495,15 +520,28 @@ mod tests {
         let (inc, st3) = run_buckets_cached(&dir, &keys_v2, |b| {
             assert_eq!(b, 17, "변경된 버킷 17만 재계산되어야 함");
             Ok(b"b17_new\n".to_vec())
-        }).unwrap();
-        assert_eq!(st3, BucketStats { hits: 63, misses: 1 });
+        })
+        .unwrap();
+        assert_eq!(
+            st3,
+            BucketStats {
+                hits: 63,
+                misses: 1
+            }
+        );
 
         // 새 빈 캐시 디렉터리 콜드 실행과 바이트 0-Diff
-        let cold_dir = std::env::temp_dir().join(format!("klaw_norm_bcache_cold_{}", std::process::id()));
+        let cold_dir =
+            std::env::temp_dir().join(format!("klaw_norm_bcache_cold_{}", std::process::id()));
         let _ = fs::remove_dir_all(&cold_dir);
         let (cold2, _) = run_buckets_cached(&cold_dir, &keys_v2, |b| {
-            if b == 17 { Ok(b"b17_new\n".to_vec()) } else { Ok(format!("b{b:02}\n").into_bytes()) }
-        }).unwrap();
+            if b == 17 {
+                Ok(b"b17_new\n".to_vec())
+            } else {
+                Ok(format!("b{b:02}\n").into_bytes())
+            }
+        })
+        .unwrap();
         assert_eq!(inc, cold2);
 
         let _ = fs::remove_dir_all(&dir);
@@ -517,18 +555,33 @@ mod tests {
 
         // 반례 1 (INV-03): 빈 키 목록(또는 64개가 아닌 키 목록)은 공허 Ok 대신 오류여야 함
         let empty_res = run_buckets_cached(&dir, &[], |_| Ok(Vec::new()));
-        assert!(empty_res.is_err(), "empty bucket keys must not vacuously succeed");
+        assert!(
+            empty_res.is_err(),
+            "empty bucket keys must not vacuously succeed"
+        );
 
         // 반례 2 (INV-02/05): 손상·무봉투 캐시 파일이 무조건 히트되어 쓰레기 바이트를 병합하면 안 됨
         let keys: Vec<String> = (0..64)
             .map(|b| bucket_key("src_v1", false, &format!("n{b}"), "q", "d", "l"))
             .collect();
         fs::create_dir_all(&dir).unwrap();
-        fs::write(bucket_path(&dir, 0, &keys[0]), b"CORRUPT_RAW_WITHOUT_ENVELOPE").unwrap();
-        let (out, st) = run_buckets_cached(&dir, &keys, |b| Ok(format!("valid_{b:02}\n").into_bytes())).unwrap();
+        fs::write(
+            bucket_path(&dir, 0, &keys[0]),
+            b"CORRUPT_RAW_WITHOUT_ENVELOPE",
+        )
+        .unwrap();
+        let (out, st) =
+            run_buckets_cached(&dir, &keys, |b| Ok(format!("valid_{b:02}\n").into_bytes()))
+                .unwrap();
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(st.hits, 0, "corrupt cache file without valid integrity envelope must miss");
-        assert!(out.starts_with(b"valid_00\n"), "corrupt bucket 0 must be recomputed");
+        assert_eq!(
+            st.hits, 0,
+            "corrupt cache file without valid integrity envelope must miss"
+        );
+        assert!(
+            out.starts_with(b"valid_00\n"),
+            "corrupt bucket 0 must be recomputed"
+        );
     }
 
     #[test]
@@ -550,10 +603,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "klaw_norm_inv10_mut_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
 
-        let mut bad_keys: Vec<String> = (0..63).map(|b| bucket_key("s", false, &b.to_string(), "q", "d", "l")).collect();
+        let mut bad_keys: Vec<String> = (0..63)
+            .map(|b| bucket_key("s", false, &b.to_string(), "q", "d", "l"))
+            .collect();
         assert!(run_buckets_cached(&dir, &bad_keys, |_| Ok(Vec::new())).is_err());
         bad_keys.push("../evil".into());
         assert!(run_buckets_cached(&dir, &bad_keys, |_| Ok(Vec::new())).is_err());
@@ -561,7 +619,16 @@ mod tests {
         assert!(store_bucket(&dir, 0, "../evil", b"x").is_err());
 
         let keys: Vec<String> = (0..64)
-            .map(|b| bucket_key("src_empty_vs_corrupt", true, &format!("n{b}"), "q", "d", "l"))
+            .map(|b| {
+                bucket_key(
+                    "src_empty_vs_corrupt",
+                    true,
+                    &format!("n{b}"),
+                    "q",
+                    "d",
+                    "l",
+                )
+            })
             .collect();
         let (out1, st1) = run_buckets_cached(&dir, &keys, |b| {
             if b % 2 == 0 {
@@ -571,9 +638,24 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(st1, BucketStats { hits: 0, misses: 64 });
-        let (_, st_hit) = run_buckets_cached(&dir, &keys, |_| panic!("valid empty payload must hit cache")).unwrap();
-        assert_eq!(st_hit, BucketStats { hits: 64, misses: 0 });
+        assert_eq!(
+            st1,
+            BucketStats {
+                hits: 0,
+                misses: 64
+            }
+        );
+        let (_, st_hit) = run_buckets_cached(&dir, &keys, |_| {
+            panic!("valid empty payload must hit cache")
+        })
+        .unwrap();
+        assert_eq!(
+            st_hit,
+            BucketStats {
+                hits: 64,
+                misses: 0
+            }
+        );
 
         let p1 = bucket_path(&dir, 1, &keys[1]);
         let mut bytes1 = fs::read(&p1).unwrap();
@@ -595,7 +677,13 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(st_heal, BucketStats { hits: 61, misses: 3 });
+        assert_eq!(
+            st_heal,
+            BucketStats {
+                hits: 61,
+                misses: 3
+            }
+        );
         assert_eq!(healed, out1);
 
         let err_keys: Vec<String> = (0..64)
@@ -639,8 +727,14 @@ mod tests {
             store_bucket(&dir, 0, &sig, b"VALID_REPLACEMENT_FROM_B").unwrap();
             Err("simulated inner decode failure on stale inode".into())
         });
-        assert!(res_a.is_none(), "reader A on corrupt stale inode must return None");
-        assert!(p.exists(), "reader A must NOT delete writer B's newly renamed valid pack");
+        assert!(
+            res_a.is_none(),
+            "reader A on corrupt stale inode must return None"
+        );
+        assert!(
+            p.exists(),
+            "reader A must NOT delete writer B's newly renamed valid pack"
+        );
         assert_eq!(
             load_bucket(&dir, 0, &sig).as_deref(),
             Some(&b"VALID_REPLACEMENT_FROM_B"[..]),
@@ -690,7 +784,10 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(tmp_leftovers.is_empty(), "failed-closed publish must clean its tmp file");
+        assert!(
+            tmp_leftovers.is_empty(),
+            "failed-closed publish must clean its tmp file"
+        );
         fs::remove_dir(&lock_path).unwrap();
 
         // 5) 심링크 팩(unix): 손상 대상을 가리키는 링크는 퇴거돼 매 실행 미스가 반복되지 않고,
@@ -706,7 +803,10 @@ mod tests {
                 fs::symlink_metadata(&p).is_err(),
                 "symlink to corrupt pack must be evicted"
             );
-            assert!(corrupt_target.exists(), "eviction must remove only the link");
+            assert!(
+                corrupt_target.exists(),
+                "eviction must remove only the link"
+            );
 
             let valid_target = dir.join("valid_target.bin");
             store_bucket(&dir, 0, &sig, b"VALID_VIA_SYMLINK").unwrap();
@@ -759,7 +859,13 @@ mod tests {
         let cold_dir = dir.join("cold");
         let (cold_bytes, st_cold) =
             run_buckets_cached(&cold_dir, &keys, |b| Ok(make_payload(b))).unwrap();
-        assert_eq!(st_cold, BucketStats { hits: 0, misses: 64 });
+        assert_eq!(
+            st_cold,
+            BucketStats {
+                hits: 0,
+                misses: 64
+            }
+        );
 
         let cdir = dir.join("tier_b");
         let (warm_init, _) = run_buckets_cached(&cdir, &keys, |b| Ok(make_payload(b))).unwrap();
@@ -815,15 +921,30 @@ mod tests {
         // 재실행 시 손상된 6개만 재계산되어 콜드 기준과 바이트 단위 0-Diff 달성
         let (healed_bytes, st_heal) =
             run_buckets_cached(&cdir, &keys, |b| Ok(make_payload(b))).unwrap();
-        assert_eq!(st_heal, BucketStats { hits: 58, misses: 6 });
-        assert_eq!(healed_bytes, cold_bytes, "Tier B self-heal must be 0-Diff vs cold");
+        assert_eq!(
+            st_heal,
+            BucketStats {
+                hits: 58,
+                misses: 6
+            }
+        );
+        assert_eq!(
+            healed_bytes, cold_bytes,
+            "Tier B self-heal must be 0-Diff vs cold"
+        );
 
         // 치유 직후 재실행은 64/64 전건 Hit 및 스테일 .tmp 잔재 0건
         let (post_bytes, st_post) = run_buckets_cached(&cdir, &keys, |_| {
             panic!("all 64 buckets must hit after Tier B self-heal")
         })
         .unwrap();
-        assert_eq!(st_post, BucketStats { hits: 64, misses: 0 });
+        assert_eq!(
+            st_post,
+            BucketStats {
+                hits: 64,
+                misses: 0
+            }
+        );
         assert_eq!(post_bytes, cold_bytes);
         let leftovers: Vec<_> = fs::read_dir(&cdir)
             .unwrap()
@@ -843,13 +964,19 @@ mod tests {
             fs::remove_file(&p_dangle).unwrap();
             std::os::unix::fs::symlink(cdir.join("nonexistent_target.bin"), &p_dangle).unwrap();
             assert!(
-                fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink()
+                fs::symlink_metadata(&p_dangle)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
                     && fs::metadata(&p_dangle).is_err()
             );
             assert!(load_bucket(&cdir, 0, &keys[0]).is_none());
             store_bucket(&cdir, 0, &keys[0], &make_payload(0)).unwrap();
             assert!(
-                !fs::symlink_metadata(&p_dangle).unwrap().file_type().is_symlink(),
+                !fs::symlink_metadata(&p_dangle)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
                 "locked rename must atomically replace dangling symlink entry itself"
             );
             assert_eq!(

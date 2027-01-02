@@ -243,7 +243,10 @@ fn run_pipeline_snapshot_opts(
         let line = serde_json::to_string(l).map_err(|e| e.to_string())?;
         let head: LawHead = serde_json::from_str(&line).map_err(|e| e.to_string())?;
         rctx.add(&head);
-        serialized_laws.push((line, l.get("context").and_then(|v| v.as_bool()).unwrap_or(false)));
+        serialized_laws.push((
+            line,
+            l.get("context").and_then(|v| v.as_bool()).unwrap_or(false),
+        ));
     }
     rctx.finish();
 
@@ -351,7 +354,8 @@ fn run_pipeline_snapshot_opts(
             }
             let lin: LawIn = serde_json::from_str(line).map_err(|e| e.to_string())?;
             let built = compact_law(lin, &clean_date, false)?;
-            let eb = serde_json::to_vec(&built.to_cached()).map_err(|e| format!("check cache encode: {e}"))?;
+            let eb = serde_json::to_vec(&built.to_cached())
+                .map_err(|e| format!("check cache encode: {e}"))?;
             fs::write(&cp, eb).map_err(|e| format!("check cache write: {e}"))?;
             check_laws.push(built);
         } else {
@@ -467,7 +471,10 @@ fn run_pipeline_snapshot_opts(
     let shards_dir = sem_work_root.join("shards");
     fs::create_dir_all(&sem_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&shards_dir).map_err(|e| e.to_string())?;
-    for ent in fs::read_dir(&shards_dir).map_err(|e| e.to_string())?.flatten() {
+    for ent in fs::read_dir(&shards_dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
         if ent.path().extension().and_then(|s| s.to_str()) == Some("jsonl") {
             let _ = fs::remove_file(ent.path());
         }
@@ -486,7 +493,10 @@ fn run_pipeline_snapshot_opts(
             Ok(i) => i,
             Err(e) => {
                 eprintln!("klaw-g1-gate: rec index 경고: {e} — 손상된 색인을 빈 색인으로 보고 다시 분석합니다");
-                klaw_rec::recpkl::Index { ver: rec_ver.clone(), map: Default::default() }
+                klaw_rec::recpkl::Index {
+                    ver: rec_ver.clone(),
+                    map: Default::default(),
+                }
             }
         };
         for l in &laws {
@@ -557,7 +567,9 @@ fn run_pipeline_snapshot_opts(
         if w.cached {
             counters.sem_law_hits += 1;
         }
-        let st = w.st.as_ref().ok_or_else(|| "missing sem state".to_string())?;
+        let st =
+            w.st.as_ref()
+                .ok_or_else(|| "missing sem state".to_string())?;
         // st.expired 와 w.expired 는 같은 수의 두 사본이라 어긋나면 오류다 (#19).
         klaw_sem::total::check_st_expired(st, &w.expired.map(|(_, n)| n))?;
         total.absorb(st)?;
@@ -624,7 +636,8 @@ fn run_pipeline_snapshot_opts(
             continue;
         }
         let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-        let exp = klaw_rec::rec::parse_expired(l.get("expired")).map_err(|e| format!("{id}: {e}"))?;
+        let exp =
+            klaw_rec::rec::parse_expired(l.get("expired")).map_err(|e| format!("{id}: {e}"))?;
         if !exp.is_empty() {
             dst_expired.insert(id.clone(), exp);
         }
@@ -702,7 +715,11 @@ fn compare_artifact_maps(
             (Some(a), Some(b)) => {
                 return (
                     false,
-                    Some(format!("{k}: 바이트 불일치 (clean={}B, incr={}B)", a.len(), b.len())),
+                    Some(format!(
+                        "{k}: 바이트 불일치 (clean={}B, incr={}B)",
+                        a.len(),
+                        b.len()
+                    )),
                     all_keys.len(),
                 );
             }
@@ -901,8 +918,16 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "행정안전부",
         "20250101",
         vec![
-            art(1000, "목적", "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다."),
-            art(2000, "보존", "제2조(보존) 관리자는 점검 기록을 5년간 보존하여야 한다."),
+            art(
+                1000,
+                "목적",
+                "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다.",
+            ),
+            art(
+                2000,
+                "보존",
+                "제2조(보존) 관리자는 점검 기록을 5년간 보존하여야 한다.",
+            ),
             art(3000, "위임", "제3조(위임) 세부 기준은 대통령령으로 정한다."),
         ],
         false,
@@ -927,9 +952,21 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "행정안전부",
         "20250101",
         vec![
-            art(1000, "목적", "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다."),
-            art(1002, "정의", "제1조의2(정의) 관리자란 안전 총괄 책임자를 말한다."),
-            art(2000, "보존", "제2조(보존) 관리자는 점검 기록을 3년간 보존하여야 한다."),
+            art(
+                1000,
+                "목적",
+                "제1조(목적) 이 법은 안전 관리에 필요한 사항을 규정함을 목적으로 한다.",
+            ),
+            art(
+                1002,
+                "정의",
+                "제1조의2(정의) 관리자란 안전 총괄 책임자를 말한다.",
+            ),
+            art(
+                2000,
+                "보존",
+                "제2조(보존) 관리자는 점검 기록을 3년간 보존하여야 한다.",
+            ),
         ],
         false,
     );
@@ -972,7 +1009,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
     // S4: 준용 대상 수정 + 선두 준용 간선 신설로 serial 재번호 부여
     let mut s4 = base_corpus.clone();
     s4[0]["sha256"] = json!("sha_100_s4");
-    s4[0]["articles"][1] = art(2000, "보존", "제2조(보존) 관리자는 점검 기록을 10년간 보존하여야 한다.");
+    s4[0]["articles"][1] = art(
+        2000,
+        "보존",
+        "제2조(보존) 관리자는 점검 기록을 10년간 보존하여야 한다.",
+    );
     s4.insert(
         0,
         make_law(
@@ -1055,7 +1096,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         "법률",
         "행정안전부",
         "20250101",
-        vec![art(2000, "기준", "제2조(기준) 장관은 기준을 고시하여야 한다.")],
+        vec![art(
+            2000,
+            "기준",
+            "제2조(기준) 장관은 기준을 고시하여야 한다.",
+        )],
         false,
     ));
     scenarios.push(verify_scenario(
@@ -1081,7 +1126,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "조례",
             "갑시",
             "20250101",
-            vec![art(1000, "준용", "제1조 「을시 안전조례」 제1조 및 「안전기본법」 제2조에 따른다.")],
+            vec![art(
+                1000,
+                "준용",
+                "제1조 「을시 안전조례」 제1조 및 「안전기본법」 제2조에 따른다.",
+            )],
             false,
         );
         let ord_b_v1 = make_law(
@@ -1091,7 +1140,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "조례",
             "을시",
             "20250101",
-            vec![art(1000, "의무", "제1조 시장은 매년 안전계획을 수립하여야 한다.")],
+            vec![art(
+                1000,
+                "의무",
+                "제1조 시장은 매년 안전계획을 수립하여야 한다.",
+            )],
             false,
         );
         let as_ctx = |mut l: Value| -> Value {
@@ -1114,7 +1167,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "을시",
             "20250101",
             vec![
-                art(1000, "의무", "제1조 시장은 매년 안전계획을 수립하여야 한다."),
+                art(
+                    1000,
+                    "의무",
+                    "제1조 시장은 매년 안전계획을 수립하여야 한다.",
+                ),
                 art(2000, "점검", "제2조 시장은 분기별 점검을 실시하여야 한다."),
             ],
             false,
@@ -1126,7 +1183,11 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
             "조례",
             "갑시",
             "20250101",
-            vec![art(1000, "준용", "제1조 「을시 안전조례」 제2조 및 「안전기본법」 제2조에 따른다.")],
+            vec![art(
+                1000,
+                "준용",
+                "제1조 「을시 안전조례」 제2조 및 「안전기본법」 제2조에 따른다.",
+            )],
             false,
         );
         let p00_v2 = vec![ord_a_v2.clone(), law_ctx.clone(), as_ctx(ord_b_v2.clone())];
@@ -1191,10 +1252,7 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         total_scenarios: scenarios.len(),
         passed_scenarios,
         all_zero_diff,
-        overall_speedup_milli: speedup_milli(
-            total_clean_elapsed_us,
-            total_incremental_elapsed_us,
-        ),
+        overall_speedup_milli: speedup_milli(total_clean_elapsed_us, total_incremental_elapsed_us),
         total_incremental_elapsed_us,
         total_clean_elapsed_us,
         scenarios,
@@ -1269,7 +1327,10 @@ mod tests {
                 + sc.cache_hits.sem_law_hits
                 + sc.cache_hits.junyong_edge_hits;
         }
-        assert!(total_cache_hits > 0, "expected incremental cache hits across G1 suite");
+        assert!(
+            total_cache_hits > 0,
+            "expected incremental cache hits across G1 suite"
+        );
         assert!(rep.all_zero_diff);
         for sc in &rep.scenarios {
             let sc_hits = sc.cache_hits.resolve_hits
@@ -1347,7 +1408,7 @@ mod tests {
         assert_eq!(speedup_milli(1_000, 0), 0); // 0 나눗셈 방지
         assert_eq!(speedup_milli(0, 1_000), 0);
         assert_eq!(speedup_milli(u64::MAX, 1), u64::MAX); // 포화, 패닉 없음
-        // u128 중간 계산: 먼저 u64로 잘리면 u64::MAX / 2 가 되는 경계도 정확히 포화한다.
+                                                          // u128 중간 계산: 먼저 u64로 잘리면 u64::MAX / 2 가 되는 경계도 정확히 포화한다.
         assert_eq!(speedup_milli(u64::MAX, 2), u64::MAX);
         assert_eq!(speedup_milli(u64::MAX / 500, 2), u64::MAX - 115);
     }
@@ -1394,11 +1455,8 @@ mod tests {
         }
 
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "klaw_g1_wit_neg_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_g1_wit_neg_{}_{}", std::process::id(), seq));
         let _ = fs::remove_dir_all(&dir);
         let _guard = TempClean(dir.clone());
         let cache = dir.join("cache");
@@ -1412,7 +1470,11 @@ mod tests {
             "법률",
             "",
             "20250101",
-            vec![art(1000, "인용", "제1조 「을법」 제1조부터 제2조까지에 따른다.")],
+            vec![art(
+                1000,
+                "인용",
+                "제1조 「을법」 제1조부터 제2조까지에 따른다.",
+            )],
             false,
         );
         let law_b_v1 = make_law(
@@ -1470,22 +1532,32 @@ mod tests {
             expected_sharded_path.display()
         );
         assert!(
-            expected_sharded_path.to_string_lossy().contains("/laws/env1/"),
+            expected_sharded_path
+                .to_string_lossy()
+                .contains("/laws/env1/"),
             "resolve law cache must live under the versioned laws/env1 subdirectory: {}",
             expected_sharded_path.display()
         );
         let raw_envelope = fs::read(&expected_sharded_path).unwrap();
-        assert_eq!(&raw_envelope[..8], b"KLWRL01\0", "resolve law cache must be KLWRL01-enveloped");
+        assert_eq!(
+            &raw_envelope[..8],
+            b"KLWRL01\0",
+            "resolve law cache must be KLWRL01-enveloped"
+        );
         // annex=false 키로는 항목이 섞이지 않아야 한다 (음성 대조).
         let non_annex_path = resolve_cache_entry_path(&ver_dir, false, false, &law_a_line);
         assert!(!non_annex_path.exists());
         let decoded = load_resolve_cache_entry(&expected_sharded_path)
             .expect("enveloped sharded annex=true cache entry must load");
-        assert_eq!(decoded.counts[0], 2, "expected 2 expanded refs in counts[0]");
+        assert_eq!(
+            decoded.counts[0], 2,
+            "expected 2 expanded refs in counts[0]"
+        );
 
         // 2) 클린 빌드 (v2)
-        let (clean, _) = run_pipeline_snapshot_opts(&v2, "20260601", &dir.join("clean"), None, true)
-            .expect("clean");
+        let (clean, _) =
+            run_pipeline_snapshot_opts(&v2, "20260601", &dir.join("clean"), None, true)
+                .expect("clean");
         // 3) 증분 빌드 (v2, 증인 검사 켜짐) -> 0-Diff 통과해야 함
         let (inc_checked, _) =
             run_pipeline_snapshot_opts(&v2, "20260601", &dir.join("inc_on"), Some(&cache), true)
@@ -1495,8 +1567,14 @@ mod tests {
 
         // 4) 역시험: 증인 검사를 끄고 새 캐시로 v1→v2 실행 -> 반드시 0-Diff 실패해야 함
         let cache_neg = dir.join("cache_neg");
-        run_pipeline_snapshot_opts(&v1, "20260601", &dir.join("warm_neg"), Some(&cache_neg), true)
-            .expect("warmup neg");
+        run_pipeline_snapshot_opts(
+            &v1,
+            "20260601",
+            &dir.join("warm_neg"),
+            Some(&cache_neg),
+            true,
+        )
+        .expect("warmup neg");
         let (inc_unchecked, hits_unchecked) = run_pipeline_snapshot_opts(
             &v2,
             "20260601",

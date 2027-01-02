@@ -1,9 +1,9 @@
 //! 파이썬 값 다루기: dict.get, 참거짓, 글자 단위 자르기, 공백 split.
 
 use klaw_xml::py::{decimal_value, is_space};
-use sha2::{Digest, Sha256};
 use num_bigint::BigInt;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 pub type Obj = Map<String, Value>;
 
@@ -152,7 +152,8 @@ pub fn as_i(v: &Value) -> R<i64> {
 }
 
 pub fn as_s(v: &Value) -> R<&str> {
-    v.as_str().ok_or_else(|| format!("TypeError: expected str, got {v}"))
+    v.as_str()
+        .ok_or_else(|| format!("TypeError: expected str, got {v}"))
 }
 
 /// `d[k]` 정수
@@ -373,9 +374,8 @@ mod tests {
     #[test]
     fn issue_19_flag_on_false_spelling_words_and_zero_are_off() {
         for v in [
-            "false", "False", "FALSE", " false ", "no", "No", "NO", " no ", "off", "OFF",
-            " off ", "null", "NULL", "Null", "none", "NONE", "None", "0", "0.0", "-0", "",
-            "   ",
+            "false", "False", "FALSE", " false ", "no", "No", "NO", " no ", "off", "OFF", " off ",
+            "null", "NULL", "Null", "none", "NONE", "None", "0", "0.0", "-0", "", "   ",
         ] {
             assert!(!flag_on(Some(&json!(v))), "flag_on({v:?}) 는 거짓이어야 함");
         }
@@ -405,7 +405,10 @@ mod tests {
                     ]}
                 ]}]
             });
-            assert!(!law_has_future(&law), "future: {word:?} 법령은 volatile 이 아니어야 함");
+            assert!(
+                !law_has_future(&law),
+                "future: {word:?} 법령은 volatile 이 아니어야 함"
+            );
             let hit = json!({"no": 1, "future": word});
             assert!(!unit_future(&hit), "unit_future({word:?})");
         }

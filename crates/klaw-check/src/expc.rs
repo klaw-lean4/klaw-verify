@@ -11,7 +11,7 @@ use crate::{
     basename, char_bytes, ci_of, detc_addenda_rx, detc_art_rx, detc_elem_text, detc_gu_rx,
     detc_mask, detc_old_rx, detc_partial_rx, detc_phrases, detc_qual_rx, detc_rel_head_rx,
     detc_same_law_before, detc_sub_gone, detc_take_mok, detc_unit_rx, frx, obj,
-    parse_detc_subunits, phrase_key, rx, s, ymd, Art, Checker, Law, MAX_XML_INPUT_BYTES, Obj, R,
+    parse_detc_subunits, phrase_key, rx, s, ymd, Art, Checker, Law, Obj, MAX_XML_INPUT_BYTES, R,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};

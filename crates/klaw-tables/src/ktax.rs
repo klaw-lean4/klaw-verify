@@ -166,7 +166,9 @@ fn small(t: &str) -> Result<Q, ValueError> {
             _ => None,
         } {
             if rank >= last_rank {
-                return Err(ValueError(format!("금액 단위가 겹치거나 순서가 뒤집힘: {t:?}")));
+                return Err(ValueError(format!(
+                    "금액 단위가 겹치거나 순서가 뒤집힘: {t:?}"
+                )));
             }
             if num.is_empty() {
                 return Err(ValueError(format!("단위 앞에 수가 없는 금액: {t:?}")));
@@ -209,7 +211,9 @@ fn check_comma_groups(s: &str) -> Result<(), ValueError> {
             None => (run.as_str(), None),
         };
         if frac_part.is_some_and(|f| f.contains(',')) {
-            return Err(ValueError(format!("금액의 쉼표 위치가 올바르지 않습니다: {run:?}")));
+            return Err(ValueError(format!(
+                "금액의 쉼표 위치가 올바르지 않습니다: {run:?}"
+            )));
         }
         let parts: Vec<&str> = int_part.split(',').collect();
         let bad = parts[0].is_empty()
@@ -219,7 +223,9 @@ fn check_comma_groups(s: &str) -> Result<(), ValueError> {
                 .iter()
                 .any(|p| p.chars().count() != 3 || !p.chars().all(is_decimal));
         if bad {
-            return Err(ValueError(format!("금액의 쉼표 위치가 올바르지 않습니다: {run:?}")));
+            return Err(ValueError(format!(
+                "금액의 쉼표 위치가 올바르지 않습니다: {run:?}"
+            )));
         }
     }
     Ok(())
@@ -307,7 +313,12 @@ fn parse_range_inner(cell: &str) -> Result<Option<Range>, ValueError> {
     if bs.is_empty() || bs.len() > 2 {
         return Ok(None);
     }
-    let mut out = Range { lo: BigInt::zero(), lo_kind: String::new(), hi: None, hi_kind: String::new() };
+    let mut out = Range {
+        lo: BigInt::zero(),
+        lo_kind: String::new(),
+        hi: None,
+        hi_kind: String::new(),
+    };
     for c in &bs {
         let v = krw(c.get(1).unwrap().as_str())?;
         let kind = c.get(2).unwrap().as_str();
@@ -347,7 +358,11 @@ fn parse_range_inner(cell: &str) -> Result<Option<Range>, ValueError> {
 
 pub fn norm_formula(cell: &str) -> String {
     let r = rxs();
-    let t = cell.replace('＋', "+").replace('－', "-").replace('×', "x").replace('Ｘ', "x");
+    let t = cell
+        .replace('＋', "+")
+        .replace('－', "-")
+        .replace('×', "x")
+        .replace('Ｘ', "x");
     let t = sub(&r.ws, &t, |_| " ".into());
     let t = strip(&t).to_string();
     let rep = |c: &Captures| format!("{}원을 초과하는 금액의 ", &c[1]);
@@ -378,14 +393,22 @@ pub type Formula = (BigInt, BigInt, BigInt, BigInt);
 /// 수식 칸 파싱. 잘못된 숫자 표기는 전체 오류가 아니라 `badNumber` 실패
 /// 사유로 강등한다 (#105). 집계·경고는 본문 추출 스캔이 한 번만 센다
 /// (#105 validNB-1).
-pub fn parse_formula(cell: &str, header: &str, lo: &BigInt) -> Result<Result<Formula, &'static str>, ValueError> {
+pub fn parse_formula(
+    cell: &str,
+    header: &str,
+    lo: &BigInt,
+) -> Result<Result<Formula, &'static str>, ValueError> {
     match parse_formula_inner(cell, header, lo) {
         Ok(v) => Ok(v),
         Err(_) => Ok(Err("badNumber")),
     }
 }
 
-fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<Formula, &'static str>, ValueError> {
+fn parse_formula_inner(
+    cell: &str,
+    header: &str,
+    lo: &BigInt,
+) -> Result<Result<Formula, &'static str>, ValueError> {
     let r = rxs();
     let t = norm_formula(cell);
     let t = t.as_str();
@@ -400,7 +423,12 @@ fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<F
     let bm = r.base.captures(t);
     let moneys = r.money.finditer(t);
     if rates.is_empty() && th.is_none() && moneys.len() == 1 && r.numk_full.is_match(t) {
-        return Ok(Ok((krw(&moneys[0][1])?, lo.clone(), BigInt::zero(), BigInt::one())));
+        return Ok(Ok((
+            krw(&moneys[0][1])?,
+            lo.clone(),
+            BigInt::zero(),
+            BigInt::one(),
+        )));
     }
     let mut used = Vec::new();
     for m in [&th, &bm].into_iter().flatten() {
@@ -421,7 +449,9 @@ fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<F
         None => BigInt::zero(),
     };
     if let Some(rc) = rates.first() {
-        let Some((num, den)) = rate(rc)? else { return Ok(Err("zeroDenominator")) };
+        let Some((num, den)) = rate(rc)? else {
+            return Ok(Err("zeroDenominator"));
+        };
         if let Some(th) = &th {
             return Ok(Ok((base, krw(&th[1])?, num, den)));
         }
@@ -437,7 +467,12 @@ fn parse_formula_inner(cell: &str, header: &str, lo: &BigInt) -> Result<Result<F
         let a = sub(&r.ws1, t, |_| String::new());
         let b = sub(&r.ws1, header, |_| String::new());
         if a == b {
-            return Ok(Ok((BigInt::zero(), BigInt::zero(), BigInt::one(), BigInt::one())));
+            return Ok(Ok((
+                BigInt::zero(),
+                BigInt::zero(),
+                BigInt::one(),
+                BigInt::one(),
+            )));
         }
     }
     Ok(Err("noRate"))
@@ -535,7 +570,12 @@ fn range_like(cell: &str) -> bool {
 }
 
 fn bound_kinds(cell: &str) -> Vec<String> {
-    rxs().bound.finditer(cell).iter().map(|c| c[2].to_string()).collect()
+    rxs()
+        .bound
+        .finditer(cell)
+        .iter()
+        .map(|c| c[2].to_string())
+        .collect()
 }
 fn closed(cell: &str) -> bool {
     bound_kinds(cell).iter().any(|k| k == "이하" || k == "미만")
@@ -570,11 +610,18 @@ pub fn rows_of(bx: &str) -> Vec<Vec<String>> {
             continue;
         }
         if !cur.is_empty() && cells.len() >= 2 && !cells[cells.len() - 2].is_empty() {
-            let acc: Vec<&str> = cur.iter().filter(|c| c.len() >= 2).map(|c| c[c.len() - 2].as_str()).collect();
+            let acc: Vec<&str> = cur
+                .iter()
+                .filter(|c| c.len() >= 2)
+                .map(|c| c[c.len() - 2].as_str())
+                .collect();
             let acc = acc.join(" ");
             let c2 = &cells[cells.len() - 2];
             let b = &rxs().bound;
-            if closed(&acc) || (opens(&acc) && opens(c2)) || (b.search(&acc).is_none() && b.search(c2).is_some()) {
+            if closed(&acc)
+                || (opens(&acc) && opens(c2))
+                || (b.search(&acc).is_none() && b.search(c2).is_some())
+            {
                 groups.push(std::mem::take(&mut cur));
             }
         }
@@ -586,7 +633,11 @@ pub fn rows_of(bx: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for g in groups {
         let n = g.iter().map(|c| c.len()).max().unwrap();
-        out.push((0..n).map(|i| join(g.iter().filter(|c| i < c.len()).map(|c| c[i].as_str()))).collect());
+        out.push(
+            (0..n)
+                .map(|i| join(g.iter().filter(|c| i < c.len()).map(|c| c[i].as_str())))
+                .collect(),
+        );
     }
     out
 }
@@ -597,7 +648,10 @@ fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
         if p.is_empty() {
             continue;
         }
-        let tail = s.chars().next_back().map_or(false, |c| is_decimal(c) || c == ',');
+        let tail = s
+            .chars()
+            .next_back()
+            .map_or(false, |c| is_decimal(c) || c == ',');
         let head = p.chars().next().map_or(false, is_decimal);
         if tail && head {
             s.push_str(p);
@@ -673,7 +727,11 @@ pub fn read_table(bx: &str) -> Result<Option<(String, Vec<Row>, Vec<Failed>)>, V
     let mut data: Vec<(&Vec<String>, Option<Range>)> = Vec::new();
     for r in &rs {
         let c2 = &r[r.len() - 2];
-        let rg = if !c2.is_empty() { parse_range(c2)? } else { None };
+        let rg = if !c2.is_empty() {
+            parse_range(c2)?
+        } else {
+            None
+        };
         // 구간으로 읽힐 만한 칸(`1,0,0만원 이하` 처럼 금액과 경계 낱말을 가졌는데 거절된 칸)을
         // 머리 행으로 접으면 그 행이 조용히 사라진다. 데이터 행으로 두어 `failed` 에 남긴다 (#822).
         if rg.is_none() && data.is_empty() && !range_like(c2) {
@@ -689,31 +747,50 @@ pub fn read_table(bx: &str) -> Result<Option<(String, Vec<Row>, Vec<Failed>)>, V
     }
     let last = |r: &Vec<String>| r[r.len() - 1].clone();
     let r = rxs();
-    if !data.iter().any(|(row, _)| r.thresh.search(&norm_formula(&last(row))).is_some()) {
+    if !data
+        .iter()
+        .any(|(row, _)| r.thresh.search(&norm_formula(&last(row))).is_some())
+    {
         if data.iter().filter(|(_, rg)| rg.is_some()).count() >= 2
-            && data.iter().any(|(row, _)| r.rate.search(&last(row)).is_some())
+            && data
+                .iter()
+                .any(|(row, _)| r.rate.search(&last(row)).is_some())
             && data.iter().any(|(row, _)| last(row).contains("초과"))
         {
             return Ok(Some((
                 String::new(),
                 vec![],
-                vec![Failed { row: -1, reason: "notProgressive".into(), text: last(data[0].0) }],
+                vec![Failed {
+                    row: -1,
+                    reason: "notProgressive".into(),
+                    text: last(data[0].0),
+                }],
             )));
         }
         return Ok(None);
     }
     let hs: Vec<&str> = head.iter().map(|h| h[h.len() - 2].as_str()).collect();
     let header = hs.join(" ");
-    let header = header.trim_matches(|c: char| c == '<' || c == '>' || c == ' ').to_string();
+    let header = header
+        .trim_matches(|c: char| c == '<' || c == '>' || c == ' ')
+        .to_string();
     let mut rows = Vec::new();
     let mut failed = Vec::new();
     for (k, (row, rg)) in data.iter().enumerate() {
         let Some(rg) = rg else {
-            failed.push(Failed { row: k as i64, reason: "range".into(), text: row[row.len() - 2].clone() });
+            failed.push(Failed {
+                row: k as i64,
+                reason: "range".into(),
+                text: row[row.len() - 2].clone(),
+            });
             continue;
         };
         match parse_formula(&last(row), &header, &rg.lo)? {
-            Err(why) => failed.push(Failed { row: k as i64, reason: why.into(), text: last(row) }),
+            Err(why) => failed.push(Failed {
+                row: k as i64,
+                reason: why.into(),
+                text: last(row),
+            }),
             Ok((base, thr, num, den)) => rows.push(Row {
                 orig_row: k,
                 lo_in: rg.lo_kind != "초과",
@@ -817,7 +894,13 @@ pub fn check(rows: &[Row], step: bool, n_data: usize) -> Vec<Fault> {
                 kind: "bracketGap",
                 row: k,
                 jump: None,
-                msg: format!("{}행 상한 {}원과 {}행 하한 {}원이 다르다", k + 1, opt_str(&a.rg.hi), k + 2, c.rg.lo),
+                msg: format!(
+                    "{}행 상한 {}원과 {}행 하한 {}원이 다르다",
+                    k + 1,
+                    opt_str(&a.rg.hi),
+                    k + 2,
+                    c.rg.lo
+                ),
                 grade: None,
             });
             continue;
@@ -834,7 +917,11 @@ pub fn check(rows: &[Row], step: bool, n_data: usize) -> Vec<Fault> {
                     a.rg.hi_kind,
                     k + 2,
                     c.rg.lo_kind,
-                    if a.hi_in { "둘 다 든다" } else { "어느 쪽에도 들지 않는다" }
+                    if a.hi_in {
+                        "둘 다 든다"
+                    } else {
+                        "어느 쪽에도 들지 않는다"
+                    }
                 ),
                 grade: None,
             });
@@ -849,16 +936,31 @@ pub fn check(rows: &[Row], step: bool, n_data: usize) -> Vec<Fault> {
             faults.push(Fault {
                 kind: "bracketJump",
                 row: k,
-                msg: format!("경계 {}원에서 {}행 식은 {}원, {}행 식은 {}원을 준다", commas(b), k + 1, fmt(&va), k + 2, fmt(&vc)),
+                msg: format!(
+                    "경계 {}원에서 {}행 식은 {}원, {}행 식은 {}원을 준다",
+                    commas(b),
+                    k + 1,
+                    fmt(&va),
+                    k + 2,
+                    fmt(&vc)
+                ),
                 jump: Some((b.clone(), q_str(&va), q_str(&vc))),
                 grade: None,
             });
         }
     }
     for (k, r) in rows.iter().enumerate() {
-        let ok = r.den > BigInt::zero() && r.thr <= r.rg.lo && r.rg.hi.as_ref().map_or(true, |h| r.rg.lo < *h);
+        let ok = r.den > BigInt::zero()
+            && r.thr <= r.rg.lo
+            && r.rg.hi.as_ref().map_or(true, |h| r.rg.lo < *h);
         if !ok {
-            faults.push(Fault { kind: "bracketRowShape", row: k, jump: None, msg: format!("{}행: 기준액 ≤ 하한 < 상한 이 아니다", k + 1), grade: None });
+            faults.push(Fault {
+                kind: "bracketRowShape",
+                row: k,
+                jump: None,
+                msg: format!("{}행: 기준액 ≤ 하한 < 상한 이 아니다", k + 1),
+                grade: None,
+            });
         }
     }
     faults
@@ -1011,14 +1113,20 @@ fn rate_fullmatch(s: &str) -> Option<Captures<'_>> {
 
 /// 호 나열 수식 파싱. 잘못된 숫자 표기는 `badNumber` 실패 사유로 강등한다 (#105).
 /// 집계·경고는 본문 추출 스캔이 한 번만 센다 (#105 validNB-1).
-fn item_formula(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
+fn item_formula(
+    f_in: &str,
+    rg: &Range,
+) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
     match item_formula_inner(f_in, rg) {
         Ok(v) => Ok(v),
         Err(_) => Ok((None, "badNumber")),
     }
 }
 
-fn item_formula_inner(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
+fn item_formula_inner(
+    f_in: &str,
+    rg: &Range,
+) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
     let r = rxs();
     let f0 = f_in.replace('＋', "+");
     let mut f = strip(&r.f_trail_dot.replace(&f0, "")).to_string();
@@ -1053,7 +1161,10 @@ fn item_formula_inner(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt,
         let Some(_) = rate(&rc)? else {
             return Ok((None, "zeroDenominator"));
         };
-        return Ok((Some((BigInt::zero(), rg.lo.clone(), BigInt::zero(), BigInt::one())), "rate"));
+        return Ok((
+            Some((BigInt::zero(), rg.lo.clone(), BigInt::zero(), BigInt::one())),
+            "rate",
+        ));
     }
     if let Some(mc) = r.mul_rx.captures(&f) {
         let rhs = strip(mc.get(2).unwrap().as_str());
@@ -1093,8 +1204,10 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         let (rg, after) = item_case(&it.text)?;
         cases.push((it, rg, after));
     }
-    let money: Vec<&(&Item, Option<Range>, String)> =
-        cases.iter().filter(|c| c.1.is_some() && !c.2.is_empty()).collect();
+    let money: Vec<&(&Item, Option<Range>, String)> = cases
+        .iter()
+        .filter(|c| c.1.is_some() && !c.2.is_empty())
+        .collect();
     if money.len() < 2 {
         return Ok(None);
     }
@@ -1117,7 +1230,11 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
     let mut kinds: HashSet<&'static str> = HashSet::new();
     for (k, (it, rg, f)) in cases.into_iter().enumerate() {
         let Some(rg) = rg else {
-            failed.push(Failed { row: k as i64, reason: f, text: crate::py::prefix_chars(&it.text, 200).to_string() });
+            failed.push(Failed {
+                row: k as i64,
+                reason: f,
+                text: crate::py::prefix_chars(&it.text, 200).to_string(),
+            });
             continue;
         };
         if f.is_empty() {
@@ -1171,9 +1288,15 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
             rate: rate_str,
         });
     }
-    let only_step = kinds.iter().all(|&k| k == "const" || k == "rate" || k == "opaque");
+    let only_step = kinds
+        .iter()
+        .all(|&k| k == "const" || k == "rate" || k == "opaque");
     if (kinds.contains("rate") || kinds.contains("opaque")) && !only_step {
-        failed.push(Failed { row: -1, reason: "mixedRate".into(), text: String::new() });
+        failed.push(Failed {
+            row: -1,
+            reason: "mixedRate".into(),
+            text: String::new(),
+        });
     }
     if rows.len() > 1 {
         // 모든 행의 하한이 같을 때(`>=` 만 본 예전 조건)는 내림차순이 아니므로 원래 호 순서를 뒤집지 않는다 (#822).
@@ -1189,9 +1312,17 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         && rows.iter().all(|row| row.rg.hi.is_none())
         && rows.windows(2).all(|w| w[0].rg.lo < w[1].rg.lo)
     {
-        failed.push(Failed { row: -1, reason: "cumulativeThreshold".into(), text: String::new() });
+        failed.push(Failed {
+            row: -1,
+            reason: "cumulativeThreshold".into(),
+            text: String::new(),
+        });
     } else if !rows.windows(2).all(|w| w[0].rg.lo <= w[1].rg.lo) {
-        failed.push(Failed { row: -1, reason: "order".into(), text: String::new() });
+        failed.push(Failed {
+            row: -1,
+            reason: "order".into(),
+            text: String::new(),
+        });
     }
     Ok(Some((rows, failed, only_step)))
 }
@@ -1207,7 +1338,9 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
         }
         let mut ld: Option<String> = None;
         for (k, bx) in boxes_with_tails(&text).into_iter().enumerate() {
-            let Some((header, rows, failed)) = read_table(bx)? else { continue };
+            let Some((header, rows, failed)) = read_table(bx)? else {
+                continue;
+            };
             let mut t = Table {
                 header,
                 rows,
@@ -1244,7 +1377,9 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
             if !l.para_live(a, p) || p.items.len() < 2 {
                 continue;
             }
-            let Some((rows, failed, step)) = read_items(&p.items)? else { continue };
+            let Some((rows, failed, step)) = read_items(&p.items)? else {
+                continue;
+            };
             let src = if !p.text.is_empty() { &p.text } else { &a.text };
             let mut t = Table {
                 header: String::new(),
@@ -1329,7 +1464,13 @@ pub fn table_json(t: &Table) -> J {
             J::Arr(
                 t.failed
                     .iter()
-                    .map(|f| J::Obj(vec![("row", J::I(f.row)), ("reason", J::s(&f.reason)), ("text", J::s(&f.text))]))
+                    .map(|f| {
+                        J::Obj(vec![
+                            ("row", J::I(f.row)),
+                            ("reason", J::s(&f.reason)),
+                            ("text", J::s(&f.text)),
+                        ])
+                    })
                     .collect(),
             ),
         ),
@@ -1356,7 +1497,10 @@ pub fn lean_row(r: &Row) -> String {
         Some(h) => format!("some {h}"),
         None => "none".into(),
     };
-    format!("⟨{}, {}, {}, {}, {}, {}, {}, {}⟩", r.rg.lo, hi, r.base, r.thr, r.num, r.den, r.lo_in, r.hi_in)
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}⟩",
+        r.rg.lo, hi, r.base, r.thr, r.num, r.den, r.lo_in, r.hi_in
+    )
 }
 
 pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
@@ -1373,7 +1517,10 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
             "import KLawC.Core".into(),
             "set_option maxRecDepth 100000".into(),
             "".into(),
-            format!("/-! 「{}」의 누진 구간표. 생성됨: 손으로 고치지 말 것. -/", lean_doc(&ts[0].law_name)),
+            format!(
+                "/-! 「{}」의 누진 구간표. 생성됨: 손으로 고치지 말 것. -/",
+                lean_doc(&ts[0].law_name)
+            ),
             "namespace KLawC.Brackets".into(),
             "open KLawC.Bracket".into(),
             "".into(),
@@ -1388,14 +1535,23 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
                 wh += &format!(" 제{}호", t.item.div_euclid(1000));
             }
             let what = if t.form == Some("items") {
-                if t.step { "각 호 (계단표: 구간만)".to_string() } else { "각 호".to_string() }
+                if t.step {
+                    "각 호 (계단표: 구간만)".to_string()
+                } else {
+                    "각 호".to_string()
+                }
             } else {
                 format!("표 {}", t.bx + 1)
             };
             l.push(format!("/-- {wh} {what}: {} -/", lean_doc(&t.lead)));
-            l.push(format!("def {n} : List Row := [{}]", t.rows.iter().map(lean_row).collect::<Vec<_>>().join(", ")));
+            l.push(format!(
+                "def {n} : List Row := [{}]",
+                t.rows.iter().map(lean_row).collect::<Vec<_>>().join(", ")
+            ));
             if t.faults.is_empty() && t.step {
-                l.push("/-- 구간이 빈틈없이 이어진다 (값은 구간마다 정해진 정액 또는 비율). -/".into());
+                l.push(
+                    "/-- 구간이 빈틈없이 이어진다 (값은 구간마다 정해진 정액 또는 비율). -/".into(),
+                );
                 l.push(format!(
                     "theorem {n}_ok : ({n}.all Row.wf && (pairs {n}).all (fun p => adjacent p.1 p.2)) = true := by decide +kernel\n"
                 ));
@@ -1403,7 +1559,9 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
             }
             if t.faults.is_empty() {
                 l.push("/-- 구간이 빈틈없이 이어지고 모든 경계에서 이웃한 두 행의 식이 같은 값을 준다. -/".into());
-                l.push(format!("theorem {n}_ok : Table.ok {n} = true := by decide +kernel\n"));
+                l.push(format!(
+                    "theorem {n}_ok : Table.ok {n} = true := by decide +kernel\n"
+                ));
                 continue;
             }
             for (fi, f) in t.faults.iter().enumerate() {
@@ -1413,7 +1571,9 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
                 // 표 전체가 완전하지 않다는 것을 `Table.ok = false` 로 낸다 (#822).
                 // 정리 이름은 표 안의 순번을 쓴다(한 표에 두 경계 결함이 설 수 있다).
                 if f.kind == "bracketOpen" {
-                    l.push(format!("theorem {n}_open_{fi} : Table.ok {n} = false := by decide +kernel\n"));
+                    l.push(format!(
+                        "theorem {n}_open_{fi} : Table.ok {n} = false := by decide +kernel\n"
+                    ));
                     continue;
                 }
                 let a = format!("({n}[{k}]'(by decide))");
@@ -1428,10 +1588,16 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
             }
         }
         l.push("end KLawC.Brackets\n".into());
-        write_if_changed(&out.join("lean/KLawC/Brackets").join(format!("{i}.lean")), &l.join("\n"));
+        write_if_changed(
+            &out.join("lean/KLawC/Brackets").join(format!("{i}.lean")),
+            &l.join("\n"),
+        );
         mods.push(format!("KLawC.Brackets.{i}"));
     }
-    let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
+    let keep: HashSet<String> = mods
+        .iter()
+        .map(|m| format!("{}.lean", m.rsplit('.').next().unwrap()))
+        .collect();
     prune_stale_lean_checked(&out.join("lean/KLawC/Brackets"), &keep);
     mods
 }
@@ -1440,7 +1606,15 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn row(orig_row: usize, lo: i64, hi: Option<i64>, base: i64, thr: i64, num: i64, den: i64) -> Row {
+    fn row(
+        orig_row: usize,
+        lo: i64,
+        hi: Option<i64>,
+        base: i64,
+        thr: i64,
+        num: i64,
+        den: i64,
+    ) -> Row {
         Row {
             orig_row,
             rg: Range {
@@ -1473,11 +1647,16 @@ mod tests {
                     {"no": 2000, "text": "2. 과세표준이 1,000만원 초과인 경우: 100분의 20", "subs": []}
                 ]}]}]
             });
-            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             serde_json::from_value(v).expect("law")
         };
         let thd = mk(serde_json::json!({"doc": "thdCmp_deleg", "own_name": "시험법"}));
-        assert!(scan_law(&thd).unwrap().is_empty(), "삼단비교 호 표는 스캔하지 않는다");
+        assert!(
+            scan_law(&thd).unwrap().is_empty(),
+            "삼단비교 호 표는 스캔하지 않는다"
+        );
         // 양성 대조: 같은 본문의 현행 법령은 호 표가 잡힌다.
         let live = mk(serde_json::json!({}));
         assert!(!scan_law(&live).unwrap().is_empty());
@@ -1492,7 +1671,11 @@ mod tests {
             row(3, 350, None, 50, 350, 30, 100),
         ];
         let faults = check(&rows, false, 4);
-        assert_eq!(faults.len(), 1, "0-2 비인접 쌍은 오탐 없이 건너뛰고 2-3 인접 불일치만 탐지해야 함: {faults:?}");
+        assert_eq!(
+            faults.len(),
+            1,
+            "0-2 비인접 쌍은 오탐 없이 건너뛰고 2-3 인접 불일치만 탐지해야 함: {faults:?}"
+        );
         assert_eq!(faults[0].kind, "bracketGap");
         assert_eq!(faults[0].row, 1);
     }
@@ -1500,28 +1683,53 @@ mod tests {
     #[test]
     fn boundary_gaps_are_reported_for_complete_tables_only() {
         // 0원 아래가 빈 표(첫 행이 100만원 초과)와 위가 끊긴 표(마지막 행이 200만원 이하).
-        let bottom = vec![row(0, 1_000_000, Some(2_000_000), 0, 0, 10, 100), row(1, 2_000_000, None, 0, 0, 10, 100)];
+        let bottom = vec![
+            row(0, 1_000_000, Some(2_000_000), 0, 0, 10, 100),
+            row(1, 2_000_000, None, 0, 0, 10, 100),
+        ];
         let f = check(&bottom, false, 2);
-        assert!(f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0), "첫 행 하한 0원 미만 구간을 드러내야 함: {f:?}");
+        assert!(
+            f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0),
+            "첫 행 하한 0원 미만 구간을 드러내야 함: {f:?}"
+        );
         let top = vec![row(0, 0, Some(2_000_000), 0, 0, 10, 100)];
         let f = check(&top, false, 1);
-        assert!(f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0), "마지막 행 상한 위 빈 구간을 드러내야 함: {f:?}");
+        assert!(
+            f.iter().any(|x| x.kind == "bracketOpen" && x.row == 0),
+            "마지막 행 상한 위 빈 구간을 드러내야 함: {f:?}"
+        );
         // 계단표는 생성 정리가 경계를 요구하지 않음
-        assert!(check(&top, true, 1).is_empty(), "계단표에는 경계 fault 를 붙이지 않음");
+        assert!(
+            check(&top, true, 1).is_empty(),
+            "계단표에는 경계 fault 를 붙이지 않음"
+        );
         // 중간 행이 빠진 부분 표는 경계를 판단하지 않는다.
         let partial = vec![row(0, 0, Some(2_000_000), 0, 0, 10, 100)];
-        assert!(check(&partial, false, 3).is_empty(), "빠진 행 뒭의 꼬리 구간은 표의 결함으로 단정하지 않음");
+        assert!(
+            check(&partial, false, 3).is_empty(),
+            "빠진 행 뒭의 꼬리 구간은 표의 결함으로 단정하지 않음"
+        );
     }
 
     #[test]
     fn korean_unit_denominator_rate_is_parsed() {
         assert_eq!(
             parse_formula("과세표준의 백분의 20", "세율", &BigInt::zero()).unwrap(),
-            Ok((BigInt::zero(), BigInt::zero(), BigInt::from(1), BigInt::from(5)))
+            Ok((
+                BigInt::zero(),
+                BigInt::zero(),
+                BigInt::from(1),
+                BigInt::from(5)
+            ))
         );
         assert_eq!(
             parse_formula("과세표준의 천분의 5", "세율", &BigInt::zero()).unwrap(),
-            Ok((BigInt::zero(), BigInt::zero(), BigInt::from(1), BigInt::from(200)))
+            Ok((
+                BigInt::zero(),
+                BigInt::zero(),
+                BigInt::from(1),
+                BigInt::from(200)
+            ))
         );
     }
 
@@ -1542,11 +1750,18 @@ mod tests {
         assert!(!step);
         assert_eq!(rows.len(), 2);
         assert!(
-            failed.iter().any(|f| f.row == -1 && f.reason == "mixedRate"),
+            failed
+                .iter()
+                .any(|f| f.row == -1 && f.reason == "mixedRate"),
             "부분 실패 표에서도 비율 행과 선형 행이 섞이면 mixedRate 가드가 서야 함: {failed:?}"
         );
         assert!(
-            check(&rows, step, rows.len() + failed.iter().filter(|f| f.row >= 0).count()).is_empty(),
+            check(
+                &rows,
+                step,
+                rows.len() + failed.iter().filter(|f| f.row >= 0).count()
+            )
+            .is_empty(),
             "비율 자리표시자 행에 대해 거짓 bracketJump가 방출되면 안 됨"
         );
     }

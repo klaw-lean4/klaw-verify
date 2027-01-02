@@ -37,8 +37,18 @@ const C: usize = 10;
 const S: usize = 11;
 
 const VAR_NAMES: [&str; NV] = [
-    "재적", "출석", "찬성", "요구", "발행주식총수", "의결권주식총수",
-    "보유", "보유의결권주식", "신주", "자기주식", "동의주주", "총주주",
+    "재적",
+    "출석",
+    "찬성",
+    "요구",
+    "발행주식총수",
+    "의결권주식총수",
+    "보유",
+    "보유의결권주식",
+    "신주",
+    "자기주식",
+    "동의주주",
+    "총주주",
 ];
 
 type Lin = ([i64; NV], i64);
@@ -55,26 +65,28 @@ fn lin(coef: &[(usize, i64)], b: i64) -> Lin {
 
 fn w_cond() -> &'static [Lin] {
     static W: OnceLock<Vec<Lin>> = OnceLock::new();
-    W.get_or_init(|| vec![
-        lin(&[(Y, -1)], 0),
-        lin(&[(Y, 1), (A, -1)], 0),
-        lin(&[(A, 1), (M, -1)], 0),
-        lin(&[(M, -1)], -1),
-        lin(&[(R, -1)], 0),
-        lin(&[(R, 1), (M, -1)], 0),
-        lin(&[(A, 1), (V, -1)], 0),
-        lin(&[(V, 1), (T, -1)], 0),
-        lin(&[(V, -1)], -1),
-        lin(&[(HV, -1)], 0),
-        lin(&[(HV, 1), (H, -1)], 0),
-        lin(&[(HV, 1), (V, -1)], 0),
-        lin(&[(H, 1), (HV, -1), (T, -1), (V, 1)], 0),
-        lin(&[(N, -1)], 0),
-        lin(&[(Z, -1)], 0),
-        lin(&[(C, -1)], 0),
-        lin(&[(C, 1), (S, -1)], 0),
-        lin(&[(S, -1)], -1),
-    ])
+    W.get_or_init(|| {
+        vec![
+            lin(&[(Y, -1)], 0),
+            lin(&[(Y, 1), (A, -1)], 0),
+            lin(&[(A, 1), (M, -1)], 0),
+            lin(&[(M, -1)], -1),
+            lin(&[(R, -1)], 0),
+            lin(&[(R, 1), (M, -1)], 0),
+            lin(&[(A, 1), (V, -1)], 0),
+            lin(&[(V, 1), (T, -1)], 0),
+            lin(&[(V, -1)], -1),
+            lin(&[(HV, -1)], 0),
+            lin(&[(HV, 1), (H, -1)], 0),
+            lin(&[(HV, 1), (V, -1)], 0),
+            lin(&[(H, 1), (HV, -1), (T, -1), (V, 1)], 0),
+            lin(&[(N, -1)], 0),
+            lin(&[(Z, -1)], 0),
+            lin(&[(C, -1)], 0),
+            lin(&[(C, 1), (S, -1)], 0),
+            lin(&[(S, -1)], -1),
+        ]
+    })
 }
 
 struct Rx {
@@ -162,7 +174,9 @@ fn rxs() -> &'static Rx {
 fn clean(t: &str) -> String {
     let r = rxs();
     let s = r.clean_tag.replace_all(t, " ");
-    r.clean_share.replace_all(&s, "의결권 있는 발행주식총수").into_owned()
+    r.clean_share
+        .replace_all(&s, "의결권 있는 발행주식총수")
+        .into_owned()
 }
 
 fn strip_paren(t: &str) -> String {
@@ -213,7 +227,8 @@ fn vote_total_search(lt: &str) -> bool {
     let tail = &rxs().vote_total_tail;
     for (idx, _) in lt.char_indices() {
         let prefix = &lt[..idx];
-        if !prefix.ends_with("출석한") && !prefix.ends_with("출석") && tail.is_match(&lt[idx..]) {
+        if !prefix.ends_with("출석한") && !prefix.ends_with("출석") && tail.is_match(&lt[idx..])
+        {
             return true;
         }
     }
@@ -306,7 +321,10 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
     if fr.is_empty() {
         return Err("noRatio");
     }
-    let n_sents = split_da_sentences(&t).into_iter().filter(|s| r.frac.is_match(s)).count();
+    let n_sents = split_da_sentences(&t)
+        .into_iter()
+        .filter(|s| r.frac.is_match(s))
+        .count();
     if n_sents > 1 {
         return Err("multiSentence");
     }
@@ -371,7 +389,9 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
                     Some(_) => {}
                 }
             }
-            let Some(cmp) = cmp else { return Err("noCmp"); };
+            let Some(cmp) = cmp else {
+                return Err("noCmp");
+            };
             let right = &rest[clen..];
             let mut lt_src = r.ws.replace_all(tail_chars(left, 60), " ").into_owned();
             lt_src.push(' ');
@@ -398,7 +418,11 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
                 Y
             } else if base == T || base == V {
                 if r.act_hold.is_match(right) {
-                    if base == V { HV } else { H }
+                    if base == V {
+                        HV
+                    } else {
+                        H
+                    }
                 } else if r.new_sh.is_match(left) {
                     N
                 } else if r.act_vote.is_match(right) {
@@ -423,9 +447,17 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
         }
     }
     let n_att = r.att.find_iter(&t).count();
-    let used_att: usize = branches.iter().flat_map(|b| b.iter()).filter(|(a, _)| a[A] != 0).count();
+    let used_att: usize = branches
+        .iter()
+        .flat_map(|b| b.iter())
+        .filter(|(a, _)| a[A] != 0)
+        .count();
     let n_yes = r.yes.find_iter(&t).count();
-    let used_yes: usize = branches.iter().flat_map(|b| b.iter()).filter(|(a, _)| a[Y] != 0 || a[C] != 0).count();
+    let used_yes: usize = branches
+        .iter()
+        .flat_map(|b| b.iter())
+        .filter(|(a, _)| a[Y] != 0 || a[C] != 0)
+        .count();
     if n_att > used_att || n_yes > used_yes {
         return Err("unaccounted");
     }
@@ -468,7 +500,11 @@ fn fourier_motzkin(cons: &[Lin]) -> Option<Vec<BigInt>> {
                 let cn = &ap[v];
                 let na: [Q; NV] = std::array::from_fn(|j| &cp * &ap[j] + cn * &an[j]);
                 let nb = &cp * bp + cn * bn;
-                let nlam: Vec<Q> = lp.iter().zip(ln.iter()).map(|(x, y)| &cp * x + cn * y).collect();
+                let nlam: Vec<Q> = lp
+                    .iter()
+                    .zip(ln.iter())
+                    .map(|(x, y)| &cp * x + cn * y)
+                    .collect();
                 rest.push((na, nb, nlam));
             }
         }
@@ -542,7 +578,10 @@ fn feasible_point(cons: &[Lin]) -> Option<Vec<BigInt>> {
         }
         rows = rest;
     }
-    if rows.iter().any(|(a, b)| a.iter().all(|x| x.is_zero()) && b.is_negative()) {
+    if rows
+        .iter()
+        .any(|(a, b)| a.iter().all(|x| x.is_zero()) && b.is_negative())
+    {
         return None;
     }
     let mut x: [Q; NV] = std::array::from_fn(|_| Q::zero());
@@ -561,17 +600,27 @@ fn feasible_point(cons: &[Lin]) -> Option<Vec<BigInt>> {
             }
             let r = (b - sum) / &a[v];
             if a[v].is_positive() {
-                hi = Some(match hi { Some(h) if h <= r => h, _ => r });
+                hi = Some(match hi {
+                    Some(h) if h <= r => h,
+                    _ => r,
+                });
             } else {
-                lo = Some(match lo { Some(l) if l >= r => l, _ => r });
+                lo = Some(match lo {
+                    Some(l) if l >= r => l,
+                    _ => r,
+                });
             }
         }
         let mut c = Q::zero();
         if let Some(l) = lo {
-            if c < l { c = l; }
+            if c < l {
+                c = l;
+            }
         }
         if let Some(h) = hi {
-            if c > h { c = h; }
+            if c > h {
+                c = h;
+            }
         }
         x[v] = c;
     }
@@ -698,7 +747,13 @@ fn relation(g_req: &Req, s_req: &Req) -> Result<Cert, &'static str> {
         assert!(holds(x, w_cond()));
         assert!(s_req.iter().any(|s| holds(x, s)) && !g_req.iter().any(|g| holds(x, g)));
     }
-    Ok(Cert { rel, g_to_s: gs, s_to_g: sg, wit_g_not_s: wg, wit_s_not_g: ws })
+    Ok(Cert {
+        rel,
+        g_to_s: gs,
+        s_to_g: sg,
+        wit_g_not_s: wg,
+        wit_s_not_g: ws,
+    })
 }
 
 struct BulMatch<'a> {
@@ -768,14 +823,19 @@ fn find_buls<'a>(text: &'a str) -> Vec<BulMatch<'a>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < text.len() {
-        let Some(m) = r.captures_at(text, pos) else { break };
+        let Some(m) = r.captures_at(text, pos) else {
+            break;
+        };
         let full = m.get(0).unwrap();
         let g2 = m.name("g2").map(|x| x.as_str());
         let core = m.name("core").unwrap();
         if g2.is_none() {
             if let Some(prev) = text[..core.start()].chars().next_back() {
                 if is_bul_blocked(prev) {
-                    let step = text[full.start()..].chars().next().map_or(1, |c| c.len_utf8());
+                    let step = text[full.start()..]
+                        .chars()
+                        .next()
+                        .map_or(1, |c| c.len_utf8());
                     pos = full.start() + step;
                     continue;
                 }
@@ -836,7 +896,8 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
             .or_insert(idx);
     }
     // 각 법령의 units 를 한 번씩만 지연 계산
-    let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, i64, String)>>> = (0..laws.len()).map(|_| OnceLock::new()).collect();
+    let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, i64, String)>>> =
+        (0..laws.len()).map(|_| OnceLock::new()).collect();
     let get_units = |idx: usize| -> &[(i64, i64, i64, i64, String)] {
         unit_cache[idx].get_or_init(|| quorum_units(&laws[idx]))
     };
@@ -861,7 +922,11 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                 }
                 let ms = find_buls(text);
                 if ms.len() != 1 {
-                    let k = if ms.is_empty() { "bulShape" } else { "bulCount" };
+                    let k = if ms.is_empty() {
+                        "bulShape"
+                    } else {
+                        "bulCount"
+                    };
                     *why.entry(k.to_string()).or_insert(0) += 1;
                     continue;
                 }
@@ -885,7 +950,8 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     li
                 };
                 let ta = if let Some(g2) = m.g2 {
-                    g2.parse::<i64>().unwrap() * 1000 + m.g3.map_or(0, |s| s.parse::<i64>().unwrap())
+                    g2.parse::<i64>().unwrap() * 1000
+                        + m.g3.map_or(0, |s| s.parse::<i64>().unwrap())
                 } else {
                     art
                 };
@@ -908,7 +974,11 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     continue;
                 }
                 if ti == 0 && tm == 0 {
-                    let top: Vec<_> = tgt.iter().copied().filter(|u| u.2 == 0 && u.3 == 0).collect();
+                    let top: Vec<_> = tgt
+                        .iter()
+                        .copied()
+                        .filter(|u| u.2 == 0 && u.3 == 0)
+                        .collect();
                     if !top.is_empty() {
                         tgt = top;
                     }
@@ -924,11 +994,17 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                 }
                 let (sb, hs) = match atoms(text) {
                     Ok(v) => v,
-                    Err(e) => { *why.entry(format!("special:{e}")).or_insert(0) += 1; continue; }
+                    Err(e) => {
+                        *why.entry(format!("special:{e}")).or_insert(0) += 1;
+                        continue;
+                    }
                 };
                 let (gb, hg) = match atoms(&tgt[0].4) {
                     Ok(v) => v,
-                    Err(e) => { *why.entry(format!("general:{e}")).or_insert(0) += 1; continue; }
+                    Err(e) => {
+                        *why.entry(format!("general:{e}")).or_insert(0) += 1;
+                        continue;
+                    }
                 };
                 if hs != hg && !hs.is_empty() && !hg.is_empty() {
                     *why.entry("headDiffers".to_string()).or_insert(0) += 1;
@@ -936,7 +1012,10 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                 }
                 let cert = match relation(&gb, &sb) {
                     Ok(c) => c,
-                    Err(e) => { *why.entry(e.to_string()).or_insert(0) += 1; continue; }
+                    Err(e) => {
+                        *why.entry(e.to_string()).or_insert(0) += 1;
+                        continue;
+                    }
                 };
                 let st: String = r.ws.replace_all(text, " ").chars().take(300).collect();
                 let gt: String = r.ws.replace_all(&tgt[0].4, " ").chars().take(300).collect();
@@ -993,13 +1072,19 @@ fn req_lean(r: &Req) -> String {
 }
 
 fn steps_lean(st: &Steps) -> String {
-    let items: Vec<String> = st.iter().map(|(j, ks)| {
-        let kss: Vec<String> = ks.iter().map(|k| {
-            let nums: Vec<String> = k.iter().map(|x| x.to_string()).collect();
-            format!("[{}]", nums.join(", "))
-        }).collect();
-        format!("({j}, [{}])", kss.join(", "))
-    }).collect();
+    let items: Vec<String> = st
+        .iter()
+        .map(|(j, ks)| {
+            let kss: Vec<String> = ks
+                .iter()
+                .map(|k| {
+                    let nums: Vec<String> = k.iter().map(|x| x.to_string()).collect();
+                    format!("[{}]", nums.join(", "))
+                })
+                .collect();
+            format!("({j}, [{}])", kss.join(", "))
+        })
+        .collect();
     format!("[{}]", items.join(", "))
 }
 
@@ -1022,8 +1107,11 @@ fn lean_pair(k: usize, p: &Pair) -> String {
     let mut out = vec![
         format!(
             "/-- [{}] {} {} (특칙) ↔ {} {} (원칙) -/",
-            p.cert.rel, lean_doc(&p.law_name), locstr(p.art, p.para, p.item),
-            lean_doc(&p.gen_name), locstr(p.gen_art, p.gen_para, p.gen_item)
+            p.cert.rel,
+            lean_doc(&p.law_name),
+            locstr(p.art, p.para, p.item),
+            lean_doc(&p.gen_name),
+            locstr(p.gen_art, p.gen_para, p.gen_item)
         ),
         format!("def s{k} : Req := {}", req_lean(&p.special)),
         format!("def g{k} : Req := {}", req_lean(&p.general)),
@@ -1041,8 +1129,18 @@ fn lean_pair(k: usize, p: &Pair) -> String {
         ));
     }
     for (wit, a, b, what) in [
-        (&p.cert.wit_g_not_s, "g", "s", "원칙은 채우고 특칙은 채우지 않는"),
-        (&p.cert.wit_s_not_g, "s", "g", "특칙은 채우고 원칙은 채우지 않는"),
+        (
+            &p.cert.wit_g_not_s,
+            "g",
+            "s",
+            "원칙은 채우고 특칙은 채우지 않는",
+        ),
+        (
+            &p.cert.wit_s_not_g,
+            "s",
+            "g",
+            "특칙은 채우고 원칙은 채우지 않는",
+        ),
     ] {
         if let Some(ref x) = wit {
             let xs: Vec<String> = x.iter().map(|v| v.to_string()).collect();
@@ -1061,7 +1159,11 @@ fn emit(pairs: &[Pair], out: &Path) -> Vec<&'static str> {
         crate::lean::remove_stale_lean_file_checked(&qpath);
         return vec![];
     }
-    let var_desc: Vec<String> = VAR_NAMES.iter().enumerate().map(|(i, n)| format!("{i} {n}")).collect();
+    let var_desc: Vec<String> = VAR_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("{i} {n}"))
+        .collect();
     let mut body = vec![
         "import KLawC.Core".into(),
         "".into(),
@@ -1078,30 +1180,46 @@ fn emit(pairs: &[Pair], out: &Path) -> Vec<&'static str> {
         body.push(lean_pair(k, p));
     }
     body.push("end KLawC.Quorums\n".into());
-    write_if_changed(&out.join("lean").join("KLawC").join("Quorums.lean"), &body.join("\n"));
+    write_if_changed(
+        &out.join("lean").join("KLawC").join("Quorums.lean"),
+        &body.join("\n"),
+    );
     vec!["KLawC.Quorums"]
 }
 
 fn req_to_j(r: &Req) -> J {
-    J::Arr(r.iter().map(|cond| {
-        J::Arr(cond.iter().map(|(a, b)| {
-            J::Arr(vec![
-                J::Arr(a.iter().map(|&v| J::I(v)).collect()),
-                J::I(*b),
-            ])
-        }).collect())
-    }).collect())
+    J::Arr(
+        r.iter()
+            .map(|cond| {
+                J::Arr(
+                    cond.iter()
+                        .map(|(a, b)| {
+                            J::Arr(vec![J::Arr(a.iter().map(|&v| J::I(v)).collect()), J::I(*b)])
+                        })
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
 }
 
 fn steps_to_j(st: &Option<Steps>) -> J {
     match st {
         None => J::Null,
-        Some(v) => J::Arr(v.iter().map(|(j, ks)| {
-            J::Arr(vec![
-                J::I(*j as i64),
-                J::Arr(ks.iter().map(|k| J::Arr(k.iter().map(|x| J::Int(x.clone())).collect())).collect()),
-            ])
-        }).collect()),
+        Some(v) => J::Arr(
+            v.iter()
+                .map(|(j, ks)| {
+                    J::Arr(vec![
+                        J::I(*j as i64),
+                        J::Arr(
+                            ks.iter()
+                                .map(|k| J::Arr(k.iter().map(|x| J::Int(x.clone())).collect()))
+                                .collect(),
+                        ),
+                    ])
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -1113,7 +1231,8 @@ fn wit_to_j(w: &Option<Vec<BigInt>>) -> J {
 }
 
 fn write_jsonl(pairs: &[Pair], out: &Path) {
-    let mut f = BufWriter::new(File::create(out.join("quorum.jsonl")).expect("quorum.jsonl 을 열지 못함"));
+    let mut f =
+        BufWriter::new(File::create(out.join("quorum.jsonl")).expect("quorum.jsonl 을 열지 못함"));
     let mut line = String::new();
     for p in pairs {
         line.clear();
@@ -1137,7 +1256,8 @@ fn write_jsonl(pairs: &[Pair], out: &Path) {
             ("wit_s_not_g", wit_to_j(&p.cert.wit_s_not_g)),
             ("special_text", J::s(&p.special_text)),
             ("general_text", J::s(&p.general_text)),
-        ]).write(&mut line);
+        ])
+        .write(&mut line);
         line.push('\n');
         f.write_all(line.as_bytes()).unwrap();
     }
@@ -1158,7 +1278,8 @@ fn summary(pairs: &[Pair], why: &BTreeMap<String, i64>) -> String {
     let tail = if why.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = why.iter()
+        let parts: Vec<String> = why
+            .iter()
             .filter(|(k, _)| k.as_str() != "outOfScope")
             .map(|(k, v)| format!("{k} {v}"))
             .collect();
@@ -1173,8 +1294,7 @@ fn summary(pairs: &[Pair], why: &BTreeMap<String, i64>) -> String {
 
 pub fn main(args: &[String]) {
     use crate::cli;
-    let (mut laws_path, mut out, mut jobs) =
-        (None::<String>, None::<PathBuf>, None::<usize>);
+    let (mut laws_path, mut out, mut jobs) = (None::<String>, None::<PathBuf>, None::<usize>);
     let mut no_lean = false;
     let mut no_lean_seen = false;
     let mut i = 0;
@@ -1200,10 +1320,11 @@ pub fn main(args: &[String]) {
     let out = out.unwrap_or_else(|| cli::usage("--out 이 없습니다"));
     let laws_path = laws_path.unwrap_or_else(|| cli::usage("--laws 가 없습니다"));
     cli::init_pool(jobs.unwrap_or(0));
-    std::fs::create_dir_all(&out)
-        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
-    let (laws, _input) = crate::law::read_laws_compact(&laws_path)
-        .unwrap_or_else(|e| crate::die_msg(&e));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| {
+        crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display()))
+    });
+    let (laws, _input) =
+        crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| crate::die_msg(&e));
     let out_j = run(&laws, &out, no_lean);
     crate::print_summary(&out_j);
 }
@@ -1236,7 +1357,11 @@ mod tests {
             r#"{"id":"CTX","name":"시험정족수법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
         );
         let (pairs, why) = scan(&[raw, context]);
-        assert_eq!(pairs.len(), 1, "trailing context shadow must not erase quorum pair: {why:?}");
+        assert_eq!(
+            pairs.len(),
+            1,
+            "trailing context shadow must not erase quorum pair: {why:?}"
+        );
         assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
         assert_eq!(pairs[0].cert.rel, "narrower");
@@ -1254,7 +1379,11 @@ mod tests {
             r#"{"id":"TARGET_CTX","name":"시험정족수법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
         );
         let (pairs, why) = scan(&[target, special, context]);
-        assert_eq!(pairs.len(), 1, "cross-law target must not resolve to context shadow: {why:?}");
+        assert_eq!(
+            pairs.len(),
+            1,
+            "cross-law target must not resolve to context shadow: {why:?}"
+        );
         assert_eq!(pairs[0].law, Value::String("SPECIAL".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("TARGET_RAW".to_string()));
         assert_eq!(pairs[0].cert.rel, "narrower");
@@ -1269,7 +1398,11 @@ mod tests {
             r#"{"id":"RAW","name":"시험정족수법","kind":"법률","context":false,"articles":[{"code":1000,"text":"제1조(위원회의 의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다.","items":[]},{"no":2,"text":"② 제1항에도 불구하고 해산에 관한 사항은 재적위원 과반수의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
         );
         let (pairs, why) = scan(&[context, raw]);
-        assert_eq!(pairs.len(), 1, "earlier context shadow must not hide later raw law: {why:?}");
+        assert_eq!(
+            pairs.len(),
+            1,
+            "earlier context shadow must not hide later raw law: {why:?}"
+        );
         assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
     }
@@ -1293,14 +1426,18 @@ mod tests {
             ]}"#,
         );
         let (pairs, why) = scan(&[doc]);
-        assert_eq!(pairs.len(), 2, "호의2·목·소수분모·의결권이·과반수미만 2쌍이 잡혀야 함: {why:?}");
+        assert_eq!(
+            pairs.len(),
+            2,
+            "호의2·목·소수분모·의결권이·과반수미만 2쌍이 잡혀야 함: {why:?}"
+        );
         // 2.5분의 1 = 2/5 (40%) vs 1/2 (50%) -> 1/2 이상이 2/5 이상보다 narrower
         let p_share = pairs.iter().find(|p| p.para == 2).expect("2항 쌍");
         assert_eq!(p_share.gen_item, 2002);
         assert_eq!(p_share.cert.rel, "narrower");
-        assert_eq!(p_share.general[0][0].0[V], 2);   // 2/5 의 분자 2 * V
+        assert_eq!(p_share.general[0][0].0[V], 2); // 2/5 의 분자 2 * V
         assert_eq!(p_share.general[0][0].0[HV], -5); // 2/5 의 분모 -5 * HV
-        assert_eq!(p_share.general[0][0].1, 0);      // ge (2V - 5HV <= 0)
+        assert_eq!(p_share.general[0][0].1, 0); // ge (2V - 5HV <= 0)
 
         // 과반수 찬성 (> 1/2) vs 과반수 미만 찬성 (<= 1/2) -> apart!
         let p_lt = pairs.iter().find(|p| p.para == 3).expect("3항 쌍");
@@ -1317,7 +1454,11 @@ mod tests {
             r#"{"id":"ORD_B","name":"시험위원회 운영 조례","kind":"조례","context":false,"articles":[{"code":1000,"text":"제1조(의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 3분의 2 이상의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
         );
         let (pairs, why) = scan(&[ord_a, ord_b]);
-        assert_eq!(pairs.len(), 1, "동명 비문맥 법령이 있어도 자기 인용은 자기 법령(ORD_A)으로 풀려야 함: {why:?}");
+        assert_eq!(
+            pairs.len(),
+            1,
+            "동명 비문맥 법령이 있어도 자기 인용은 자기 법령(ORD_A)으로 풀려야 함: {why:?}"
+        );
         assert_eq!(pairs[0].law, Value::String("ORD_A".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("ORD_A".to_string()));
         assert_eq!(pairs[0].cert.rel, "narrower");

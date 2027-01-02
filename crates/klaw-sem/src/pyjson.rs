@@ -22,14 +22,22 @@ pub enum Style {
 struct StdFmt;
 
 impl Formatter for StdFmt {
-    fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
         if first {
             Ok(())
         } else {
             w.write_all(b", ")
         }
     }
-    fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
         if first {
             Ok(())
         } else {
@@ -107,8 +115,17 @@ mod tests {
     #[test]
     fn styles() {
         let v = json!({"a": [1, "가\n\u{1c}\"", {}], "b": [], "c": {"d": null, "e": true}});
-        assert_eq!(String::from_utf8(line(&v, Style::Orjson)).unwrap(), "{\"a\":[1,\"가\\n\\u001c\\\"\",{}],\"b\":[],\"c\":{\"d\":null,\"e\":true}}\n");
-        assert_eq!(std_string(&v), "{\"a\": [1, \"가\\n\\u001c\\\"\", {}], \"b\": [], \"c\": {\"d\": null, \"e\": true}}");
-        assert_eq!(String::from_utf8(indent1(&json!({"a": [1, 2], "b": {}, "c": []}))).unwrap(), "{\n \"a\": [\n  1,\n  2\n ],\n \"b\": {},\n \"c\": []\n}");
+        assert_eq!(
+            String::from_utf8(line(&v, Style::Orjson)).unwrap(),
+            "{\"a\":[1,\"가\\n\\u001c\\\"\",{}],\"b\":[],\"c\":{\"d\":null,\"e\":true}}\n"
+        );
+        assert_eq!(
+            std_string(&v),
+            "{\"a\": [1, \"가\\n\\u001c\\\"\", {}], \"b\": [], \"c\": {\"d\": null, \"e\": true}}"
+        );
+        assert_eq!(
+            String::from_utf8(indent1(&json!({"a": [1, 2], "b": {}, "c": []}))).unwrap(),
+            "{\n \"a\": [\n  1,\n  2\n ],\n \"b\": {},\n \"c\": []\n}"
+        );
     }
 }

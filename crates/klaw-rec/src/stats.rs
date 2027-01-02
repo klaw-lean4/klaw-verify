@@ -23,7 +23,9 @@ fn norm_key(v: &Value) -> Value {
                 return v.clone();
             }
             match n.as_f64() {
-                Some(f) if f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 => json!(f as i64),
+                Some(f) if f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 => {
+                    json!(f as i64)
+                }
                 _ => v.clone(),
             }
         }
@@ -65,7 +67,9 @@ pub fn def_flow(res: &[Value]) -> R<(i64, i64)> {
         };
         if truthy(r.get("ok")) && ir[0].get("mod").and_then(|v| v.as_str()) == Some("DEF") {
             if let Some(qt) = x.def_qt.captures(gs(r, "text")?) {
-                terms.entry(k).or_insert_with(|| norm(qt.get(1).unwrap().as_str()));
+                terms
+                    .entry(k)
+                    .or_insert_with(|| norm(qt.get(1).unwrap().as_str()));
             }
         }
     }
@@ -79,7 +83,12 @@ pub fn def_flow(res: &[Value]) -> R<(i64, i64)> {
     let ac = if pats.is_empty() {
         None
     } else {
-        Some(AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(&pats).map_err(|e| e.to_string())?)
+        Some(
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&pats)
+                .map_err(|e| e.to_string())?,
+        )
     };
     let mut uses: HashMap<usize, HashSet<String>> = HashMap::new();
     for (k, r) in res.iter().enumerate() {
@@ -192,7 +201,9 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
         level.add(json!([lv, key]));
         if ok {
             let m = match r.get("ir") {
-                Some(Value::Array(a)) if !a.is_empty() => a[0].get("mod").cloned().unwrap_or(json!("?")),
+                Some(Value::Array(a)) if !a.is_empty() => {
+                    a[0].get("mod").cloned().unwrap_or(json!("?"))
+                }
                 Some(Value::Array(_)) | Some(Value::Null) | None => json!("?"),
                 Some(v) => return Err(format!("ir is not a list: {v}")),
             };
@@ -204,7 +215,10 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
                 let ex = examples.entry("ambiguous".into()).or_default();
                 if ex.len() < 2 {
                     let readings: Vec<Value> = match req(r, "ir")? {
-                        Value::Array(a) => a.iter().map(|x| x.get("subj").cloned().unwrap_or(Value::Null)).collect(),
+                        Value::Array(a) => a
+                            .iter()
+                            .map(|x| x.get("subj").cloned().unwrap_or(Value::Null))
+                            .collect(),
                         _ => return Err("ir is not a list".into()),
                     };
                     ex.push(json!({"law": name, "art": ksem_label(r)?, "text": prefix(as_s(req(r, "text")?)?, 200),
@@ -223,7 +237,11 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
             }
             let ex = examples.entry(key_str(&reason)).or_default();
             if ex.len() < 2 {
-                let at_v = if truthy(r.get("at")) { r.get("at").cloned().unwrap() } else { r.get("tail").cloned().unwrap_or(Value::Null) };
+                let at_v = if truthy(r.get("at")) {
+                    r.get("at").cloned().unwrap()
+                } else {
+                    r.get("tail").cloned().unwrap_or(Value::Null)
+                };
                 ex.push(json!({"law": name, "art": ksem_label(r)?, "text": prefix(as_s(req(r, "text")?)?, 200), "at": at_v}));
             }
         }
@@ -242,7 +260,15 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
     o.insert("unused_defs".into(), json!(unused));
     o.insert("use_before_def".into(), json!(early));
     o.insert("qty_drop".into(), json!(qty_drop));
-    o.insert("local_reserve".into(), Value::Object(local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
+    o.insert(
+        "local_reserve".into(),
+        Value::Object(
+            local_reserve
+                .iter()
+                .map(|(k, &v)| (k.clone(), json!(v)))
+                .collect(),
+        ),
+    );
     // 만료 표지가 붙은 레코드(규범·수치·정의·기한·법률유보). klaw-sem `shard_lines` 의 만료 집계와 같은 이름을 쓴다.
     let mut expired = Counter::default();
     let count = |rows: &[Value]| rows.iter().filter(|x| flag_on(x.get("expired"))).count() as i64;
@@ -256,7 +282,15 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, recs: &Records) -> R<Value> {
         expired.add_n(json!(k), n);
     }
     o.insert("expired".into(), expired.to_json());
-    o.insert("examples".into(), Value::Object(examples.into_iter().map(|(k, v)| (k, Value::Array(v))).collect()));
+    o.insert(
+        "examples".into(),
+        Value::Object(
+            examples
+                .into_iter()
+                .map(|(k, v)| (k, Value::Array(v)))
+                .collect(),
+        ),
+    );
     Ok(Value::Object(o))
 }
 
@@ -271,7 +305,9 @@ mod tests {
 
     fn recs() -> Records {
         Records {
-            norms: vec![json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
+            norms: vec![
+                json!({"fam": "f", "subj": "s", "act": "a", "expired": [[1000, 0, 0, [2020, 1, 1], true]]}),
+            ],
             qtys: vec![json!({"fam": "f", "subj": "s", "act": "a", "kind": "day"})],
             defs: vec![],
             typing: vec![json!({"expired": [[1000, 0, 0, [2020, 1, 1], true]]})],
@@ -330,8 +366,19 @@ mod tests {
         // 예전에는 늘 빈 배열이라 만료 조항이 통계에 나타나지 않았다
         let st = stats(&law(), &[row(json!(1))], 1, &recs()).unwrap();
         assert_eq!(st["expired"], json!([["norm", 1], ["typing", 1]]));
-        let none = Records { norms: vec![], qtys: vec![], defs: vec![], typing: vec![], dls: vec![], qty_dropped: 0, local_reserve: indexmap::IndexMap::new() };
-        assert_eq!(stats(&law(), &[row(json!(1))], 1, &none).unwrap()["expired"], json!([]));
+        let none = Records {
+            norms: vec![],
+            qtys: vec![],
+            defs: vec![],
+            typing: vec![],
+            dls: vec![],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        };
+        assert_eq!(
+            stats(&law(), &[row(json!(1))], 1, &none).unwrap()["expired"],
+            json!([])
+        );
     }
 
     #[test]
@@ -353,9 +400,18 @@ mod tests {
             "tail": "하더라도", "text": "전문 본문 문장이다."
         });
         let st = stats(&law(), &[amb, fail, amb_reason, fail_full], 4, &recs()).unwrap();
-        assert_eq!(st["examples"]["ambiguous"][0]["art"], json!("판시사항 문단 2"));
+        assert_eq!(
+            st["examples"]["ambiguous"][0]["art"],
+            json!("판시사항 문단 2")
+        );
         assert_eq!(st["examples"]["ambiguous"][1]["art"], json!("이유 문단 1"));
-        assert_eq!(st["examples"]["unknownPredicate"][0]["art"], json!("별표 1의2 문단 3"));
-        assert_eq!(st["examples"]["unknownPredicate"][1]["art"], json!("전문 2"));
+        assert_eq!(
+            st["examples"]["unknownPredicate"][0]["art"],
+            json!("별표 1의2 문단 3")
+        );
+        assert_eq!(
+            st["examples"]["unknownPredicate"][1]["art"],
+            json!("전문 2")
+        );
     }
 }

@@ -5,7 +5,7 @@
 
 use klaw_num::frac::Frac;
 use klaw_num::json::J;
-use klaw_num::karith::{self, E, Tok};
+use klaw_num::karith::{self, Tok, E};
 use klaw_num::kcap::{self, CapsCache};
 use klaw_num::kfine;
 use klaw_num::laws::{Annex, Article, Law};
@@ -48,7 +48,11 @@ fn run(args: &[&str], stdin: &str) -> Out {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+    c.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let o = c.wait_with_output().unwrap();
     Out {
         code: o.status.code(),
@@ -71,7 +75,10 @@ fn issue754_read_laws_reports_err_wrapper() {
     });
     let line = json!({"file": "broken.xml", "law": law, "err": "XML 파싱 실패"});
     write(&d.join("laws.jsonl"), &format!("{}\n", line));
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
     assert!(
         o.stdout.trim().is_empty(),
         "err 가 채워진 줄의 법령으로 과태료를 냄: {}",
@@ -92,8 +99,16 @@ fn issue754_read_laws_does_not_mistake_law_dict_for_wrapper() {
         &d.join("laws.jsonl"),
         "{\"id\": \"L754\", \"name\": \"시험법\", \"law\": \"별개 낱말\", \"kind\": \"법률\", \"context\": false, \"articles\": [], \"annexes\": []}\n",
     );
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-    assert_eq!(o.code, Some(0), "법령 dict 를 래퍼로 오인해 멈춤: {:?}", o.stderr);
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
+    assert_eq!(
+        o.code,
+        Some(0),
+        "법령 dict 를 래퍼로 오인해 멈춤: {:?}",
+        o.stderr
+    );
 }
 
 /// 1.1 법령 dict 자신이 `file` 키를 가져도(원문 파일 이름) 래퍼로 오인하지 않는다.
@@ -113,11 +128,23 @@ fn issue754_read_laws_keeps_law_dict_with_file_key() {
     write(&d.join("laws.jsonl"), &format!("{}\n", lines.join("\n")));
     let out = d.join("out");
     let o = run(
-        &["caps", "--laws", d.join("laws.jsonl").to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            d.join("laws.jsonl").to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
     assert_eq!(o.code, Some(0), "{:?}", o.stderr);
-    assert!(o.stdout.contains("\"pairs\": 1"), "file 키 때문에 법령을 통째로 건너뜀: {} / {:?}", o.stdout, o.stderr);
+    assert!(
+        o.stdout.contains("\"pairs\": 1"),
+        "file 키 때문에 법령을 통째로 건너뜀: {} / {:?}",
+        o.stdout,
+        o.stderr
+    );
 }
 
 /// 1.2 배열·문자열이 아닌 값은 빈 목록·빈 문자열로 조용히 바꾸지 않는다.
@@ -182,16 +209,24 @@ fn issue754_read_laws_rejects_duplicate_ids() {
     }))
     .record_id()
     .0;
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
     assert_ne!(o.code, Some(0), "같은 id 의 법령 두 벌이 그대로 나감");
-    assert!(o.stderr.contains("중복"), "중복 id 를 알리지 않음: {:?}", o.stderr);
+    assert!(
+        o.stderr.contains("중복"),
+        "중복 id 를 알리지 않음: {:?}",
+        o.stderr
+    );
     assert!(
         o.stderr.contains(&format!("record_id={expected_rid}")),
         "중복 id 진단에 정확한 record_id 가 빠짐: {:?}",
         o.stderr
     );
     assert!(
-        o.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        o.stderr
+            .contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
         "중복 id 진단에 선행 줄의 record_id 가 빠짐: {:?}",
         o.stderr
     );
@@ -218,18 +253,21 @@ fn issue754_read_laws_rejects_duplicate_ids() {
     let o2 = run(&["fines", "--laws", hist_path.to_str().unwrap()], "");
     assert_ne!(o2.code, Some(0));
     assert!(
-        o2.stderr.contains(&format!("record_id={expected_hist_rid}")),
+        o2.stderr
+            .contains(&format!("record_id={expected_hist_rid}")),
         "연혁 중복 줄의 record_id 진단 불일치: {:?}",
         o2.stderr
     );
     // 이질 중복(현행 vs 연혁)에서 양쪽 참조를 한 줄에서 비교할 수 있도록 선행 줄의 record_id 도 찍는다.
     assert!(
-        o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
+        o2.stderr
+            .contains(&format!("앞선 1번째 줄 record_id={expected_rid}")),
         "연혁 중복 진단에 선행 줄(현행본)의 record_id 가 빠짐: {:?}",
         o2.stderr
     );
     assert!(
-        !o2.stderr.contains(&format!("앞선 1번째 줄 record_id={expected_hist_rid}")),
+        !o2.stderr
+            .contains(&format!("앞선 1번째 줄 record_id={expected_hist_rid}")),
         "연혁 중복 진단의 선행 줄 record_id 가 중복 줄의 값으로 잘못 찍힘: {:?}",
         o2.stderr
     );
@@ -240,11 +278,25 @@ fn issue754_read_laws_rejects_duplicate_ids() {
 /// 2.1 깨진 쉼표·빈 머리 표기는 0 이 아니라 오류다.
 #[test]
 fn issue754_krw_rejects_broken_notation() {
-    for s in ["", " ", ",", ",만", "1,2,3", ",,", "12,34만", ",000만", "1,000,00만", "1,"] {
+    for s in [
+        "",
+        " ",
+        ",",
+        ",만",
+        "1,2,3",
+        ",,",
+        "12,34만",
+        ",000만",
+        "1,000,00만",
+        "1,",
+    ] {
         assert!(karith::krw(s).is_err(), "깨진 금액 표기가 통과함: {s:?}");
     }
     for s in ["1십2십", "십십", "1천1천", "1백1천"] {
-        assert!(karith::krw(s).is_err(), "자리 순서가 깨진 금액이 통과함: {s:?}");
+        assert!(
+            karith::krw(s).is_err(),
+            "자리 순서가 깨진 금액이 통과함: {s:?}"
+        );
     }
     assert_eq!(karith::krw("1천2백3십4").unwrap(), bi(1234));
     assert_eq!(karith::krw("1,234").unwrap(), bi(1234));
@@ -255,8 +307,14 @@ fn issue754_krw_rejects_broken_notation() {
     assert_eq!(karith::krw("1,000만").unwrap(), bi(10_000_000));
     assert_eq!(karith::krw("1억 2,000만").unwrap(), bi(120_000_000));
     assert_eq!(kfine::won("1,000만"), bi(10_000_000));
-    assert_eq!(kfine::amounts("1,000만원 이하의 과태료를 부과한다.")[0].0, bi(10_000_000));
-    assert_eq!(kfine::amounts("1억 2,000만원 이하의 과태료를 부과한다.")[0].0, bi(120_000_000));
+    assert_eq!(
+        kfine::amounts("1,000만원 이하의 과태료를 부과한다.")[0].0,
+        bi(10_000_000)
+    );
+    assert_eq!(
+        kfine::amounts("1억 2,000만원 이하의 과태료를 부과한다.")[0].0,
+        bi(120_000_000)
+    );
 }
 
 /// 2.1 유니코드 10진 숫자(전각)는 그대로 읽는다(회귀 방지).
@@ -270,13 +328,22 @@ fn issue754_krw_keeps_unicode_digits() {
 /// 2.2 읽지 못한 글자·겹친 단위가 있는 금액은 숫자 조각을 골라 더하지 않는다.
 #[test]
 fn issue754_amounts_do_not_sum_digit_fragments() {
-    assert!(kfine::amounts("abc원").is_empty(), "읽지 못한 글자만 있는 금액");
     assert!(
-        !kfine::amounts("1abc2원").iter().any(|(v, _, _)| *v == bi(3)),
+        kfine::amounts("abc원").is_empty(),
+        "읽지 못한 글자만 있는 금액"
+    );
+    assert!(
+        !kfine::amounts("1abc2원")
+            .iter()
+            .any(|(v, _, _)| *v == bi(3)),
         "읽지 못한 글자 사이의 숫자를 더함: {:?}",
         kfine::amounts("1abc2원")
     );
-    assert!(kfine::amounts("1억2억원").is_empty(), "겹친 단위 금액: {:?}", kfine::amounts("1억2억원"));
+    assert!(
+        kfine::amounts("1억2억원").is_empty(),
+        "겹친 단위 금액: {:?}",
+        kfine::amounts("1억2억원")
+    );
     assert_eq!(kfine::amounts("1억2천만원").len(), 1);
     assert_eq!(kfine::won("1억2천만"), bi(120_000_000));
     assert_eq!(kfine::won("만"), bi(10_000));
@@ -285,7 +352,11 @@ fn issue754_amounts_do_not_sum_digit_fragments() {
 /// 2.3 부호 있는 금액은 +로 뒤집지 않는다.
 #[test]
 fn issue754_amounts_skip_negative_signs() {
-    for t in ["-100원을 감액한다", "−100원을 감액한다", "－100원을 감액한다"] {
+    for t in [
+        "-100원을 감액한다",
+        "−100원을 감액한다",
+        "－100원을 감액한다",
+    ] {
         assert!(kfine::amounts(t).is_empty(), "음수 금액을 양수로 냄: {t}");
     }
     assert_eq!(kfine::amounts("+100원")[0].0, bi(100));
@@ -298,7 +369,11 @@ fn issue754_zero_caps_are_not_caps() {
     assert!(kfine::fine_caps("0원 이하의 과태료를 부과한다.").is_empty());
     assert!(kfine::fine_caps("0원의 과태료를 부과한다.").is_empty());
     let t = "│ 순번 │ 위반행위 │ 과태료 │\n│ 1 │ 신고 미이행 │ 0원 │\n";
-    assert!(kfine::table_fines(t).is_empty(), "0 금액을 표에서 냄: {:?}", kfine::table_fines(t));
+    assert!(
+        kfine::table_fines(t).is_empty(),
+        "0 금액을 표에서 냄: {:?}",
+        kfine::table_fines(t)
+    );
 }
 
 // ---------------------------------------------------------------- 3. 식 참조
@@ -339,9 +414,16 @@ fn issue754_tokens_keep_inline_ref() {
     assert_eq!(why, None);
     assert_eq!(
         e,
-        Some(E::Bin("add", Box::new(E::Var("총액".into())), Box::new(E::Num(bi(1), bi(1), ""))))
+        Some(E::Bin(
+            "add",
+            Box::new(E::Var("총액".into())),
+            Box::new(E::Num(bi(1), bi(1), ""))
+        ))
     );
-    assert!(matches!(karith::tokens("(⟦E0⟧)+1").as_deref(), Some([Tok::Lp(_), Tok::Ref(_), ..])));
+    assert!(matches!(
+        karith::tokens("(⟦E0⟧)+1").as_deref(),
+        Some([Tok::Lp(_), Tok::Ref(_), ..])
+    ));
 }
 
 /// 3.3 범례는 식 앞에 선 범위에서만 붙는다.
@@ -363,7 +445,12 @@ fn issue754_formulas_legend_is_not_retroactive() {
                 │ 비율 = A ÷ B               │\n\
                 └────────────────────────────┘\n";
     let fs = karith::formulas(box2);
-    assert_eq!(fs[0].legend.len(), 1, "식 앞 범례가 붙지 않음: {:?}", fs[0].legend);
+    assert_eq!(
+        fs[0].legend.len(),
+        1,
+        "식 앞 범례가 붙지 않음: {:?}",
+        fs[0].legend
+    );
 }
 
 /// 3.3 칸이 갈린 상자(표)·닫히지 않은 상자는 이유를 남긴다.
@@ -428,14 +515,23 @@ fn fine_law(name: &str, kind: &str, articles: Vec<Article>) -> Law {
 fn issue754_criminal_words_do_not_drop_whole_sentence() {
     let s = "1천만원 이하의 벌금 또는 500만원 이하의 과태료를 부과한다.";
     let got = kfine::sentence_fines(s);
-    assert!(got.contains(&bi(5_000_000)), "과태료 금액이 사라짐: {got:?}");
-    assert!(!got.contains(&bi(10_000_000)), "벌금 금액을 과태료로 씀: {got:?}");
+    assert!(
+        got.contains(&bi(5_000_000)),
+        "과태료 금액이 사라짐: {got:?}"
+    );
+    assert!(
+        !got.contains(&bi(10_000_000)),
+        "벌금 금액을 과태료로 씀: {got:?}"
+    );
     let got = kfine::local_fines(s, "과태료");
     assert!(
         got.iter().any(|(v, _)| *v == bi(5_000_000)),
         "지방 조례 문장에서 과태료 금액이 사라짐: {got:?}"
     );
-    assert!(!got.iter().any(|(v, _)| *v == bi(10_000_000)), "벌금 금액을 과태료로 씀: {got:?}");
+    assert!(
+        !got.iter().any(|(v, _)| *v == bi(10_000_000)),
+        "벌금 금액을 과태료로 씀: {got:?}"
+    );
     // 벌금에 붙은 금액은 여전히 과태료가 아니다.
     let got = kfine::sentence_fines("500만원 이하의 벌금에 처한다.");
     assert!(got.is_empty(), "{got:?}");
@@ -467,13 +563,17 @@ fn annex_pair_laws() -> Vec<Law> {
             Article {
                 code: 3000,
                 title: "부과기준".into(),
-                text: Some("제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into()),
+                text: Some(
+                    "제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into(),
+                ),
                 ..Default::default()
             },
             Article {
                 code: 4000,
                 title: "부과기준".into(),
-                text: Some("제4조(부과기준) 법 제20조에 따른 과태료의 부과기준은 별표 1과 같다.".into()),
+                text: Some(
+                    "제4조(부과기준) 법 제20조에 따른 과태료의 부과기준은 별표 1과 같다.".into(),
+                ),
                 ..Default::default()
             },
         ],
@@ -493,13 +593,23 @@ fn issue754_annex_context_is_not_merged_across_citations() {
     let laws = annex_pair_laws();
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
     assert_eq!(recs.len(), 2, "{recs:?}");
     for r in &recs {
-        assert_eq!(r["ambiguous"], json!(true), "상한이 섞였는데 표시가 없음: {r}");
-        let reasons: Vec<String> =
-            r["amb_reason"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
+        assert_eq!(
+            r["ambiguous"],
+            json!(true),
+            "상한이 섞였는데 표시가 없음: {r}"
+        );
+        let reasons: Vec<String> = r["amb_reason"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
         assert!(
             reasons.iter().any(|x| x == "annex-caps-differ"),
             "상한이 갈렸다는 이유가 없음: {reasons:?}"
@@ -539,9 +649,15 @@ fn issue754_uncited_annex_rows_with_own_citation_are_processed() {
     let laws = [parent, dec];
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
-    assert_eq!(recs.len(), 1, "본문에서 인용되지 않은 별표를 통째로 건너뜀: {recs:?}");
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
+    assert_eq!(
+        recs.len(),
+        1,
+        "본문에서 인용되지 않은 별표를 통째로 건너뜀: {recs:?}"
+    );
     assert_eq!(recs[0]["cap"], json!(1_000_000));
 }
 
@@ -564,7 +680,9 @@ fn issue754_duplicate_annex_numbers_are_distinguished() {
         vec![Article {
             code: 3000,
             title: "부과기준".into(),
-            text: Some("제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into()),
+            text: Some(
+                "제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into(),
+            ),
             ..Default::default()
         }],
     );
@@ -585,13 +703,26 @@ fn issue754_duplicate_annex_numbers_are_distinguished() {
     let laws = [parent, dec];
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
-    assert_eq!(recs.len(), 2, "같은 번호의 별표 둘을 한 맥락으로 접음: {recs:?}");
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
+    assert_eq!(
+        recs.len(),
+        2,
+        "같은 번호의 별표 둘을 한 맥락으로 접음: {recs:?}"
+    );
     for r in &recs {
-        let reasons: Vec<String> =
-            r["amb_reason"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
-        assert!(reasons.iter().any(|x| x == "annex-duplicate-number"), "{reasons:?}");
+        let reasons: Vec<String> = r["amb_reason"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            reasons.iter().any(|x| x == "annex-duplicate-number"),
+            "{reasons:?}"
+        );
     }
 }
 
@@ -651,7 +782,11 @@ fn issue754_reversed_article_range_is_flagged() {
 /// 5.1 조·별표 갈래 인코딩도 0~999 로 묶어 위치가 겹치지 않는다.
 #[test]
 fn issue754_article_branch_encoding_does_not_collide() {
-    assert_ne!(kcap::loc("제1조의1000"), kcap::loc("제2조"), "제1조의1000 이 제2조와 같은 코드");
+    assert_ne!(
+        kcap::loc("제1조의1000"),
+        kcap::loc("제2조"),
+        "제1조의1000 이 제2조와 같은 코드"
+    );
     assert_ne!(kcap::loc("제1조의1000").0, 2000);
     assert_eq!(kcap::loc("제1조의2").0, 1002);
     let xs = kfine::parent_cites_ex("별표 1의1000에 따른 과태료", &[1000, 2000]);
@@ -664,7 +799,8 @@ fn issue754_article_branch_encoding_does_not_collide() {
 /// 5.2 `법 제5조 및 제2항` 처럼 첫 항이 없는 연쇄도 뒤 항을 버리지 않는다.
 #[test]
 fn issue754_definition_chain_keeps_para_without_first_para() {
-    let defs = kcap::definitions("법 제5조 및 제2항에서 “대통령령으로 정하는 금액”이란 500만원을 말한다.");
+    let defs =
+        kcap::definitions("법 제5조 및 제2항에서 “대통령령으로 정하는 금액”이란 500만원을 말한다.");
     assert!(
         defs.iter().any(|d| d.1 == Some((5000, 2, 0))),
         "첫 항이 없는 연쇄에서 뒤 항을 버림: {defs:?}"
@@ -679,7 +815,12 @@ fn issue754_same_article_ref_keeps_item() {
          같은 조에서 “대통령령으로 정하는 비율”이란 100분의 5를 말한다.",
     );
     assert_eq!(defs.len(), 2, "{defs:?}");
-    assert_eq!(defs[1].1, Some((2000, 1, 3000)), "같은 조 참조가 호를 0으로 떨어뜨림: {:?}", defs[1].1);
+    assert_eq!(
+        defs[1].1,
+        Some((2000, 1, 3000)),
+        "같은 조 참조가 호를 0으로 떨어뜨림: {:?}",
+        defs[1].1
+    );
 }
 
 /// 5.4 빈 이름으로는 대통령령 위임 문구를 한도로 잡지 않는다.
@@ -722,7 +863,12 @@ fn issue754_caps_named_does_not_double_count() {
     );
     let laws = [parent, dec];
     let (pairs, why) = kcap::scan(&laws, 1).unwrap();
-    assert_eq!(pairs.len(), 1, "같은 한도를 두 번 세어 짝을 잃음: pairs={} why={why:?}", pairs.len());
+    assert_eq!(
+        pairs.len(),
+        1,
+        "같은 한도를 두 번 세어 짝을 잃음: pairs={} why={why:?}",
+        pairs.len()
+    );
     assert!(!pairs[0].ok, "40% > 30% 는 위반이어야 함");
 }
 
@@ -759,15 +905,28 @@ fn issue754_frac_float_edges() {
     );
     // 지수가 float 범위 안이어도 가수와의 곱이 넘치는 구간(#754 재리뷰 차단 1건).
     let edge = Frac::new(num_traits::pow(bi(2), 1024usize), bi(1));
-    assert_eq!(edge.to_f64(), f64::INFINITY, "넘치는 비율이 패닉하거나 유한값이 됨");
+    assert_eq!(
+        edge.to_f64(),
+        f64::INFINITY,
+        "넘치는 비율이 패닉하거나 유한값이 됨"
+    );
     let edge_neg = Frac::new(-num_traits::pow(bi(2), 1024usize), bi(1));
-    assert_eq!(edge_neg.to_f64(), f64::NEG_INFINITY, "음의 넘치는 비율이 패닉하거나 유한값이 됨");
-    assert!(Frac::new(num_traits::pow(bi(2), 1023usize), bi(1)).to_f64().is_finite());
+    assert_eq!(
+        edge_neg.to_f64(),
+        f64::NEG_INFINITY,
+        "음의 넘치는 비율이 패닉하거나 유한값이 됨"
+    );
+    assert!(Frac::new(num_traits::pow(bi(2), 1023usize), bi(1))
+        .to_f64()
+        .is_finite());
     let r = catch_unwind(AssertUnwindSafe(|| Frac::from_f64(f64::INFINITY)));
     assert!(r.is_err(), "무한대가 거대한 유한 분수로 바뀜");
     let r = catch_unwind(AssertUnwindSafe(|| Frac::from_f64(f64::NAN)));
     assert!(r.is_err(), "NaN 이 분수로 바뀜");
-    assert!(Frac::parse("1e10000000").is_none(), "거대한 지수를 크기 제한 없이 만듦");
+    assert!(
+        Frac::parse("1e10000000").is_none(),
+        "거대한 지수를 크기 제한 없이 만듦"
+    );
 }
 
 // ---------------------------------------------------------------- 6. 실행 경계
@@ -780,15 +939,33 @@ fn issue754_cli_rejects_bad_options() {
     let laws = d.join("laws.jsonl").to_str().unwrap().to_string();
     let out = d.join("out").to_str().unwrap().to_string();
     for (args, what) in [
-        (vec!["fines", "--laws", &laws, "--out", &out], "fines 에 --out"),
+        (
+            vec!["fines", "--laws", &laws, "--out", &out],
+            "fines 에 --out",
+        ),
         (vec!["call", "--laws", &laws], "call 에 --laws"),
-        (vec!["caps", "--laws", "--no-lean", "--out", &out], "값 자리의 다음 옵션"),
+        (
+            vec!["caps", "--laws", "--no-lean", "--out", &out],
+            "값 자리의 다음 옵션",
+        ),
         (vec!["fines", "--laws", &laws, "--laws", &laws], "중복 옵션"),
-        (vec!["caps", "--laws", &laws, "--out", &out, "--jobs", "2000"], "거대한 --jobs"),
-        (vec!["fines", "--laws", &laws, "--no-lean"], "fines 에 --no-lean"),
+        (
+            vec!["caps", "--laws", &laws, "--out", &out, "--jobs", "2000"],
+            "거대한 --jobs",
+        ),
+        (
+            vec!["fines", "--laws", &laws, "--no-lean"],
+            "fines 에 --no-lean",
+        ),
     ] {
         let o = run(&args, "");
-        assert_eq!(o.code, Some(2), "{what} 을(를) 받아들임 (code={:?}, stderr={:?})", o.code, o.stderr);
+        assert_eq!(
+            o.code,
+            Some(2),
+            "{what} 을(를) 받아들임 (code={:?}, stderr={:?})",
+            o.code,
+            o.stderr
+        );
     }
 }
 
@@ -805,7 +982,11 @@ fn issue754_call_survives_bad_lines() {
     assert!(lines[1].starts_with("{\"err\""), "실수 인자: {}", lines[1]);
     assert!(lines[2].starts_with("{\"err\""), "깨진 JSON: {}", lines[2]);
     assert_eq!(lines[3], "{\"ok\": 10000}");
-    assert!(lines[4].starts_with("{\"err\""), "배열 아닌 args: {}", lines[4]);
+    assert!(
+        lines[4].starts_with("{\"err\""),
+        "배열 아닌 args: {}",
+        lines[4]
+    );
 }
 
 /// 6.3 `caps` 는 Lean 을 먼저 쓰고, 실패하면 caps.jsonl 을 남기지 않는다.
@@ -817,9 +998,21 @@ fn issue754_caps_writes_lean_before_caps_jsonl() {
     std::fs::create_dir_all(out.join("lean")).unwrap();
     // lean/KLawC 자리에 파일을 두어 Lean 쓰기가 실패하게 한다.
     write(&out.join("lean").join("KLawC"), "not a dir");
-    let o = run(&["caps", "--laws", d.join("laws.jsonl").to_str().unwrap(), "--out", out.to_str().unwrap()], "");
+    let o = run(
+        &[
+            "caps",
+            "--laws",
+            d.join("laws.jsonl").to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        "",
+    );
     assert_ne!(o.code, Some(0), "Lean 쓰기 실패를 성공으로 보고함");
-    assert!(!out.join("caps.jsonl").exists(), "Lean 쓰기에 실패했는데 caps.jsonl 만 새로 남음");
+    assert!(
+        !out.join("caps.jsonl").exists(),
+        "Lean 쓰기에 실패했는데 caps.jsonl 만 새로 남음"
+    );
 }
 
 /// 6.3 `--no-lean` 이어도 낡은 Caps.lean 을 새 결과와 함께 남기지 않는다.
@@ -832,11 +1025,21 @@ fn issue754_caps_removes_stale_lean_with_no_lean() {
     std::fs::create_dir_all(&lean).unwrap();
     write(&lean.join("Caps.lean"), "낡은 한도\n");
     let o = run(
-        &["caps", "--laws", d.join("laws.jsonl").to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            d.join("laws.jsonl").to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
     assert_eq!(o.code, Some(0), "{:?}", o.stderr);
-    assert!(!lean.join("Caps.lean").exists(), "낡은 Caps.lean 이 새 결과와 함께 남음");
+    assert!(
+        !lean.join("Caps.lean").exists(),
+        "낡은 Caps.lean 이 새 결과와 함께 남음"
+    );
 }
 
 /// 6.4 `write_if_changed` 는 고정 이름 임시 파일의 미리 심은 링크를 따라가지 않는다.
@@ -849,7 +1052,11 @@ fn issue754_write_if_changed_does_not_follow_planted_symlink() {
     // 예전 구현이 쓰는 고정 이름 임시 파일 자리에 링크를 심는다.
     let _ = std::os::unix::fs::symlink(&victim, d.join("Caps.lean.tmp"));
     kcap::write_if_changed(&target, "새 내용\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "원본\n", "심은 링크를 따라 씀");
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "원본\n",
+        "심은 링크를 따라 씀"
+    );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "새 내용\n");
 }
 
@@ -876,16 +1083,32 @@ fn issue754_caps_jsonl_write_does_not_follow_planted_symlink() {
     write(&victim, "원본\n");
     std::os::unix::fs::symlink(&victim, out.join("caps.jsonl")).unwrap();
     let o = run(
-        &["caps", "--laws", d.join("laws.jsonl").to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            d.join("laws.jsonl").to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
     assert_eq!(o.code, Some(0), "{:?}", o.stderr);
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "원본\n", "심은 링크를 따라 씀");
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "원본\n",
+        "심은 링크를 따라 씀"
+    );
     assert!(
-        !std::fs::symlink_metadata(out.join("caps.jsonl")).unwrap().file_type().is_symlink(),
+        !std::fs::symlink_metadata(out.join("caps.jsonl"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
         "caps.jsonl 이 링크로 남음"
     );
-    assert!(!std::fs::read_to_string(out.join("caps.jsonl")).unwrap().is_empty());
+    assert!(!std::fs::read_to_string(out.join("caps.jsonl"))
+        .unwrap()
+        .is_empty());
 }
 
 /// 6.3 시험용: 짝이 하나 나오는 최소 법령 묶음

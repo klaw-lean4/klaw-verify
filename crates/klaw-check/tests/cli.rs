@@ -60,7 +60,6 @@ fn find_or_build_bin(pkg_and_bin: &str) -> PathBuf {
     panic!("binary {pkg_and_bin} not found even after build fallback");
 }
 
-
 /// 기준 법령 한 벌: 제1조·제2조.
 const LAW: &str = concat!(
     r#"{"id":"L1","name":"가시험법","effective":"20260101","articles":["#,
@@ -242,10 +241,7 @@ fn refs_out_and_ok_out_must_differ() {
 #[test]
 fn failure_mid_run_keeps_previous_outputs_and_stats() {
     let c = Case::new("stale_outputs");
-    let refs = c.write(
-        "refs.jsonl",
-        &format!("{REF}{REF}not json\n"),
-    );
+    let refs = c.write("refs.jsonl", &format!("{REF}{REF}not json\n"));
     let laws = c.write("laws.jsonl", LAW);
     let deleg = c.write("deleg.jsonl", DELEG);
     let jidx = c.write("jidx.txt", "");
@@ -440,7 +436,11 @@ fn detc_directory_of_fieldless_xml_is_an_error() {
     arg(&mut args, "--snapshot", "20260101");
     let o = c.run(&args);
     assert_eq!(code(&o), 2, "{}", stderr(&o));
-    assert!(stderr(&o).contains("읽은 헌재결정례가 0건"), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("읽은 헌재결정례가 0건"),
+        "{}",
+        stderr(&o)
+    );
 
     // 대조 양성: 주문 있는 결정례가 하나라도 있으면 성공하고 나머지는 unreadable 로 남는다.
     std::fs::write(d.join("ok.xml"), DETC_OK).unwrap();
@@ -689,7 +689,10 @@ fn plain_line_with_law_key_needs_explicit_flag() {
 #[test]
 fn wrapped_line_with_empty_err_and_null_law_is_an_error() {
     let c = Case::new("wrapped_empty");
-    let laws = c.write("w.jsonl", "{\"file\":\"a.xml\",\"err\":\"   \",\"law\":null}\n");
+    let laws = c.write(
+        "w.jsonl",
+        "{\"file\":\"a.xml\",\"err\":\"   \",\"law\":null}\n",
+    );
     let empty = c.write("empty.jsonl", "");
     let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
     let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
@@ -717,7 +720,10 @@ fn falsy_nonstring_err_is_not_a_law_error() {
     let empty = c.write("empty.jsonl", "");
     let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
     let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
-    let mut args = with_stats(vec!["--laws".to_string(), laws, "--laws-wrapped".into()], &c);
+    let mut args = with_stats(
+        vec!["--laws".to_string(), laws, "--laws-wrapped".into()],
+        &c,
+    );
     arg(&mut args, "--refs", &refs_neutral);
     arg(&mut args, "--deleg", &deleg_neutral);
     arg(&mut args, "--junyong-idx", &empty);
@@ -729,7 +735,10 @@ fn falsy_nonstring_err_is_not_a_law_error() {
 #[test]
 fn law_without_articles_is_an_error() {
     let c = Case::new("no_articles");
-    let laws = c.write("l.jsonl", "{\"id\":\"L1\",\"name\":\"가시험법\",\"artikles\":[]}\n");
+    let laws = c.write(
+        "l.jsonl",
+        "{\"id\":\"L1\",\"name\":\"가시험법\",\"artikles\":[]}\n",
+    );
     let empty = c.write("empty.jsonl", "");
     let refs_neutral = c.write("refs_neutral.jsonl", REF_EXTERNAL);
     let deleg_neutral = c.write("deleg_neutral.jsonl", DELEG);
@@ -757,7 +766,11 @@ fn duplicate_law_id_is_reported() {
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stats(&c).contains("\"laws_duplicate_ids\": 1"), "{}", stats(&c));
+    assert!(
+        stats(&c).contains("\"laws_duplicate_ids\": 1"),
+        "{}",
+        stats(&c)
+    );
     assert!(stderr(&o).contains("중복"), "{}", stderr(&o));
 }
 
@@ -929,7 +942,12 @@ fn addendum_date_array_is_an_error_not_a_panic() {
     arg(&mut args, "--junyong-idx", &empty);
     arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
     let o = c.run(&args);
-    assert_eq!(code(&o), 2, "패닉(101)이 아니라 명시 오류여야 한다: {}", stderr(&o));
+    assert_eq!(
+        code(&o),
+        2,
+        "패닉(101)이 아니라 명시 오류여야 한다: {}",
+        stderr(&o)
+    );
     assert!(!stderr(&o).contains("panicked"), "{}", stderr(&o));
 }
 
@@ -1735,15 +1753,27 @@ fn issue_846_duplicate_deleg_annex_faults_are_deduped_and_check_faults_include_d
     let o = c.run(&args);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let faults = c.read("faults.jsonl");
-    let deleg_n = faults.lines().filter(|l| l.contains("delegationUnreceived")).count();
-    let annex_n = faults.lines().filter(|l| l.contains("danglingAnnex")).count();
-    let detc_n = faults.lines().filter(|l| l.contains("unconstitutional")).count();
+    let deleg_n = faults
+        .lines()
+        .filter(|l| l.contains("delegationUnreceived"))
+        .count();
+    let annex_n = faults
+        .lines()
+        .filter(|l| l.contains("danglingAnnex"))
+        .count();
+    let detc_n = faults
+        .lines()
+        .filter(|l| l.contains("unconstitutional"))
+        .count();
     assert_eq!(deleg_n, 1, "중복 위임 행은 결함 1건으로 접힌다: {faults}");
     assert_eq!(annex_n, 1, "중복 별표 인용은 결함 1건으로 접힌다: {faults}");
     assert_eq!(detc_n, 1, "{faults}");
     let st = stats(&c);
     // 결함 줄: 위임 1(중복 접음) + 별표 1(중복 접음) + detc 1 + 인용 fault 1
-    assert!(st.contains("\"check_faults\": 4"), "check_faults 는 detc 결함까지 센 결함 파일 줄 수여야 함: {st}");
+    assert!(
+        st.contains("\"check_faults\": 4"),
+        "check_faults 는 detc 결함까지 센 결함 파일 줄 수여야 함: {st}"
+    );
     assert!(st.contains("\"detc_faults\": 1"), "{st}");
     assert!(st.contains("\"refs_ok\": 3"), "{st}");
     assert!(st.contains("\"refs_ambig\": 1"), "{st}");
@@ -1948,7 +1978,11 @@ fn m2s3_prec_cli_positive_negative_boundaries_and_incremental_cache_zero_diff() 
         "--prec".into(),
         pdir.clone(),
         "--faults-out".into(),
-        Path::new(&pdir).join("out.jsonl").to_str().unwrap().to_string(),
+        Path::new(&pdir)
+            .join("out.jsonl")
+            .to_str()
+            .unwrap()
+            .to_string(),
     ];
     let o_ov = Command::new(find_or_build_bin("klaw-check"))
         .args(&bad_overlap)
@@ -2085,9 +2119,12 @@ fn m2s4_expc_cli_cross_verify_cache_roundtrip_prom_date_invalidation_and_guards(
     assert!(stderr(&r_overlap).contains("--cache-dir 가 --expc 디렉터리와 겹친다"));
 
     let laws_v1 = concat!(
-        r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#, "\n",
-        r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":5000,"text":"제5조(제한) 법령 위임 없는 제한."}]}"#, "\n",
-        r#"{"id":"A2","name":"나시험 훈령","kind":"훈령","doc":"admrul","effective":"","prom_date":"20240210","articles":[{"code":3000,"text":"제3조(거부) 내부 지침 거부 사유를 적용한다. <개정 2026. 3. 1.>"}]}"#, "\n"
+        r#"{"id":"L1","name":"가시험법","kind":"법률","doc":"eflaw","effective":"20260101","articles":[{"code":1000,"text":"제1조(목적) 목적."}]}"#,
+        "\n",
+        r#"{"id":"A1","name":"가시험 고시","kind":"고시","doc":"admrul","effective":"","prom_date":"20240110","articles":[{"code":5000,"text":"제5조(제한) 법령 위임 없는 제한."}]}"#,
+        "\n",
+        r#"{"id":"A2","name":"나시험 훈령","kind":"훈령","doc":"admrul","effective":"","prom_date":"20240210","articles":[{"code":3000,"text":"제3조(거부) 내부 지침 거부 사유를 적용한다. <개정 2026. 3. 1.>"}]}"#,
+        "\n"
     );
     let laws_p = c.write("laws_expc.jsonl", laws_v1);
     let refs_p = c.write("refs_expc.jsonl", REF_EXTERNAL);
@@ -3247,8 +3284,14 @@ fn cache_dir_does_not_bypass_xml_input_size_cap() {
     let no_cache = run("no-cache", false);
     let cache_miss = run("cache-miss", true);
     let cache_hit = run("cache-hit", true);
-    assert_eq!(no_cache, cache_miss, "캐시 미스 통계가 캐시 없음과 달라야 한다");
-    assert_eq!(no_cache, cache_hit, "캐시 적중 통계가 캐시 없음과 달라야 한다");
+    assert_eq!(
+        no_cache, cache_miss,
+        "캐시 미스 통계가 캐시 없음과 달라야 한다"
+    );
+    assert_eq!(
+        no_cache, cache_hit,
+        "캐시 적중 통계가 캐시 없음과 달라야 한다"
+    );
 }
 
 /// #273 validNB: `--cache-dir` 경로의 64 MiB 상한이 `--prec`/`--expc` 에도
@@ -3269,13 +3312,28 @@ fn cache_dir_prec_expc_xml_input_size_cap_and_boundary() {
     };
 
     let prec_ok = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>요지를 적는다.</판결요지></PrecService>";
-    let expc_ok = "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
+    let expc_ok =
+        "<ExpcService><안건번호>24-0002</안건번호><회답>회답 본문이다.</회답></ExpcService>";
     let prec_bnd_head = "<PrecService><사건번호>2024다2</사건번호><법원명>대법원</법원명><판결요지>민법 제750조는 불법행위의 성립요건으로 고의를 요한다.</판결요지>";
     let expc_bnd_head = "<ExpcService><사건번호>2020다123</사건번호><판결유형>전원합의체</판결유형><이유>법원공시대상회부사건의 기준은 독립적인 판단기준이다.</이유>";
 
     for (name, flag, ok, bnd_head, bnd_tail, field) in [
-        ("prec", "--prec", prec_ok, prec_bnd_head, "</PrecService>", "prec"),
-        ("expc", "--expc", expc_ok, expc_bnd_head, "</ExpcService>", "expc"),
+        (
+            "prec",
+            "--prec",
+            prec_ok,
+            prec_bnd_head,
+            "</PrecService>",
+            "prec",
+        ),
+        (
+            "expc",
+            "--expc",
+            expc_ok,
+            expc_bnd_head,
+            "</ExpcService>",
+            "expc",
+        ),
     ] {
         let c = Case::new(&format!("cache_cap_{name}"));
         let dir = c.mkdir("d");
@@ -3308,7 +3366,10 @@ fn cache_dir_prec_expc_xml_input_size_cap_and_boundary() {
             let st = stats(&c);
             // ok.xml + bnd.xml 이 읽히고, big.xml 만 크기 상한으로 스킵된다.
             // P8(`>`→`>=`) 뮤턴트는 bnd.xml 을 스킵해 seen 이 1 로 무너진다.
-            assert!(st.contains(&format!("\"{field}_seen\": 2, ")), "{tag} stats={st}");
+            assert!(
+                st.contains(&format!("\"{field}_seen\": 2, ")),
+                "{tag} stats={st}"
+            );
             assert!(
                 st.contains(&format!("\"{field}_unreadable\": 1, ")),
                 "{tag} stats={st}"

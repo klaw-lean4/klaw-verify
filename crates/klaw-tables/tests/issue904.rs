@@ -6,10 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn tmp(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "klaw-tables-904-{}-{tag}",
-        std::process::id()
-    ));
+    let p = std::env::temp_dir().join(format!("klaw-tables-904-{}-{tag}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
@@ -59,7 +56,10 @@ fn amend_broken_json_line_is_an_error_904() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr={err}");
-    assert!(err.contains("입력 1번째 줄"), "깨진 줄 위치를 알린다: {err}");
+    assert!(
+        err.contains("입력 1번째 줄"),
+        "깨진 줄 위치를 알린다: {err}"
+    );
     assert!(!out_dir.exists(), "실패 시 빈 출력 폴더를 남기지 않는다");
     let _ = fs::remove_dir_all(&d);
 }

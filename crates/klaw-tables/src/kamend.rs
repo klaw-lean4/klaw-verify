@@ -25,13 +25,21 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
-const NATIONAL_BASE: [&str; 5] = ["소득세법", "법인세법", "조세특례제한법", "상속세및증여세법", "부가가치세법"];
+const NATIONAL_BASE: [&str; 5] = [
+    "소득세법",
+    "법인세법",
+    "조세특례제한법",
+    "상속세및증여세법",
+    "부가가치세법",
+];
 const LOCAL: [&str; 2] = ["지방세법", "지방세특례제한법"];
 const MOK: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 const WINDOW: usize = 256;
 
 pub fn is_national(name: &str) -> bool {
-    NATIONAL_BASE.iter().any(|b| name == *b || name == format!("{b}시행령"))
+    NATIONAL_BASE
+        .iter()
+        .any(|b| name == *b || name == format!("{b}시행령"))
 }
 
 struct Rx {
@@ -117,7 +125,9 @@ fn location(loc: &str, part: &str, previous: Option<&Pos>) -> Result<Option<Pos>
     let r = rxs();
     let (art, mut para, mut item, mut mok);
     if loc.starts_with('제') {
-        let Some(m) = r.abs_head.captures(loc) else { return Ok(None) };
+        let Some(m) = r.abs_head.captures(loc) else {
+            return Ok(None);
+        };
         art = artnum(&m[1], m.get(2).map(|x| x.as_str()))?;
         para = BigInt::zero();
         item = BigInt::zero();
@@ -161,7 +171,13 @@ fn location(loc: &str, part: &str, previous: Option<&Pos>) -> Result<Option<Pos>
         let ch = mk[1].chars().next().unwrap();
         mok = BigInt::from(MOK.chars().position(|c| c == ch).unwrap() + 1);
     }
-    Ok(Some(Pos { art, para, item, mok, part: part.to_string() }))
+    Ok(Some(Pos {
+        art,
+        para,
+        item,
+        mok,
+        part: part.to_string(),
+    }))
 }
 
 struct Op {
@@ -203,11 +219,15 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
             continue;
         };
         if let Some(o) = m.name("old") {
-            let mut batch: Vec<(String, String)> = vec![(o.as_str().to_string(), m["new"].to_string())];
+            let mut batch: Vec<(String, String)> =
+                vec![(o.as_str().to_string(), m["new"].to_string())];
             let mut chain_end = m0.end();
             let mut need_comma_next = m.name("comma_cont").is_some();
             let mut saw_verb = m.name("replace_end").is_some();
-            let mut can_chain_after_verb = matches!(m.name("replace_end").map(|x| x.as_str()), Some("하고" | "하며"));
+            let mut can_chain_after_verb = matches!(
+                m.name("replace_end").map(|x| x.as_str()),
+                Some("하고" | "하며")
+            );
 
             loop {
                 let tail = &text[chain_end..];
@@ -253,13 +273,23 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
             }
             for (p_start, p_end, p_pos, p_batch) in pending_verbless.drain(..) {
                 for (old, new) in p_batch {
-                    ops.push(Op { position: p_pos.clone(), kind: "replace", old, new });
+                    ops.push(Op {
+                        position: p_pos.clone(),
+                        kind: "replace",
+                        old,
+                        new,
+                    });
                 }
                 spans.push((p_start, p_end));
             }
             previous = Some(position.clone());
             for (old, new) in batch {
-                ops.push(Op { position: position.clone(), kind: "replace", old, new });
+                ops.push(Op {
+                    position: position.clone(),
+                    kind: "replace",
+                    old,
+                    new,
+                });
             }
             spans.push((m0.start(), chain_end));
             cursor = chain_end;
@@ -269,8 +299,17 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
                 spans.push((p_start, p_end));
             }
             previous = Some(position.clone());
-            let kind = if m.name("delete").is_some() { "delete" } else { "insert" };
-            ops.push(Op { position, kind, old: String::new(), new: String::new() });
+            let kind = if m.name("delete").is_some() {
+                "delete"
+            } else {
+                "insert"
+            };
+            ops.push(Op {
+                position,
+                kind,
+                old: String::new(),
+                new: String::new(),
+            });
             spans.push((m0.start(), m0.end()));
             cursor = m0.end();
         }
@@ -284,7 +323,11 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
             // text.rfind(".", 0, start) + 1 (없으면 -1 + 1 = 0)
             let from = text[..m.start()].rfind('.').map_or(0, |i| i + 1);
             let prefix = &text[from..m.start()];
-            let reason = if r.prefix.is_match(prefix) { "unsupported_location_syntax" } else { "missing_location" };
+            let reason = if r.prefix.is_match(prefix) {
+                "unsupported_location_syntax"
+            } else {
+                "missing_location"
+            };
             unparsed.push((m.start(), reason));
         }
     }
@@ -340,12 +383,22 @@ fn numeric_replacements(d: &Detail) -> Result<Vec<Change<'_>>, ValueError> {
         }
         let (old, new) = (number(&op.old)?, number(&op.new)?);
         match (old, new) {
-            (Some(o), Some(n)) if o.0 == n.0 => {
-                out.push(Change { op, unit: Some(o.0), old_value: Some(o.1), new_value: Some(n.1), numeric_reason: None })
-            }
+            (Some(o), Some(n)) if o.0 == n.0 => out.push(Change {
+                op,
+                unit: Some(o.0),
+                old_value: Some(o.1),
+                new_value: Some(n.1),
+                numeric_reason: None,
+            }),
             _ => {
                 if op.old.chars().any(is_decimal) && op.new.chars().any(is_decimal) {
-                    out.push(Change { op, unit: None, old_value: None, new_value: None, numeric_reason: Some("numeric_value_not_scalar") });
+                    out.push(Change {
+                        op,
+                        unit: None,
+                        old_value: None,
+                        new_value: None,
+                        numeric_reason: Some("numeric_value_not_scalar"),
+                    });
                 }
             }
         }
@@ -402,7 +455,13 @@ fn frac_j(q: &Option<Q>) -> J {
 }
 
 fn pos_j(p: &Pos) -> J {
-    J::Arr(vec![J::Int(p.art.clone()), J::Int(p.para.clone()), J::Int(p.item.clone()), J::Int(p.mok.clone()), J::s(&p.part)])
+    J::Arr(vec![
+        J::Int(p.art.clone()),
+        J::Int(p.para.clone()),
+        J::Int(p.item.clone()),
+        J::Int(p.mok.clone()),
+        J::s(&p.part),
+    ])
 }
 
 /// 순서를 지키는 Counter
@@ -464,8 +523,9 @@ pub fn main(args: &[String]) {
     let input: Box<dyn BufRead> = if laws_path == "-" {
         Box::new(BufReader::new(std::io::stdin()))
     } else {
-        let f = File::open(&laws_path)
-            .unwrap_or_else(|e| crate::die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}")));
+        let f = File::open(&laws_path).unwrap_or_else(|e| {
+            crate::die_msg(&format!("--laws {laws_path} 를 열지 못했습니다: {e}"))
+        });
         Box::new(BufReader::with_capacity(1 << 20, f))
     };
     // 국세·지방세 법령만 입력 순서대로 남긴다
@@ -480,7 +540,9 @@ pub fn main(args: &[String]) {
     loop {
         let mut win: Vec<(usize, String)> = Vec::with_capacity(WINDOW);
         for l in lines.by_ref() {
-            let l = l.unwrap_or_else(|e| crate::die_msg(&format!("--laws {laws_path} 를 읽지 못했습니다: {e}")));
+            let l = l.unwrap_or_else(|e| {
+                crate::die_msg(&format!("--laws {laws_path} 를 읽지 못했습니다: {e}"))
+            });
             phys_lineno += 1;
             if l.trim().is_empty() {
                 continue;
@@ -534,8 +596,9 @@ pub fn main(args: &[String]) {
             "입력에 국세·지방세 대상 법령이 없습니다: {laws_path} (줄 {total_lines}건 가운데 err {err_lines}건, 읽은 법령 {read_laws}건, 대상 법령 0건)"
         ));
     }
-    std::fs::create_dir_all(&out)
-        .unwrap_or_else(|e| crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display())));
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| {
+        crate::die_msg(&format!("{} 를 만들지 못했습니다: {e}", out.display()))
+    });
     let stage = crate::Stage::new(&out);
     let summary = run_with_kept(&kept, &stage.dir, no_lean).unwrap_or_else(|e| crate::die(e));
     stage.commit(&out);
@@ -576,7 +639,10 @@ pub fn run_with_kept(kept: &[Law], out: &Path, no_lean: bool) -> Result<J, Value
 
 fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
     let national: Vec<&Law> = laws.iter().filter(|l| is_national(&l.lname())).collect();
-    let local_laws: Vec<&Law> = laws.iter().filter(|l| LOCAL.contains(&l.lname().as_str())).collect();
+    let local_laws: Vec<&Law> = laws
+        .iter()
+        .filter(|l| LOCAL.contains(&l.lname().as_str()))
+        .collect();
     // number_rows = {l["id"]: law_numbers(l) for l in national + local_laws}: 같은 id 면 뒤의 것
     let all: Vec<&Law> = national.iter().chain(local_laws.iter()).copied().collect();
     let mut owner: HashMap<String, usize> = HashMap::new();
@@ -584,7 +650,10 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
         owner.insert(id_key(l), k);
     }
     // 파이썬은 가려지는 법령의 숫자도 계산하므로(오류가 나면 멈춤) 모두 계산한다
-    let numbers: Vec<Vec<Num>> = all.par_iter().map(|l| law_numbers(l, true)).collect::<Result<_, _>>()?;
+    let numbers: Vec<Vec<Num>> = all
+        .par_iter()
+        .map(|l| law_numbers(l, true))
+        .collect::<Result<_, _>>()?;
     let rows_of = |l: &Law| &numbers[owner[&id_key(l)]];
     // 지방 법령의 조문 본문 (_article_text: units 에서 같은 조코드 글을 이어 붙임)
     let local_text: Vec<HashMap<i64, String>> = local_laws
@@ -597,7 +666,10 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
             m.into_iter().map(|(k, v)| (k, v.join(" "))).collect()
         })
         .collect();
-    let details: Vec<Detail> = national.par_iter().map(|l| parse_amendments_detailed(&l.amendment)).collect::<Result<_, _>>()?;
+    let details: Vec<Detail> = national
+        .par_iter()
+        .map(|l| parse_amendments_detailed(&l.amendment))
+        .collect::<Result<_, _>>()?;
 
     // 개정문 숫자 치환(`numeric_replacements` -> `number`)에서 건너뛴 표기만 센다.
     // 위 `law_numbers` 재추출이 본문·표 표기를 다시 세더라도 개정문 몫에는 넣지 않는다 (#105 validNB-3).
@@ -636,7 +708,10 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                 ("old_value", frac_j(&ch.old_value)),
                 ("new_value", frac_j(&ch.new_value)),
             ];
-            let mut push = |status: &'static str, reason: &str, extra: Vec<(&'static str, J)>, base: &mut Vec<(&'static str, J)>| {
+            let mut push = |status: &'static str,
+                            reason: &str,
+                            extra: Vec<(&'static str, J)>,
+                            base: &mut Vec<(&'static str, J)>| {
                 let mut kv = std::mem::take(base);
                 kv.push(("status", J::s(status)));
                 kv.push(("reason", J::s(reason)));
@@ -654,7 +729,11 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                 .iter()
                 .filter(|x| {
                     BigInt::from(x.art) == p.art
-                        && (if p.para.is_zero() { x.para == 0 || x.para == 1 } else { BigInt::from(x.para) == p.para })
+                        && (if p.para.is_zero() {
+                            x.para == 0 || x.para == 1
+                        } else {
+                            BigInt::from(x.para) == p.para
+                        })
                         && BigInt::from(x.item) == p.item
                         && BigInt::from(x.mok) == p.mok
                         && x.unit == unit
@@ -670,7 +749,11 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
             let natrow = current[0];
             // _local_articles
             let mut pairs: Vec<(usize, usize)> = Vec::new(); // (지방 법령 순번, 조문 순번)
-            if let Some(nat) = law.articles.iter().find(|a| BigInt::from(a.code) == p.art && !truthy(&a.deleted)) {
+            if let Some(nat) = law
+                .articles
+                .iter()
+                .find(|a| BigInt::from(a.code) == p.art && !truthy(&a.deleted))
+            {
                 let key = title_key(&nat.title);
                 if !key.is_empty() {
                     for (li, l) in local_laws.iter().enumerate() {
@@ -690,12 +773,15 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                             }
                             let t = local_text[li].get(&a.code).map_or("", |s| s.as_str());
                             for m in r.cite.captures_iter(t) {
-                                let cited: String = m[1].chars().filter(|&c| !is_space(c)).collect();
+                                let cited: String =
+                                    m[1].chars().filter(|&c| !is_space(c)).collect();
                                 if cited != *ln {
                                     continue;
                                 }
                                 let g2 = dec_int(&m[2])?;
-                                let g3 = m.get(3).map_or(Ok(BigInt::zero()), |g| dec_int(g.as_str()))?;
+                                let g3 = m
+                                    .get(3)
+                                    .map_or(Ok(BigInt::zero()), |g| dec_int(g.as_str()))?;
                                 if g2 == tq && g3 == tr {
                                     pairs.push((li, ai));
                                     break;
@@ -706,7 +792,12 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                 }
             }
             if pairs.is_empty() {
-                push("no_pair", "local_article_missing", vec![("local_value", J::Null)], &mut base);
+                push(
+                    "no_pair",
+                    "local_article_missing",
+                    vec![("local_value", J::Null)],
+                    &mut base,
+                );
                 reasons.add("local_article_missing", 1);
                 continue;
             }
@@ -718,14 +809,22 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
             }
             let (li, ai) = pairs[0];
             let (local_law, local_art) = (local_laws[li], &local_laws[li].articles[ai]);
-            let candidates: Vec<&Num> = rows_of(local_law).iter().filter(|x| x.art == local_art.code).collect();
+            let candidates: Vec<&Num> = rows_of(local_law)
+                .iter()
+                .filter(|x| x.art == local_art.code)
+                .collect();
             let (peers, how) = comparison_candidates(natrow, &candidates, "title");
             let lln = local_law.lname();
             if peers.is_empty() {
                 push(
                     "no_pair",
                     "local_position_missing",
-                    vec![("local_law", J::s(&lln)), ("local_position", J::Null), ("local_value", J::Null), ("pair_how", J::s(how))],
+                    vec![
+                        ("local_law", J::s(&lln)),
+                        ("local_position", J::Null),
+                        ("local_value", J::Null),
+                        ("pair_how", J::s(how)),
+                    ],
                     &mut base,
                 );
                 reasons.add("local_position_missing", 1);
@@ -736,7 +835,12 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                 push(
                     "hold",
                     reason,
-                    vec![("local_law", J::s(&lln)), ("local_position", J::Null), ("local_value", J::Null), ("pair_how", J::s(how))],
+                    vec![
+                        ("local_law", J::s(&lln)),
+                        ("local_position", J::Null),
+                        ("local_value", J::Null),
+                        ("pair_how", J::s(how)),
+                    ],
                     &mut base,
                 );
                 reasons.add(reason, 1);
@@ -752,14 +856,22 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
             } else {
                 "mismatch_other"
             };
-            let lpos = [BigInt::from(local_art.code), BigInt::from(peer.para), BigInt::from(peer.item), BigInt::from(peer.mok)];
+            let lpos = [
+                BigInt::from(local_art.code),
+                BigInt::from(peer.para),
+                BigInt::from(peer.item),
+                BigInt::from(peer.mok),
+            ];
             push(
                 status,
                 "",
                 vec![
                     ("role", J::s(natrow.role)),
                     ("local_law", J::s(&lln)),
-                    ("local_position", J::Arr(lpos.iter().map(|v| J::Int(v.clone())).collect())),
+                    (
+                        "local_position",
+                        J::Arr(lpos.iter().map(|v| J::Int(v.clone())).collect()),
+                    ),
                     ("local_value", frac_j(&Some(peer.val.clone()))),
                     ("pair_how", J::s(how)),
                 ],
@@ -771,7 +883,12 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
                     new_value: new_value.clone(),
                     role: natrow.role,
                     local_position: lpos,
-                    national_position: [p.art.clone(), p.para.clone(), p.item.clone(), p.mok.clone()],
+                    national_position: [
+                        p.art.clone(),
+                        p.para.clone(),
+                        p.item.clone(),
+                        p.mok.clone(),
+                    ],
                 });
             }
         }
@@ -784,7 +901,15 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J, i64), ValueError> {
     let stats = J::Obj(vec![
         ("classifications", classes.json()),
         ("reasons", reasons.json()),
-        ("laws", J::Obj(per_law.into_iter().map(|(k, v)| (leak(&k), v.json())).collect())),
+        (
+            "laws",
+            J::Obj(
+                per_law
+                    .into_iter()
+                    .map(|(k, v)| (leak(&k), v.json()))
+                    .collect(),
+            ),
+        ),
         ("numeric_replacements", J::I(items.len() as i64)),
     ]);
     Ok((items, bad, stats, bad_numbers))
@@ -821,10 +946,16 @@ fn emit(bad: &[LeanBad], out: &Path) -> Vec<String> {
         lines.push(format!("  exact local_unmatched impact_{k} (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"));
     }
     let names: Vec<String> = (0..bad.len()).map(|k| format!("impact_{k}")).collect();
-    lines.push(format!("def mismatches : List Item := [{}]", names.join(", ")));
+    lines.push(format!(
+        "def mismatches : List Item := [{}]",
+        names.join(", ")
+    ));
     lines.push("theorem mismatches_wf : mismatches.all Item.wf = true := by decide +kernel".into());
     lines.push("\nend KLawC.AmendImpact\n".into());
-    write_if_changed(&out.join("lean").join("KLawC").join("AmendImpact.lean"), &lines.join("\n"));
+    write_if_changed(
+        &out.join("lean").join("KLawC").join("AmendImpact.lean"),
+        &lines.join("\n"),
+    );
     vec!["KLawC.AmendImpact".into()]
 }
 
@@ -876,10 +1007,9 @@ mod tests {
         assert_eq!(d4.ops[1].old, "300만원");
 
         // 종결 치환 동사 없이 끊긴 불완전 연쇄는 unparsed에 기록해 침묵 소실을 막는다 (#708)
-        let d5 = parse_amendments_detailed(
-            r#"제4조 중 "100만원"을 "200만원"으로, 제5조를 삭제한다."#,
-        )
-        .unwrap();
+        let d5 =
+            parse_amendments_detailed(r#"제4조 중 "100만원"을 "200만원"으로, 제5조를 삭제한다."#)
+                .unwrap();
         assert_eq!(d5.ops.len(), 1);
         assert_eq!(d5.ops[0].kind, "delete");
         assert_eq!(d5.unparsed, vec![(0, "missing_verb")]);
@@ -887,11 +1017,23 @@ mod tests {
 
     #[test]
     fn parses_korean_unit_denominator_rates_and_extended_mok() {
-        assert_eq!(number("백분의 20").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(5)))));
-        assert_eq!(number("천분의 5").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(200)))));
-        assert_eq!(number("만분의 2").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(5000)))));
+        assert_eq!(
+            number("백분의 20").unwrap(),
+            Some(("rate", Q::new(BigInt::from(1), BigInt::from(5))))
+        );
+        assert_eq!(
+            number("천분의 5").unwrap(),
+            Some(("rate", Q::new(BigInt::from(1), BigInt::from(200))))
+        );
+        assert_eq!(
+            number("만분의 2").unwrap(),
+            Some(("rate", Q::new(BigInt::from(1), BigInt::from(5000))))
+        );
 
-        let d = parse_amendments_detailed(r#"제10조 제1항 제2호 거목 중 "백분의 10"을 "백분의 20"으로 한다."#).unwrap();
+        let d = parse_amendments_detailed(
+            r#"제10조 제1항 제2호 거목 중 "백분의 10"을 "백분의 20"으로 한다."#,
+        )
+        .unwrap();
         assert_eq!(d.ops.len(), 1);
         assert_eq!(d.ops[0].position.mok, BigInt::from(15));
         let ch = numeric_replacements(&d).unwrap();

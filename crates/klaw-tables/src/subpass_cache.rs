@@ -481,9 +481,13 @@ fn harvest_walk(
     ancestors: &mut HashSet<PathBuf>,
     paths: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
-    let canon = fs::canonicalize(cur).map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
+    let canon =
+        fs::canonicalize(cur).map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
     if !ancestors.insert(canon.clone()) {
-        return Err(format!("symlink directory cycle in stage dir: {}", cur.display()));
+        return Err(format!(
+            "symlink directory cycle in stage dir: {}",
+            cur.display()
+        ));
     }
     let res = (|| -> Result<(), String> {
         let rd = fs::read_dir(cur).map_err(|e| format!("read_dir {}: {e}", cur.display()))?;
@@ -536,7 +540,9 @@ pub fn materialize_stage_files(
     for (rel, _) in files {
         validate_rel_path(rel)?;
         if !seen_rels.insert(rel.as_str()) {
-            return Err(format!("duplicate relative path in materialize_stage_files: {rel:?}"));
+            return Err(format!(
+                "duplicate relative path in materialize_stage_files: {rel:?}"
+            ));
         }
     }
     for (rel, bytes) in files {
@@ -840,9 +846,13 @@ mod tests {
             std::os::unix::fs::symlink(&ext_target, stage_in.join("linked.txt")).unwrap();
         }
         let harvested = harvest_stage_files(&stage_in).unwrap();
-        assert!(harvested.iter().any(|(r, b)| r == "sub/out.jsonl" && b == b"{\"r\":1}\n"));
+        assert!(harvested
+            .iter()
+            .any(|(r, b)| r == "sub/out.jsonl" && b == b"{\"r\":1}\n"));
         #[cfg(unix)]
-        assert!(harvested.iter().any(|(r, b)| r == "linked.txt" && b == b"from-symlink\n"));
+        assert!(harvested
+            .iter()
+            .any(|(r, b)| r == "linked.txt" && b == b"from-symlink\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -890,7 +900,10 @@ mod tests {
         // 2) 대조(양성): 교체 없이 동일한 손상 inode가 남아 있을 때는 정상 퇴거되어야 한다.
         fs::write(&p, b"KLWTS01\0SHORT").unwrap();
         assert!(load_subpass(&dir, "ktax", &sig).is_none());
-        assert!(!p.exists(), "unreplaced corrupt subpass pack must be evicted");
+        assert!(
+            !p.exists(),
+            "unreplaced corrupt subpass pack must be evicted"
+        );
 
         // 3) 외측 체크섬 불일치 경합: 열었던 손상 메타데이터와 현재 교체된 유효 파일 메타데이터가 다르면 보존
         let mut corrupt_outer = vec![0u8; ENVELOPE_HEADER_LEN + 32];
@@ -927,7 +940,10 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "failed-closed publish must remove tmp file");
+        assert!(
+            leftovers.is_empty(),
+            "failed-closed publish must remove tmp file"
+        );
         fs::remove_dir(&lock_path).unwrap();
 
         // 5) 심링크(unix): 손상 대상을 가리키는 링크만 제거하고 원본 파일 보존, 유효 대상으로 바뀐 링크 보존
@@ -992,7 +1008,13 @@ mod tests {
         let cold_dir = dir.join("cold");
         let (cold_rows, st_cold) =
             run_subpasses_cached(&cold_dir, &keys, |n| Ok(make_pack_bytes(n))).unwrap();
-        assert_eq!(st_cold, SubpassStats { hits: 0, misses: 10 });
+        assert_eq!(
+            st_cold,
+            SubpassStats {
+                hits: 0,
+                misses: 10
+            }
+        );
 
         let cdir = dir.join("tier_b");
         let (seed_rows, _) =
@@ -1047,7 +1069,10 @@ mod tests {
         let (healed_rows, st_heal) =
             run_subpasses_cached(&cdir, &keys, |n| Ok(make_pack_bytes(n))).unwrap();
         assert_eq!(st_heal, SubpassStats { hits: 4, misses: 6 });
-        assert_eq!(healed_rows, cold_rows, "Tier B self-heal must be 0-Diff vs cold");
+        assert_eq!(
+            healed_rows, cold_rows,
+            "Tier B self-heal must be 0-Diff vs cold"
+        );
         for (_, raw) in &healed_rows {
             assert!(SubpassPack::decode(raw).is_ok());
         }
@@ -1056,7 +1081,13 @@ mod tests {
             panic!("all 10 subpasses must hit after Tier B self-heal")
         })
         .unwrap();
-        assert_eq!(st_post, SubpassStats { hits: 10, misses: 0 });
+        assert_eq!(
+            st_post,
+            SubpassStats {
+                hits: 10,
+                misses: 0
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

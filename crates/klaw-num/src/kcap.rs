@@ -23,16 +23,32 @@ fn phrases() -> Vec<(String, bool, bool)> {
         (format!(r"[을를]?\s*초과하는\s*범위{}", IN), false, true),
         (format!(r"이하의\s*범위{}", IN), true, false),
         (r"이내(?:의\s*범위)?\s*에서".to_string(), true, false),
-        (format!(r"[을를]\s*(?:넘지|초과하지)\s*(?:아니하는|않는)\s*범위{}", IN), true, false),
+        (
+            format!(
+                r"[을를]\s*(?:넘지|초과하지)\s*(?:아니하는|않는)\s*범위{}",
+                IN
+            ),
+            true,
+            false,
+        ),
         (format!(r"의\s*범위{}", IN), true, false),
     ]
 }
 fn phrase_res() -> &'static Vec<(Re, bool, bool)> {
     static R: std::sync::OnceLock<Vec<(Re, bool, bool)>> = std::sync::OnceLock::new();
-    R.get_or_init(|| phrases().into_iter().map(|(p, u, s)| (Re::new(&p), u, s)).collect())
+    R.get_or_init(|| {
+        phrases()
+            .into_iter()
+            .map(|(p, u, s)| (Re::new(&p), u, s))
+            .collect()
+    })
 }
 fn phrase_alt() -> String {
-    phrases().into_iter().map(|x| x.0).collect::<Vec<_>>().join("|")
+    phrases()
+        .into_iter()
+        .map(|x| x.0)
+        .collect::<Vec<_>>()
+        .join("|")
 }
 const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
 /// 한도 문구와 위임 문구 사이 구간(#871 재리뷰). 조 번호(`법 제5조에 따라`)처럼
@@ -45,17 +61,35 @@ fn cap_gap(n: usize) -> String {
     )
 }
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
-re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
+re!(
+    tail_rx,
+    r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#
+);
 // 법인용 위치 하나와 그 뒤의 연쇄(`및 제6조`, `및 제2항`, `, 제3호` …).
 const LOC1: &str = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?";
 const LOC_CHAIN: &str = r"(?:\s*(?:및|,)\s*(?:제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항|제\d+호(?:의\d+)?))*";
-re!(lawref, format!(r"(?<![가-힣」])(?:동)?법\s*({})({})", LOC1, LOC_CHAIN));
-re!(chain_tok_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)항|제(\d+)호(?:의(\d+))?");
-re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?(?=$|[^가-힣]|에서|으로|에|의|은|는|이|가|을|를|도|만|와|과|로|부터|까지|및|또는|제)");
+re!(
+    lawref,
+    format!(r"(?<![가-힣」])(?:동)?법\s*({})({})", LOC1, LOC_CHAIN)
+);
+re!(
+    chain_tok_rx,
+    r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?|제(\d+)항|제(\d+)호(?:의(\d+))?"
+);
+re!(
+    same_rx,
+    r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?(?=$|[^가-힣]|에서|으로|에|의|은|는|이|가|을|를|도|만|와|과|로|부터|까지|및|또는|제)"
+);
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
-re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
-re!(v_rate, r"((?:\d[\d,]*\s*[십백천만]?|[십백천만]))\s*분\s*의\s*(\d+(?:\.\d+)?)");
+re!(
+    loc_rx,
+    r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?"
+);
+re!(
+    v_rate,
+    r"((?:\d[\d,]*\s*[십백천만]?|[십백천만]))\s*분\s*의\s*(\d+(?:\.\d+)?)"
+);
 re!(v_pct, r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)");
 re!(v_won, format!("({})원", NUMK));
 // 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
@@ -63,34 +97,108 @@ re!(v_won, format!("({})원", NUMK));
 // '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
 // #611 후속: '초과하여'·'초과한'·'이상인'·'이상이며' 같은 활용형도 창 끝에서 잡는다.
 // '초과하지 아니하고'는 꼬리 어형이 달라 여기서 잡히지 않는다(하한이 없는 문장이므로 맞다).
-re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|하는|한|으로서|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
-re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
+re!(
+    lo_rx,
+    format!(
+        r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|하는|한|으로서|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$",
+        val()
+    )
+);
+re!(
+    rate_of,
+    format!(
+        r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?",
+        RATE
+    )
+);
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
-re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
-re!(mok_head_rx, r"다음\s*각\s*목의\s*구분에\s*따른\s*[가-힣 ]+?\s+(?=[가-하]\.\s)");
+re!(
+    malhaedoe_rx,
+    r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+"
+);
+re!(
+    mok_head_rx,
+    r"다음\s*각\s*목의\s*구분에\s*따른\s*[가-힣 ]+?\s+(?=[가-하]\.\s)"
+);
 re!(mok_split_rx, r"\s(?=[가-하]\.\s)");
 re!(lead_rx, r"^(?:연\s*이율|연|각각)\s*");
 re!(tag_rx, r"<[^>]*>");
 re!(item_no_rx, r"^\d+(?:의\d+)?\.\s*");
 re!(proviso_rx, r"[.,]?\s*다만\s*,");
 re!(paren_rx, r"\([^()]*\)");
-re!(item_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?", val(), val()));
-re!(item_ile_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(이상|초과)\s*({})\s*(이하|미만|이내|까지)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?", val(), val()));
-re!(item_single_bound_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(이하|미만|이내|까지|이상|초과)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?", val()));
-re!(final_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정한다", val(), phrase_alt(), cap_gap(60)));
-re!(obj_rx, format!(r"({})\s*({})({})대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt(), cap_gap(60)));
-re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
+re!(
+    item_range_rx,
+    format!(
+        r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?",
+        val(),
+        val()
+    )
+);
+re!(
+    item_ile_range_rx,
+    format!(
+        r"(?:(.+?)\s*의\s*)?({})\s*(이상|초과)\s*({})\s*(이하|미만|이내|까지)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?",
+        val(),
+        val()
+    )
+);
+re!(
+    item_single_bound_rx,
+    format!(
+        r"(?:(.+?)\s*의\s*)?({})\s*(이하|미만|이내|까지|이상|초과)(?:\s*의\s*범위\s*(?:에서|안에서|내에서))?\s*\.?",
+        val()
+    )
+);
+re!(
+    final_rx,
+    format!(
+        r"({})\s*({})({})대통령령(?:으로|이)\s*정한다",
+        val(),
+        phrase_alt(),
+        cap_gap(60)
+    )
+);
+re!(
+    obj_rx,
+    format!(
+        r"({})\s*({})({})대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)",
+        val(),
+        phrase_alt(),
+        cap_gap(60)
+    )
+);
+re!(
+    subj_rx,
+    r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s"
+);
 re!(art_head_rx, r"^제\d+조(?:의\d+)?\([^)]*\)\s*");
 re!(rate_noun_end_rx, r"(?:요율|비율|금액)$");
 re!(of_split_rx, r"의\s*");
-re!(assign_rx, format!(r#"(?<![가-힣」])(?:동)?법\s*({})({})(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{{1,80}}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?(?:[^.]|\.(?=\d)){{1,120}}?)\s*(?:으로|로)\s*한다"#, LOC1, LOC_CHAIN));
-re!(same_part_rx, r"\s*및\s*같은\s*조\s*(제\d+항)\s*에\s*따른\s*");
+re!(
+    assign_rx,
+    format!(
+        r#"(?<![가-힣」])(?:동)?법\s*({})({})(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{{1,80}}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?(?:[^.]|\.(?=\d)){{1,120}}?)\s*(?:으로|로)\s*한다"#,
+        LOC1, LOC_CHAIN
+    )
+);
+re!(
+    same_part_rx,
+    r"\s*및\s*같은\s*조\s*(제\d+항)\s*에\s*따른\s*"
+);
 
 fn upto() -> String {
-    format!(r"(?:({})원\s*의\s*({})\s*에\s*(?:해당|상당)하는\s*금액|({}))", NUMK, RATE, val())
+    format!(
+        r"(?:({})원\s*의\s*({})\s*에\s*(?:해당|상당)하는\s*금액|({}))",
+        NUMK,
+        RATE,
+        val()
+    )
 }
 fn each_cap_prefix() -> String {
-    format!(r"다음\s*각\s*호의\s*어느\s*하나에서\s*정한\s*범위{}\s*{}\s*", IN, DELEG)
+    format!(
+        r"다음\s*각\s*호의\s*어느\s*하나에서\s*정한\s*범위{}\s*{}\s*",
+        IN, DELEG
+    )
 }
 
 pub type Kind = &'static str; // "rate" | "won"
@@ -169,8 +277,9 @@ pub struct CapsCache;
 const REGEX_CACHE_MAX: usize = 1024;
 
 fn caps_rx_cached(what: &str) -> (std::sync::Arc<Re>, std::sync::Arc<Re>) {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::sync::Arc<Re>, std::sync::Arc<Re>)>>> =
-        std::sync::OnceLock::new();
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, (std::sync::Arc<Re>, std::sync::Arc<Re>)>>,
+    > = std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
     let mut g = m.lock().unwrap();
     if let Some(r) = g.get(what) {
@@ -179,17 +288,24 @@ fn caps_rx_cached(what: &str) -> (std::sync::Arc<Re>, std::sync::Arc<Re>) {
     if g.len() >= REGEX_CACHE_MAX {
         g.clear();
     }
-    let r = (std::sync::Arc::new(caps_rr_rx(what)), std::sync::Arc::new(caps_rx(what)));
+    let r = (
+        std::sync::Arc::new(caps_rr_rx(what)),
+        std::sync::Arc::new(caps_rx(what)),
+    );
     g.entry(what.to_string()).or_insert(r).clone()
 }
 
 fn w_pat(what: &str) -> String {
-    let w: Vec<String> = rm_ws(what).chars().map(|c| fancy_regex::escape(&c.to_string()).into_owned()).collect();
+    let w: Vec<String> = rm_ws(what)
+        .chars()
+        .map(|c| fancy_regex::escape(&c.to_string()).into_owned())
+        .collect();
     w.join(r"\s*")
 }
 
 fn gate_cached(what: &str) -> std::sync::Arc<Re> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> =
+        std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
     let mut g = m.lock().unwrap();
     if let Some(r) = g.get(what) {
@@ -272,7 +388,11 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
             None => continue,
         };
         let g2 = m.gs(2);
-        let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        let (upper, strict) = phrase_res()
+            .iter()
+            .find(|(p, _, _)| p.is_full(g2))
+            .map(|(_, u, s)| (*u, *s))
+            .unwrap();
         // #817: 역주된 구간(`5억원 이상 1억원 이하`)은 한도가 아니다.
         let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
         let mut start = m.start();
@@ -331,7 +451,19 @@ fn noparen(s: &str) -> String {
 
 /// 절 주어로 보기 어려운 의존명사 꼬리(`…경우에`, `…때` 등)를 거른다.
 fn plausible_subject(s: &str) -> bool {
-    const DEP: [&str; 11] = ["경우에", "경우", "때에", "때", "중", "후", "전", "데", "것", "수", "바"];
+    const DEP: [&str; 11] = [
+        "경우에",
+        "경우",
+        "때에",
+        "때",
+        "중",
+        "후",
+        "전",
+        "데",
+        "것",
+        "수",
+        "바",
+    ];
     !DEP.iter().any(|w| s.ends_with(w))
 }
 
@@ -383,7 +515,9 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
         return out;
     }
     for m in final_rx().finditer(text) {
-        if m.gs(3).contains("대통령령") || subject_at(text, m.start()).as_deref() != Some(key.as_str()) {
+        if m.gs(3).contains("대통령령")
+            || subject_at(text, m.start()).as_deref() != Some(key.as_str())
+        {
             continue;
         }
         let v = match value(m.gs(1)) {
@@ -391,7 +525,11 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
             None => continue,
         };
         let g2 = m.gs(2);
-        let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        let (upper, strict) = phrase_res()
+            .iter()
+            .find(|(p, _, _)| p.is_full(g2))
+            .map(|(_, u, s)| (*u, *s))
+            .unwrap();
         let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
         let mut start = m.start();
         let w0 = back(text, start, 40);
@@ -426,7 +564,9 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
             continue;
         }
         let x = rm_ws(&noparen(m.gs(4)));
-        if x.is_empty() || !(key.ends_with(&x) || (key.contains(&x) && rate_noun_end_rx().is_search(&key))) {
+        if x.is_empty()
+            || !(key.ends_with(&x) || (key.contains(&x) && rate_noun_end_rx().is_search(&key)))
+        {
             continue;
         }
         let v = match value(m.gs(1)) {
@@ -434,7 +574,11 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
             None => continue,
         };
         let g2 = m.gs(2);
-        let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        let (upper, strict) = phrase_res()
+            .iter()
+            .find(|(p, _, _)| p.is_full(g2))
+            .map(|(_, u, s)| (*u, *s))
+            .unwrap();
         // #867: obj_rx 경로도 앞의 하한을 버리지 않는다.
         let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
         let mut start = m.start();
@@ -469,7 +613,10 @@ pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
         let what = parts[k..].join("의 ");
         for c in caps_for(text, &what, cache) {
             // #754: 이름의 `의` 접미사마다 같은 한도를 다시 찾아 두 번 세면 `ambiguousCap` 으로 접혀 짝이 사라진다.
-            if out.iter().any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext) {
+            if out
+                .iter()
+                .any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext)
+            {
                 continue;
             }
             let subj = subject_at(text, c.start);
@@ -503,8 +650,13 @@ pub fn assignments(text: &str) -> Vec<(String, Loc, String)> {
             out.push((w0.clone(), lc, g3.clone()));
         }
         for (idx, para_s) in caps.into_iter().enumerate() {
-            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]).unwrap_or(crate::laws::INVALID_CODE);
-            out.push((strip(pieces[idx + 1]).to_string(), (base.0, pn, 0), g3.clone()));
+            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()])
+                .unwrap_or(crate::laws::INVALID_CODE);
+            out.push((
+                strip(pieces[idx + 1]).to_string(),
+                (base.0, pn, 0),
+                g3.clone(),
+            ));
         }
     }
     out
@@ -558,7 +710,12 @@ fn base_matches(law_pre: &str, base: &str) -> bool {
 }
 
 /// kcap.values. 바깥 Err 는 파이썬이 예외(TypeError)를 내는 경우
-pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Vec<&'static str>>) -> Result<Vals, String> {
+pub fn values(
+    s: &str,
+    law_pre: &str,
+    kids: &[String],
+    mut notes: Option<&mut Vec<&'static str>>,
+) -> Result<Vals, String> {
     let s = strip(&ws1(s)).to_string();
     let core = lead_rx().sub1(&s, "");
     if let Some(v) = value(&core) {
@@ -571,7 +728,8 @@ pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Ve
         if base.is_empty() || !base_matches(law_pre, &base) {
             return Ok(Err("baseMismatch"));
         }
-        let v = value(m.gs(2)).ok_or_else(|| "TypeError: 'NoneType' object is not subscriptable".to_string())?;
+        let v = value(m.gs(2))
+            .ok_or_else(|| "TypeError: 'NoneType' object is not subscriptable".to_string())?;
         return Ok(Ok(vec![(v.0, v.1, s)]));
     }
     if let Some(m) = malhaedoe_rx().fullmatch(&s) {
@@ -737,7 +895,15 @@ fn chain_locs(base: Loc, chain: &str) -> Vec<Loc> {
             out.push(loc(m.all()));
         } else if let Some(x) = m.g(6) {
             let pn = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
-            out.push((a, if pn > 0 { pn } else { crate::laws::INVALID_CODE }, 0));
+            out.push((
+                a,
+                if pn > 0 {
+                    pn
+                } else {
+                    crate::laws::INVALID_CODE
+                },
+                0,
+            ));
         } else if let Some(x) = m.g(7) {
             let iv = int_sat(x).unwrap_or(crate::laws::INVALID_CODE);
             let sub = match m.g(8) {
@@ -797,10 +963,9 @@ pub fn definitions(text: &str) -> Vec<Def> {
                         match r.g(3) {
                             // #828 재리뷰: 갈래 번호가 있는데 i64 밖이면 기본 갈래(0)로 접지 않는다.
                             Some(x) => match r.g(4) {
-                                None => encode_item(
-                                    int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
-                                    0,
-                                ),
+                                None => {
+                                    encode_item(int_sat(x).unwrap_or(crate::laws::INVALID_CODE), 0)
+                                }
                                 Some(sub) => match int_sat(sub) {
                                     Some(sv) => encode_item(
                                         int_sat(x).unwrap_or(crate::laws::INVALID_CODE),
@@ -888,7 +1053,8 @@ enum ItemCapsResult {
 }
 
 fn each_cap_rx_cached(what: &str) -> std::sync::Arc<Re> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> =
+        std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
     let mut g = m.lock().unwrap();
     if let Some(r) = g.get(what) {
@@ -916,44 +1082,57 @@ fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResu
             return ItemCapsResult::Bad("itemCapShape");
         };
         // #897: `부터~까지` 외에 `이하`, `이상~이하`, `미만` 등 본문에서 읽히는 한도 형태를 받는다.
-        let (base, kind, bounds): (String, Kind, Vec<Bound>) = if let Some(m) = item_range_rx().fullmatch(&iv.1) {
-            let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(3))) else {
+        let (base, kind, bounds): (String, Kind, Vec<Bound>) =
+            if let Some(m) = item_range_rx().fullmatch(&iv.1) {
+                let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(3))) else {
+                    return ItemCapsResult::Bad("itemCapShape");
+                };
+                if lo.0 != hi.0 || lo.1 > hi.1 {
+                    return ItemCapsResult::Bad("itemCapShape");
+                }
+                (
+                    rm_ws(m.gs(1)),
+                    lo.0,
+                    vec![(false, false, lo.1), (true, false, hi.1)],
+                )
+            } else if let Some(m) = item_ile_range_rx().fullmatch(&iv.1) {
+                let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(4))) else {
+                    return ItemCapsResult::Bad("itemCapShape");
+                };
+                if lo.0 != hi.0 {
+                    return ItemCapsResult::Bad("itemCapShape");
+                }
+                let lo_strict = m.gs(3) == "초과";
+                let hi_strict = m.gs(5) == "미만";
+                // #897: 뒤집힌 구간과 같은 값의 엄격 경계(빈 구간)는 한도가 아니다.
+                if lo.1 > hi.1 || (lo.1 == hi.1 && (lo_strict || hi_strict)) {
+                    return ItemCapsResult::Bad("itemCapShape");
+                }
+                (
+                    rm_ws(m.gs(1)),
+                    lo.0,
+                    vec![(false, lo_strict, lo.1), (true, hi_strict, hi.1)],
+                )
+            } else if let Some(m) = item_single_bound_rx().fullmatch(&iv.1) {
+                let Some(v) = value(m.gs(2)) else {
+                    return ItemCapsResult::Bad("itemCapShape");
+                };
+                let (upper, strict) = match m.gs(3) {
+                    "이하" | "이내" | "까지" => (true, false),
+                    "미만" => (true, true),
+                    "이상" => (false, false),
+                    "초과" => (false, true),
+                    _ => return ItemCapsResult::Bad("itemCapShape"),
+                };
+                (rm_ws(m.gs(1)), v.0, vec![(upper, strict, v.1)])
+            } else {
                 return ItemCapsResult::Bad("itemCapShape");
             };
-            if lo.0 != hi.0 || lo.1 > hi.1 {
-                return ItemCapsResult::Bad("itemCapShape");
-            }
-            (rm_ws(m.gs(1)), lo.0, vec![(false, false, lo.1), (true, false, hi.1)])
-        } else if let Some(m) = item_ile_range_rx().fullmatch(&iv.1) {
-            let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(4))) else {
-                return ItemCapsResult::Bad("itemCapShape");
-            };
-            if lo.0 != hi.0 {
-                return ItemCapsResult::Bad("itemCapShape");
-            }
-            let lo_strict = m.gs(3) == "초과";
-            let hi_strict = m.gs(5) == "미만";
-            // #897: 뒤집힌 구간과 같은 값의 엄격 경계(빈 구간)는 한도가 아니다.
-            if lo.1 > hi.1 || (lo.1 == hi.1 && (lo_strict || hi_strict)) {
-                return ItemCapsResult::Bad("itemCapShape");
-            }
-            (rm_ws(m.gs(1)), lo.0, vec![(false, lo_strict, lo.1), (true, hi_strict, hi.1)])
-        } else if let Some(m) = item_single_bound_rx().fullmatch(&iv.1) {
-            let Some(v) = value(m.gs(2)) else {
-                return ItemCapsResult::Bad("itemCapShape");
-            };
-            let (upper, strict) = match m.gs(3) {
-                "이하" | "이내" | "까지" => (true, false),
-                "미만" => (true, true),
-                "이상" => (false, false),
-                "초과" => (false, true),
-                _ => return ItemCapsResult::Bad("itemCapShape"),
-            };
-            (rm_ws(m.gs(1)), v.0, vec![(upper, strict, v.1)])
+        let pre = if base.is_empty() {
+            String::new()
         } else {
-            return ItemCapsResult::Bad("itemCapShape");
+            format!("{}의", base)
         };
-        let pre = if base.is_empty() { String::new() } else { format!("{}의", base) };
         out.push((code, iv.0, kind, bounds, iv.1, pre, iv.2));
     }
     if out.is_empty() {
@@ -983,7 +1162,11 @@ fn add_pairs(
 ) {
     for (upper, strict, cap) in bounds {
         let ok = if *upper {
-            if *strict { v < cap } else { v <= cap }
+            if *strict {
+                v < cap
+            } else {
+                v <= cap
+            }
         } else if *strict {
             v > cap
         } else {
@@ -1066,15 +1249,18 @@ fn pair_items(
         .collect();
     let ivs: Vec<Option<(String, String, bool)>> = kids.iter().map(|u| item_value(&u.3)).collect();
     if kids.len() != ic.len()
-        || ivs
-            .iter()
-            .zip(ic.iter())
-            .any(|(iv, c)| iv.as_ref().map(|x| rm_ws(&x.0) != rm_ws(&c.1)).unwrap_or(true))
+        || ivs.iter().zip(ic.iter()).any(|(iv, c)| {
+            iv.as_ref()
+                .map(|x| rm_ws(&x.0) != rm_ws(&c.1))
+                .unwrap_or(true)
+        })
     {
         why.push("itemMismatch".into());
         return Ok(());
     }
-    for ((code, _, kind, bounds, ctext, pre, prov), (iv, u)) in ic.into_iter().zip(ivs.into_iter().zip(kids.into_iter())) {
+    for ((code, _, kind, bounds, ctext, pre, prov), (iv, u)) in
+        ic.into_iter().zip(ivs.into_iter().zip(kids.into_iter()))
+    {
         let iv = iv.unwrap();
         let vs = values(&iv.1, &pre, &[], None)?;
         match vs {
@@ -1084,7 +1270,10 @@ fn pair_items(
                 }
                 let vt = strip(&tag_rx().sub(&ws1(&u.3), "")).to_string();
                 let ll = locstr(la, lp, code);
-                add_pairs(pairs, parent, dec, &ll, art, para, u.2, 0, what, kind, &bounds, &ctext, &v[0].1, &vt, None);
+                add_pairs(
+                    pairs, parent, dec, &ll, art, para, u.2, 0, what, kind, &bounds, &ctext,
+                    &v[0].1, &vt, None,
+                );
             }
             Err(_) => why.push("itemNotValue".into()),
             _ => why.push("kindMismatch".into()),
@@ -1094,7 +1283,12 @@ fn pair_items(
 }
 
 /// 시행령 하나의 짝과 실패 사유 (순서대로)
-pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache: &mut CapsCache) -> Result<(Vec<Pair>, Vec<String>), String> {
+pub fn scan_dec(
+    laws: &[Law],
+    by_name: &HashMap<String, usize>,
+    di: usize,
+    cache: &mut CapsCache,
+) -> Result<(Vec<Pair>, Vec<String>), String> {
     let dec = &laws[di];
     let mut pairs = Vec::new();
     let mut why: Vec<String> = Vec::new();
@@ -1170,7 +1364,14 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                     )?;
                     continue;
                 }
-                why.push(if ic.is_empty() { "noCap" } else { "ambiguousCap" }.into());
+                why.push(
+                    if ic.is_empty() {
+                        "noCap"
+                    } else {
+                        "ambiguousCap"
+                    }
+                    .into(),
+                );
                 continue;
             }
             if parent_dup_loc(la, lp, li) {
@@ -1181,7 +1382,10 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 // #817: 같은 상한이 조·항 본문에 겹쳐 두 번 잡힌 것은 같은 한도다.
                 let mut uniq: Vec<Cap> = Vec::new();
                 for c in cs {
-                    if !uniq.iter().any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext) {
+                    if !uniq
+                        .iter()
+                        .any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext)
+                    {
                         uniq.push(c);
                     }
                 }
@@ -1191,7 +1395,13 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push("ambiguousCap".into());
                 continue;
             }
-            let Cap { kind, bounds, ctext, pre_raw, .. } = cs.pop().unwrap();
+            let Cap {
+                kind,
+                bounds,
+                ctext,
+                pre_raw,
+                ..
+            } = cs.pop().unwrap();
             let kids: Vec<String> = if *item == 0 {
                 dunits
                     .iter()
@@ -1202,7 +1412,12 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 vec![]
             };
             let mut notes = Vec::new();
-            let vs = values(vtext.as_deref().unwrap_or(""), &pre_raw, &kids, Some(&mut notes))?;
+            let vs = values(
+                vtext.as_deref().unwrap_or(""),
+                &pre_raw,
+                &kids,
+                Some(&mut notes),
+            )?;
             for n in notes {
                 why.push(n.to_string());
             }
@@ -1261,7 +1476,10 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 // #817: 조 본문과 항 본문에 같은 한도가 겹쳐 두 번 잡힌 것은 같은 한도다.
                 let mut uniq: Vec<Cap> = Vec::new();
                 for c in cs {
-                    if !uniq.iter().any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext) {
+                    if !uniq
+                        .iter()
+                        .any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext)
+                    {
                         uniq.push(c);
                     }
                 }
@@ -1271,7 +1489,13 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                 why.push("assign:ambiguousCap".into());
                 continue;
             }
-            let Cap { kind, bounds, ctext, pre_raw, .. } = cs.pop().unwrap();
+            let Cap {
+                kind,
+                bounds,
+                ctext,
+                pre_raw,
+                ..
+            } = cs.pop().unwrap();
             let kids: Vec<String> = if *item == 0 {
                 dunits
                     .iter()
@@ -1329,15 +1553,25 @@ pub fn scan(laws: &[Law], jobs: usize) -> Result<(Vec<Pair>, Vec<(String, i64)>)
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (i, l) in laws.iter().enumerate() {
         let k = rm_ws(&l.name);
-        let keep_existing = by_name.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+        let keep_existing = by_name
+            .get(&k)
+            .is_some_and(|&prev| !laws[prev].context && l.context);
         if !keep_existing {
             by_name.insert(k, i);
         }
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
-    let idx: Vec<usize> = (0..laws.len()).filter(|&i| !laws[i].context && laws[i].name.ends_with("시행령")).collect();
-    let res: Vec<Result<(Vec<Pair>, Vec<String>), String>> =
-        pool.install(|| idx.par_iter().map_init(CapsCache::default, |c, &i| scan_dec(laws, &by_name, i, c)).collect());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .unwrap();
+    let idx: Vec<usize> = (0..laws.len())
+        .filter(|&i| !laws[i].context && laws[i].name.ends_with("시행령"))
+        .collect();
+    let res: Vec<Result<(Vec<Pair>, Vec<String>), String>> = pool.install(|| {
+        idx.par_iter()
+            .map_init(CapsCache::default, |c, &i| scan_dec(laws, &by_name, i, c))
+            .collect()
+    });
     let mut pairs = Vec::new();
     let mut why: Vec<(String, i64)> = Vec::new();
     for r in res {
@@ -1373,7 +1607,12 @@ pub fn artlabel(code: i64) -> String {
         return "알 수 없는 위치".to_string();
     }
     let (n, b) = (code.div_euclid(1000), code.rem_euclid(1000));
-    format!("제{}조", n) + &if b != 0 { format!("의{}", b) } else { String::new() }
+    format!("제{}조", n)
+        + &if b != 0 {
+            format!("의{}", b)
+        } else {
+            String::new()
+        }
 }
 
 fn b(x: bool) -> &'static str {
@@ -1392,7 +1631,8 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
     let mut l: Vec<String> = vec![
         "import KLawC.Core".into(),
         "".into(),
-        "/-! 법률이 한도를 정해 위임한 값을 시행령이 채운 짝. 생성됨: 손으로 고치지 말 것. -/".into(),
+        "/-! 법률이 한도를 정해 위임한 값을 시행령이 채운 짝. 생성됨: 손으로 고치지 말 것. -/"
+            .into(),
         "namespace KLawC.Caps".into(),
         "open KLawC.Cap".into(),
         "".into(),
@@ -1424,7 +1664,12 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
             b(p.strict)
         ));
     }
-    let good: Vec<String> = pairs.iter().enumerate().filter(|(_, p)| p.ok).map(|(k, _)| format!("c{}", k)).collect();
+    let good: Vec<String> = pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.ok)
+        .map(|(k, _)| format!("c{}", k))
+        .collect();
     l.push(format!("\ndef kept : List Item := [{}]", good.join(", ")));
     l.push("/-- 짝지은 위임 가운데 시행령이 법률의 한도를 지킨 것 전부. -/".into());
     l.push("theorem kept_ok : kept.all Item.ok = true := by decide +kernel\n".into());
@@ -1433,7 +1678,11 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
             continue;
         }
         let rel = if p.upper {
-            if p.strict { "<" } else { "≤" }
+            if p.strict {
+                "<"
+            } else {
+                "≤"
+            }
         } else if p.strict {
             ">"
         } else {
@@ -1454,7 +1703,10 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
             rel,
             fmt(p.kind, &p.cap)
         ));
-        l.push(format!("theorem over_{} : c{}.wf = true ∧ c{}.ok = false := by decide +kernel\n", k, k, k));
+        l.push(format!(
+            "theorem over_{} : c{}.wf = true ∧ c{}.ok = false := by decide +kernel\n",
+            k, k, k
+        ));
     }
     l.push("end KLawC.Caps\n".into());
     Some(l.join("\n"))
@@ -1500,7 +1752,11 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
             std::process::id(),
             n
         ));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(f) => {
                 opened = Some((tmp, f));
                 break;
@@ -1511,7 +1767,10 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
         }
     }
     let (tmp, mut f) = opened.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 고를 수 없다")
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "임시 파일 이름을 고를 수 없다",
+        )
     })?;
     if let Some(p) = perm {
         // #828 재리뷰: 권한 복원 실패를 침묵으로 버리지 않는다(교체 전이라 원본은 그대로다).
@@ -1545,7 +1804,11 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
     let d = std::fs::File::open(dir).map_err(replaced)?;
     match d.sync_all() {
         Ok(()) => {}
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) => {}
         Err(e) => return Err(replaced(e)),
     }
     Ok(true)
@@ -1589,7 +1852,11 @@ fn prepare_temp_with_perm(
             std::process::id(),
             n
         ));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(f) => {
                 opened = Some((tmp, f));
                 break;
@@ -1599,7 +1866,10 @@ fn prepare_temp_with_perm(
         }
     }
     let (tmp, mut f) = opened.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "임시 파일 이름을 고를 수 없다")
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "임시 파일 이름을 고를 수 없다",
+        )
     })?;
     if let Some(p) = perm {
         if let Err(e) = f.set_permissions(p) {
@@ -1700,12 +1970,13 @@ pub fn write_outputs(
             let _ = std::fs::remove_file(tmp);
             if lean_done {
                 let restore = match &old_lean {
-                    Some(old) => prepare_temp_with_perm(lean_path, old, old_lean_perm.clone()).and_then(|tp| {
-                        std::fs::rename(&tp, lean_path).map_err(|e| {
-                            let _ = std::fs::remove_file(&tp);
-                            e
-                        })
-                    }),
+                    Some(old) => prepare_temp_with_perm(lean_path, old, old_lean_perm.clone())
+                        .and_then(|tp| {
+                            std::fs::rename(&tp, lean_path).map_err(|e| {
+                                let _ = std::fs::remove_file(&tp);
+                                e
+                            })
+                        }),
                     None => std::fs::remove_file(lean_path),
                 };
                 let _ = restore;
@@ -1764,7 +2035,10 @@ mod tests {
             articles: vec![Article {
                 code: 2000,
                 title: "비율".into(),
-                text: Some("제2조(비율) 법 제3조에서 “대통령령으로 정하는 비율”이란 100분의 40을 말한다.".into()),
+                text: Some(
+                    "제2조(비율) 법 제3조에서 “대통령령으로 정하는 비율”이란 100분의 40을 말한다."
+                        .into(),
+                ),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1774,11 +2048,20 @@ mod tests {
             name: "시험세법".into(),
             kind: Some("법률".into()),
             context: true,
-            articles: vec![Article { code: 3000, title: "한도".into(), text: Some(String::new()), ..Default::default() }],
+            articles: vec![Article {
+                code: 3000,
+                title: "한도".into(),
+                text: Some(String::new()),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let (pairs, _) = scan(&[parent_raw, dec_raw, parent_ctx], 1).unwrap();
-        assert_eq!(pairs.len(), 1, "non-context parent law must not be shadowed by trailing context skeleton");
+        assert_eq!(
+            pairs.len(),
+            1,
+            "non-context parent law must not be shadowed by trailing context skeleton"
+        );
         assert!(!pairs[0].ok);
     }
 
@@ -1790,11 +2073,32 @@ mod tests {
             "기준",
             &mut CapsCache,
         );
-        assert_eq!(caps.len(), 1, "one closed-open range cap expected: {:?}", caps);
+        assert_eq!(
+            caps.len(),
+            1,
+            "one closed-open range cap expected: {:?}",
+            caps
+        );
         let Cap { bounds, .. } = &caps[0];
         assert_eq!(bounds.len(), 2, "both bounds must survive: {:?}", bounds);
-        assert_eq!(bounds[0], (false, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "하한(초과, 엄격)");
-        assert_eq!(bounds[1], (true, true, Frac::parse("20").unwrap().div(&Frac::from_i64(100))), "상한(미만, 엄격)");
+        assert_eq!(
+            bounds[0],
+            (
+                false,
+                true,
+                Frac::parse("10").unwrap().div(&Frac::from_i64(100))
+            ),
+            "하한(초과, 엄격)"
+        );
+        assert_eq!(
+            bounds[1],
+            (
+                true,
+                true,
+                Frac::parse("20").unwrap().div(&Frac::from_i64(100))
+            ),
+            "상한(미만, 엄격)"
+        );
     }
 
     /// #611: 이상 … 미만의 기존 닫힌 구간도 그대로 2 경계를 낸다(회귀 방지).
@@ -1815,10 +2119,21 @@ mod tests {
     /// #611: 호의2(제N호의M) 위치가 호 1000 배 인코딩에서 잘리지 않아야 한다.
     #[test]
     fn definitions_resolves_item_sub_location() {
-        let defs = definitions("법 제2조제1항제1호의2에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.");
+        let defs = definitions(
+            "법 제2조제1항제1호의2에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.",
+        );
         assert_eq!(defs.len(), 1, "{:?}", defs);
-        assert_eq!(defs[0].1, Some((2000, 1, 1002)), "호의2 는 [2000, 1, 1002] 로 인코딩된다: {:?}", defs[0].1);
-        assert!(defs[0].3.is_none(), "근거 위치가 맞으면 사유가 없다: {:?}", defs[0].3);
+        assert_eq!(
+            defs[0].1,
+            Some((2000, 1, 1002)),
+            "호의2 는 [2000, 1, 1002] 로 인코딩된다: {:?}",
+            defs[0].1
+        );
+        assert!(
+            defs[0].3.is_none(),
+            "근거 위치가 맞으면 사유가 없다: {:?}",
+            defs[0].3
+        );
     }
 
     /// #611: loc 인코딩 자체가 호의2 를 보존한다.
@@ -1837,7 +2152,12 @@ mod tests {
         );
         assert_eq!(defs.len(), 2, "{:?}", defs);
         assert_eq!(defs[0].1, Some((3000, 1, 2000)));
-        assert_eq!(defs[1].1, Some((3000, 1, 1002)), "같은 항 제1호의2 는 같은 항의 호 갈래로 잡힌다: {:?}", defs[1].1);
+        assert_eq!(
+            defs[1].1,
+            Some((3000, 1, 1002)),
+            "같은 항 제1호의2 는 같은 항의 호 갈래로 잡힌다: {:?}",
+            defs[1].1
+        );
         // 호를 새로 정한 같은 참조는 기존 호 갈래를 덮는다.
         let defs2 = definitions(
             "법 제3조제1항제2호에서 “대통령령으로 정하는 기준”이란 100분의 5을 말한다. 같은 조 제1항제3호에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.",
@@ -1874,8 +2194,24 @@ mod tests {
         assert_eq!(caps.len(), 1, "{:?}", caps);
         let Cap { bounds, .. } = &caps[0];
         assert_eq!(bounds.len(), 2, "{:?}", bounds);
-        assert_eq!(bounds[0], (false, false, Frac::parse("5").unwrap().div(&Frac::from_i64(100))), "이상(닫힌 하한)");
-        assert_eq!(bounds[1], (true, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "미만(엄격 상한)");
+        assert_eq!(
+            bounds[0],
+            (
+                false,
+                false,
+                Frac::parse("5").unwrap().div(&Frac::from_i64(100))
+            ),
+            "이상(닫힌 하한)"
+        );
+        assert_eq!(
+            bounds[1],
+            (
+                true,
+                true,
+                Frac::parse("10").unwrap().div(&Frac::from_i64(100))
+            ),
+            "미만(엄격 상한)"
+        );
     }
 
     /// #611 후속(비차단): 하한 꼬리의 활용형('초과하여'·'초과한'·'이상인'·'이상이며')도 하한을 남긴다.
@@ -1909,7 +2245,12 @@ mod tests {
         );
         assert_eq!(caps.len(), 1, "{:?}", caps);
         let Cap { bounds, .. } = &caps[0];
-        assert_eq!(bounds.len(), 1, "'초과하지 아니하고'를 하한으로 잡음: {:?}", bounds);
+        assert_eq!(
+            bounds.len(),
+            1,
+            "'초과하지 아니하고'를 하한으로 잡음: {:?}",
+            bounds
+        );
         assert_eq!(bounds[0].0, true, "상한 하나만 남아야 함: {:?}", bounds);
     }
 
@@ -1920,19 +2261,47 @@ mod tests {
         use crate::laws::INVALID_CODE;
         assert_eq!(encode_item(1, 2), 1002);
         assert_eq!(encode_item(1, ITEM_SUB_MAX), 1999);
-        assert_eq!(encode_item(1, 1000), INVALID_CODE, "범위 밖 갈래를 호만으로 접으면 제1호와 같아진다");
-        assert_eq!(encode_item(1, -1), INVALID_CODE, "음수 갈래를 기본 위치로 접음");
-        assert_ne!(encode_item(1, 1000), encode_item(1, 0), "제1호의1000 이 제1호와 같은 값이 됨");
-        assert_ne!(encode_item(1, 1000), encode_item(2, 0), "제1호의1000 이 제2호와 같은 값이 됨");
+        assert_eq!(
+            encode_item(1, 1000),
+            INVALID_CODE,
+            "범위 밖 갈래를 호만으로 접으면 제1호와 같아진다"
+        );
+        assert_eq!(
+            encode_item(1, -1),
+            INVALID_CODE,
+            "음수 갈래를 기본 위치로 접음"
+        );
+        assert_ne!(
+            encode_item(1, 1000),
+            encode_item(1, 0),
+            "제1호의1000 이 제1호와 같은 값이 됨"
+        );
+        assert_ne!(
+            encode_item(1, 1000),
+            encode_item(2, 0),
+            "제1호의1000 이 제2호와 같은 값이 됨"
+        );
         assert_eq!(encode_item(0, 5), INVALID_CODE, "제0호는 호 지정이 아니다");
-        assert_eq!(loc("제2조제1항제1호의1000"), (2000, 1, INVALID_CODE), "범위 밖 갈래는 표현할 수 없는 위치");
+        assert_eq!(
+            loc("제2조제1항제1호의1000"),
+            (2000, 1, INVALID_CODE),
+            "범위 밖 갈래는 표현할 수 없는 위치"
+        );
         assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제1호"));
         assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제2호"));
-        assert_eq!(loc("제2조제1항제1호의0"), (2000, 1, 1000), "제1호의0 은 제1호와 같다");
+        assert_eq!(
+            loc("제2조제1항제1호의0"),
+            (2000, 1, 1000),
+            "제1호의0 은 제1호와 같다"
+        );
         assert_eq!(loc("제2조제1항제1호의999"), (2000, 1, 1999));
         assert_ne!(loc("제1조의1000"), loc("제1조"));
         assert_ne!(loc("제1조의1000"), loc("제2조"));
-        assert_eq!(locstr(INVALID_CODE, 0, 0), "알 수 없는 위치", "음수 코드를 제-1조의999 처럼 되돌려 쓰지 않는다");
+        assert_eq!(
+            locstr(INVALID_CODE, 0, 0),
+            "알 수 없는 위치",
+            "음수 코드를 제-1조의999 처럼 되돌려 쓰지 않는다"
+        );
     }
 
     /// #611: 앞 참조가 제N호의M 일 때 '같은 호'는 기존 갈래 번호를 잃지 않고 유지해야 한다.
@@ -1943,7 +2312,12 @@ mod tests {
         );
         assert_eq!(defs.len(), 2, "{:?}", defs);
         assert_eq!(defs[0].1, Some((2000, 1, 1002)));
-        assert_eq!(defs[1].1, Some((2000, 1, 1002)), "같은 호 참조는 제1호의2(1002)를 유지한다: {:?}", defs[1].1);
+        assert_eq!(
+            defs[1].1,
+            Some((2000, 1, 1002)),
+            "같은 호 참조는 제1호의2(1002)를 유지한다: {:?}",
+            defs[1].1
+        );
     }
 
     /// #611: assign_rx 도 제N호의M 위치를 그대로 보존한다.

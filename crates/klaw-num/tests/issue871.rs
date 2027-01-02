@@ -28,7 +28,10 @@ fn issue871_1_cap_gap_allows_article_number_but_not_another_amount() {
         &mut CapsCache,
     );
     assert!(
-        caps.iter().all(|c| c.bounds.iter().all(|b| b.2 != klaw_num::frac::Frac::from_i64(1_000_000))),
+        caps.iter().all(|c| c
+            .bounds
+            .iter()
+            .all(|b| b.2 != klaw_num::frac::Frac::from_i64(1_000_000))),
         "앞 금액 100만원이 뒤 문구를 삼켜 한도가 됨: {:?}",
         caps
     );
@@ -43,7 +46,11 @@ fn issue871_2_name_boundary_not_inside_word() {
         "기준은 100분의 20 이하의 범위에서 대통령령으로 정하는 기준만료",
     ] {
         let caps = kcap::caps_for(text, "기준", &mut CapsCache);
-        assert!(caps.is_empty(), "낱말 중간 경계로 한도를 잡음: {text} -> {:?}", caps);
+        assert!(
+            caps.is_empty(),
+            "낱말 중간 경계로 한도를 잡음: {text} -> {:?}",
+            caps
+        );
     }
     for text in [
         "기준은 100분의 20 이하의 범위에서 대통령령으로 정하는 기준인 경우에는 적용한다.",
@@ -52,7 +59,12 @@ fn issue871_2_name_boundary_not_inside_word() {
         "기준은 100분의 20 이하의 범위에서 대통령령으로 정하는 기준인으로 본다.",
     ] {
         let caps = kcap::caps_for(text, "기준", &mut CapsCache);
-        assert_eq!(caps.len(), 1, "정상 경계에서 한도를 놓침: {text} -> {:?}", caps);
+        assert_eq!(
+            caps.len(),
+            1,
+            "정상 경계에서 한도를 놓침: {text} -> {:?}",
+            caps
+        );
     }
 }
 
@@ -74,7 +86,11 @@ fn issue871_3_won_tail_and_bullet_delete() {
         .into_iter()
         .map(|x| x.0)
         .collect();
-    assert_eq!(a, vec![bi(1_000_000)], "글머리표 뒤 삭제 절을 음수로 오인함");
+    assert_eq!(
+        a,
+        vec![bi(1_000_000)],
+        "글머리표 뒤 삭제 절을 음수로 오인함"
+    );
     // 감액 문맥의 음수는 계속 제외한다.
     assert!(kfine::amounts("- 100원을 감액한다").is_empty());
 }
@@ -91,12 +107,21 @@ fn issue871_4_box_spaced_rule_and_heavy_bar() {
     assert!(lines.iter().any(|l| l.contains("A = B")), "{lines:?}");
 
     let bx = "┌───────────┐\n│ A = B + C │\n┃━━━━━━━━━━━┃\n│ D = A + 1 │\n└───────────┘";
-    assert!(karith::box_lines(bx).is_some(), "┃ 구분선 상자가 table 로 탈락함");
+    assert!(
+        karith::box_lines(bx).is_some(),
+        "┃ 구분선 상자가 table 로 탈락함"
+    );
 
     let bx = "┌───────────┐\n│ A = B + C │\n─ ─ ─ ─ ─ ─\n│ D = A + 1 │\n└───────────┘";
-    assert!(karith::box_lines(bx).is_some(), "공백 섞인 구분선 상자가 table 로 탈락함");
+    assert!(
+        karith::box_lines(bx).is_some(),
+        "공백 섞인 구분선 상자가 table 로 탈락함"
+    );
 
     // 칸이 갈린 상자는 여전히 표다.
     let bx = "┌───────────┐\n│ A │ B │\n└───────────┘";
-    assert!(karith::box_lines(bx).is_none(), "칸 갈린 상자를 표로 보지 않음");
+    assert!(
+        karith::box_lines(bx).is_none(),
+        "칸 갈린 상자를 표로 보지 않음"
+    );
 }

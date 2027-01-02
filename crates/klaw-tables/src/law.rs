@@ -157,9 +157,13 @@ fn de_edition<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         Value::String(s) => Ok(s),
         Value::Number(n) => match n.as_i64() {
             Some(i) => Ok(i.to_string()),
-            None => Err(D::Error::custom(format!("판본 칸이 문자열도 정수도 아니다: {n}"))),
+            None => Err(D::Error::custom(format!(
+                "판본 칸이 문자열도 정수도 아니다: {n}"
+            ))),
         },
-        other => Err(D::Error::custom(format!("판본 칸이 문자열이 아니다: {other}"))),
+        other => Err(D::Error::custom(format!(
+            "판본 칸이 문자열이 아니다: {other}"
+        ))),
     }
 }
 
@@ -171,7 +175,9 @@ fn de_null_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     match v {
         Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s),
-        other => Err(D::Error::custom(format!("정체성 칸이 문자열이 아니다: {other}"))),
+        other => Err(D::Error::custom(format!(
+            "정체성 칸이 문자열이 아니다: {other}"
+        ))),
     }
 }
 
@@ -192,7 +198,13 @@ pub(crate) fn valid_date(y: i64, m: i64, d: i64) -> bool {
     let dim = match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        _ => if leap { 29 } else { 28 },
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
     };
     d <= dim
 }
@@ -212,21 +224,33 @@ fn parse_expired_value(v: &Value) -> Result<Vec<ExpRow>, String> {
     if v.is_null() {
         return Ok(Vec::new());
     }
-    let arr = v.as_array().ok_or_else(|| format!("`expired` 는 목록이어야 합니다 (받은 값: {v})"))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("`expired` 는 목록이어야 합니다 (받은 값: {v})"))?;
     let mut out = Vec::with_capacity(arr.len());
     for r in arr {
-        let a = r.as_array().ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
+        let a = r
+            .as_array()
+            .ok_or_else(|| format!("`expired` 행이 목록이 아닙니다: {r}"))?;
         if a.len() != 5 {
-            return Err(format!("`expired` 행의 원소가 {}개입니다 (5개여야 합니다)", a.len()));
+            return Err(format!(
+                "`expired` 행의 원소가 {}개입니다 (5개여야 합니다)",
+                a.len()
+            ));
         }
         let int = |i: usize| -> Result<i64, String> {
-            a[i].as_i64().ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
+            a[i].as_i64()
+                .ok_or_else(|| format!("`expired` 행[{i}] 가 정수가 아닙니다: {}", a[i]))
         };
         let (art, para, item) = (int(0)?, int(1)?, int(2)?);
         if art < 0 || para < 0 || item < 0 {
-            return Err(format!("`expired` 행 좌표가 음수입니다: [{art}, {para}, {item}]"));
+            return Err(format!(
+                "`expired` 행 좌표가 음수입니다: [{art}, {para}, {item}]"
+            ));
         }
-        let da = a[3].as_array().ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
+        let da = a[3]
+            .as_array()
+            .ok_or_else(|| "`expired` 날짜가 목록이 아닙니다".to_string())?;
         if da.len() != 3 {
             return Err(format!("`expired` 날짜 원소가 {}개입니다", da.len()));
         }
@@ -238,8 +262,15 @@ fn parse_expired_value(v: &Value) -> Result<Vec<ExpRow>, String> {
         if !valid_date(y, m, d) {
             return Err(format!("`expired` 날짜가 달력에 없습니다: {y}-{m}-{d}"));
         }
-        let passed = a[4].as_bool().ok_or_else(|| format!("`expired` passed 가 참거짓이 아닙니다: {}", a[4]))?;
-        out.push(ExpRow { art, para, item, passed });
+        let passed = a[4]
+            .as_bool()
+            .ok_or_else(|| format!("`expired` passed 가 참거짓이 아닙니다: {}", a[4]))?;
+        out.push(ExpRow {
+            art,
+            para,
+            item,
+            passed,
+        });
     }
     Ok(out)
 }
@@ -302,7 +333,12 @@ impl Item {
     /// 시험·기본값용 자리. 삭제되지 않은 호다.
     #[cfg(test)]
     pub fn live(no: i64, text: impl Into<String>) -> Item {
-        Item { no, text: text.into(), subs: Vec::new(), deleted: Flag(false) }
+        Item {
+            no,
+            text: text.into(),
+            subs: Vec::new(),
+            deleted: Flag(false),
+        }
     }
 }
 
@@ -391,7 +427,6 @@ pub struct Law {
     pub articles: Vec<Article>,
 }
 
-
 /// 크레이트 중립 법령 정체성 스키마 식별자 (`#2`, klaw-num과 동일 규약).
 #[allow(dead_code)]
 pub const LAW_IDENTITY_SCHEMA_V1: &str = "klaw.law_identity.v1";
@@ -473,7 +508,11 @@ impl Law {
         self.own_name.is_some()
             || truthy(&self.old_version)
             || (!self.doc.is_empty()
-                && (self.doc == "eflaw_history" || !matches!(klaw_xml::kdocs::category_of(&self.doc), Some(klaw_xml::kdocs::DocCategory::Statute))))
+                && (self.doc == "eflaw_history"
+                    || !matches!(
+                        klaw_xml::kdocs::category_of(&self.doc),
+                        Some(klaw_xml::kdocs::DocCategory::Statute)
+                    )))
     }
 
     /// 이 조·항·호가 효력 기한이 지났는가 (`expired` 행이 모두 덮고 지났을 때).
@@ -1083,7 +1122,9 @@ impl Law {
     /// 빈 문자열도 그대로 지나갔다 (#765, #822).
     fn check_id(&self) -> Result<(), String> {
         match &self.id {
-            Value::String(s) if s.trim().is_empty() => Err("법령 id 가 빈 문자열입니다".to_string()),
+            Value::String(s) if s.trim().is_empty() => {
+                Err("법령 id 가 빈 문자열입니다".to_string())
+            }
             Value::String(_) => Ok(()),
             Value::Number(n) if n.as_i64().is_some() => Ok(()),
             Value::Number(n) => Err(format!("법령 id 가 i64 범위의 정수가 아님: {n}")),
@@ -1147,18 +1188,36 @@ impl Law {
             let mut paras: HashSet<i64> = HashSet::new();
             for p in &a.paras {
                 if p.no < 0 {
-                    bad.push(format!("제{}조의 항 번호가 음수: {}", a.code.div_euclid(1000), p.no));
+                    bad.push(format!(
+                        "제{}조의 항 번호가 음수: {}",
+                        a.code.div_euclid(1000),
+                        p.no
+                    ));
                 }
                 if !paras.insert(p.no) {
-                    bad.push(format!("제{}조의 항 번호가 겹침: {}", a.code.div_euclid(1000), p.no));
+                    bad.push(format!(
+                        "제{}조의 항 번호가 겹침: {}",
+                        a.code.div_euclid(1000),
+                        p.no
+                    ));
                 }
                 let mut items: HashSet<i64> = HashSet::new();
                 for it in &p.items {
                     if it.no < 0 {
-                        bad.push(format!("제{}조제{}항의 호 번호가 음수: {}", a.code.div_euclid(1000), p.no, it.no));
+                        bad.push(format!(
+                            "제{}조제{}항의 호 번호가 음수: {}",
+                            a.code.div_euclid(1000),
+                            p.no,
+                            it.no
+                        ));
                     }
                     if !items.insert(it.no) {
-                        bad.push(format!("제{}조제{}항의 호 번호가 겹침: {}", a.code.div_euclid(1000), p.no, it.no));
+                        bad.push(format!(
+                            "제{}조제{}항의 호 번호가 겹침: {}",
+                            a.code.div_euclid(1000),
+                            p.no,
+                            it.no
+                        ));
                     }
                     let mut subs: HashSet<i64> = HashSet::new();
                     for s in &it.subs {
@@ -1177,12 +1236,7 @@ impl Law {
         }
         note_law_problem(
             &CODE_PROBLEMS,
-            &format!(
-                "「{}」 id {}: {}",
-                self.name,
-                self.id_str(),
-                bad.join(", ")
-            ),
+            &format!("「{}」 id {}: {}", self.name, self.id_str(), bad.join(", ")),
         );
     }
 }
@@ -1745,18 +1799,31 @@ mod tests {
     #[test]
     fn issue_840_units_skip_future_expired_and_no_sem() {
         let l = law_from(base_law_json());
-        let got: Vec<(i64, i64, i64)> = units(&l).into_iter().map(|(a, p, i, _)| (a, p, i)).collect();
-        assert_eq!(got, vec![(1000, 0, 0), (4000, 0, 0), (4000, 2, 0)], "future·no_sem·만료 항 제외: {got:?}");
+        let got: Vec<(i64, i64, i64)> = units(&l)
+            .into_iter()
+            .map(|(a, p, i, _)| (a, p, i))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1000, 0, 0), (4000, 0, 0), (4000, 2, 0)],
+            "future·no_sem·만료 항 제외: {got:?}"
+        );
         // 양성 대조: 만료 표지가 없다면 4000 제1항도 포함된다
         let mut ok = base_law_json();
         ok.as_object_mut().unwrap().remove("expired");
         let l2 = law_from(ok);
-        assert!(units(&l2).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1), "만료 없는 조문은 남는다");
+        assert!(
+            units(&l2).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1),
+            "만료 없는 조문은 남는다"
+        );
         // 양성 대조: passed=false 면 만료가 아니다(계속 현행)
         let mut np = base_law_json();
         np["expired"] = json!([[4000, 1, 0, [2020, 1, 1], false]]);
         let l3 = law_from(np);
-        assert!(units(&l3).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1), "passed=false 는 만료가 아니다");
+        assert!(
+            units(&l3).iter().any(|(a, p, _, _)| *a == 4000 && *p == 1),
+            "passed=false 는 만료가 아니다"
+        );
     }
 
     /// #841: 보조 문서·연혁 문서(doc·old_version)는 현행 국가법령 본문이 아니므로 단위 스캔을 하지 않는다.
@@ -1764,13 +1831,22 @@ mod tests {
     fn issue_841_out_of_scope_docs_produce_no_units() {
         let mut l = base_law_json();
         l["doc"] = json!("oldAndNew");
-        assert!(units(&law_from(l)).is_empty(), "보조 문서는 스캔하지 않는다");
+        assert!(
+            units(&law_from(l)).is_empty(),
+            "보조 문서는 스캔하지 않는다"
+        );
         let mut l = base_law_json();
         l["old_version"] = json!(true);
-        assert!(units(&law_from(l)).is_empty(), "연혁 문서는 스캔하지 않는다");
+        assert!(
+            units(&law_from(l)).is_empty(),
+            "연혁 문서는 스캔하지 않는다"
+        );
         let mut l = base_law_json();
         l["doc"] = json!("eflaw_upcoming");
-        assert!(!units(&law_from(l)).is_empty(), "시행예정 법령(현행 국가법령)은 스캔한다");
+        assert!(
+            !units(&law_from(l)).is_empty(),
+            "시행예정 법령(현행 국가법령)은 스캔한다"
+        );
     }
 
     /// #20: 삼단비교처럼 기준 법령이 조마다 다른 문서(`own_name`)는 문서 이름 기준으로
@@ -1782,11 +1858,17 @@ mod tests {
         l["own_name"] = json!("시험법");
         l["articles"][0]["own_name"] = json!("시험법");
         l["articles"][3]["own_name"] = json!("시험법 시행령");
-        assert!(units(&law_from(l)).is_empty(), "own_name 조는 문서 이름으로 스캔하지 않는다");
+        assert!(
+            units(&law_from(l)).is_empty(),
+            "own_name 조는 문서 이름으로 스캔하지 않는다"
+        );
         // 조 수준 own_name 만 있어도 그 조는 빠지고, 없는 조는 남는다.
         let mut l = base_law_json();
         l["articles"][0]["own_name"] = json!("시험법 시행령");
-        let got: Vec<i64> = units(&law_from(l)).into_iter().map(|(a, _, _, _)| a).collect();
+        let got: Vec<i64> = units(&law_from(l))
+            .into_iter()
+            .map(|(a, _, _, _)| a)
+            .collect();
         assert!(!got.contains(&1000) && got.contains(&4000), "{got:?}");
         // 양성 대조: own_name 이 없거나 null 이면 현행 법령으로 스캔한다.
         let mut l = base_law_json();
@@ -1857,27 +1939,47 @@ mod tests {
         ] {
             let mut v = base_law_json().clone();
             v[key] = val;
-            assert_ne!(law_from(v).record_id(), a.record_id(), "{key} 변경은 정체성을 가른다");
+            assert_ne!(
+                law_from(v).record_id(),
+                a.record_id(),
+                "{key} 변경은 정체성을 가른다"
+            );
         }
         for key in ["effective", "doc_date", "mst", "prom_date"] {
             for val in [serde_json::Value::Null, json!("")] {
                 let mut v = base_law_json().clone();
                 v[key] = val;
-                assert_eq!(law_from(v).record_id(), a.record_id(), "{key} null/빈값은 누락과 같다");
+                assert_eq!(
+                    law_from(v).record_id(),
+                    a.record_id(),
+                    "{key} null/빈값은 누락과 같다"
+                );
             }
         }
         let mut eff_int = base_law_json().clone();
         eff_int["effective"] = json!(20260101);
         let mut eff_str = base_law_json().clone();
         eff_str["effective"] = json!("20260101");
-        assert_eq!(law_from(eff_int).record_id(), law_from(eff_str).record_id(), "effective 정수=십진 문자열");
+        assert_eq!(
+            law_from(eff_int).record_id(),
+            law_from(eff_str).record_id(),
+            "effective 정수=십진 문자열"
+        );
         let mut nfd = base_law_json().clone();
         nfd["name"] = json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
         nfd["kind"] = json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
-        assert_eq!(law_from(nfd).record_id(), a.record_id(), "NFD 이름·종류는 NFC 원본과 같다");
+        assert_eq!(
+            law_from(nfd).record_id(),
+            a.record_id(),
+            "NFD 이름·종류는 NFC 원본과 같다"
+        );
         let mut body = base_law_json();
         body["articles"][0]["text"] = json!("제1조(목적) 5일 이내");
-        assert_eq!(law_from(body).record_id(), a.record_id(), "본문 변경은 정체성을 바꾸지 않는다");
+        assert_eq!(
+            law_from(body).record_id(),
+            a.record_id(),
+            "본문 변경은 정체성을 바꾸지 않는다"
+        );
         // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT (#85 validNB2):
         // 칸 순열·교환 뮤턴트는 빈 칸 기준 `!=` 대조로는 잡히지 않으므로 정확한 해시를 고정한다.
         let mut full = base_law_json();
@@ -1894,14 +1996,25 @@ mod tests {
         // 참거짓 칸(context·old_version) null 거부는 #765 규약이라 여기서 접지 않는다.
         let empty = json!({"id": "L1", "name": "시험법", "kind": "", "doc": "", "articles": []});
         let missing = json!({"id": "L1", "name": "시험법", "articles": []});
-        assert_eq!(law_from(empty.clone()).record_id(), law_from(missing).record_id(), "빈값은 누락과 같다");
+        assert_eq!(
+            law_from(empty.clone()).record_id(),
+            law_from(missing).record_id(),
+            "빈값은 누락과 같다"
+        );
         for key in ["kind", "doc"] {
             let mut v = empty.clone();
             v[key] = serde_json::Value::Null;
-            assert_eq!(law_from(v).record_id(), law_from(empty.clone()).record_id(), "{key} null은 빈값과 같다");
+            assert_eq!(
+                law_from(v).record_id(),
+                law_from(empty.clone()).record_id(),
+                "{key} null은 빈값과 같다"
+            );
             let mut bad = empty.clone();
             bad[key] = json!(3);
-            assert!(serde_json::from_value::<Law>(bad).is_err(), "{key} 비문자열은 오류다");
+            assert!(
+                serde_json::from_value::<Law>(bad).is_err(),
+                "{key} 비문자열은 오류다"
+            );
         }
         for key in ["context", "old_version"] {
             let mut bad_null = empty.clone();
@@ -1910,12 +2023,18 @@ mod tests {
                 Err(e) => e,
                 Ok(_) => panic!("{key}: null 은 #765 규약대로 거부되어야 한다"),
             };
-            assert!(err.contains("true/false 만 받습니다"), "{key} null 오류 문구: {err}");
+            assert!(
+                err.contains("true/false 만 받습니다"),
+                "{key} null 오류 문구: {err}"
+            );
         }
         for key in ["doc_date", "mst", "prom_date"] {
             let mut bad_float = empty.clone();
             bad_float[key] = json!(1.5);
-            assert!(serde_json::from_value::<Law>(bad_float).is_err(), "{key} 실수 판본 값은 오류다");
+            assert!(
+                serde_json::from_value::<Law>(bad_float).is_err(),
+                "{key} 실수 판본 값은 오류다"
+            );
         }
         let mut bad_eff = empty.clone();
         bad_eff["effective"] = json!(1.5);
@@ -1940,8 +2059,14 @@ mod tests {
         assert!(got.old_version.0, "골격 경로는 old_version을 보존한다");
         assert_eq!(got.doc_date, "20251225", "골격 경로는 doc_date를 보존한다");
         assert_eq!(got.mst, "123456", "골격 경로는 mst를 보존한다");
-        assert_eq!(got.prom_date, "20250101", "골격 경로는 prom_date를 보존한다");
-        assert!(got.out_of_sem_scope(), "보존된 doc/old_version이 범위 판정에 닿는다");
+        assert_eq!(
+            got.prom_date, "20250101",
+            "골격 경로는 prom_date를 보존한다"
+        );
+        assert!(
+            got.out_of_sem_scope(),
+            "보존된 doc/old_version이 범위 판정에 닿는다"
+        );
         assert_eq!(
             got.record_id(),
             law_from(skel).record_id(),
@@ -1968,32 +2093,48 @@ mod tests {
             )
         };
         let out = |file: &str, prom: &str, body: &str| -> serde_json::Value {
-            let law = klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
-                .expect("klaw-xml parse");
+            let law =
+                klaw_xml::parse_law_bytes(file, xml(prom, body).as_bytes(), false, None, false)
+                    .expect("klaw-xml parse");
             serde_json::to_value(&law).expect("klaw-xml json")
         };
         let body = "제1조(목적) 이 훈령은 시험을 목적으로 한다.";
         let a = out("2100000276532.xml", "20260326", body);
         let b = out("2100000289876.xml", "20261217", body);
         for j in [&a, &b] {
-            assert_eq!(j["effective"], "", "klaw-xml 행정규칙은 effective 가 빈다: {j}");
-            assert!(j.get("mst").is_none(), "klaw-xml 출력에는 mst 키가 없다: {j}");
-            assert!(j.get("doc_date").is_none(), "klaw-xml 출력에는 doc_date 키가 없다: {j}");
+            assert_eq!(
+                j["effective"], "",
+                "klaw-xml 행정규칙은 effective 가 빈다: {j}"
+            );
+            assert!(
+                j.get("mst").is_none(),
+                "klaw-xml 출력에는 mst 키가 없다: {j}"
+            );
+            assert!(
+                j.get("doc_date").is_none(),
+                "klaw-xml 출력에는 doc_date 키가 없다: {j}"
+            );
         }
         assert_eq!(a["id"], b["id"], "두 입력은 같은 행정규칙ID 다");
         assert_ne!(a["prom_date"], b["prom_date"], "두 판본은 공포일만 다르다");
         let ra = law_from(a.clone()).record_id();
         let rb = law_from(b.clone()).record_id();
-        assert_ne!(ra, rb, "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다");
-        let a2 = out("renamed.xml", "20260326", "제1조(목적) 이 훈령은 다른 조문이다.");
+        assert_ne!(
+            ra, rb,
+            "공포일만 다른 두 행정규칙 판본이 같은 RecordId 를 받는다"
+        );
+        let a2 = out(
+            "renamed.xml",
+            "20260326",
+            "제1조(목적) 이 훈령은 다른 조문이다.",
+        );
         assert_eq!(
             law_from(a2).record_id(),
             ra,
             "같은 판본은 파일 이름·본문에 결합하지 않는다"
         );
         assert_eq!(
-            ra.0,
-            "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
+            ra.0, "5b0705dadfa71aafb5b94248764d84a62a5b83ec3504fa17061e62e10a7ad2af",
             "klaw-xml 행정규칙 판본 KAT가 타 크레이트와 같아야 한다"
         );
         // 골격 빠른 경로(`context:true`, 본문 없음)도 prom_date 판본 칸을 보존해 같은 참조를 낸다.
@@ -2012,7 +2153,10 @@ mod tests {
             Line::Law(l) => *l,
             Line::ErrLine { .. } => panic!("골격 줄이 오류 줄로 읽혔다"),
         };
-        assert_eq!(got.prom_date, "20260326", "골격 빠른 경로는 prom_date를 보존한다");
+        assert_eq!(
+            got.prom_date, "20260326",
+            "골격 빠른 경로는 prom_date를 보존한다"
+        );
         assert_eq!(
             got.record_id(),
             law_from(ctx_val).record_id(),

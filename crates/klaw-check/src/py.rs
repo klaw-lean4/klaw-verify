@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Write as _;
 
-pub use klaw_xml::py::{decimal_class, decimal_value, is_decimal, is_space, norm, prefix_chars, space_class, strip};
+pub use klaw_xml::py::{
+    decimal_class, decimal_value, is_decimal, is_space, norm, prefix_chars, space_class, strip,
+};
 
 // ------------------------------------------------------------ 정수
 
@@ -258,8 +260,16 @@ impl std::fmt::Display for Code {
 /// `artnum(no, branch)`: 두 문자열은 정규식 `\d+` 가 잡은 것(또는 빈 문자열)이라 int() 가 늘 성공한다.
 pub fn artnum(no: &str, branch: &str) -> Result<Code, String> {
     use klaw_xml::py::{isdigit, mul1000_add, py_int, Int};
-    let n = if isdigit(no) { py_int(no)? } else { Int::Small(0) };
-    let b = if isdigit(branch) { py_int(branch)? } else { Int::Small(0) };
+    let n = if isdigit(no) {
+        py_int(no)?
+    } else {
+        Int::Small(0)
+    };
+    let b = if isdigit(branch) {
+        py_int(branch)?
+    } else {
+        Int::Small(0)
+    };
     Ok(Code::from_int(&mul1000_add(&n, &b)))
 }
 
@@ -380,7 +390,11 @@ fn printable(c: char) -> bool {
 
 /// 파이썬 `repr(str)`
 pub fn py_repr(s: &str) -> String {
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let q = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::with_capacity(s.len() + 2);
     out.push(q);
     for c in s.chars() {
@@ -494,7 +508,13 @@ mod tests {
         let mid = Code::from_dec("20000000000000000000"); // 2*10^19
         let hi = Code::from_dec("100000000000000000000"); // 10^20
         assert!(lo < mid && mid < hi);
-        assert_eq!([&lo, &mid, &hi].iter().filter(|c| ***c > lo && ***c < hi).count(), 1);
+        assert_eq!(
+            [&lo, &mid, &hi]
+                .iter()
+                .filter(|c| ***c > lo && ***c < hi)
+                .count(),
+            1
+        );
         let mut v = vec![hi.clone(), lo.clone(), mid.clone()];
         v.sort();
         assert_eq!(v, vec![lo, mid, hi]);
@@ -652,7 +672,10 @@ mod tests {
     #[test]
     fn code_div() {
         assert_eq!(artlabel(&Code::S(3002)), "제3조의2");
-        assert_eq!(artlabel(&Code::from_dec("123456789012345678901234")), "제123456789012345678901조의234");
+        assert_eq!(
+            artlabel(&Code::from_dec("123456789012345678901234")),
+            "제123456789012345678901조의234"
+        );
         assert_eq!(Code::from_dec("-9223372036854775808"), Code::S(i64::MIN));
     }
 }

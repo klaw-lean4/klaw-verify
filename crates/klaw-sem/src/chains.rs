@@ -58,7 +58,10 @@ fn nfc(s: &str) -> String {
 /// typed `Law` 역직렬화는 비문자열을 오류로 내지만, `Value` 요약 경로는 기존 `brief` 추출과
 /// 같이 관대하게 읽되 정체성 해시는 문자열 칸이 있는 정상 입력에서 typed 경로와 일치한다.
 fn identity_string(l: &Value, key: &str) -> String {
-    l.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    l.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// 판본 칸(`effective`·`doc_date`·`mst`·`prom_date`). 누락·null·빈값은 빈 문자열,
@@ -142,7 +145,11 @@ impl ChainReport {
                 "klaw-sem: 위임 사슬에서 간선 {}개를 버렸습니다(법령 목록에 없는 id {}건{})",
                 self.dropped_edges,
                 self.unknown_ref_laws.len(),
-                if sample.is_empty() { String::new() } else { format!(": {}", sample.join(", ")) }
+                if sample.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", sample.join(", "))
+                }
             );
         }
     }
@@ -157,7 +164,10 @@ fn same_family(child_name: Option<&str>, parent_name: Option<&str>) -> bool {
 }
 
 /// refs 는 (src, dst) 들 (dst 가 None/빈 글이면 None)
-pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)>>(laws: &[LawBrief], refs: I) -> Map<String, Value> {
+pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)>>(
+    laws: &[LawBrief],
+    refs: I,
+) -> Map<String, Value> {
     delegation_chains_with_report(laws, refs).0
 }
 
@@ -241,8 +251,14 @@ pub fn delegation_chains_with_report<I: IntoIterator<Item = (Option<String>, Opt
                 let lv_b = lv.get(b.as_str()).copied().unwrap_or(-1);
                 let fam_lv_a = if sf_a { lv_a } else { -1 };
                 let fam_lv_b = if sf_b { lv_b } else { -1 };
-                let w_a = edge_weight.get(&((*a).clone(), x.to_string())).copied().unwrap_or(0);
-                let w_b = edge_weight.get(&((*b).clone(), x.to_string())).copied().unwrap_or(0);
+                let w_a = edge_weight
+                    .get(&((*a).clone(), x.to_string()))
+                    .copied()
+                    .unwrap_or(0);
+                let w_b = edge_weight
+                    .get(&((*b).clone(), x.to_string()))
+                    .copied()
+                    .unwrap_or(0);
                 sf_a.cmp(&sf_b)
                     .then_with(|| fam_lv_a.cmp(&fam_lv_b))
                     .then_with(|| w_a.cmp(&w_b))
@@ -297,7 +313,8 @@ pub fn dominators(g: &HashMap<String, BTreeSet<String>>, entry: &str) -> IndexMa
     let mut order: Vec<String> = vec![];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(entry.to_string());
-    let mut stack: Vec<(String, std::collections::btree_set::Iter<String>)> = vec![(entry.to_string(), succ(entry).iter())];
+    let mut stack: Vec<(String, std::collections::btree_set::Iter<String>)> =
+        vec![(entry.to_string(), succ(entry).iter())];
     while let Some((_, it)) = stack.last_mut() {
         let mut next = None;
         for w in it.by_ref() {
@@ -319,7 +336,11 @@ pub fn dominators(g: &HashMap<String, BTreeSet<String>>, entry: &str) -> IndexMa
         }
     }
     order.reverse();
-    let num: HashMap<&str, usize> = order.iter().enumerate().map(|(i, v)| (v.as_str(), i)).collect();
+    let num: HashMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.as_str(), i))
+        .collect();
     let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, v) in order.iter().enumerate() {
         for w in succ(v) {
@@ -348,7 +369,10 @@ pub fn dominators(g: &HashMap<String, BTreeSet<String>>, entry: &str) -> IndexMa
     while changed {
         changed = false;
         for v in 1..n {
-            let ps: Vec<usize> = preds.get(&v).map(|p| p.iter().copied().filter(|&p| idom[p].is_some()).collect()).unwrap_or_default();
+            let ps: Vec<usize> = preds
+                .get(&v)
+                .map(|p| p.iter().copied().filter(|&p| idom[p].is_some()).collect())
+                .unwrap_or_default();
             let mut new = ps[0];
             for &p in &ps[1..] {
                 new = meet(&idom, p, new);
@@ -373,16 +397,26 @@ mod tests {
     use super::*;
 
     fn brief(id: &str, name: &str, kind: &str) -> LawBrief {
-        LawBrief::from_value(&serde_json::json!({"id": id, "name": name, "kind": kind}), false)
+        LawBrief::from_value(
+            &serde_json::json!({"id": id, "name": name, "kind": kind}),
+            false,
+        )
     }
 
     /// #760: 센티넬과 같은 id(`ROOT`)인 법령은 결과에서 빠지고 사슬이 끊겼다.
     #[test]
     fn issue_760_law_with_sentinel_id_keeps_chain() {
-        let laws = vec![brief("ROOT", "루트법", "법률"), brief("E1", "루트법 시행령", "대통령령")];
+        let laws = vec![
+            brief("ROOT", "루트법", "법률"),
+            brief("E1", "루트법 시행령", "대통령령"),
+        ];
         let refs = vec![(Some("E1".to_string()), Some("ROOT".to_string()))];
         let chains = delegation_chains(&laws, refs);
-        assert_eq!(chains.get("ROOT"), Some(&serde_json::json!(["루트법"])), "ROOT id 법령이 사라짐: {chains:?}");
+        assert_eq!(
+            chains.get("ROOT"),
+            Some(&serde_json::json!(["루트법"])),
+            "ROOT id 법령이 사라짐: {chains:?}"
+        );
         assert_eq!(
             chains.get("E1"),
             Some(&serde_json::json!(["루트법", "루트법 시행령"])),
@@ -394,9 +428,16 @@ mod tests {
     /// 빈 사슬로 남기고, 소비자가 `rooted` 로 세우지 않도록 이름은 넣지 않는다.
     #[test]
     fn issue_760_unreachable_law_still_present_with_empty_chain() {
-        let laws = vec![brief("L1", "테스트법", "법률"), brief("O9", "고아 조례", "조례")];
+        let laws = vec![
+            brief("L1", "테스트법", "법률"),
+            brief("O9", "고아 조례", "조례"),
+        ];
         let chains = delegation_chains(&laws, Vec::new());
-        assert_eq!(chains.get("O9"), Some(&serde_json::json!([])), "도달 불가 법령 누락: {chains:?}");
+        assert_eq!(
+            chains.get("O9"),
+            Some(&serde_json::json!([])),
+            "도달 불가 법령 누락: {chains:?}"
+        );
         assert_eq!(chains.get("L1"), Some(&serde_json::json!(["테스트법"])));
     }
 
@@ -406,7 +447,11 @@ mod tests {
         let laws = vec![brief("L1", "테스트법", "법률")];
         let refs = vec![(Some("X1".to_string()), Some("L1".to_string()))];
         let (_chains, rep) = delegation_chains_with_report(&laws, refs);
-        assert_eq!(rep.unknown_ref_laws.len(), 1, "모르는 법령 id 가 보고되지 않음: {rep:?}");
+        assert_eq!(
+            rep.unknown_ref_laws.len(),
+            1,
+            "모르는 법령 id 가 보고되지 않음: {rep:?}"
+        );
         assert!(rep.unknown_ref_laws.contains("X1"));
         assert_eq!(rep.dropped_edges, 1);
     }
@@ -433,8 +478,7 @@ mod tests {
         let brief = LawBrief::from_value(&base, false);
         assert_eq!(brief.record_id, record_id_from_value(&base));
         assert_eq!(
-            brief.record_id.0,
-            "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
+            brief.record_id.0, "68110ca5816417f6145313ddf80d18d1f4b4ad4636b9e5c4e3a710089bfbd68b",
             "LawBrief 정체성은 klaw-num KAT와 같은 해시여야 한다"
         );
         // 양성 대조: 조 본문만 바뀌어도 요약 정체성은 유지된다.
@@ -457,7 +501,11 @@ mod tests {
         ] {
             let mut v = base.clone();
             v[key] = val;
-            assert_ne!(record_id_from_value(&v), brief.record_id, "{key} 변경은 정체성을 가른다");
+            assert_ne!(
+                record_id_from_value(&v),
+                brief.record_id,
+                "{key} 변경은 정체성을 가른다"
+            );
         }
         // 판본 칸을 서로 다른 비어 있지 않은 값으로 모두 채운 KAT: 칸 순열·교환 뮤턴트 고정.
         let mut full = base.clone();
@@ -475,14 +523,22 @@ mod tests {
             for val in [serde_json::Value::Null, serde_json::json!("")] {
                 let mut v = base.clone();
                 v[key] = val;
-                assert_eq!(record_id_from_value(&v), brief.record_id, "{key} null/빈값은 누락과 같다");
+                assert_eq!(
+                    record_id_from_value(&v),
+                    brief.record_id,
+                    "{key} null/빈값은 누락과 같다"
+                );
             }
         }
         for key in ["old_version", "context"] {
             for val in [serde_json::Value::Null, serde_json::json!(false)] {
                 let mut v = base.clone();
                 v[key] = val;
-                assert_eq!(record_id_from_value(&v), brief.record_id, "{key} null/거짓은 누락과 같다");
+                assert_eq!(
+                    record_id_from_value(&v),
+                    brief.record_id,
+                    "{key} null/거짓은 누락과 같다"
+                );
             }
         }
         // 정수 판본 칸은 십진 문자열과 같다.
@@ -490,25 +546,43 @@ mod tests {
         eff_int["effective"] = serde_json::json!(20260101);
         let mut eff_str = base.clone();
         eff_str["effective"] = serde_json::json!("20260101");
-        assert_eq!(record_id_from_value(&eff_int), record_id_from_value(&eff_str), "effective 정수=십진 문자열");
+        assert_eq!(
+            record_id_from_value(&eff_int),
+            record_id_from_value(&eff_str),
+            "effective 정수=십진 문자열"
+        );
         // NFD 이름·종류는 NFC 원본과 같다.
         let mut nfd = base.clone();
-        nfd["name"] = serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
+        nfd["name"] =
+            serde_json::json!("\u{1109}\u{1175}\u{1112}\u{1165}\u{11b7}\u{1107}\u{1165}\u{11b8}");
         nfd["kind"] = serde_json::json!("\u{1107}\u{1165}\u{11b8}\u{1105}\u{1172}\u{11af}");
-        assert_eq!(record_id_from_value(&nfd), brief.record_id, "NFD 이름·종류는 NFC 원본과 같다");
+        assert_eq!(
+            record_id_from_value(&nfd),
+            brief.record_id,
+            "NFD 이름·종류는 NFC 원본과 같다"
+        );
         // context 표지 판정(호출부)과 해시 칸(참거짓 칸)은 분리된다:
         // 문자열 "false"는 표지로는 호출부 판정을 따르되 해시에서는 거짓으로 접힌다.
         let mut ctx_str = base.clone();
         ctx_str["context"] = serde_json::json!("false");
         let ctx_brief = LawBrief::from_value(&ctx_str, true);
-        assert!(ctx_brief.context, "context 표지는 호출부 판정을 그대로 싣는다");
-        assert_eq!(ctx_brief.record_id, brief.record_id, "context 문자열은 해시에서 거짓으로 접힌다");
+        assert!(
+            ctx_brief.context,
+            "context 표지는 호출부 판정을 그대로 싣는다"
+        );
+        assert_eq!(
+            ctx_brief.record_id, brief.record_id,
+            "context 문자열은 해시에서 거짓으로 접힌다"
+        );
     }
 
     #[test]
     fn issue_643_multi_parent_delegation_chains_preserve_hierarchy() {
         let brief = |id: &str, name: &str, kind: &str| {
-            LawBrief::from_value(&serde_json::json!({"id": id, "name": name, "kind": kind}), false)
+            LawBrief::from_value(
+                &serde_json::json!({"id": id, "name": name, "kind": kind}),
+                false,
+            )
         };
         let laws = vec![
             brief("L1", "테스트법", "법률"),
@@ -544,7 +618,11 @@ mod tests {
         );
         assert_eq!(
             chains.get("R1"),
-            Some(&serde_json::json!(["테스트법", "테스트법 시행령", "테스트법 시행규칙"])),
+            Some(&serde_json::json!([
+                "테스트법",
+                "테스트법 시행령",
+                "테스트법 시행규칙"
+            ])),
             "시행규칙 전체 위계 사슬 복원 실패: {:?}",
             chains.get("R1")
         );

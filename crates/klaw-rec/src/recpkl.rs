@@ -17,10 +17,12 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
-use std::rc::{Rc, Weak};
 use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 
-pub const COUNTER_STATS: &[&str] = &["unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "expired"];
+pub const COUNTER_STATS: &[&str] = &[
+    "unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "expired",
+];
 
 /// `_rec_path(rec_dir, lid)`: 이름으로 쓰기 어려운 법령ID 는 sha256 을 쓴다
 pub fn rec_path(dir: &Path, lid: &str) -> PathBuf {
@@ -68,7 +70,11 @@ impl P {
             }
             Value::String(s) => P::Str(s.clone()),
             Value::Array(a) => P::List(a.iter().map(P::from_json).collect()),
-            Value::Object(m) => P::Dict(m.iter().map(|(k, v)| (P::Str(k.clone()), P::from_json(v))).collect()),
+            Value::Object(m) => P::Dict(
+                m.iter()
+                    .map(|(k, v)| (P::Str(k.clone()), P::from_json(v)))
+                    .collect(),
+            ),
         }
     }
 
@@ -86,9 +92,13 @@ impl P {
             P::Bool(b) => Value::Bool(*b),
             P::Int(i) => Value::Number((*i).into()),
             P::UInt(u) => Value::Number((*u).into()),
-            P::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
+            P::Float(f) => serde_json::Number::from_f64(*f)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
             P::Str(s) => Value::String(s.clone()),
-            P::List(items) | P::Tuple(items) => Value::Array(items.iter().map(P::to_json).collect()),
+            P::List(items) | P::Tuple(items) => {
+                Value::Array(items.iter().map(P::to_json).collect())
+            }
             P::Dict(items) => {
                 let mut m = serde_json::Map::with_capacity(items.len());
                 for (k, v) in items {
@@ -101,7 +111,10 @@ impl P {
                 Value::Object(m)
             }
             P::Counter(items) => Value::Array(
-                items.iter().map(|(k, v)| Value::Array(vec![k.to_json(), v.to_json()])).collect(),
+                items
+                    .iter()
+                    .map(|(k, v)| Value::Array(vec![k.to_json(), v.to_json()]))
+                    .collect(),
             ),
         }
     }
@@ -221,7 +234,10 @@ pub fn st_from_pickle(p: &P) -> R<Value> {
         let jv = if COUNTER_STATS.contains(&ks.as_str()) {
             match v {
                 P::Counter(entries) | P::Dict(entries) => Value::Array(
-                    entries.iter().map(|(ek, ev)| Value::Array(vec![ek.to_json(), ev.to_json()])).collect(),
+                    entries
+                        .iter()
+                        .map(|(ek, ev)| Value::Array(vec![ek.to_json(), ev.to_json()]))
+                        .collect(),
                 ),
                 other => other.to_json(),
             }
@@ -264,10 +280,15 @@ pub fn st_pickle(st: &Value) -> R<P> {
     let mut out = Vec::with_capacity(m.len());
     for (k, v) in m {
         let pv = if COUNTER_STATS.contains(&k.as_str()) {
-            let arr = v.as_array().ok_or_else(|| format!("st[{k}] is not a list"))?;
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("st[{k}] is not a list"))?;
             let mut items = Vec::with_capacity(arr.len());
             for x in arr {
-                let pair = x.as_array().filter(|p| p.len() == 2).ok_or_else(|| format!("st[{k}] item is not a pair"))?;
+                let pair = x
+                    .as_array()
+                    .filter(|p| p.len() == 2)
+                    .ok_or_else(|| format!("st[{k}] item is not a pair"))?;
                 items.push((P::tuple_of(&pair[0]), P::from_json(&pair[1])));
             }
             P::Counter(items)
@@ -304,7 +325,13 @@ pub fn recs_pickle(r: &Records) -> P {
         })
         .collect();
     let list = |v: &[Value]| P::List(v.iter().map(P::from_json).collect());
-    P::Tuple(vec![P::List(norms), list(&r.qtys), list(&r.defs), list(&r.typing), list(&r.dls)])
+    P::Tuple(vec![
+        P::List(norms),
+        list(&r.qtys),
+        list(&r.defs),
+        list(&r.typing),
+        list(&r.dls),
+    ])
 }
 
 /// `fams` 팬아웃이 수량·정의·기한 행까지 넓어진 뒤의 ctx_sig 표지 (#20).
@@ -507,7 +534,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> R<()> {
 pub fn write_rec(dir: &Path, ver: &P, law: &Value, csig: P, st: &Value, recs: &Records) -> R<()> {
     let lid = crate::text::py_str(law.get("id").unwrap_or(&Value::Null));
     let sha = P::from_json(law.get("sha256").unwrap_or(&Value::Null));
-    let v = P::Tuple(vec![ver.clone(), sha, csig, st_pickle(st)?, recs_pickle(recs)]);
+    let v = P::Tuple(vec![
+        ver.clone(),
+        sha,
+        csig,
+        st_pickle(st)?,
+        recs_pickle(recs),
+    ]);
     write_atomic(&rec_path(dir, &lid), &dumps(&v))
 }
 
@@ -649,17 +682,29 @@ fn snap_pairs(
 ) -> R<P> {
     let id = Rc::as_ptr(rc) as *const () as usize;
     if active.contains(&id) {
-        return Ok(if counter { P::Counter(Vec::new()) } else { P::Dict(Vec::new()) });
+        return Ok(if counter {
+            P::Counter(Vec::new())
+        } else {
+            P::Dict(Vec::new())
+        });
     }
     active.push(id);
-    let items = rc.borrow().iter().map(|(k, v)| {
-        Ok((
-            snap_obj(k, active, depth + 1, budget)?,
-            snap_obj(v, active, depth + 1, budget)?,
-        ))
-    }).collect::<R<Vec<(P, P)>>>();
+    let items = rc
+        .borrow()
+        .iter()
+        .map(|(k, v)| {
+            Ok((
+                snap_obj(k, active, depth + 1, budget)?,
+                snap_obj(v, active, depth + 1, budget)?,
+            ))
+        })
+        .collect::<R<Vec<(P, P)>>>();
     active.pop();
-    Ok(if counter { P::Counter(items?) } else { P::Dict(items?) })
+    Ok(if counter {
+        P::Counter(items?)
+    } else {
+        P::Dict(items?)
+    })
 }
 
 fn snap(o: &Obj) -> R<P> {
@@ -704,7 +749,6 @@ impl Drop for Obj {
         }
     }
 }
-
 
 /// `loads` 가 만든 가변 컨테이너 등록부. 자기 참조 고리(예: 자기 자신을 담은 목록)는
 /// 내부 참조 때문에 `Obj` 의 drop 작업 목록만으로는 풀리지 않아 고립된 채 누수된다.
@@ -754,7 +798,9 @@ pub fn loads(data: &[u8]) -> R<P> {
     // 만든 값·저장 항목의 수. 스택·용기가 들고 있는 참조를 모두 센다.
     let mut alloc: usize = 0;
     let mut charge = |n: usize| -> R<()> {
-        alloc = alloc.checked_add(n).ok_or_else(|| "pickle: too many objects".to_string())?;
+        alloc = alloc
+            .checked_add(n)
+            .ok_or_else(|| "pickle: too many objects".to_string())?;
         if alloc > MAX_OBJ_ALLOC {
             return Err("pickle: too many objects".into());
         }
@@ -810,7 +856,10 @@ pub fn loads(data: &[u8]) -> R<P> {
                 }
                 let root = pop_v(&mut st)?;
                 if i != data.len() {
-                    return Err(format!("pickle: 종료 표지 뒤 잉여 바이트 {}개", data.len() - i));
+                    return Err(format!(
+                        "pickle: 종료 표지 뒤 잉여 바이트 {}개",
+                        data.len() - i
+                    ));
                 }
                 return snap(&root);
             }
@@ -839,7 +888,9 @@ pub fn loads(data: &[u8]) -> R<P> {
             b'J' => {
                 let v = take(&mut i, 4)?;
                 charge(1)?;
-                st.push(S::V(Obj::Int(i32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64)))
+                st.push(S::V(Obj::Int(
+                    i32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i64
+                )))
             }
             0x8a => {
                 let n = take(&mut i, 1)?[0] as usize;
@@ -984,7 +1035,11 @@ pub fn loads(data: &[u8]) -> R<P> {
                 let name = pop_v(&mut st)?;
                 let module = pop_v(&mut st)?;
                 charge(3)?;
-                st.push(S::V(Obj::Tuple(Rc::new(vec![Obj::Str(Rc::from("__global__")), module, name]))));
+                st.push(S::V(Obj::Tuple(Rc::new(vec![
+                    Obj::Str(Rc::from("__global__")),
+                    module,
+                    name,
+                ]))));
             }
             b'R' => {
                 // REDUCE: callable, args_tuple
@@ -1032,7 +1087,12 @@ impl Index {
         let mut map = indexmap::IndexMap::new();
         let data = match read_capped(path) {
             Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Index { ver: ver.clone(), map }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Index {
+                    ver: ver.clone(),
+                    map,
+                })
+            }
             Err(e) => return Err(format!("rec index {}: {e}", path.display())),
         };
         let p = loads(&data).map_err(|e| format!("rec index {}: {e}", path.display()))?;
@@ -1040,37 +1100,66 @@ impl Index {
             return Err(format!("rec index {}: 튜플이 아닙니다", path.display()));
         };
         if t.len() != 2 {
-            return Err(format!("rec index {}: 원소 {}개 (2개여야 합니다)", path.display(), t.len()));
+            return Err(format!(
+                "rec index {}: 원소 {}개 (2개여야 합니다)",
+                path.display(),
+                t.len()
+            ));
         }
         if &t[0] != ver {
-            return Err(format!("rec index {}: 판(ver_key)이 다릅니다", path.display()));
+            return Err(format!(
+                "rec index {}: 판(ver_key)이 다릅니다",
+                path.display()
+            ));
         }
         let P::Dict(d) = &t[1] else {
-            return Err(format!("rec index {}: 두 번째 값이 딕셔너리가 아닙니다", path.display()));
+            return Err(format!(
+                "rec index {}: 두 번째 값이 딕셔너리가 아닙니다",
+                path.display()
+            ));
         };
         for (k, v) in d {
             let P::Str(k) = k else {
-                return Err(format!("rec index {}: 열쇠가 문자열이 아닙니다", path.display()));
+                return Err(format!(
+                    "rec index {}: 열쇠가 문자열이 아닙니다",
+                    path.display()
+                ));
             };
             if map.contains_key(k) {
                 return Err(format!("rec index {}: 중복 열쇠 {k:?}", path.display()));
             }
             match v {
                 P::Tuple(a) if a.len() == 3 => {}
-                _ => return Err(format!("rec index {}: {k:?} 값이 3-튜플이 아닙니다", path.display())),
+                _ => {
+                    return Err(format!(
+                        "rec index {}: {k:?} 값이 3-튜플이 아닙니다",
+                        path.display()
+                    ))
+                }
             }
             map.insert(k.clone(), v.clone());
         }
-        Ok(Index { ver: ver.clone(), map })
+        Ok(Index {
+            ver: ver.clone(),
+            map,
+        })
     }
 
     /// 예전 읽기: 읽지 못하면 빈 색인. 손상 사실이 필요한 곳은 `try_load` 을 쓴다.
     pub fn load(path: &Path, ver: &P) -> Index {
-        Self::try_load(path, ver).unwrap_or_else(|_| Index { ver: ver.clone(), map: indexmap::IndexMap::new() })
+        Self::try_load(path, ver).unwrap_or_else(|_| Index {
+            ver: ver.clone(),
+            map: indexmap::IndexMap::new(),
+        })
     }
 
     pub fn save(&self, path: &Path) -> R<()> {
-        let d = P::Dict(self.map.iter().map(|(k, v)| (P::Str(k.clone()), v.clone())).collect());
+        let d = P::Dict(
+            self.map
+                .iter()
+                .map(|(k, v)| (P::Str(k.clone()), v.clone()))
+                .collect(),
+        );
         write_atomic(path, &dumps(&P::Tuple(vec![self.ver.clone(), d])))
     }
 }
@@ -1132,7 +1221,9 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
     while let Some((dir, rel, ancestors)) = stack.pop() {
         expansions += 1;
         if expansions > 262_144 {
-            return Err(format!("{p}: 디렉터리 별칭이 너무 많아 서명을 확정할 수 없습니다"));
+            return Err(format!(
+                "{p}: 디렉터리 별칭이 너무 많아 서명을 확정할 수 없습니다"
+            ));
         }
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut entries: Vec<_> = Vec::new();
@@ -1149,8 +1240,8 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
             child_rel.extend_from_slice(e.file_name().as_encoded_bytes());
             let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             if m.is_dir() {
-                let canon = std::fs::canonicalize(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let canon =
+                    std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 // 조상을 가리키는 별칭은 순환이라 내려가지 않되, 어느 조상을
                 // 가리키는지를 기록한다: 빈 디렉터리나 다른 조상 별칭과
                 // 같은 서명으로 접히면 안 된다 (PR #114 nb-1).
@@ -1166,8 +1257,8 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
                     }
                 }
             } else if m.is_file() {
-                let canon = std::fs::canonicalize(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let canon =
+                    std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 match files.get_mut(&canon) {
                     Some((names, _)) => {
                         names.insert(child_rel);
@@ -1258,12 +1349,20 @@ pub fn opt_sig(
             }
         }
     }
-    framed(&mut h, b"knp-collect", if knp_collect { b"1" } else { b"0" });
+    framed(
+        &mut h,
+        b"knp-collect",
+        if knp_collect { b"1" } else { b"0" },
+    );
     match ord_deleg {
         None => framed(&mut h, b"ord-deleg:absent", &[]),
         Some(extra) => {
             let segments: Vec<&str> = extra.split(',').collect();
-            framed(&mut h, b"ord-deleg:present", &(segments.len() as u64).to_le_bytes());
+            framed(
+                &mut h,
+                b"ord-deleg:present",
+                &(segments.len() as u64).to_le_bytes(),
+            );
             for seg in segments {
                 if seg.is_empty() {
                     framed(&mut h, b"ord-deleg:empty-segment", &[]);
@@ -1295,19 +1394,44 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for i in [0i64, 255, 256, 65535, 65536, -1, -129, i32::MAX as i64 + 1, i64::MIN, i64::MAX, -(1 << 40)] {
+        for i in [
+            0i64,
+            255,
+            256,
+            65535,
+            65536,
+            -1,
+            -129,
+            i32::MAX as i64 + 1,
+            i64::MIN,
+            i64::MAX,
+            -(1 << 40),
+        ] {
             let b = dumps(&P::Int(i));
             assert_eq!(loads(&b).unwrap(), P::Int(i), "{i}");
         }
-        let v = P::Tuple(vec![P::Str("가".repeat(300)), P::List(vec![P::None; 2500]), P::Dict(vec![(P::Str("a".into()), P::Float(1.5))])]);
+        let v = P::Tuple(vec![
+            P::Str("가".repeat(300)),
+            P::List(vec![P::None; 2500]),
+            P::Dict(vec![(P::Str("a".into()), P::Float(1.5))]),
+        ]);
         assert_eq!(loads(&dumps(&v)).unwrap(), v);
     }
 
     #[test]
     fn names() {
-        assert_eq!(rec_path(Path::new("d"), "001234"), PathBuf::from("d/001234.pkl"));
-        assert!(rec_path(Path::new("d"), ".x").to_str().unwrap().starts_with("d/h"));
-        assert!(rec_path(Path::new("d"), "법").to_str().unwrap().starts_with("d/h"));
+        assert_eq!(
+            rec_path(Path::new("d"), "001234"),
+            PathBuf::from("d/001234.pkl")
+        );
+        assert!(rec_path(Path::new("d"), ".x")
+            .to_str()
+            .unwrap()
+            .starts_with("d/h"));
+        assert!(rec_path(Path::new("d"), "법")
+            .to_str()
+            .unwrap()
+            .starts_with("d/h"));
     }
 
     #[test]
@@ -1347,7 +1471,9 @@ mod tests {
         };
 
         write_rec(&dir, &ver, &law, csig.clone(), &st, &recs).unwrap();
-        let got = read_rec(&dir, &ver, &law, &csig).unwrap().expect("cache hit");
+        let got = read_rec(&dir, &ver, &law, &csig)
+            .unwrap()
+            .expect("cache hit");
         assert_eq!(got.0, st);
         assert_eq!(got.1.norms, recs.norms);
         assert_eq!(got.1.qtys, recs.qtys);
@@ -1401,9 +1527,17 @@ mod tests {
             P::Tuple(vec![P::Str("갑법".into()), P::Str("을법".into())]),
             P::Str(FAMS_FANOUT_SIG.into()),
         ]);
-        assert_eq!(csig, expect, "fams 문서 ctx_sig 는 거른 fams 튜플 뒤에 FAMS_FANOUT_SIG 표지를 달아야 한다");
-        let marked = crate::rec::PrecomputedLawCtx::from_law(&law).unwrap().eval_ctx_sig(None, None);
-        assert_eq!(marked, csig, "PrecomputedLawCtx::eval_ctx_sig 도 같은 표지를 달아야 한다");
+        assert_eq!(
+            csig, expect,
+            "fams 문서 ctx_sig 는 거른 fams 튜플 뒤에 FAMS_FANOUT_SIG 표지를 달아야 한다"
+        );
+        let marked = crate::rec::PrecomputedLawCtx::from_law(&law)
+            .unwrap()
+            .eval_ctx_sig(None, None);
+        assert_eq!(
+            marked, csig,
+            "PrecomputedLawCtx::eval_ctx_sig 도 같은 표지를 달아야 한다"
+        );
 
         // 표지 없는 서명(현재 fams 튜플만)과 pre-PR 원본 서명(중복·빈 원소 그대로, 표지 없음).
         let unmarked = base8(vec![P::Str("갑법".into()), P::Str("을법".into())]);
@@ -1448,7 +1582,10 @@ mod tests {
         );
         // 새 표지 서명으로 쓴 캐시는 히트.
         write_rec(&dir, &ver, &law, csig.clone(), &st, &recs).unwrap();
-        assert!(read_rec(&dir, &ver, &law, &csig).unwrap().is_some(), "새 ctx_sig 캐시는 히트해야 한다");
+        assert!(
+            read_rec(&dir, &ver, &law, &csig).unwrap().is_some(),
+            "새 ctx_sig 캐시는 히트해야 한다"
+        );
 
         // 음성 대조: fams 없는 문서는 종전과 같은 8-튜플(표지 없음) → 과잉 무효화 없음.
         let plain = serde_json::json!({
@@ -1479,8 +1616,14 @@ mod tests {
         let good = dumps(&P::Int(7));
         assert_eq!(loads(&good).unwrap(), P::Int(7));
         // 양성: 표준 피클은 통과
-        assert_eq!(loads(&dumps(&P::Tuple(vec![P::Str("a".into()), P::List(vec![P::None])]))).unwrap(),
-            P::Tuple(vec![P::Str("a".into()), P::List(vec![P::None])]));
+        assert_eq!(
+            loads(&dumps(&P::Tuple(vec![
+                P::Str("a".into()),
+                P::List(vec![P::None])
+            ])))
+            .unwrap(),
+            P::Tuple(vec![P::Str("a".into()), P::List(vec![P::None])])
+        );
         // 음성: 종료 표지 뒤 쓰레기
         let mut junk = good.clone();
         junk.extend_from_slice(b"junk");
@@ -1498,11 +1641,23 @@ mod tests {
     /// #22: st 복원에서 중복 열쇠는 뒤엣것이 덮지 않고 오류다.
     #[test]
     fn st_from_pickle_rejects_duplicate_and_non_string_keys() {
-        let good = P::Dict(vec![(P::Str("a".into()), P::Int(1)), (P::Str("b".into()), P::Int(2))]);
-        assert_eq!(st_from_pickle(&good).unwrap(), serde_json::json!({"a": 1, "b": 2}));
-        let dup = P::Dict(vec![(P::Str("a".into()), P::Int(1)), (P::Str("a".into()), P::Int(2))]);
+        let good = P::Dict(vec![
+            (P::Str("a".into()), P::Int(1)),
+            (P::Str("b".into()), P::Int(2)),
+        ]);
+        assert_eq!(
+            st_from_pickle(&good).unwrap(),
+            serde_json::json!({"a": 1, "b": 2})
+        );
+        let dup = P::Dict(vec![
+            (P::Str("a".into()), P::Int(1)),
+            (P::Str("a".into()), P::Int(2)),
+        ]);
         assert!(st_from_pickle(&dup).unwrap_err().contains("중복"));
-        let int_key = P::Dict(vec![(P::Int(1), P::Int(1)), (P::Str("1".into()), P::Int(2))]);
+        let int_key = P::Dict(vec![
+            (P::Int(1), P::Int(1)),
+            (P::Str("1".into()), P::Int(2)),
+        ]);
         assert!(st_from_pickle(&int_key).unwrap_err().contains("str"));
     }
 
@@ -1519,14 +1674,34 @@ mod tests {
         let empty = Index::try_load(&path, &ver).unwrap();
         assert!(empty.map.is_empty());
         // 양성: 저장한 색인 재읽기
-        let mut idx = Index { ver: ver.clone(), map: indexmap::IndexMap::new() };
-        idx.map.insert("L1".into(), P::Tuple(vec![P::Str("sha".into()), P::Str("cs".into()), P::Str("sig".into())]));
+        let mut idx = Index {
+            ver: ver.clone(),
+            map: indexmap::IndexMap::new(),
+        };
+        idx.map.insert(
+            "L1".into(),
+            P::Tuple(vec![
+                P::Str("sha".into()),
+                P::Str("cs".into()),
+                P::Str("sig".into()),
+            ]),
+        );
         idx.save(&path).unwrap();
-        assert_eq!(Index::try_load(&path, &ver).unwrap().map.get("L1"), idx.map.get("L1"));
+        assert_eq!(
+            Index::try_load(&path, &ver).unwrap().map.get("L1"),
+            idx.map.get("L1")
+        );
         // 음성: 판 불일치
         assert!(Index::try_load(&path, &other).unwrap_err().contains("판"));
         // 음성: 모양 오류(값이 3-튜플 아님)
-        let bad_shape = Index { ver: ver.clone(), map: { let mut m = indexmap::IndexMap::new(); m.insert("L1".into(), P::Str("x".into())); m } };
+        let bad_shape = Index {
+            ver: ver.clone(),
+            map: {
+                let mut m = indexmap::IndexMap::new();
+                m.insert("L1".into(), P::Str("x".into()));
+                m
+            },
+        };
         bad_shape.save(&path).unwrap();
         assert!(Index::try_load(&path, &ver).unwrap_err().contains("3-튜플"));
         // 음성: 손상 파일

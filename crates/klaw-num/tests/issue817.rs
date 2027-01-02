@@ -49,7 +49,11 @@ fn run(args: &[&str], stdin: &str) -> Out {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+    c.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let o = c.wait_with_output().unwrap();
     Out {
         code: o.status.code(),
@@ -59,7 +63,11 @@ fn run(args: &[&str], stdin: &str) -> Out {
 }
 
 fn fine_law(id: &str, name: &str, kind: &str, context: bool, articles: Vec<Article>) -> Law {
-    let mut codes: Vec<i64> = articles.iter().filter(|a| !a.deleted).map(|a| a.code).collect();
+    let mut codes: Vec<i64> = articles
+        .iter()
+        .filter(|a| !a.deleted)
+        .map(|a| a.code)
+        .collect();
     codes.sort();
     codes.dedup();
     Law {
@@ -90,20 +98,39 @@ fn issue817_branch_and_item_encoding_reject_unrepresentable() {
     use laws::{encode_branch, INVALID_CODE};
     assert_eq!(encode_branch(1, 0), 1000);
     assert_eq!(encode_branch(1, 999), 1999);
-    assert_eq!(encode_branch(1, 1000), INVALID_CODE, "제1조의1000 이 제1조와 같은 코드가 됨");
-    assert_eq!(encode_branch(1, -1), INVALID_CODE, "음수 갈래가 기본 위치로 접힘");
+    assert_eq!(
+        encode_branch(1, 1000),
+        INVALID_CODE,
+        "제1조의1000 이 제1조와 같은 코드가 됨"
+    );
+    assert_eq!(
+        encode_branch(1, -1),
+        INVALID_CODE,
+        "음수 갈래가 기본 위치로 접힘"
+    );
     assert_eq!(encode_branch(-1, 0), INVALID_CODE);
     assert_ne!(encode_branch(1, 1000), encode_branch(1, 0));
 
     assert_eq!(kcap::encode_item(1, 0), 1000);
     assert_eq!(kcap::encode_item(1, 999), 1999);
-    assert_eq!(kcap::encode_item(1, 1000), INVALID_CODE, "제1호의1000 이 제1호와 같아짐");
+    assert_eq!(
+        kcap::encode_item(1, 1000),
+        INVALID_CODE,
+        "제1호의1000 이 제1호와 같아짐"
+    );
     assert_eq!(kcap::encode_item(1, -1), INVALID_CODE);
-    assert_eq!(kcap::encode_item(0, 5), INVALID_CODE, "제0호가 호 지정 없음으로 접힘");
+    assert_eq!(
+        kcap::encode_item(0, 5),
+        INVALID_CODE,
+        "제0호가 호 지정 없음으로 접힘"
+    );
 
     assert_ne!(kcap::loc("제1조의1000"), kcap::loc("제1조"));
     assert_ne!(kcap::loc("제1조의1000"), kcap::loc("제2조"));
-    assert_ne!(kcap::loc("제2조제1항제1호의1000"), kcap::loc("제2조제1항제1호"));
+    assert_ne!(
+        kcap::loc("제2조제1항제1호의1000"),
+        kcap::loc("제2조제1항제1호")
+    );
     assert_eq!(kcap::loc("제2조제1항제1호의1000").2, INVALID_CODE);
     assert_eq!(kcap::loc("제1조의2").0, 1002);
 
@@ -121,11 +148,19 @@ fn issue817_int_sat_is_strict() {
     assert_eq!(pyre::int_sat("12"), Some(12));
     assert_eq!(pyre::int_sat("0"), Some(0));
     assert_eq!(pyre::int_sat("١٢"), Some(12));
-    assert_eq!(pyre::int_sat("1a2"), None, "숫자가 아닌 글자를 건너뛰어 12로 읽음");
+    assert_eq!(
+        pyre::int_sat("1a2"),
+        None,
+        "숫자가 아닌 글자를 건너뛰어 12로 읽음"
+    );
     assert_eq!(pyre::int_sat("-5"), None, "음수 부호를 건너뛰어 5로 읽음");
     assert_eq!(pyre::int_sat(""), None, "빈 문자열을 0으로 읽음");
     assert_eq!(pyre::int_sat(" 5"), None);
-    assert_eq!(pyre::int_sat("99999999999999999999"), None, "i64 밖 번호를 포화시킴");
+    assert_eq!(
+        pyre::int_sat("99999999999999999999"),
+        None,
+        "i64 밖 번호를 포화시킴"
+    );
     assert_eq!(pyre::int_sat("9223372036854775807"), Some(i64::MAX));
     assert_eq!(pyre::int_sat("9223372036854775808"), None);
 
@@ -138,7 +173,10 @@ fn issue817_int_sat_is_strict() {
     // 항 번호가 i64 밖이면 항 지정 실패로 표시한다.
     let t = "법 제10조제99999999999999999999항";
     let (ps, bad) = kfine::paras_at_ex(t, t.find("제999").unwrap());
-    assert!(ps.is_none() && bad, "거대 항 번호가 항 지정으로 통과함: {ps:?} bad={bad}");
+    assert!(
+        ps.is_none() && bad,
+        "거대 항 번호가 항 지정으로 통과함: {ps:?} bad={bad}"
+    );
 }
 
 // ---------------------------------------------------------------- 2. 뒤집힌 구간
@@ -155,8 +193,14 @@ fn issue817_reversed_ile_ihan_range_is_not_cap() {
     let caps = kcap::caps_for(fwd, "금액", &mut CapsCache);
     assert_eq!(caps.len(), 1, "{caps:?}");
     assert_eq!(caps[0].bounds.len(), 2);
-    assert_eq!(caps[0].bounds[0], (false, false, Frac::from_i64(100_000_000)));
-    assert_eq!(caps[0].bounds[1], (true, false, Frac::from_i64(500_000_000)));
+    assert_eq!(
+        caps[0].bounds[0],
+        (false, false, Frac::from_i64(100_000_000))
+    );
+    assert_eq!(
+        caps[0].bounds[1],
+        (true, false, Frac::from_i64(500_000_000))
+    );
 
     let rate_rev = "기준은 100분의 20 이상 100분의 10 이하의 범위에서 대통령령으로 정한다.";
     assert!(
@@ -177,9 +221,18 @@ fn issue817_money_jo_unit_and_no_rounding() {
     assert_eq!(kfine::won("1조"), bi(1_000_000_000_000));
     assert_eq!(kfine::won("1조 5억"), bi(1_000_500_000_000));
     assert_eq!(kfine::won_checked("1조원"), Err("읽지 못한 글자"));
-    assert_eq!(kfine::amounts("1조원 이하의 과태료")[0].0, bi(1_000_000_000_000));
-    assert_eq!(kfine::fine_caps("1조원 이하의 과태료를 부과한다."), vec![bi(1_000_000_000_000)]);
-    assert_eq!(kcap::value("1조원"), Some(("won", Frac::from_i64(1_000_000_000_000))));
+    assert_eq!(
+        kfine::amounts("1조원 이하의 과태료")[0].0,
+        bi(1_000_000_000_000)
+    );
+    assert_eq!(
+        kfine::fine_caps("1조원 이하의 과태료를 부과한다."),
+        vec![bi(1_000_000_000_000)]
+    );
+    assert_eq!(
+        kcap::value("1조원"),
+        Some(("won", Frac::from_i64(1_000_000_000_000)))
+    );
 
     // 비정수 금액은 반올림해 접지 않고 오류다(`krw` 와 같음).
     assert!(kfine::won_checked("2.5").is_err(), "2.5원이 2원으로 접힘");
@@ -207,12 +260,22 @@ fn issue817_sign_with_whitespace_is_negative() {
 /// 3.4 깨진 금액이 뒤의 정상 금액을 삼키지 않는다.
 #[test]
 fn issue817_broken_amount_does_not_swallow_following_amount() {
-    let got: Vec<BigInt> = kfine::amounts("1억2억 3만원").into_iter().map(|x| x.0).collect();
-    assert_eq!(got, vec![bi(30_000)], "깨진 금액이 뒤의 3만원까지 삼킴: {got:?}");
+    let got: Vec<BigInt> = kfine::amounts("1억2억 3만원")
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+    assert_eq!(
+        got,
+        vec![bi(30_000)],
+        "깨진 금액이 뒤의 3만원까지 삼킴: {got:?}"
+    );
     let got = kfine::sentence_fines("과태료를 1억2억 3만원 부과한다.");
     assert_eq!(got, vec![bi(30_000)], "문장 경로도 삼킴: {got:?}");
     // 상한 경로(`X원 이하의 과태료`)도 같은 금액을 끌어낸다.
-    assert_eq!(kfine::law_caps("1억2억 3만원 이하의 과태료"), vec![bi(30_000)]);
+    assert_eq!(
+        kfine::law_caps("1억2억 3만원 이하의 과태료"),
+        vec![bi(30_000)]
+    );
     assert_eq!(
         kfine::fine_caps("과태료는 1억2억 3만원 이하의 과태료를 부과한다."),
         vec![bi(30_000)],
@@ -265,11 +328,24 @@ fn issue817_table_unit_cell_commas_order_and_header() {
 #[test]
 fn issue817_duplicate_name_warning_with_context_between() {
     let d = tmpdir("dupname");
-    let a = simple_law_json("LA", "시험법", false, "제10조(과태료) 100만원 이하의 과태료를 부과한다.");
+    let a = simple_law_json(
+        "LA",
+        "시험법",
+        false,
+        "제10조(과태료) 100만원 이하의 과태료를 부과한다.",
+    );
     let ctx = simple_law_json("LC", "시험법", true, "");
-    let b = simple_law_json("LB", "시험법", false, "제10조(과태료) 200만원 이하의 과태료를 부과한다.");
+    let b = simple_law_json(
+        "LB",
+        "시험법",
+        false,
+        "제10조(과태료) 200만원 이하의 과태료를 부과한다.",
+    );
     write(&d.join("laws.jsonl"), &format!("{a}\n{ctx}\n{b}\n"));
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
     assert!(
         o.stderr.contains("법령 이름이 중복된다"),
         "비문맥→문맥→비문맥 중복 경고가 없음: stderr={:?}",
@@ -278,8 +354,15 @@ fn issue817_duplicate_name_warning_with_context_between() {
     // 문맥 법령이 뒤에 하나 붙는 정상 예외는 경고하지 않는다.
     let d2 = tmpdir("dupname-ctx");
     write(&d2.join("laws.jsonl"), &format!("{a}\n{ctx}\n"));
-    let o2 = run(&["fines", "--laws", d2.join("laws.jsonl").to_str().unwrap()], "");
-    assert!(!o2.stderr.contains("법령 이름이 중복된다"), "문맥 예외를 중복으로 알림: {:?}", o2.stderr);
+    let o2 = run(
+        &["fines", "--laws", d2.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
+    assert!(
+        !o2.stderr.contains("법령 이름이 중복된다"),
+        "문맥 예외를 중복으로 알림: {:?}",
+        o2.stderr
+    );
 }
 
 /// 4.2 `err` 는 null 또는 문자열만 받고, 빈 문자열도 오류다. `law: null` 은 사유를 남긴다.
@@ -287,42 +370,110 @@ fn issue817_duplicate_name_warning_with_context_between() {
 fn issue817_wrapper_err_and_null_law() {
     // 빈 문자열 err 는 건너뛴다(예전에는 법령으로 처리).
     let d = tmpdir("errblank");
-    let law = simple_law_json("L", "시험법", false, "제10조(과태료) 100만원 이하의 과태료를 부과한다.");
-    write(&d.join("laws.jsonl"), &format!("{}\n", json!({"file": "f.xml", "law": law, "err": ""})));
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-    assert!(o.stdout.trim().is_empty(), "빈 err 인 줄을 법령으로 처리함: {}", o.stdout);
+    let law = simple_law_json(
+        "L",
+        "시험법",
+        false,
+        "제10조(과태료) 100만원 이하의 과태료를 부과한다.",
+    );
+    write(
+        &d.join("laws.jsonl"),
+        &format!("{}\n", json!({"file": "f.xml", "law": law, "err": ""})),
+    );
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
+    assert!(
+        o.stdout.trim().is_empty(),
+        "빈 err 인 줄을 법령으로 처리함: {}",
+        o.stdout
+    );
     assert_ne!(o.code, Some(0), "법령이 비었는데 성공으로 끝남");
-    assert!(o.stderr.contains("err"), "빈 err 를 알리지 않음: {:?}", o.stderr);
+    assert!(
+        o.stderr.contains("err"),
+        "빈 err 를 알리지 않음: {:?}",
+        o.stderr
+    );
 
     // 공백뿐인 err 도 오류다.
     let d = tmpdir("errspace");
-    write(&d.join("laws.jsonl"), &format!("{}\n", json!({"file": "f.xml", "law": law, "err": "   "})));
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-    assert!(o.stdout.trim().is_empty(), "공백 err 인 줄을 법령으로 처리함");
+    write(
+        &d.join("laws.jsonl"),
+        &format!("{}\n", json!({"file": "f.xml", "law": law, "err": "   "})),
+    );
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
+    assert!(
+        o.stdout.trim().is_empty(),
+        "공백 err 인 줄을 법령으로 처리함"
+    );
 
     // err: "0" · "false" (문자열)는 오류 메시지로 건너뛴다.
     for e in ["0", "false"] {
         let d = tmpdir(&format!("errstr{}", e));
-        write(&d.join("laws.jsonl"), &format!("{}\n", json!({"file": "f.xml", "law": law, "err": e})));
-        let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-        assert!(o.stdout.trim().is_empty(), "err {e:?} 인 줄을 법령으로 처리함");
+        write(
+            &d.join("laws.jsonl"),
+            &format!("{}\n", json!({"file": "f.xml", "law": law, "err": e})),
+        );
+        let o = run(
+            &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+            "",
+        );
+        assert!(
+            o.stdout.trim().is_empty(),
+            "err {e:?} 인 줄을 법령으로 처리함"
+        );
         assert_ne!(o.code, Some(0));
     }
 
     // 숫자 0·참거짓 false 는 문자열이 아니므로 멈춘다(형과 무관하게 건너뛰지 않는다).
     for e in [json!(0), json!(false)] {
         let d = tmpdir("errnonstr");
-        write(&d.join("laws.jsonl"), &format!("{}\n", json!({"file": "f.xml", "law": serde_json::Value::Null, "err": e})));
-        let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-        assert_ne!(o.code, Some(0), "err {e} 를 건너뛰며 성공함: {:?}", o.stderr);
-        assert!(o.stderr.contains("err"), "err 형 오류를 알리지 않음: {:?}", o.stderr);
+        write(
+            &d.join("laws.jsonl"),
+            &format!(
+                "{}\n",
+                json!({"file": "f.xml", "law": serde_json::Value::Null, "err": e})
+            ),
+        );
+        let o = run(
+            &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+            "",
+        );
+        assert_ne!(
+            o.code,
+            Some(0),
+            "err {e} 를 건너뛰며 성공함: {:?}",
+            o.stderr
+        );
+        assert!(
+            o.stderr.contains("err"),
+            "err 형 오류를 알리지 않음: {:?}",
+            o.stderr
+        );
     }
 
     // law: null 인 줄은 사유 없이 사라지지 않는다.
     let d = tmpdir("lawnull");
-    write(&d.join("laws.jsonl"), &format!("{}\n", json!({"file": "f.xml", "law": serde_json::Value::Null, "err": serde_json::Value::Null})));
-    let o = run(&["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()], "");
-    assert!(o.stderr.contains("law 가 null"), "law: null 사유가 없음: {:?}", o.stderr);
+    write(
+        &d.join("laws.jsonl"),
+        &format!(
+            "{}\n",
+            json!({"file": "f.xml", "law": serde_json::Value::Null, "err": serde_json::Value::Null})
+        ),
+    );
+    let o = run(
+        &["fines", "--laws", d.join("laws.jsonl").to_str().unwrap()],
+        "",
+    );
+    assert!(
+        o.stderr.contains("law 가 null"),
+        "law: null 사유가 없음: {:?}",
+        o.stderr
+    );
     assert_ne!(o.code, Some(0));
 }
 
@@ -365,7 +516,10 @@ fn issue817_duplicate_codes_and_deleted_article_codes() {
         ],
         "annexes": []
     }));
-    assert!(dup_art_parent.dup_articles.contains(&10000), "중복 조 코드가 기록되지 않음");
+    assert!(
+        dup_art_parent.dup_articles.contains(&10000),
+        "중복 조 코드가 기록되지 않음"
+    );
     let dec = Law::from_value(&json!({
         "id": "D_DA", "name": "시험법 시행령", "kind": "대통령령", "context": false,
         "articles": [
@@ -379,14 +533,29 @@ fn issue817_duplicate_codes_and_deleted_article_codes() {
     let laws = [dup_art_parent, dec];
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
     assert_eq!(recs.len(), 3, "{recs:?}");
     // 같은 상한(100만원)이 두 벌 잡혀도 조 번호가 중복이면 침묵 병합 대신 ambiguous=true 로 표시한다.
-    assert_eq!(recs[0]["ambiguous"], json!(true), "중복 조 상한이 모호성 없이 합쳐짐: {:?}", recs[0]);
-    let r1_reasons: Vec<&str> = recs[1]["amb_reason"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(
+        recs[0]["ambiguous"],
+        json!(true),
+        "중복 조 상한이 모호성 없이 합쳐짐: {:?}",
+        recs[0]
+    );
+    let r1_reasons: Vec<&str> = recs[1]["amb_reason"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     assert!(r1_reasons.contains(&"duplicate-target"), "{r1_reasons:?}");
-    assert!(r1_reasons.contains(&"annex-duplicate-number"), "{r1_reasons:?}");
+    assert!(
+        r1_reasons.contains(&"annex-duplicate-number"),
+        "{r1_reasons:?}"
+    );
 
     let dup_para_parent = Law::from_value(&json!({
         "id": "P_DP", "name": "항중복법", "kind": "법률", "context": false,
@@ -399,7 +568,10 @@ fn issue817_duplicate_codes_and_deleted_article_codes() {
         }],
         "annexes": []
     }));
-    assert!(dup_para_parent.dup_paras.contains(&(3000, 1)), "중복 항 번호가 기록되지 않음");
+    assert!(
+        dup_para_parent.dup_paras.contains(&(3000, 1)),
+        "중복 항 번호가 기록되지 않음"
+    );
     let dup_para_dec = Law::from_value(&json!({
         "id": "D_DP", "name": "항중복법 시행령", "kind": "대통령령", "context": false,
         "articles": [{
@@ -409,8 +581,15 @@ fn issue817_duplicate_codes_and_deleted_article_codes() {
         "annexes": []
     }));
     let (pairs, why) = kcap::scan(&[dup_para_parent, dup_para_dec], 1).unwrap();
-    assert!(pairs.is_empty(), "중복 항 번호 한도를 조용히 짝지음: {}", pairs.len());
-    assert!(why.iter().any(|(k, n)| k == "ambiguousCap" && *n == 1), "{why:?}");
+    assert!(
+        pairs.is_empty(),
+        "중복 항 번호 한도를 조용히 짝지음: {}",
+        pairs.len()
+    );
+    assert!(
+        why.iter().any(|(k, n)| k == "ambiguousCap" && *n == 1),
+        "{why:?}"
+    );
 
     // 같은 항 번호 중 하나만 삭제된 경우(영덕군 조례 제8조 ①삭제 + ①현행) 현행 항이 삭제 항으로 지워지지 않는다.
     let del_and_live_para = Law::from_value(&json!({
@@ -428,16 +607,29 @@ fn issue817_duplicate_codes_and_deleted_article_codes() {
         }],
         "annexes": []
     }));
-    assert!(del_and_live_para.articles[0].deleted_paras.is_empty(), "현행 사본이 있는 항 번호를 삭제로 지움");
+    assert!(
+        del_and_live_para.articles[0].deleted_paras.is_empty(),
+        "현행 사본이 있는 항 번호를 삭제로 지움"
+    );
 
     let l = Law::from_value(&json!({"id": "L", "name": "법", "articles": [
         {"code": 10000, "deleted": false, "text": "제10조(과태료) 100만원 이하의 과태료를 부과한다.", "paras": []},
         {"code": 11000, "deleted": true, "text": "제11조(과태료) 500만원 이하의 과태료를 부과한다.", "paras": []},
         {"code": 12000, "deleted": false, "text": "제12조(과태료) 1000만원 이하의 과태료를 부과한다.", "paras": []}
     ], "annexes": []}));
-    assert_eq!(l.codes_sorted, vec![10000, 12000], "삭제된 조 코드가 범위 전개에 남음");
-    let xs: Vec<i64> = kfine::parent_cites("법 제10조부터 제12조까지", &l.codes_sorted).into_iter().map(|x| x.0).collect();
-    assert!(!xs.contains(&11000), "삭제된 조 코드가 범위 전개로 들어감: {xs:?}");
+    assert_eq!(
+        l.codes_sorted,
+        vec![10000, 12000],
+        "삭제된 조 코드가 범위 전개에 남음"
+    );
+    let xs: Vec<i64> = kfine::parent_cites("법 제10조부터 제12조까지", &l.codes_sorted)
+        .into_iter()
+        .map(|x| x.0)
+        .collect();
+    assert!(
+        !xs.contains(&11000),
+        "삭제된 조 코드가 범위 전개로 들어감: {xs:?}"
+    );
     assert!(xs.contains(&10000) && xs.contains(&12000), "{xs:?}");
 }
 
@@ -457,8 +649,15 @@ fn issue817_context_fine_text_keeps_deleted_para_marked() {
         "annexes": []
     });
     let l = Law::from_value(&law);
-    assert_eq!(l.articles[0].deleted_paras, vec![2], "삭제된 항 번호를 보존하지 않음");
-    assert!(l.articles[0].paras.is_empty(), "문맥 골격은 빈 항 트리를 적재하지 않는다");
+    assert_eq!(
+        l.articles[0].deleted_paras,
+        vec![2],
+        "삭제된 항 번호를 보존하지 않음"
+    );
+    assert!(
+        l.articles[0].paras.is_empty(),
+        "문맥 골격은 빈 항 트리를 적재하지 않는다"
+    );
 
     let dec = fine_law(
         "LD",
@@ -468,15 +667,19 @@ fn issue817_context_fine_text_keeps_deleted_para_marked() {
         vec![Article {
             code: 3000,
             title: "부과기준".into(),
-            text: Some("제3조(부과기준) 법 제10조 및 제10조제2항에 따른 과태료는 500만원으로 한다.".into()),
+            text: Some(
+                "제3조(부과기준) 법 제10조 및 제10조제2항에 따른 과태료는 500만원으로 한다.".into(),
+            ),
             ..Default::default()
         }],
     );
     let laws = [l, dec];
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(
         recs[0]["cap"],
@@ -491,16 +694,16 @@ fn issue817_context_fine_text_keeps_deleted_para_marked() {
 #[test]
 fn issue817_call_strict_arity_and_types() {
     let lines = [
-        json!({"fn": "karith.krw", "args": ["1만", 2]}),            // 여분 인자
-        json!({"fn": "karith.krw", "args": []}),                      // 인자 부족
-        json!({"fn": "kfine.local_fines", "args": ["과태료"]}),        // title 누락
-        json!({"fn": "kcap.caps_for", "args": [1, "금액"]}),           // 인자 형
-        json!({"fn": "level_of", "args": [1, "민법"]}),                 // 종류 형
-        json!({"fn": "level_of", "args": ["법률", 5]}),                 // 이름 형
+        json!({"fn": "karith.krw", "args": ["1만", 2]}), // 여분 인자
+        json!({"fn": "karith.krw", "args": []}),         // 인자 부족
+        json!({"fn": "kfine.local_fines", "args": ["과태료"]}), // title 누락
+        json!({"fn": "kcap.caps_for", "args": [1, "금액"]}), // 인자 형
+        json!({"fn": "level_of", "args": [1, "민법"]}),  // 종류 형
+        json!({"fn": "level_of", "args": ["법률", 5]}),  // 이름 형
         json!({"fn": "karith.parse_expr", "args": ["총액+1", [[["var", "총액"], 5]], false]}), // 이유 형
-        json!({"fn": "karith.show", "args": []}),                       // 인자 없음
-        json!({"fn": "karith.show", "args": [null]}),                   // null
-        json!({"fn": "karith.krw", "args": ["1만"]}),                   // 정상
+        json!({"fn": "karith.show", "args": []}), // 인자 없음
+        json!({"fn": "karith.show", "args": [null]}), // null
+        json!({"fn": "karith.krw", "args": ["1만"]}), // 정상
     ];
     let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
     let o = run(&["call"], &input);
@@ -511,15 +714,29 @@ fn issue817_call_strict_arity_and_types() {
         if i == lines.len() - 1 {
             assert!(line.starts_with("{\"ok\""), "정상 호출이 실패함: {line}");
         } else {
-            assert!(line.starts_with("{\"err\""), "{}번째 줄이 오류로 거부되지 않음: {line}", i);
+            assert!(
+                line.starts_with("{\"err\""),
+                "{}번째 줄이 오류로 거부되지 않음: {line}",
+                i
+            );
         }
     }
     // level_of 종류는 null 을 허용한다.
-    let o = run(&["call"], "{\"fn\":\"level_of\",\"args\":[null,\"시험법 시행령\"]}\n");
+    let o = run(
+        &["call"],
+        "{\"fn\":\"level_of\",\"args\":[null,\"시험법 시행령\"]}\n",
+    );
     assert_eq!(o.stdout.trim(), "{\"ok\": 2}");
     // E::from_j 오류를 show 가 `?` 로 숨기지 않는다.
-    let o = run(&["call"], "{\"fn\":\"karith.show\",\"args\":[[\"num\",1,-1,\"won\"]]}\n");
-    assert!(o.stdout.starts_with("{\"err\""), "음수 분모를 받음: {}", o.stdout);
+    let o = run(
+        &["call"],
+        "{\"fn\":\"karith.show\",\"args\":[[\"num\",1,-1,\"won\"]]}\n",
+    );
+    assert!(
+        o.stdout.starts_with("{\"err\""),
+        "음수 분모를 받음: {}",
+        o.stdout
+    );
 }
 
 /// 5.2 `call` 은 빈 줄에도 한 줄씩 답한다.
@@ -529,7 +746,12 @@ fn issue817_call_blank_lines_keep_line_correspondence() {
     let o = run(&["call"], input);
     assert_eq!(o.code, Some(0), "{:?}", o.stderr);
     let out: Vec<&str> = o.stdout.lines().collect();
-    assert_eq!(out.len(), 4, "입력 4줄과 출력 줄 수가 어긋남: {:?}", o.stdout);
+    assert_eq!(
+        out.len(),
+        4,
+        "입력 4줄과 출력 줄 수가 어긋남: {:?}",
+        o.stdout
+    );
     assert!(out[0].starts_with("{\"err\""));
     assert!(out[1].starts_with("{\"err\""));
     assert_eq!(out[2], "{\"ok\": 10000}");
@@ -552,11 +774,22 @@ fn issue817_stdout_flush_failure_is_nonzero() {
         .spawn()
         .unwrap();
     use std::io::Write;
-    c.stdin.as_mut().unwrap().write_all(b"{\"fn\":\"karith.krw\",\"args\":[\"1\"]}\n").unwrap();
+    c.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"{\"fn\":\"karith.krw\",\"args\":[\"1\"]}\n")
+        .unwrap();
     let o = c.wait_with_output().unwrap();
-    assert_ne!(o.status.code(), Some(0), "/dev/full 쓰기 실패인데 성공으로 끝남");
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "/dev/full 쓰기 실패인데 성공으로 끝남"
+    );
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("실패") || err.contains("flush"), "쓰기 실패를 알리지 않음: {err:?}");
+    assert!(
+        err.contains("실패") || err.contains("flush"),
+        "쓰기 실패를 알리지 않음: {err:?}"
+    );
 }
 
 /// 5.4 `caps --out` 이 입력 법령 파일과 겹치면 덮어쓰지 않고 거절한다.
@@ -566,11 +799,28 @@ fn issue817_caps_rejects_out_overlapping_input() {
     let laws_p = d.join("caps.jsonl");
     write(&laws_p, &sample_laws());
     let o = run(
-        &["caps", "--laws", laws_p.to_str().unwrap(), "--out", d.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            laws_p.to_str().unwrap(),
+            "--out",
+            d.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
-    assert_eq!(o.code, Some(2), "입력을 덮어쓰는 --out 을 받아들임: stdout={} stderr={:?}", o.stdout, o.stderr);
-    assert_eq!(std::fs::read_to_string(&laws_p).unwrap(), sample_laws(), "입력 법령 파일이 산출물로 덮어써짐");
+    assert_eq!(
+        o.code,
+        Some(2),
+        "입력을 덮어쓰는 --out 을 받아들임: stdout={} stderr={:?}",
+        o.stdout,
+        o.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&laws_p).unwrap(),
+        sample_laws(),
+        "입력 법령 파일이 산출물로 덮어써짐"
+    );
 
     // Caps.lean 자리와 겹치는 경우도 거절한다.
     let d2 = tmpdir("overlap-lean");
@@ -579,7 +829,13 @@ fn issue817_caps_rejects_out_overlapping_input() {
     let lp = lean.join("Caps.lean");
     write(&lp, &sample_laws());
     let o = run(
-        &["caps", "--laws", lp.to_str().unwrap(), "--out", d2.to_str().unwrap()],
+        &[
+            "caps",
+            "--laws",
+            lp.to_str().unwrap(),
+            "--out",
+            d2.to_str().unwrap(),
+        ],
         "",
     );
     assert_eq!(o.code, Some(2), "{:?}", o.stderr);
@@ -591,7 +847,14 @@ fn issue817_caps_rejects_out_overlapping_input() {
     write(&inp, &sample_laws());
     let out = d3.join("out");
     let o = run(
-        &["caps", "--laws", inp.to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            inp.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
     assert_eq!(o.code, Some(0), "{:?}", o.stderr);
@@ -605,7 +868,12 @@ fn issue817_empty_laws_is_error() {
     let empty = d.join("laws.jsonl");
     write(&empty, "");
     let o = run(&["fines", "--laws", empty.to_str().unwrap()], "");
-    assert_eq!(o.code, Some(1), "빈 입력 fines 가 성공으로 끝남: {:?}", o.stderr);
+    assert_eq!(
+        o.code,
+        Some(1),
+        "빈 입력 fines 가 성공으로 끝남: {:?}",
+        o.stderr
+    );
     assert!(o.stderr.contains("하나도"), "{:?}", o.stderr);
     assert!(o.stdout.trim().is_empty());
 
@@ -614,11 +882,27 @@ fn issue817_empty_laws_is_error() {
     std::fs::create_dir_all(&lean).unwrap();
     write(&lean.join("Caps.lean"), "낡은 한도\n");
     let o = run(
-        &["caps", "--laws", empty.to_str().unwrap(), "--out", out.to_str().unwrap()],
+        &[
+            "caps",
+            "--laws",
+            empty.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
         "",
     );
-    assert_eq!(o.code, Some(1), "빈 입력 caps 가 성공으로 끝남: {} {:?}", o.stdout, o.stderr);
-    assert_eq!(std::fs::read_to_string(lean.join("Caps.lean")).unwrap(), "낡은 한도\n", "빈 입력에 기존 Caps.lean 을 지움");
+    assert_eq!(
+        o.code,
+        Some(1),
+        "빈 입력 caps 가 성공으로 끝남: {} {:?}",
+        o.stdout,
+        o.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(lean.join("Caps.lean")).unwrap(),
+        "낡은 한도\n",
+        "빈 입력에 기존 Caps.lean 을 지움"
+    );
 }
 
 fn sample_laws() -> String {
@@ -666,7 +950,11 @@ fn issue817_formulas_legend_only_empty_and_remark() {
     assert_eq!(fs.len(), 2, "식과 비고가 함께 나와야 함: len={}", fs.len());
     assert!(fs[0].reason.is_none(), "식이 실패함: {:?}", fs[0].reason);
     assert_eq!(fs[1].reason.as_deref(), Some("remark"));
-    assert!(fs[1].text.contains("B는 병상 수"), "비고 연속 줄이 버려짐: {:?}", fs[1].text);
+    assert!(
+        fs[1].text.contains("B는 병상 수"),
+        "비고 연속 줄이 버려짐: {:?}",
+        fs[1].text
+    );
 }
 
 /// 6.2 `values` 의 rate_of 경로는 기준 이름이 비면 `ends_with("")` 로 통과하지 않는다.
@@ -686,7 +974,10 @@ fn issue817_scan_no_parent_and_dedup_identical_caps() {
     let orphan = fine_law("D1", "없는법 시행령", "대통령령", false, vec![]);
     let (pairs, why) = kcap::scan(&[orphan], 1).unwrap();
     assert!(pairs.is_empty());
-    assert!(why.iter().any(|(k, n)| k == "noParent" && *n == 1), "모법 없음이 조용히 사라짐: {why:?}");
+    assert!(
+        why.iter().any(|(k, n)| k == "noParent" && *n == 1),
+        "모법 없음이 조용히 사라짐: {why:?}"
+    );
 
     let cap_text = "요율은 100분의 30 이하의 범위에서 대통령령으로 정하는 비율로 한다.";
     let parent = fine_law(
@@ -698,7 +989,11 @@ fn issue817_scan_no_parent_and_dedup_identical_caps() {
             code: 3000,
             title: "한도".into(),
             text: Some(format!("제3조(한도) {cap_text}")),
-            paras: vec![Para { no: 1, text: format!("① {cap_text}").into(), ..Default::default() }],
+            paras: vec![Para {
+                no: 1,
+                text: format!("① {cap_text}").into(),
+                ..Default::default()
+            }],
             ..Default::default()
         }],
     );
@@ -710,12 +1005,19 @@ fn issue817_scan_no_parent_and_dedup_identical_caps() {
         vec![Article {
             code: 2000,
             title: "비율".into(),
-            text: Some("제2조(비율) 법 제3조에서 “대통령령으로 정하는 비율”이란 100분의 40을 말한다.".into()),
+            text: Some(
+                "제2조(비율) 법 제3조에서 “대통령령으로 정하는 비율”이란 100분의 40을 말한다."
+                    .into(),
+            ),
             ..Default::default()
         }],
     );
     let (pairs, why) = kcap::scan(&[parent, dec], 1).unwrap();
-    assert_eq!(pairs.len(), 1, "조·항에 겹친 같은 한도가 ambiguousCap 으로 접힘: why={why:?}");
+    assert_eq!(
+        pairs.len(),
+        1,
+        "조·항에 겹친 같은 한도가 ambiguousCap 으로 접힘: why={why:?}"
+    );
     assert!(!pairs[0].ok, "40% > 30% 는 위반이어야 함");
     assert!(!why.iter().any(|(k, _)| k == "ambiguousCap"), "{why:?}");
 }
@@ -743,7 +1045,9 @@ fn issue817_annex_row_missing_cited_cap_is_para_fallback() {
         vec![Article {
             code: 3000,
             title: "부과기준".into(),
-            text: Some("제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into()),
+            text: Some(
+                "제3조(부과기준) 법 제10조에 따른 과태료의 부과기준은 별표 1과 같다.".into(),
+            ),
             ..Default::default()
         }],
     );
@@ -756,13 +1060,27 @@ fn issue817_annex_row_missing_cited_cap_is_para_fallback() {
     let laws = [parent, dec];
     let ctx = kfine::Ctx::new(&laws);
     let mut memo = kfine::Memo::default();
-    let recs: Vec<serde_json::Value> =
-        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
+    let recs: Vec<serde_json::Value> = kfine::law_fines(&ctx, &mut memo, 1)
+        .iter()
+        .map(|j| serde_json::from_str(&j.dump()).unwrap())
+        .collect();
     assert_eq!(recs.len(), 1, "{recs:?}");
     assert_eq!(recs[0]["cap"], json!(1_000_000));
-    assert_eq!(recs[0]["para_fallback"], json!(true), "인용 상한이 비었는데 para_fallback 이 false: {recs:?}");
-    let reasons: Vec<String> = recs[0]["amb_reason"].as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect();
-    assert!(reasons.iter().any(|x| x == "row-caps-missing"), "{reasons:?}");
+    assert_eq!(
+        recs[0]["para_fallback"],
+        json!(true),
+        "인용 상한이 비었는데 para_fallback 이 false: {recs:?}"
+    );
+    let reasons: Vec<String> = recs[0]["amb_reason"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        reasons.iter().any(|x| x == "row-caps-missing"),
+        "{reasons:?}"
+    );
 }
 
 /// 6.5 `label(0)` 은 `0원` 이고 억 단위에도 세 자리 쉼표가 붙는다.
@@ -802,10 +1120,20 @@ fn issue817_expr_from_j_rejects_invalid_fractions_and_empty_var() {
 fn issue817_frac_parse_bounds_digits() {
     let huge = "9".repeat(100_001);
     assert!(Frac::parse(&huge).is_none(), "거대한 정수부를 받음");
-    assert!(Frac::parse(&format!("0.{}", huge[1..].to_string() + "9")).is_none(), "거대한 소수부를 받음");
+    assert!(
+        Frac::parse(&format!("0.{}", huge[1..].to_string() + "9")).is_none(),
+        "거대한 소수부를 받음"
+    );
     // #897: 앞자리 0 은 지수의 값이 아니다. 값이 상한(100000)을 넘을 때만 거절한다.
-    assert_eq!(Frac::parse("1e00000000000000001"), Some(Frac::from_i64(10)), "앞자리 0만 많은 지수를 거부함");
-    assert!(Frac::parse("1e00000100001").is_none(), "상한을 넘는 지수를 받음");
+    assert_eq!(
+        Frac::parse("1e00000000000000001"),
+        Some(Frac::from_i64(10)),
+        "앞자리 0만 많은 지수를 거부함"
+    );
+    assert!(
+        Frac::parse("1e00000100001").is_none(),
+        "상한을 넘는 지수를 받음"
+    );
     assert!(Frac::parse(&format!("1.{}", "1".repeat(1000))).is_some());
 }
 
@@ -821,7 +1149,11 @@ fn issue817_definitions_drops_prev_after_failed_definition() {
     assert_eq!(defs[0].1, Some((2000, 1, 1000)));
     assert_eq!(defs[1].1, None);
     assert_eq!(defs[1].3, Some("noLawRef"));
-    assert_eq!(defs[2].1, None, "실패한 정의 뒤에 옛 참조가 이어짐: {:?}", defs[2].1);
+    assert_eq!(
+        defs[2].1, None,
+        "실패한 정의 뒤에 옛 참조가 이어짐: {:?}",
+        defs[2].1
+    );
     assert_eq!(defs[2].3, Some("noLawRef"));
 }
 
@@ -844,7 +1176,12 @@ fn issue828_definitions_huge_item_branch_is_invalid() {
     );
     assert_eq!(defs.len(), 2, "{defs:?}");
     assert_eq!(defs[0].1, Some((2000, 1, 1000)));
-    assert_eq!(defs[1].1, Some((2000, 1, laws::INVALID_CODE)), "i64 밖 갈래가 기본 갈래로 접힘: {:?}", defs[1].1);
+    assert_eq!(
+        defs[1].1,
+        Some((2000, 1, laws::INVALID_CODE)),
+        "i64 밖 갈래가 기본 갈래로 접힘: {:?}",
+        defs[1].1
+    );
 }
 
 /// #828 재리뷰 비차단 4: 삭제 사본+현행 사본 공존은 중복이 아니고, 적재 생략 조도 중복으로 세지 않는다.
@@ -864,8 +1201,16 @@ fn issue828_deleted_copy_is_not_duplicate() {
         ],
         "annexes": []
     }));
-    assert!(l.dup_articles.is_empty(), "삭제+현행 조 공존이 중복으로 기록됨: {:?}", l.dup_articles);
-    assert!(l.dup_paras.is_empty(), "삭제+현행 항 공존이 중복으로 기록됨: {:?}", l.dup_paras);
+    assert!(
+        l.dup_articles.is_empty(),
+        "삭제+현행 조 공존이 중복으로 기록됨: {:?}",
+        l.dup_articles
+    );
+    assert!(
+        l.dup_paras.is_empty(),
+        "삭제+현행 항 공존이 중복으로 기록됨: {:?}",
+        l.dup_paras
+    );
 
     // 문맥 골격에서 적재가 생략되는 조(본문·fine_text 없음)는 현행 조와 코드가 같아도 중복이 아니다.
     let ctx = Law::from_value(&json!({
@@ -880,8 +1225,16 @@ fn issue828_deleted_copy_is_not_duplicate() {
         "annexes": []
     }));
     assert_eq!(ctx.articles.len(), 1, "골격 조가 적재됨");
-    assert!(ctx.dup_articles.is_empty(), "적재 생략 조가 중복으로 기록됨: {:?}", ctx.dup_articles);
-    assert!(ctx.dup_paras.is_empty(), "적재 생략 조의 항이 중복으로 기록됨: {:?}", ctx.dup_paras);
+    assert!(
+        ctx.dup_articles.is_empty(),
+        "적재 생략 조가 중복으로 기록됨: {:?}",
+        ctx.dup_articles
+    );
+    assert!(
+        ctx.dup_paras.is_empty(),
+        "적재 생략 조의 항이 중복으로 기록됨: {:?}",
+        ctx.dup_paras
+    );
 }
 
 /// #828 재리뷰 비차단 2: 심볼릭 링크를 거친 `--out` 이 입력과 같은 자리면 거절한다.
@@ -901,19 +1254,48 @@ fn issue828_caps_rejects_out_through_symlink() {
     std::os::unix::fs::symlink(&sub, &link).unwrap();
     let out = link.join("..");
     let o = run(
-        &["caps", "--laws", laws_p.to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            laws_p.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
-    assert_eq!(o.code, Some(2), "링크 경유 겹침을 받아들임: stdout={} stderr={:?}", o.stdout, o.stderr);
-    assert_eq!(std::fs::read_to_string(&laws_p).unwrap(), sample_laws(), "입력 법령 파일이 덮어써짐");
+    assert_eq!(
+        o.code,
+        Some(2),
+        "링크 경유 겹침을 받아들임: stdout={} stderr={:?}",
+        o.stdout,
+        o.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(&laws_p).unwrap(),
+        sample_laws(),
+        "입력 법령 파일이 덮어써짐"
+    );
 
     // 링크 자체가 산출 디렉터리인 경우도 거절한다.
     let link2 = d.join("link2");
     std::os::unix::fs::symlink(&real, &link2).unwrap();
     let o = run(
-        &["caps", "--laws", laws_p.to_str().unwrap(), "--out", link2.to_str().unwrap(), "--no-lean"],
+        &[
+            "caps",
+            "--laws",
+            laws_p.to_str().unwrap(),
+            "--out",
+            link2.to_str().unwrap(),
+            "--no-lean",
+        ],
         "",
     );
-    assert_eq!(o.code, Some(2), "링크 디렉터리 겹침을 받아들임: {:?}", o.stderr);
+    assert_eq!(
+        o.code,
+        Some(2),
+        "링크 디렉터리 겹침을 받아들임: {:?}",
+        o.stderr
+    );
     assert_eq!(std::fs::read_to_string(&laws_p).unwrap(), sample_laws());
 }

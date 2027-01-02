@@ -100,15 +100,59 @@ pub type Iv = (BigRational, Option<BigRational>, bool, bool);
 /// `3일내에`·`3일째에`·`3년차에`·`3개월분`·`3일사이에` 같은 진짜 수량이 사라진다 (#22 리뷰).
 /// 가장 긴 접미를 고른 뒤 그 뒤가 조사·어미로 이어지는지까지 본다.
 const UNIT_SUFFIXES: &[&str] = &[
-    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "동안", "이내", "이상", "이하", "미만", "초과", "전까지",
-    "이나", "짜리", "가량", "정도", "대로", "안에", "사이", "상당", "어치", "이", "가", "은", "는", "을", "를", "의",
-    "에", "로", "도", "만", "전", "후", "간", "씩", "반", "당", "쯤", "내", "째", "차", "분", "인", "권",
+    "에서",
+    "에게",
+    "에도",
+    "으로",
+    "까지",
+    "부터",
+    "마다",
+    "동안",
+    "이내",
+    "이상",
+    "이하",
+    "미만",
+    "초과",
+    "전까지",
+    "이나",
+    "짜리",
+    "가량",
+    "정도",
+    "대로",
+    "안에",
+    "사이",
+    "상당",
+    "어치",
+    "이",
+    "가",
+    "은",
+    "는",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "도",
+    "만",
+    "전",
+    "후",
+    "간",
+    "씩",
+    "반",
+    "당",
+    "쯤",
+    "내",
+    "째",
+    "차",
+    "분",
+    "인",
+    "권",
 ];
 /// 접미 뒤에 이어질 수 있는 조사·어미 (`3일전까지`·`3개월분을`·`3년간의`·`3일이고`).
 const UNIT_SUFFIX_TAILS: &[&str] = &[
-    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "이나", "라도", "조차", "마저", "밖에", "처럼", "보다",
-    "든지", "지만", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도", "만", "면", "나", "든", "와", "과",
-    "뿐", "인", "고", "다", "며",
+    "에서", "에게", "에도", "으로", "까지", "부터", "마다", "이나", "라도", "조차", "마저", "밖에",
+    "처럼", "보다", "든지", "지만", "이", "가", "은", "는", "을", "를", "의", "에", "로", "도",
+    "만", "면", "나", "든", "와", "과", "뿐", "인", "고", "다", "며",
 ];
 
 fn unit_boundary_ok(t: &str, unit_end: usize, u: &str) -> bool {
@@ -117,11 +161,17 @@ fn unit_boundary_ok(t: &str, unit_end: usize, u: &str) -> bool {
         return false;
     }
     let rest = &t[unit_end..];
-    let Some(c) = rest.chars().next() else { return true };
+    let Some(c) = rest.chars().next() else {
+        return true;
+    };
     if !('\u{ac00}'..='\u{d7a3}').contains(&c) {
         return true;
     }
-    let Some(suf) = UNIT_SUFFIXES.iter().filter(|s| rest.starts_with(**s)).max_by_key(|s| s.len()) else {
+    let Some(suf) = UNIT_SUFFIXES
+        .iter()
+        .filter(|s| rest.starts_with(**s))
+        .max_by_key(|s| s.len())
+    else {
         return false;
     };
     // `분` 은 기간·금액의 몫(`3개월분`·`3일분`)만 살리고 인원(`3인분`)·분 단위 자체(`3분분`)는 살리지 않는다.
@@ -267,7 +317,9 @@ fn comma_grouping_ok(raw: &str) -> bool {
             return true;
         }
         let int_part = run.split('.').next().unwrap_or(run);
-        if run.matches('.').count() > 1 || int_part.len() != run.len() && run[int_part.len() + 1..].contains(',') {
+        if run.matches('.').count() > 1
+            || int_part.len() != run.len() && run[int_part.len() + 1..].contains(',')
+        {
             return false;
         }
         let mut groups = int_part.split(',');
@@ -401,9 +453,8 @@ pub fn normalize_compound_units(text: &str) -> String {
     let r = rx();
     // 잘못된 숫자 꼬리 뒤의 복합 수량은 접지 않는다. 접으면 `1,2시간 30분`이
     // `1,150분`이라는 바른 쉼표 묶음으로 합성된다 (#23).
-    let t = r
-        .ym
-        .replace_all(text, |c: &regex::Captures| {
+    let t =
+        r.ym.replace_all(text, |c: &regex::Captures| {
             if malformed_number_tail(text, c.get(0).unwrap().start()) {
                 c[0].to_string()
             } else {
@@ -411,9 +462,8 @@ pub fn normalize_compound_units(text: &str) -> String {
             }
         })
         .into_owned();
-    let t = r
-        .hm
-        .replace_all(&t, |c: &regex::Captures| {
+    let t =
+        r.hm.replace_all(&t, |c: &regex::Captures| {
             if malformed_number_tail(&t, c.get(0).unwrap().start()) {
                 c[0].to_string()
             } else {
@@ -513,8 +563,19 @@ fn malformed_number_tail(text: &str, start: usize) -> bool {
         (c.is_ascii_digit() || ('\u{ff10}'..='\u{ff19}').contains(&c))
             || matches!(
                 c,
-                ',' | '.' | '-' | '_' | '~' | '\u{2212}' | '\u{ff0d}' | '\u{2013}' | '\u{2014}'
-                    | '\u{223c}' | '\u{ff5e}' | '\u{ff0c}' | '\u{ff0e}' | '\u{00b1}'
+                ',' | '.'
+                    | '-'
+                    | '_'
+                    | '~'
+                    | '\u{2212}'
+                    | '\u{ff0d}'
+                    | '\u{2013}'
+                    | '\u{2014}'
+                    | '\u{223c}'
+                    | '\u{ff5e}'
+                    | '\u{ff0c}'
+                    | '\u{ff0e}'
+                    | '\u{00b1}'
             )
     })
 }
@@ -556,7 +617,9 @@ fn rel_boundary_ok(text: &str, end: usize) -> bool {
     }
     if let Some(after) = rest.strip_prefix("게") {
         return next_is_non_hangul(after)
-            || ["끔", "는", "도", "만"].iter().any(|w| after.starts_with(w));
+            || ["끔", "는", "도", "만"]
+                .iter()
+                .any(|w| after.starts_with(w));
     }
     if let Some(after) = rest.strip_prefix("네요") {
         return next_is_non_hangul(after);
@@ -610,7 +673,9 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
             }
             // 관계어가 단위에 붙어 있으면 관계어 뒤 경계를 본다 (`30일을초과하여`는
             // 살리고 `1-2일이내신고`는 복합 낱말로 거른다). 띄어 쓴 관계어는 확정이다.
-            Some(rel) if rel.start() == u_match.end() || malformed_number_tail(&text, all.start()) => {
+            Some(rel)
+                if rel.start() == u_match.end() || malformed_number_tail(&text, all.start()) =>
+            {
                 if !rel_boundary_ok(&text, all.end()) {
                     continue;
                 }
@@ -953,7 +1018,11 @@ mod tests {
         let t = std::time::Instant::now();
         let masked = mask_nonbounds(&deep);
         assert_eq!(masked, "  10일 이내");
-        assert!(t.elapsed() < std::time::Duration::from_secs(1), "mask_nonbounds too slow: {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "mask_nonbounds too slow: {:?}",
+            t.elapsed()
+        );
     }
     #[test]
     fn non_unit_fraction_ratio_is_numerator_over_denominator() {
@@ -961,14 +1030,20 @@ mod tests {
         let qs = quantities_ex("3분의 2");
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0].0, "ratio");
-        assert_eq!((qs[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!(
+            (qs[0].1).0,
+            BigRational::new(BigInt::from(2), BigInt::from(3))
+        );
         assert_eq!(
             (qs[0].1).1,
             Some(BigRational::new(BigInt::from(2), BigInt::from(3)))
         );
         let qs2 = quantities_ex("3분의 2 이상");
         assert_eq!(qs2.len(), 1);
-        assert_eq!((qs2[0].1).0, BigRational::new(BigInt::from(2), BigInt::from(3)));
+        assert_eq!(
+            (qs2[0].1).0,
+            BigRational::new(BigInt::from(2), BigInt::from(3))
+        );
         assert_eq!((qs2[0].1).1, None);
     }
 
@@ -1009,12 +1084,26 @@ mod tests {
         assert!(!(won[0].1).3);
     }
 
-
     #[test]
     fn malformed_number_boundaries_do_not_fold_into_valid_quantities_23() {
         // 음성: 부호·잘못된 쉼표/소수점 표기의 꼬리만 읽어 유효 수량으로 접지 않는다 (#23).
-        for txt in ["-5일", "−5일", "1,23원", "12,3456원", "1.2.3원", ".5일", "3-5일", "5일-10일", "5일~10일", "-3분의 2"] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "-5일",
+            "−5일",
+            "1,23원",
+            "12,3456원",
+            "1.2.3원",
+            ".5일",
+            "3-5일",
+            "5일-10일",
+            "5일~10일",
+            "-3분의 2",
+        ] {
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // `명당`·`인당`은 인원 정확값이 아니라 비율 분모다. 금액 수량은 남는다.
         for txt in ["5명당 10만원", "1인당 10만원"] {
@@ -1023,7 +1112,12 @@ mod tests {
             assert_eq!(qs[0].0, "won", "{txt}");
         }
         // 양성: 바른 표기와 `당첨`의 `당`은 수량으로 남는다.
-        for (txt, kind) in [("5일", "day"), ("1,234원", "won"), ("5명", "person"), ("5명 당첨된다", "person")] {
+        for (txt, kind) in [
+            ("5일", "day"),
+            ("1,234원", "won"),
+            ("5명", "person"),
+            ("5명 당첨된다", "person"),
+        ] {
             let qs = quantities_ex(txt);
             assert_eq!(qs.len(), 1, "{txt}");
             assert_eq!(qs[0].0, kind, "{txt}");
@@ -1044,17 +1138,40 @@ mod tests {
             assert_eq!(qs[0].0, kind, "{txt}");
         }
         // BLK-2a: 원문자 항·호 표지는 숫자 표기의 일부가 아니다.
-        for txt in ["①5일 이내에 신고하여야 한다", "①100만원 이하의 과태료", "⑴5일 이내"] {
-            assert_eq!(quantities_ex(txt).len(), 1, "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "①5일 이내에 신고하여야 한다",
+            "①100만원 이하의 과태료",
+            "⑴5일 이내",
+        ] {
+            assert_eq!(
+                quantities_ex(txt).len(),
+                1,
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // BLK-2b: 쉼표 자리 묶음 분모는 유효한 비율이다.
         let qs = quantities_ex("1,000분의 25");
         assert_eq!(qs.len(), 1, "{qs:?}");
-        assert_eq!((qs[0].1).0, BigRational::new(BigInt::from(25), BigInt::from(1000)));
+        assert_eq!(
+            (qs[0].1).0,
+            BigRational::new(BigInt::from(25), BigInt::from(1000))
+        );
         assert_eq!(quantities_ex("10,000분의 5 이상").len(), 1);
         // BLK-3: 복합 금액 쉼표 묶음·분자 꼬리·±는 침묵 접히지 않는다.
-        for txt in ["1,23만원", "12,3456만원", "1억 1,23만원", "100분의 1,23", "100분의 1.2.3", "±5퍼센트"] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "1,23만원",
+            "12,3456만원",
+            "1억 1,23만원",
+            "100분의 1,23",
+            "100분의 1.2.3",
+            "±5퍼센트",
+        ] {
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // 양성 대조: 바른 쉼표 묶음 복합 금액은 남는다.
         assert_eq!(quantities_ex("1억 5,000만원").len(), 1);
@@ -1063,13 +1180,25 @@ mod tests {
     #[test]
     fn adversarial_review_round2_blk_cases_23() {
         // R2 BLK-1: 맨 월은 관계어가 붙어도 달력의 달이라 기간이 되지 않는다.
-        for txt in ["3월부터 시행한다", "3월부터 6월까지", "5월까지 제출하여야 한다", "6월 전까지"] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "3월부터 시행한다",
+            "3월부터 6월까지",
+            "5월까지 제출하여야 한다",
+            "6월 전까지",
+        ] {
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // 달력 월·복합 낱말이 유효 구간을 poison하거나 좁히지 않는다.
         let qs = quantities_ex("3개월 이내, 1-2월부터 시행");
         assert_eq!(qs.len(), 1, "{qs:?}");
-        assert_eq!((qs[0].1).1, Some(BigRational::from_integer(BigInt::from(3))));
+        assert_eq!(
+            (qs[0].1).1,
+            Some(BigRational::from_integer(BigInt::from(3)))
+        );
         let qs = quantities_ex("3개월 이내, 3월부터 6월까지");
         assert_eq!(qs.len(), 1, "{qs:?}");
         assert_eq!((qs[0].1).0, BigRational::zero());
@@ -1078,8 +1207,18 @@ mod tests {
         assert_eq!(quantities_ex("30일을초과하여").len(), 1);
         assert_eq!(quantities_ex("15일부터25일까지").len(), 1);
         // R2 BLK-2: 다중 구간 복합 수량의 잘못된 앞 구간이 하위 구간만 남기지 않는다.
-        for txt in ["1,23억 5,000만원", "1,23조 5,000억원", "1,2시간 30분", "1,10년 6개월", "100분의 12,3456"] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "1,23억 5,000만원",
+            "1,23조 5,000억원",
+            "1,2시간 30분",
+            "1,10년 6개월",
+            "100분의 12,3456",
+        ] {
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         assert_eq!(quantities_ex("1시간 30분").len(), 1);
         assert_eq!(quantities_ex("1년 6개월").len(), 1);
@@ -1088,12 +1227,32 @@ mod tests {
     #[test]
     fn adversarial_review_round3_blk_cases_23() {
         // R3 BLK-1: 금액 없는 조문 인용이 뒤 유효 금액을 poison하지 않는다.
-        for txt in ["제1조 원인으로 인하여 10만원 이하", "제2조 원인이 된 경우 100만원 이하", "제5조 원에 한하여 100만원 이하"] {
-            assert_eq!(quantities_ex(txt).len(), 1, "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "제1조 원인으로 인하여 10만원 이하",
+            "제2조 원인이 된 경우 100만원 이하",
+            "제5조 원에 한하여 100만원 이하",
+        ] {
+            assert_eq!(
+                quantities_ex(txt).len(),
+                1,
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // R3 BLK-2: 붙여 쓴 관계어 뒤 조사·어미는 수량 문맥이다.
-        for txt in ["10만원이상부터 100만원이하까지", "3개월이내일 것", "1년이상일 경우", "30일이내라고", "3개월이내임을", "3년이상자"] {
-            assert!(!quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+        for txt in [
+            "10만원이상부터 100만원이하까지",
+            "3개월이내일 것",
+            "1년이상일 경우",
+            "30일이내라고",
+            "3개월이내임을",
+            "3년이상자",
+        ] {
+            assert!(
+                !quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // NB-1: 띄어 쓴 관계어라도 잘못된 꼬리+붙은 명사 어절은 유효 구간을 poison하지 않는다.
         assert_eq!(quantities_ex("5일 이내, 1-2일 이내신고").len(), 1);
@@ -1115,7 +1274,11 @@ mod tests {
             "30일이내네",
             "3개월이내네요",
         ] {
-            assert!(!quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                !quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // 대조: 붙은 명사 어절은 여전히 거른다.
         assert_eq!(quantities_ex("5일 이내, 1-2일이내신고").len(), 1);
@@ -1172,7 +1335,11 @@ mod tests {
             assert_eq!((qs[0].1).1, Some(won(expected)), "{txt}");
         }
         for txt in ["3일권", "1개월권", "5인권", "3원권리", "3원칙"] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         assert_eq!(quantities_ex("5일 이내, 1-3일권").len(), 1);
 
@@ -1208,12 +1375,20 @@ mod tests {
             "30일이내라벨",
             "30일이내란말",
         ] {
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         assert_eq!(quantities_ex("5일 이내, 1-2일이내일정").len(), 1);
         assert_eq!(quantities_ex("5일 이내, 1-2일이내네트워크").len(), 1);
         for txt in ["30일이내라", "3년이상자의", "3개월이내일것"] {
-            assert!(!quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                !quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
 
         // 6) QWEN-F1: 복합 금액 파싱 실패 센티널에서도 `제N조` 인용 접두는 소실되지 않는다.
@@ -1226,7 +1401,11 @@ mod tests {
             ("제1·2조 1,23억 5,000만원", "제1·2조 ,0원"),
         ] {
             assert_eq!(normalize_compound_units(txt), expected_norm, "{txt}");
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         assert!(quantities_ex("제1조 1,23억 5,000만원 또는 10만원").is_empty());
         assert_eq!(
@@ -1274,7 +1453,10 @@ mod tests {
             assert_eq!((qs[0].1).1, Some(won(hi)), "{txt}");
         }
         // 공백판 `제1조의2 억원`(조의2 + 억원=1억)은 기존 동작을 유지한다.
-        assert_eq!(normalize_compound_units("제1조의2 억원"), "제1조의2 100000000원");
+        assert_eq!(
+            normalize_compound_units("제1조의2 억원"),
+            "제1조의2 100000000원"
+        );
         let qs = quantities_ex("제1조의2 억원");
         assert_eq!(qs.len(), 1);
         assert_eq!((qs[0].1).0, won(100_000_000));
@@ -1289,7 +1471,10 @@ mod tests {
         for (txt, expected_norm) in [
             ("제1조의2억 1,23만원", "제1조의2 ,0원"),
             ("제1조의2억 1,23만원 10만원", "제1조의2 ,0원 100000원"),
-            ("제1조의2억 1,23만원 또는 10만원", "제1조의2 ,0원 또는 100000원"),
+            (
+                "제1조의2억 1,23만원 또는 10만원",
+                "제1조의2 ,0원 또는 100000원",
+            ),
             ("제1조의21,23만원 10만원", "제1조의21 ,0원 100000원"),
             ("제1조의2,0억원 10만원", "제1조의2 ,0원 100000원"),
             ("제1조의21,23억원 10만원", "제1조의21 ,0원 100000원"),
@@ -1302,7 +1487,11 @@ mod tests {
             ("제1조의2.0원 10만원", "제1조의2.0원 100000원"),
         ] {
             assert_eq!(normalize_compound_units(txt), expected_norm, "{txt}");
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // 대조: 같은 접두의 정상 금액과 `제1조의2~3 원에 한하여 10만원 이하`는 유지된다.
         let qs = quantities_ex("제1조의2억원");
@@ -1324,7 +1513,11 @@ mod tests {
             "제1조의2원칙",
         ] {
             assert_eq!(normalize_compound_units(txt), txt, "{txt}");
-            assert!(quantities_ex(txt).is_empty(), "{txt}: {:?}", quantities_ex(txt));
+            assert!(
+                quantities_ex(txt).is_empty(),
+                "{txt}: {:?}",
+                quantities_ex(txt)
+            );
         }
         // 대조: 비수량 낱말 뒤에 떨어진 유효 금액 `10만원`은 그대로 추출된다.
         assert_eq!(

@@ -23,7 +23,11 @@ impl Frac {
     pub fn new(n: BigInt, d: BigInt) -> Frac {
         assert!(!d.is_zero(), "ZeroDivisionError");
         let g = n.gcd(&d);
-        let (mut n, mut d) = if g.is_zero() { (n, d) } else { (n / &g, d / &g) };
+        let (mut n, mut d) = if g.is_zero() {
+            (n, d)
+        } else {
+            (n / &g, d / &g)
+        };
         if d.is_negative() {
             n = -n;
             d = -d;
@@ -31,7 +35,10 @@ impl Frac {
         Frac { n, d }
     }
     pub fn int(v: BigInt) -> Frac {
-        Frac { n: v, d: BigInt::one() }
+        Frac {
+            n: v,
+            d: BigInt::one(),
+        }
     }
     pub fn from_i64(v: i64) -> Frac {
         Frac::int(BigInt::from(v))
@@ -95,7 +102,11 @@ impl Frac {
         let k = nb - db;
         // e = floor(log2(n/d))
         let e: i64 = if k >= 0 {
-            if n >= (d << (k as usize)) { k } else { k - 1 }
+            if n >= (d << (k as usize)) {
+                k
+            } else {
+                k - 1
+            }
         } else if (&n << ((-k) as usize)) >= *d {
             k
         } else {
@@ -145,7 +156,11 @@ impl Frac {
         let neg = bits >> 63 == 1;
         let ex = ((bits >> 52) & 0x7ff) as i64;
         let mant = bits & ((1u64 << 52) - 1);
-        let (m, e) = if ex == 0 { (mant, -1074) } else { (mant | (1u64 << 52), ex - 1075) };
+        let (m, e) = if ex == 0 {
+            (mant, -1074)
+        } else {
+            (mant | (1u64 << 52), ex - 1075)
+        };
         let mut n = BigInt::from(m);
         let mut d = BigInt::one();
         if e >= 0 {
@@ -278,7 +293,11 @@ pub fn dec_int(s: &str) -> BigInt {
 /// 파이썬 `format(x, "g")` (정밀도 6)
 pub fn fmt_g(x: f64) -> String {
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+        return if x.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
     }
     if x.is_nan() {
         return "nan".into();
@@ -295,7 +314,10 @@ pub fn fmt_g(x: f64) -> String {
         if k >= 0 {
             Frac::int(num_traits::pow(BigInt::from(10), k as usize))
         } else {
-            Frac::new(BigInt::one(), num_traits::pow(BigInt::from(10), (-k) as usize))
+            Frac::new(
+                BigInt::one(),
+                num_traits::pow(BigInt::from(10), (-k) as usize),
+            )
         }
     };
     while q < ten(e) {
@@ -315,7 +337,11 @@ pub fn fmt_g(x: f64) -> String {
         let frac_n = (P - 1 - e) as usize;
         let s = if e >= 0 {
             let (a, b) = digits.split_at((e + 1) as usize);
-            if b.is_empty() { a.to_string() } else { format!("{}.{}", a, b) }
+            if b.is_empty() {
+                a.to_string()
+            } else {
+                format!("{}.{}", a, b)
+            }
         } else {
             format!("0.{}{}", "0".repeat((-e - 1) as usize), digits)
         };

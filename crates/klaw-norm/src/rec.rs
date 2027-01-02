@@ -212,7 +212,10 @@ mod tests {
             );
             // 관계·용어 섹션 순번(num = 1, q = 0, r = 1) 및 별표·서식 조번호(num = 1000, 1002)
             assert_eq!(label_art(base + 1), format!("{expected} 1"));
-            assert_eq!(ksem_label(&json!({ "art": base + 1 })), format!("{expected} 1"));
+            assert_eq!(
+                ksem_label(&json!({ "art": base + 1 })),
+                format!("{expected} 1")
+            );
             assert_eq!(label_art(base + 1000), format!("{expected} 1"));
             assert_eq!(label_art(base + 1002), format!("{expected} 1의2"));
             assert_eq!(
@@ -260,7 +263,11 @@ mod tests {
                 json!({ "art": base + 1000 }),
                 json!({ "art": base + 1002, "para": 3 }),
             ] {
-                assert_eq!(klaw_rec::text::ksem_label(&v).unwrap(), ksem_label(&v), "{v}");
+                assert_eq!(
+                    klaw_rec::text::ksem_label(&v).unwrap(),
+                    ksem_label(&v),
+                    "{v}"
+                );
             }
         }
         for v in [
@@ -272,7 +279,11 @@ mod tests {
             json!({ "art": 1000 }),
             json!({ "art": 1002, "para": 1, "item": 2003 }),
         ] {
-            assert_eq!(klaw_rec::text::ksem_label(&v).unwrap(), ksem_label(&v), "{v}");
+            assert_eq!(
+                klaw_rec::text::ksem_label(&v).unwrap(),
+                ksem_label(&v),
+                "{v}"
+            );
         }
     }
 }

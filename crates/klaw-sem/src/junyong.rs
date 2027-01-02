@@ -69,7 +69,9 @@ fn gs(j: &Value, k: &str) -> R<String> {
 }
 
 fn gi(j: &Value, k: &str) -> R<i64> {
-    j.get(k).and_then(|v| v.as_i64()).ok_or_else(|| format!("KeyError: '{k}'"))
+    j.get(k)
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| format!("KeyError: '{k}'"))
 }
 
 /// Tarjan(반복형). 노드 → 순환 성분 번호(크기 2 이상이거나 제 고리가 있을 때만)
@@ -88,7 +90,8 @@ fn cyclic_comp(g: &HashMap<Node, BTreeSet<Node>>) -> HashMap<Node, usize> {
         if index.contains_key(root) {
             continue;
         }
-        let mut work: Vec<(&Node, std::collections::btree_set::Iter<Node>)> = vec![(root, g.get(root).unwrap_or(&empty).iter())];
+        let mut work: Vec<(&Node, std::collections::btree_set::Iter<Node>)> =
+            vec![(root, g.get(root).unwrap_or(&empty).iter())];
         index.insert(root, n);
         low.insert(root, n);
         n += 1;
@@ -131,7 +134,8 @@ fn cyclic_comp(g: &HashMap<Node, BTreeSet<Node>>) -> HashMap<Node, usize> {
                         break;
                     }
                 }
-                let cyclic = comp.len() > 1 || g.get(comp[0]).map(|s| s.contains(comp[0])).unwrap_or(false);
+                let cyclic =
+                    comp.len() > 1 || g.get(comp[0]).map(|s| s.contains(comp[0])).unwrap_or(false);
                 if cyclic {
                     for x in comp {
                         out.insert(x.clone(), ncomp);
@@ -155,11 +159,17 @@ fn ends_hangul(a: &str) -> bool {
     }
 }
 
-const BLOCK: &[char] = &['서', '원', '관', '소', '청', '실', '표', '권', '금', '비', '율'];
+const BLOCK: &[char] = &[
+    '서', '원', '관', '소', '청', '실', '표', '권', '금', '비', '율',
+];
 
 /// 가운뎃점(`ㆍ` U+318D / `·` U+00B7)을 동치 비교하기 위한 정규화 (#633).
 fn norm_dot(c: char) -> char {
-    if c == 'ㆍ' { '·' } else { c }
+    if c == 'ㆍ' {
+        '·'
+    } else {
+        c
+    }
 }
 
 /// `rest` 앞머리가 `pat`과 중점 변이를 무시하고 일치하면 `rest`에서 소비한 바이트 길이를 돌려준다.
@@ -184,12 +194,18 @@ struct Subst {
 fn check_subs(subs: &Value) -> R<()> {
     if let Some(a) = subs.as_array() {
         for p in a {
-            let pair = p.as_array().ok_or_else(|| format!("TypeError: 치환쌍이 목록이 아닙니다: {p}"))?;
+            let pair = p
+                .as_array()
+                .ok_or_else(|| format!("TypeError: 치환쌍이 목록이 아닙니다: {p}"))?;
             if pair.len() != 2 {
                 return Err(format!("TypeError: 치환쌍은 원소 2개여야 합니다: {p}"));
             }
-            pair[0].as_str().ok_or_else(|| format!("TypeError: 치환쌍 앞 값이 글이 아닙니다: {p}"))?;
-            pair[1].as_str().ok_or_else(|| format!("TypeError: 치환쌍 뒤 값이 글이 아닙니다: {p}"))?;
+            pair[0]
+                .as_str()
+                .ok_or_else(|| format!("TypeError: 치환쌍 앞 값이 글이 아닙니다: {p}"))?;
+            pair[1]
+                .as_str()
+                .ok_or_else(|| format!("TypeError: 치환쌍 뒤 값이 글이 아닙니다: {p}"))?;
         }
         return Ok(());
     }
@@ -205,12 +221,18 @@ impl Subst {
         let mut m: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
         if let Some(a) = subs.as_array() {
             for p in a {
-                let pair = p.as_array().ok_or_else(|| format!("TypeError: 치환쌍이 목록이 아닙니다: {p}"))?;
+                let pair = p
+                    .as_array()
+                    .ok_or_else(|| format!("TypeError: 치환쌍이 목록이 아닙니다: {p}"))?;
                 if pair.len() != 2 {
                     return Err(format!("TypeError: 치환쌍은 원소 2개여야 합니다: {p}"));
                 }
-                let x = pair[0].as_str().ok_or_else(|| format!("TypeError: 치환쌍 앞 값이 글이 아닙니다: {p}"))?;
-                let y = pair[1].as_str().ok_or_else(|| format!("TypeError: 치환쌍 뒤 값이 글이 아닙니다: {p}"))?;
+                let x = pair[0]
+                    .as_str()
+                    .ok_or_else(|| format!("TypeError: 치환쌍 앞 값이 글이 아닙니다: {p}"))?;
+                let y = pair[1]
+                    .as_str()
+                    .ok_or_else(|| format!("TypeError: 치환쌍 뒤 값이 글이 아닙니다: {p}"))?;
                 if !x.is_empty() {
                     m.insert(x.replace('ㆍ', "·"), y.to_string());
                 }
@@ -218,7 +240,13 @@ impl Subst {
         } else if truthy(Some(subs)) {
             return Err(format!("TypeError: subs 가 목록이 아닙니다: {subs}"));
         }
-        let mut pairs: Vec<(String, String, bool)> = m.into_iter().map(|(a, b)| { let h = ends_hangul(&a); (a, b, h) }).collect();
+        let mut pairs: Vec<(String, String, bool)> = m
+            .into_iter()
+            .map(|(a, b)| {
+                let h = ends_hangul(&a);
+                (a, b, h)
+            })
+            .collect();
         pairs.sort_by_key(|p| std::cmp::Reverse(p.0.chars().count()));
         Ok(Subst { pairs })
     }
@@ -331,7 +359,11 @@ fn canonical_subs_key(subs: Option<&Value>) -> R<String> {
         for p in arr {
             // 앞 값(패턴)은 `sub_str` 이 가운뎃점 변이를 동치로 매칭하므로 정규화하지만,
             // 뒤 값은 실제 치환이 글자 그대로 출력하므로 정규화하지 않는다 (#19).
-            let x = p.get(0).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            let x = p
+                .get(0)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('ㆍ', "·");
             let y = p.get(1).and_then(|v| v.as_str()).unwrap_or("");
             if !x.is_empty() {
                 map.insert(x, y.to_string());
@@ -363,9 +395,19 @@ pub fn edges_reported(junyong: &[Value], byid: &HashSet<String>) -> R<(Vec<Value
     let mut g: HashMap<Node, BTreeSet<Node>> = HashMap::new();
     for j in junyong {
         if truthy(j.get("dst")) {
-            g.entry(node_of(&gs(j, "src")?, gi(j, "src_art")?, gi(j, "src_para")?, gi_opt(j, "src_item")?))
-                .or_default()
-                .insert(node_of(&gs(j, "dst")?, gi(j, "dst_art")?, gi(j, "dst_para")?, gi_opt(j, "dst_item")?));
+            g.entry(node_of(
+                &gs(j, "src")?,
+                gi(j, "src_art")?,
+                gi(j, "src_para")?,
+                gi_opt(j, "src_item")?,
+            ))
+            .or_default()
+            .insert(node_of(
+                &gs(j, "dst")?,
+                gi(j, "dst_art")?,
+                gi(j, "dst_para")?,
+                gi_opt(j, "dst_item")?,
+            ));
         }
     }
     let comp = cyclic_comp(&g);
@@ -397,8 +439,18 @@ pub fn edges_reported(junyong: &[Value], byid: &HashSet<String>) -> R<(Vec<Value
             report.outside += 1;
             continue;
         }
-        let a: Node = node_of(&src, gi(j, "src_art")?, gi(j, "src_para")?, gi_opt(j, "src_item")?);
-        let b: Node = node_of(&dst, gi(j, "dst_art")?, gi(j, "dst_para")?, gi_opt(j, "dst_item")?);
+        let a: Node = node_of(
+            &src,
+            gi(j, "src_art")?,
+            gi(j, "src_para")?,
+            gi_opt(j, "src_item")?,
+        );
+        let b: Node = node_of(
+            &dst,
+            gi(j, "dst_art")?,
+            gi(j, "dst_para")?,
+            gi_opt(j, "dst_item")?,
+        );
         if let (Some(x), Some(y)) = (comp.get(&a), comp.get(&b)) {
             if x == y {
                 report.cyclic += 1;
@@ -453,7 +505,10 @@ fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<DstLoad>> {
     let mut rd = BufReader::new(f);
     let mut line = Vec::new();
     rd.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
-    let mut out = DstLoad { rows: vec![], unknown_unit: 0 };
+    let mut out = DstLoad {
+        rows: vec![],
+        unknown_unit: 0,
+    };
     let mut pending: Option<Value> = None;
     if !line.is_empty() {
         // 첫 줄이 객체이고 `_meta` 열쇠를 가지면 메타다. 아니면 데이터로 쓴다.
@@ -496,7 +551,9 @@ fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<DstLoad>> {
 }
 
 fn gc_junyong_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
-    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let Ok(rd) = fs::read_dir(cache_root) else {
+        return;
+    };
     let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -515,7 +572,10 @@ fn gc_junyong_cache_versions(cache_root: &Path, current_name: &str, keep: usize)
     entries.sort_by(|a, b| {
         let a_cur = a.1 == current_name;
         let b_cur = b.1 == current_name;
-        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+        b_cur
+            .cmp(&a_cur)
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
     });
     for (_, _, path) in entries.into_iter().skip(keep) {
         let _ = fs::remove_dir_all(path);
@@ -608,7 +668,9 @@ fn write_cached_edge(cpath: &Path, norms: &[Value], aud: &[Map<String, Value>]) 
         Value::Array(norms.to_vec()),
         Value::Array(aud.iter().cloned().map(Value::Object).collect()),
     ]);
-    let Ok(bytes) = serde_json::to_vec(&payload) else { return };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
     let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let mut tmp_os = cpath.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
@@ -810,7 +872,9 @@ pub fn propagate_reported_with_snapshot(
 
     let mut need: HashMap<String, HashSet<i64>> = HashMap::new();
     for j in edges {
-        need.entry(gs(j, "dst")?).or_default().insert(gi(j, "dst_art")?);
+        need.entry(gs(j, "dst")?)
+            .or_default()
+            .insert(gi(j, "dst_art")?);
     }
     let mut report = JunyongStats::default();
     let mut dst_cache: HashMap<String, DstLoad> = HashMap::new();
@@ -832,7 +896,12 @@ pub fn propagate_reported_with_snapshot(
         return Err(format!(
             "피준용 sem 파일이 없습니다({}건): {}",
             missing.len(),
-            missing.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+            missing
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     let mut src_sig_cache: HashMap<String, String> = HashMap::new();
@@ -865,7 +934,10 @@ pub fn propagate_reported_with_snapshot(
 
         let src_id = gs(j, "src")?;
         let src = src_laws.get(&src_id).ok_or("src law missing")?;
-        let dst_exp_all = dst_expired.get(&dst_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let dst_exp_all = dst_expired
+            .get(&dst_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         // 치환쌍 모양 검증은 캐시 히트여도 건너뛰지 않는다 (#760)
         let sb = Subst::new(j.get("subs").unwrap_or(&Value::Null))?;
 
@@ -935,11 +1007,16 @@ pub fn propagate_reported_with_snapshot(
                     o.insert("item".into(), Value::from(src_item));
                 }
                 if (dst_item != 0 || dst_mok != 0)
-                    && matches!(r.get("unit").and_then(|v| v.as_str()), Some("item" | "mok" | "subitem"))
+                    && matches!(
+                        r.get("unit").and_then(|v| v.as_str()),
+                        Some("item" | "mok" | "subitem")
+                    )
                 {
                     o.insert("junyong_unit".into(), Value::Bool(true));
-                    o.entry("sent".to_string()).or_insert_with(|| Value::from(0));
-                    o.entry("role".to_string()).or_insert_with(|| Value::String("main".into()));
+                    o.entry("sent".to_string())
+                        .or_insert_with(|| Value::from(0));
+                    o.entry("role".to_string())
+                        .or_insert_with(|| Value::String("main".into()));
                 }
                 o.insert("ir".into(), Value::Array(irs));
                 let t = sb.sub(
@@ -1021,7 +1098,10 @@ pub fn propagate_reported_with_snapshot(
                 g("subj"),
                 g("act")
             ));
-            shard_buf.entry(sk).or_default().extend(pyjson::line(&n, env.style));
+            shard_buf
+                .entry(sk)
+                .or_default()
+                .extend(pyjson::line(&n, env.style));
             n_moved += 1;
         }
     }
@@ -1080,24 +1160,48 @@ mod tests {
     /// #760: `subs` 가 배열이 아닌 참값이면 치환쌍이 빈 채로 규범이 그대로 복사됐다.
     #[test]
     fn issue_760_subs_non_list_is_error() {
-        assert!(edges(&[edge(json!({"subs": "위원장=시장"}))], &byid()).is_err(), "비배열 subs 는 오류여야 함");
+        assert!(
+            edges(&[edge(json!({"subs": "위원장=시장"}))], &byid()).is_err(),
+            "비배열 subs 는 오류여야 함"
+        );
     }
 
     /// #760: 치환쌍의 뒤 값이 문자열이 아니면 빈 문자열로 바뀌고, 앞 값이 문자열이 아닌 쌍은 조용히 빠졌다.
     #[test]
     fn issue_760_subs_pair_must_be_two_strings() {
-        assert!(edges(&[edge(json!({"subs": [["위원장", 1]]}))], &byid()).is_err(), "비문자 뒤 값은 오류여야 함");
-        assert!(edges(&[edge(json!({"subs": [[1, "시장"]]}))], &byid()).is_err(), "비문자 앞 값은 오류여야 함");
-        assert!(edges(&[edge(json!({"subs": [["위원장"]]}))], &byid()).is_err(), "한 원소 쌍(뒤 값 없음)은 오류여야 함");
-        assert!(edges(&[edge(json!({"subs": [["위원장", null]]}))], &byid()).is_err(), "null 뒤 값은 오류여야 함");
+        assert!(
+            edges(&[edge(json!({"subs": [["위원장", 1]]}))], &byid()).is_err(),
+            "비문자 뒤 값은 오류여야 함"
+        );
+        assert!(
+            edges(&[edge(json!({"subs": [[1, "시장"]]}))], &byid()).is_err(),
+            "비문자 앞 값은 오류여야 함"
+        );
+        assert!(
+            edges(&[edge(json!({"subs": [["위원장"]]}))], &byid()).is_err(),
+            "한 원소 쌍(뒤 값 없음)은 오류여야 함"
+        );
+        assert!(
+            edges(&[edge(json!({"subs": [["위원장", null]]}))], &byid()).is_err(),
+            "null 뒤 값은 오류여야 함"
+        );
     }
 
     /// #760: `src_item`·`dst_item`·`dst_mok` 이 정수가 아니면 0(전체)으로 침묵 변환돼 대상이 넓어졌다.
     #[test]
     fn issue_760_non_integer_item_fields_are_errors() {
-        assert!(edges(&[edge(json!({"dst_item": "1000"}))], &byid()).is_err(), "비정수 dst_item 은 오류여야 함");
-        assert!(edges(&[edge(json!({"src_item": "abc"}))], &byid()).is_err(), "비정수 src_item 은 오류여야 함");
-        assert!(edges(&[edge(json!({"dst_mok": 1.5}))], &byid()).is_err(), "비정수 dst_mok 은 오류여야 함");
+        assert!(
+            edges(&[edge(json!({"dst_item": "1000"}))], &byid()).is_err(),
+            "비정수 dst_item 은 오류여야 함"
+        );
+        assert!(
+            edges(&[edge(json!({"src_item": "abc"}))], &byid()).is_err(),
+            "비정수 src_item 은 오류여야 함"
+        );
+        assert!(
+            edges(&[edge(json!({"dst_mok": 1.5}))], &byid()).is_err(),
+            "비정수 dst_mok 은 오류여야 함"
+        );
     }
 
     /// #760: 순환 판정이 조 단위 노드라 같은 조의 다른 항을 준용하는 간선도 제 고리로 보고 버려졌다.
@@ -1114,7 +1218,11 @@ mod tests {
             "subs": [["시장", "위원장"]]
         });
         let kept = edges(&[a, b], &byid()).unwrap();
-        assert_eq!(kept.len(), 2, "같은 조의 다른 항끼리 준용하는 간선은 순환이 아님: {kept:?}");
+        assert_eq!(
+            kept.len(),
+            2,
+            "같은 조의 다른 항끼리 준용하는 간선은 순환이 아님: {kept:?}"
+        );
     }
 
     /// #760: `load_dst` 는 첫 줄을 메타인지 보지 않고 무조건 건너뛰었고, `ok:\"false\"` 를 참으로 읽었다.
@@ -1125,12 +1233,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("L2.jsonl");
         let first = sem_row("para", "").to_string();
-        let ok_false = sem_row("para", "").to_string().replace("\"ok\":true", "\"ok\":\"false\"");
+        let ok_false = sem_row("para", "")
+            .to_string()
+            .replace("\"ok\":true", "\"ok\":\"false\"");
         let weird = sem_row("chapter", "").to_string();
         std::fs::write(&p, format!("{first}\n{ok_false}\n{weird}\n")).unwrap();
         let arts: HashSet<i64> = [3000].into_iter().collect();
         let load = load_dst(&p, &arts).unwrap().unwrap();
-        assert_eq!(load.rows.len(), 1, "메타 없는 파일의 첫 줄을 데이터로 읽어야 함: {:?}", load.rows);
+        assert_eq!(
+            load.rows.len(),
+            1,
+            "메타 없는 파일의 첫 줄을 데이터로 읽어야 함: {:?}",
+            load.rows
+        );
         assert_eq!(load.unknown_unit, 1, "모르는 unit 행은 집계되어야 함");
         // 메타가 있으면 첫 줄을 데이터로 읽지 않는다.
         std::fs::write(&p, format!("{}\n{first}\n", json!({"_meta": true}))).unwrap();
@@ -1143,12 +1258,22 @@ mod tests {
     /// #760: 피준용 sem 파일이 없으면 간선을 건너뛰고 옮긴 수 0 으로 성공했다.
     #[test]
     fn issue_760_missing_dst_sem_file_is_error() {
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_760_missing_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_760_missing_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
-        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let src_laws: HashMap<String, Value> =
+            [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let r = propagate(&[edge(json!({}))], &src_laws, &HashMap::new(), &env);
         assert!(r.is_err(), "피준용 sem 파일 부재는 오류여야 함: {r:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1157,17 +1282,28 @@ mod tests {
     /// #760: 전파 도중 오류가 나면 이미 덧붙인 샤드 규범이 남았다.
     #[test]
     fn issue_760_propagation_failure_leaves_no_shard_rows() {
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_760_atomic_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_760_atomic_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
-        std::fs::write(dir.join("sem").join("L2.jsonl"), format!("{}\n", sem_row("para", "위원장은 지급하여야 한다"))).unwrap();
-        std::fs::write(dir.join("sem").join("L3.jsonl"), format!("{}\n", sem_row("para", "위원장은 지급하여야 한다"))).unwrap();
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!("{}\n", sem_row("para", "위원장은 지급하여야 한다")),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sem").join("L3.jsonl"),
+            format!("{}\n", sem_row("para", "위원장은 지급하여야 한다")),
+        )
+        .unwrap();
         let mut bad_src = src_law();
         bad_src["articles"] = json!("not_a_list");
         bad_src["id"] = json!("L3");
         let src_laws: HashMap<String, Value> =
-            [("L1".to_string(), src_law()), ("L3".to_string(), bad_src)].into_iter().collect();
+            [("L1".to_string(), src_law()), ("L3".to_string(), bad_src)]
+                .into_iter()
+                .collect();
         let dir2 = dir.clone();
         let _ = dir2;
         let first = edge(json!({}));
@@ -1178,13 +1314,29 @@ mod tests {
         });
         let mut by = byid();
         by.insert("L3".to_string());
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let r = propagate(&[first, second], &src_laws, &HashMap::new(), &env);
-        assert!(r.is_err(), "두 번째 간선의 src 법령 오류는 오류여야 함: {r:?}");
+        assert!(
+            r.is_err(),
+            "두 번째 간선의 src 법령 오류는 오류여야 함: {r:?}"
+        );
         let rows: usize = std::fs::read_dir(dir.join("shards"))
             .unwrap()
             .filter_map(|e| e.ok())
-            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default().lines().count())
+            .map(|e| {
+                std::fs::read_to_string(e.path())
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            })
             .sum();
         assert_eq!(rows, 0, "전파가 실패하면 샤드에 아무 줄도 남기면 안 됨");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1206,7 +1358,8 @@ mod tests {
     /// #760: 감사 기록이 규범을 만들지 못한 행의 치환까지 남았다.
     #[test]
     fn issue_760_audit_dropped_when_edge_makes_no_norms() {
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_760_audit_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_760_audit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
@@ -1219,25 +1372,51 @@ mod tests {
             ),
         )
         .unwrap();
-        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let src_laws: HashMap<String, Value> =
+            [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&[edge(json!({}))], &src_laws, &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 0);
-        assert!(!dir.join("junyong_audit.jsonl").exists(), "규범을 만들지 못한 간선의 치환은 감사 기록에 남기지 않아야 함");
+        assert!(
+            !dir.join("junyong_audit.jsonl").exists(),
+            "규범을 만들지 못한 간선의 치환은 감사 기록에 남기지 않아야 함"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// #760 리뷰: 최종 쓰기(감사 기록)에서 실패하면 이미 덧붙인 샤드 규범이 남아 재실행에서 중복됐다.
     #[test]
     fn issue_760_final_write_failure_rolls_back_shards() {
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_760_rollback_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_760_rollback_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
         // 감사 기록 자리에 디렉터리를 놓아 이름 바꾸기를 실패시킨다
         std::fs::create_dir_all(dir.join("junyong_audit.jsonl")).unwrap();
-        std::fs::write(dir.join("sem").join("L2.jsonl"), format!("{}\n", sem_row("para", "위원장은 지급하여야 한다"))).unwrap();
-        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!("{}\n", sem_row("para", "위원장은 지급하여야 한다")),
+        )
+        .unwrap();
+        let src_laws: HashMap<String, Value> =
+            [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let r = propagate(&[edge(json!({}))], &src_laws, &HashMap::new(), &env);
         assert!(r.is_err(), "감사 기록 쓰기 실패는 오류여야 함: {r:?}");
         for e in std::fs::read_dir(dir.join("shards")).unwrap() {
@@ -1263,15 +1442,37 @@ mod tests {
             ),
         )
         .unwrap();
-        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let src_laws: HashMap<String, Value> =
+            [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let e = edge(json!({}));
-        assert_eq!(propagate(&[e.clone()], &src_laws, &HashMap::new(), &env).unwrap(), 1);
-        let shard = std::fs::read_dir(dir.join("shards")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(
+            propagate(&[e.clone()], &src_laws, &HashMap::new(), &env).unwrap(),
+            1
+        );
+        let shard = std::fs::read_dir(dir.join("shards"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
         let first = std::fs::read_to_string(&shard).unwrap();
         assert_eq!(first.lines().count(), 1);
         // 중단으로 마지막 줄 일부가 잘린 상황을 만든다
-        std::fs::OpenOptions::new().append(true).open(&shard).unwrap().write_all(b"{\"partial\":").unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&shard)
+            .unwrap()
+            .write_all(b"{\"partial\":")
+            .unwrap();
         // 감사 파일 자리에 디렉터리를 두어 후반부 단계 실패·롤백을 유도해도 NUL 바이트가 남지 않아야 한다
         let audit_blocker = dir.join("junyong_audit.jsonl");
         let _ = std::fs::remove_file(&audit_blocker);
@@ -1279,24 +1480,48 @@ mod tests {
         let e_with_sub = edge(json!({"subs": [["위원장", "청장"]]}));
         assert!(propagate(&[e_with_sub], &src_laws, &HashMap::new(), &env).is_err());
         let after_rollback = std::fs::read(&shard).unwrap();
-        assert!(!after_rollback.contains(&0), "롤백이 잘린 꼬리 길이로 NUL 패딩을 만들면 안 됨");
+        assert!(
+            !after_rollback.contains(&0),
+            "롤백이 잘린 꼬리 길이로 NUL 패딩을 만들면 안 됨"
+        );
         std::fs::remove_dir_all(&audit_blocker).unwrap();
 
-        std::fs::OpenOptions::new().append(true).open(&shard).unwrap().write_all(b"{\"partial\":").unwrap();
-        assert_eq!(propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap(), 1);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&shard)
+            .unwrap()
+            .write_all(b"{\"partial\":")
+            .unwrap();
+        assert_eq!(
+            propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap(),
+            1
+        );
         let second = std::fs::read_to_string(&shard).unwrap();
         let lines: Vec<&str> = second.lines().collect();
-        assert_eq!(lines.len(), 1, "재실행에서 규범이 중복되거나 조각이 남으면 안 됨: {second}");
+        assert_eq!(
+            lines.len(),
+            1,
+            "재실행에서 규범이 중복되거나 조각이 남으면 안 됨: {second}"
+        );
         serde_json::from_str::<Value>(lines[0]).expect("샤드 줄이 완전한 JSON 이어야 함");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn subst_like_python() {
-        let sb = Subst::new(&json!([["법원", "위원회"], ["법", "규칙"], ["", "x"], ["법", "영"]])).unwrap();
+        let sb = Subst::new(&json!([
+            ["법원", "위원회"],
+            ["법", "규칙"],
+            ["", "x"],
+            ["법", "영"]
+        ]))
+        .unwrap();
         let mut au = vec![];
         // "법원" 이 먼저(길이), "법" 은 뒤에 "원" 이 오면 안 됨 → "법원장"의 "법원" 은 바꾸고, "법관"의 "법"은 그대로
-        assert_eq!(sb.sub_str("법원장과 법관과 법", Some("t"), &mut au), "위원회장과 법관과 영");
+        assert_eq!(
+            sb.sub_str("법원장과 법관과 법", Some("t"), &mut au),
+            "위원회장과 법관과 영"
+        );
         assert_eq!(au.len(), 2);
         assert!(ends_hangul("가\n"));
         assert!(!ends_hangul("a"));
@@ -1320,7 +1545,10 @@ mod tests {
         };
         let moved = propagate(&[], &HashMap::new(), &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 0);
-        assert!(!audit_p.exists(), "치환 0건일 때 잔류 junyong_audit.jsonl 이 제거되어야 함");
+        assert!(
+            !audit_p.exists(),
+            "치환 0건일 때 잔류 junyong_audit.jsonl 이 제거되어야 함"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1333,17 +1561,26 @@ mod tests {
         std::fs::write(
             &p,
             concat!(
-                r#"{"version":"v","sha":"s"}"#, "\n",
-                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"item","text":"1호 조건"}"#, "\n",
-                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"mok","text":"가목 조건"}"#, "\n",
-                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"subitem","text":"세목 조건"}"#, "\n",
-                r#"{"ok":true,"art":1000,"para":1,"unit":"para","text":"1항 본문"}"#, "\n"
+                r#"{"version":"v","sha":"s"}"#,
+                "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"item","text":"1호 조건"}"#,
+                "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"mok","text":"가목 조건"}"#,
+                "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"subitem","text":"세목 조건"}"#,
+                "\n",
+                r#"{"ok":true,"art":1000,"para":1,"unit":"para","text":"1항 본문"}"#,
+                "\n"
             ),
         )
         .unwrap();
         let arts: HashSet<i64> = [1000].into_iter().collect();
         let rows = load_dst(&p, &arts).unwrap().unwrap();
-        assert_eq!(rows.rows.len(), 4, "article/para 외 item/mok/subitem 도 모두 로드되어야 함 (#534)");
+        assert_eq!(
+            rows.rows.len(),
+            4,
+            "article/para 외 item/mok/subitem 도 모두 로드되어야 함 (#534)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1360,7 +1597,11 @@ mod tests {
         j2["dst_mok"] = json!(2);
         let byid: HashSet<String> = ["L1".to_string(), "L2".to_string()].into_iter().collect();
         let selected = edges(&[j1, j2], &byid).unwrap();
-        assert_eq!(selected.len(), 2, "dst_mok만 다른 준용 간선이 모두 보존되어야 한다 (#586)");
+        assert_eq!(
+            selected.len(),
+            2,
+            "dst_mok만 다른 준용 간선이 모두 보존되어야 한다 (#586)"
+        );
         assert_eq!(selected[0]["dst_mok"], json!(1));
         assert_eq!(selected[1]["dst_mok"], json!(2));
     }
@@ -1404,20 +1645,43 @@ mod tests {
             "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 1000, "dst_mok": 1,
             "subs": [["위원장", "시장"]]
         });
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
-        assert_eq!(moved, 1, "목 단위 준용 규범이 실제 샤드로 1건 전파되어야 한다 (#629)");
+        assert_eq!(
+            moved, 1,
+            "목 단위 준용 규범이 실제 샤드로 1건 전파되어야 한다 (#629)"
+        );
         let shard_text: String = std::fs::read_dir(dir.join("shards"))
             .unwrap()
             .filter_map(|e| e.ok())
             .filter_map(|e| std::fs::read_to_string(e.path()).ok())
             .collect();
-        assert!(shard_text.contains("시장은 가목 금액을 지급하여야 한다"), "치환된 목 규범이 샤드에 기록되어야 한다 (#629): {shard_text}");
-        assert!(!shard_text.contains("나목"), "다른 목 규범이 섞이면 안 된다: {shard_text}");
+        assert!(
+            shard_text.contains("시장은 가목 금액을 지급하여야 한다"),
+            "치환된 목 규범이 샤드에 기록되어야 한다 (#629): {shard_text}"
+        );
+        assert!(
+            !shard_text.contains("나목"),
+            "다른 목 규범이 섞이면 안 된다: {shard_text}"
+        );
         let audit_text = std::fs::read_to_string(dir.join("junyong_audit.jsonl")).unwrap();
         assert!(audit_text.contains("가목"), "{audit_text}");
-        assert!(!audit_text.contains("나목"), "나목 행이 전파되면 안 된다 (#586): {audit_text}");
-        assert!(audit_text.contains("\"dst_mok\": 1"), "감사 기록에 목이 남아야 한다 (#586): {audit_text}");
+        assert!(
+            !audit_text.contains("나목"),
+            "나목 행이 전파되면 안 된다 (#586): {audit_text}"
+        );
+        assert!(
+            audit_text.contains("\"dst_mok\": 1"),
+            "감사 기록에 목이 남아야 한다 (#586): {audit_text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1425,7 +1689,8 @@ mod tests {
     /// 접힌 줄의 호 좌표가 그대로 전파되어 유령 호가 생기면 안 된다. 원래 좌표는 `junyong_from` 에 남긴다.
     #[test]
     fn propagate_normalizes_folded_item_coordinates_to_src_units() {
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_units_norm_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_units_norm_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
@@ -1447,7 +1712,12 @@ mod tests {
         let item = |no: i64, np: &str| base("item", no, 0, np, json!({"mod": "ITEM", "np": np}));
         std::fs::write(
             dir.join("sem").join("L2.jsonl"),
-            format!("{{\"version\":\"v\",\"sha\":\"s\"}}\n{}\n{}\n{}\n", para, item(1000, "정착지원금"), item(2000, "특별장려금")),
+            format!(
+                "{{\"version\":\"v\",\"sha\":\"s\"}}\n{}\n{}\n{}\n",
+                para,
+                item(1000, "정착지원금"),
+                item(2000, "특별장려금")
+            ),
         )
         .unwrap();
         let src = json!({
@@ -1463,7 +1733,15 @@ mod tests {
             "dst": "L2", "dst_art": 5000, "dst_para": 1, "dst_item": 0, "dst_mok": 0,
             "subs": [["위원장", "시장"]]
         });
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 3, "본문 1줄 + 접힌 줄 2개가 전파되어야 함");
         let mut norms: Vec<Value> = vec![];
@@ -1479,13 +1757,30 @@ mod tests {
         for n in &norms {
             assert_eq!(zi(n, "art"), 14000);
             assert_eq!(zi(n, "para"), 1);
-            assert_eq!(zi(n, "item"), 0, "src_item=0 이면 피준용 호 좌표를 물려받으면 안 됨 (#639): {n}");
-            assert_eq!(zi(n, "mok"), 0, "src 에 목 단위가 없으면 목 좌표를 물려받으면 안 됨 (#639): {n}");
+            assert_eq!(
+                zi(n, "item"),
+                0,
+                "src_item=0 이면 피준용 호 좌표를 물려받으면 안 됨 (#639): {n}"
+            );
+            assert_eq!(
+                zi(n, "mok"),
+                0,
+                "src 에 목 단위가 없으면 목 좌표를 물려받으면 안 됨 (#639): {n}"
+            );
         }
-        let mut row_items: Vec<i64> = norms.iter().map(|n| zi(&n["junyong_from"], "row_item")).collect();
+        let mut row_items: Vec<i64> = norms
+            .iter()
+            .map(|n| zi(&n["junyong_from"], "row_item"))
+            .collect();
         row_items.sort_unstable();
-        assert_eq!(row_items, vec![0, 1000, 2000], "옮긴 줄의 원래 호 좌표는 junyong_from 에 남아야 함 (#639): {norms:?}");
-        assert!(norms.iter().any(|n| n["text"].as_str().unwrap_or("").contains("⟨정착지원금⟩")));
+        assert_eq!(
+            row_items,
+            vec![0, 1000, 2000],
+            "옮긴 줄의 원래 호 좌표는 junyong_from 에 남아야 함 (#639): {norms:?}"
+        );
+        assert!(norms
+            .iter()
+            .any(|n| n["text"].as_str().unwrap_or("").contains("⟨정착지원금⟩")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1503,10 +1798,15 @@ mod tests {
         });
         let byid: HashSet<String> = ["L1".to_string(), "L2".to_string()].into_iter().collect();
         let selected = edges(&[j1, j2], &byid).unwrap();
-        assert_eq!(selected.len(), 1, "치환쌍 순서만 다른 준용 간선은 하나로 중복 제거되어야 한다 (#629)");
+        assert_eq!(
+            selected.len(),
+            1,
+            "치환쌍 순서만 다른 준용 간선은 하나로 중복 제거되어야 한다 (#629)"
+        );
 
         // 호(item) 단위 준용에서 sent/role 없는 analyze_item 행도 규범으로 전파되어야 한다
-        let dir = std::env::temp_dir().join(format!("klaw_junyong_item_629_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("klaw_junyong_item_629_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sem")).unwrap();
         std::fs::create_dir_all(dir.join("shards")).unwrap();
@@ -1528,7 +1828,15 @@ mod tests {
                 "paras": [{"no": 1, "text": "준용한다", "items": [], "deleted": false}]}]
         });
         let src_laws: HashMap<String, Value> = [("L1".to_string(), src)].into_iter().collect();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&selected, &src_laws, &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 1, "호 단위 준용 규범이 1건 전파되어야 한다 (#629)");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1550,7 +1858,11 @@ mod tests {
         byid.insert("L1".to_string());
         byid.insert("L2".to_string());
         let selected = edges(&[j1, j2], &byid).unwrap();
-        assert_eq!(selected.len(), 2, "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다");
+        assert_eq!(
+            selected.len(),
+            2,
+            "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다"
+        );
     }
 
     /// #19: 간선 dedup 키는 뒤 값(치환문)의 가운뎃점 변이까지 정규화하지만 실제 치환은 뒤 값을
@@ -1562,19 +1874,30 @@ mod tests {
         let p1 = edge(json!({"subs": [["시ㆍ도지사", "시장"], ["위원장", "시장"]]}));
         let p2 = edge(json!({"subs": [["위원장", "시장"], ["시·도지사", "시장"]]}));
         let same = edges(&[p1, p2], &byid).unwrap();
-        assert_eq!(same.len(), 1, "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 중복 제거되어야 함: {same:?}");
+        assert_eq!(
+            same.len(),
+            1,
+            "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 중복 제거되어야 함: {same:?}"
+        );
 
         // 음성 대조: 뒤 값의 가운뎃점 변이는 실제 출력 글이 달라지므로 별개 간선으로 남아야 한다.
         let d1 = edge(json!({"subs": [["위원장", "시장ㆍ군수"]]}));
         let d2 = edge(json!({"subs": [["위원장", "시장·군수"]]}));
         let kept = edges(&[d1, d2], &byid).unwrap();
-        assert_eq!(kept.len(), 2, "뒤 값만 가운뎃점 변이로 다른 간선은 둘 다 보존되어야 함: {kept:?}");
+        assert_eq!(
+            kept.len(),
+            2,
+            "뒤 값만 가운뎃점 변이로 다른 간선은 둘 다 보존되어야 함: {kept:?}"
+        );
         let mut repl: Vec<String> = kept
             .iter()
             .map(|e| e["subs"][0][1].as_str().unwrap().to_string())
             .collect();
         repl.sort();
-        assert_eq!(repl, vec!["시장·군수".to_string(), "시장ㆍ군수".to_string()]);
+        assert_eq!(
+            repl,
+            vec!["시장·군수".to_string(), "시장ㆍ군수".to_string()]
+        );
     }
 
     /// #19: 위에서 보존된 두 간선이 실제로 서로 다른 치환 결과를 내는지 전파까지 고정한다.
@@ -1594,23 +1917,47 @@ mod tests {
                 "ir": [{"mod": "OBL", "subj": "위원장", "obj": "", "verb": "지급하여야 한다", "conds": [], "args": [], "excs": []}]
             })
         )).unwrap();
-        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
+        let src_laws: HashMap<String, Value> =
+            [("L1".to_string(), src_law())].into_iter().collect();
         let d1 = edge(json!({"subs": [["위원장", "시장ㆍ군수"]]}));
         let d2 = edge(json!({"subs": [["위원장", "시장·군수"]]}));
         let selected = edges(&[d1, d2], &byid()).unwrap();
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&selected, &src_laws, &HashMap::new(), &env).unwrap();
-        assert_eq!(moved, 2, "가운뎃점 변이만 다른 두 치환문이 각각 규범으로 전파되어야 함");
+        assert_eq!(
+            moved, 2,
+            "가운뎃점 변이만 다른 두 치환문이 각각 규범으로 전파되어야 함"
+        );
         let shard_text: String = std::fs::read_dir(dir.join("shards"))
             .unwrap()
             .filter_map(|e| e.ok())
             .filter_map(|e| std::fs::read_to_string(e.path()).ok())
             .collect();
-        assert!(shard_text.contains("시장ㆍ군수은 지급하여야 한다"), "ㆍ 치환문 규범 누락: {shard_text}");
-        assert!(shard_text.contains("시장·군수은 지급하여야 한다"), "· 치환문 규범 누락: {shard_text}");
+        assert!(
+            shard_text.contains("시장ㆍ군수은 지급하여야 한다"),
+            "ㆍ 치환문 규범 누락: {shard_text}"
+        );
+        assert!(
+            shard_text.contains("시장·군수은 지급하여야 한다"),
+            "· 치환문 규범 누락: {shard_text}"
+        );
         let audit_text = std::fs::read_to_string(dir.join("junyong_audit.jsonl")).unwrap();
-        assert!(audit_text.contains("\"replaced\": \"시장ㆍ군수\""), "ㆍ 치환 감사 기록 누락: {audit_text}");
-        assert!(audit_text.contains("\"replaced\": \"시장·군수\""), "· 치환 감사 기록 누락: {audit_text}");
+        assert!(
+            audit_text.contains("\"replaced\": \"시장ㆍ군수\""),
+            "ㆍ 치환 감사 기록 누락: {audit_text}"
+        );
+        assert!(
+            audit_text.contains("\"replaced\": \"시장·군수\""),
+            "· 치환 감사 기록 누락: {audit_text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1621,11 +1968,27 @@ mod tests {
     fn issue_19_canonical_subs_key_guard_and_default_branches() {
         let key = |subs: Value| canonical_subs_key(Some(&subs)).unwrap();
         // 가드(!x.is_empty())가 앞 값 기준임을 고정: 빈 패턴 쌍은 빠지고, 빈 치환문 쌍은 남는다.
-        assert_eq!(key(json!([["", "시장"]])), "{}", "빈 패턴 쌍은 키에서 빠져야 함");
-        assert_eq!(key(json!([["위원장", ""]])), r#"{"위원장":""}"#, "빈 치환문 쌍은 키에 남아야 함");
+        assert_eq!(
+            key(json!([["", "시장"]])),
+            "{}",
+            "빈 패턴 쌍은 키에서 빠져야 함"
+        );
+        assert_eq!(
+            key(json!([["위원장", ""]])),
+            r#"{"위원장":""}"#,
+            "빈 치환문 쌍은 키에 남아야 함"
+        );
         // 앞 값·뒤 값이 null 이면 빈 글로 본다.
-        assert_eq!(key(json!([[null, "시장"]])), "{}", "앞 값 기본값은 빈 글(빈 패턴이라 빠짐)");
-        assert_eq!(key(json!([["위원장", null]])), r#"{"위원장":""}"#, "뒤 값 기본값은 빈 글");
+        assert_eq!(
+            key(json!([[null, "시장"]])),
+            "{}",
+            "앞 값 기본값은 빈 글(빈 패턴이라 빠짐)"
+        );
+        assert_eq!(
+            key(json!([["위원장", null]])),
+            r#"{"위원장":""}"#,
+            "뒤 값 기본값은 빈 글"
+        );
         // 빈 목록·None.
         assert_eq!(key(json!([])), "{}");
         assert_eq!(canonical_subs_key(None).unwrap(), "{}");
@@ -1633,7 +1996,11 @@ mod tests {
         let e1 = edge(json!({"subs": [["", "시장"]]}));
         let e2 = edge(json!({"subs": [["", ""]]}));
         let folded = edges(&[e1, e2], &byid()).unwrap();
-        assert_eq!(folded.len(), 1, "빈 패턴 쌍만 다른 간선은 같은 키로 접혀야 함: {folded:?}");
+        assert_eq!(
+            folded.len(),
+            1,
+            "빈 패턴 쌍만 다른 간선은 같은 키로 접혀야 함: {folded:?}"
+        );
     }
 
     /// #19 후속(qwen #39930 비차단 3): 같은 dedup 키(`EdgeKey`) 간선 둘이면 `BTreeMap::insert` 가
@@ -1643,11 +2010,21 @@ mod tests {
         let p1 = edge(json!({"subs": [["시ㆍ도지사", "시장"], ["위원장", "시장"]]}));
         let p2 = edge(json!({"subs": [["위원장", "시장"], ["시·도지사", "시장"]]}));
         let kept = edges(&[p1.clone(), p2.clone()], &byid()).unwrap();
-        assert_eq!(kept.len(), 1, "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 접혀야 함: {kept:?}");
-        assert_eq!(kept[0], p2, "같은 dedup 키면 입력 순서상 마지막 간선이 남아야 함");
+        assert_eq!(
+            kept.len(),
+            1,
+            "패턴 가운뎃점 변이·쌍 순서만 다른 간선은 하나로 접혀야 함: {kept:?}"
+        );
+        assert_eq!(
+            kept[0], p2,
+            "같은 dedup 키면 입력 순서상 마지막 간선이 남아야 함"
+        );
         let kept_rev = edges(&[p2, p1.clone()], &byid()).unwrap();
         assert_eq!(kept_rev.len(), 1);
-        assert_eq!(kept_rev[0], p1, "순서를 뒤집으면 마지막이 된 p1 이 남아야 함");
+        assert_eq!(
+            kept_rev[0], p1,
+            "순서를 뒤집으면 마지막이 된 p1 이 남아야 함"
+        );
     }
 
     #[test]
@@ -1655,12 +2032,18 @@ mod tests {
         // #633: 치환표의 'ㆍ'(U+318D)와 IR/본문의 '·'(U+00B7) 변이가 서로 매칭되어야 한다
         let sub_a = Subst::new(&json!([["시ㆍ도지사", "시장ㆍ군수"]])).unwrap();
         let mut audit = vec![];
-        assert_eq!(sub_a.sub_str("시·도지사는 신고하여야 한다.", Some("text"), &mut audit), "시장ㆍ군수는 신고하여야 한다.");
+        assert_eq!(
+            sub_a.sub_str("시·도지사는 신고하여야 한다.", Some("text"), &mut audit),
+            "시장ㆍ군수는 신고하여야 한다."
+        );
         assert_eq!(audit.len(), 1);
 
         let sub_b = Subst::new(&json!([["시·도지사", "시장·군수"]])).unwrap();
         let mut audit2 = vec![];
-        assert_eq!(sub_b.sub_str("시ㆍ도지사는 신고하여야 한다.", Some("text"), &mut audit2), "시장·군수는 신고하여야 한다.");
+        assert_eq!(
+            sub_b.sub_str("시ㆍ도지사는 신고하여야 한다.", Some("text"), &mut audit2),
+            "시장·군수는 신고하여야 한다."
+        );
         assert_eq!(audit2.len(), 1);
     }
 
@@ -1709,23 +2092,48 @@ mod tests {
             })
         };
 
-        let dst1 = mk_law("000100", "피준용갑법", "제1조(의무) 장관은 기록을 3년간 보존하여야 한다.");
-        let dst2 = mk_law("000200", "피준용을법", "제1조(의무) 시장은 실적을 매년 보고하여야 한다.");
-        let src1 = mk_law("000300", "호출병법", "제1조(준용) 피준용갑법 제1조를 준용한다.");
-        let src2 = mk_law("000400", "호출정법", "제1조(준용) 피준용을법 제1조를 준용한다.");
+        let dst1 = mk_law(
+            "000100",
+            "피준용갑법",
+            "제1조(의무) 장관은 기록을 3년간 보존하여야 한다.",
+        );
+        let dst2 = mk_law(
+            "000200",
+            "피준용을법",
+            "제1조(의무) 시장은 실적을 매년 보고하여야 한다.",
+        );
+        let src1 = mk_law(
+            "000300",
+            "호출병법",
+            "제1조(준용) 피준용갑법 제1조를 준용한다.",
+        );
+        let src2 = mk_law(
+            "000400",
+            "호출정법",
+            "제1조(준용) 피준용을법 제1조를 준용한다.",
+        );
 
         let raw_jy = vec![
             json!({"src": "000300", "src_art": 1000, "src_para": 0, "dst": "000100", "dst_art": 1000, "dst_para": 0, "subs": [["장관", "위원장"]]}),
             json!({"src": "000400", "src_art": 1000, "src_para": 0, "dst": "000200", "dst_art": 1000, "dst_para": 0, "subs": [["시장", "구청장"]]}),
         ];
-        let byid: HashSet<String> = ["000100", "000200", "000300", "000400"].into_iter().map(String::from).collect();
+        let byid: HashSet<String> = ["000100", "000200", "000300", "000400"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         let ed1 = edges(&raw_jy, &byid).unwrap();
 
         let mut src_laws = HashMap::new();
         src_laws.insert("000300".into(), src1.clone());
         src_laws.insert("000400".into(), src2.clone());
 
-        let run_in = |tag: &str, laws: &[&Value], ed: &[Value], srcs: &HashMap<String, Value>, exp: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>, cdir: Option<&Path>| -> (PathBuf, JunyongStats) {
+        let run_in = |tag: &str,
+                      laws: &[&Value],
+                      ed: &[Value],
+                      srcs: &HashMap<String, Value>,
+                      exp: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>,
+                      cdir: Option<&Path>|
+         -> (PathBuf, JunyongStats) {
             let d = root.join(tag);
             fs::create_dir_all(d.join("shards")).unwrap();
             for l in laws {
@@ -1745,21 +2153,50 @@ mod tests {
         };
 
         let empty_exp = HashMap::new();
-        let (d_clean1, st_c1) = run_in("clean1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, None);
+        let (d_clean1, st_c1) =
+            run_in("clean1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, None);
         assert!(st_c1.moved >= 2);
-        let (_, st_w1) = run_in("warm1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, Some(&cache_dir));
+        let (_, st_w1) = run_in(
+            "warm1",
+            &[&dst1, &dst2],
+            &ed1,
+            &src_laws,
+            &empty_exp,
+            Some(&cache_dir),
+        );
         assert_eq!((st_w1.edge_hits, st_w1.edge_misses), (0, 2));
 
         // 1) 무변경 재실행: 2개 간선 모두 캐시 히트 + 샤드·감사 파일 바이트 0-Diff
-        let (d_hit1, st_h1) = run_in("hit1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, Some(&cache_dir));
+        let (d_hit1, st_h1) = run_in(
+            "hit1",
+            &[&dst1, &dst2],
+            &ed1,
+            &src_laws,
+            &empty_exp,
+            Some(&cache_dir),
+        );
         assert_eq!((st_h1.edge_hits, st_h1.edge_misses), (2, 0));
-        assert_eq!(collect_dir_bytes(&d_clean1.join("shards")), collect_dir_bytes(&d_hit1.join("shards")));
-        assert_eq!(fs::read(d_clean1.join("junyong_audit.jsonl")).unwrap(), fs::read(d_hit1.join("junyong_audit.jsonl")).unwrap());
+        assert_eq!(
+            collect_dir_bytes(&d_clean1.join("shards")),
+            collect_dir_bytes(&d_hit1.join("shards"))
+        );
+        assert_eq!(
+            fs::read(d_clean1.join("junyong_audit.jsonl")).unwrap(),
+            fs::read(d_hit1.join("junyong_audit.jsonl")).unwrap()
+        );
 
         // 2) 1-hop dst sem 변이(dst1 본문 수정) + 앞번호 새 간선 추가로 serial 이 밀리는 상황에서도
         //    미변경 간선(000400 -> 000200)은 캐시 적중하고 serial 이 클린 실행과 바이트 0-Diff 로 재부여됨
-        let dst1_v2 = mk_law("000100", "피준용갑법", "제1조(의무) 장관은 기록을 5년간 보존하여야 한다.");
-        let src0_new = mk_law("000050", "선두신설법", "제1조(준용) 피준용을법 제1조를 준용한다.");
+        let dst1_v2 = mk_law(
+            "000100",
+            "피준용갑법",
+            "제1조(의무) 장관은 기록을 5년간 보존하여야 한다.",
+        );
+        let src0_new = mk_law(
+            "000050",
+            "선두신설법",
+            "제1조(준용) 피준용을법 제1조를 준용한다.",
+        );
         let mut srcs2 = src_laws.clone();
         srcs2.insert("000050".into(), src0_new);
         let mut byid2 = byid.clone();
@@ -1769,11 +2206,30 @@ mod tests {
         let ed2 = edges(&raw_jy2, &byid2).unwrap();
 
         let (d_clean2, _) = run_in("clean2", &[&dst1_v2, &dst2], &ed2, &srcs2, &empty_exp, None);
-        let (d_inc2, st_i2) = run_in("inc2", &[&dst1_v2, &dst2], &ed2, &srcs2, &empty_exp, Some(&cache_dir));
-        assert_eq!(st_i2.edge_hits, 1, "미변경 간선 000400->000200 1개는 캐시 히트해야 함");
-        assert_eq!(st_i2.edge_misses, 2, "신설 선두 간선 + dst1 변경 간선 2개만 재계산");
-        assert_eq!(collect_dir_bytes(&d_clean2.join("shards")), collect_dir_bytes(&d_inc2.join("shards")));
-        assert_eq!(fs::read(d_clean2.join("junyong_audit.jsonl")).unwrap(), fs::read(d_inc2.join("junyong_audit.jsonl")).unwrap());
+        let (d_inc2, st_i2) = run_in(
+            "inc2",
+            &[&dst1_v2, &dst2],
+            &ed2,
+            &srcs2,
+            &empty_exp,
+            Some(&cache_dir),
+        );
+        assert_eq!(
+            st_i2.edge_hits, 1,
+            "미변경 간선 000400->000200 1개는 캐시 히트해야 함"
+        );
+        assert_eq!(
+            st_i2.edge_misses, 2,
+            "신설 선두 간선 + dst1 변경 간선 2개만 재계산"
+        );
+        assert_eq!(
+            collect_dir_bytes(&d_clean2.join("shards")),
+            collect_dir_bytes(&d_inc2.join("shards"))
+        );
+        assert_eq!(
+            fs::read(d_clean2.join("junyong_audit.jsonl")).unwrap(),
+            fs::read(d_inc2.join("junyong_audit.jsonl")).unwrap()
+        );
 
         // 3) dst_expired 변이 및 전역 Tarjan 순환 고리 생성 시에도 0-Diff 보장
         let mut exp3 = HashMap::new();
@@ -1784,9 +2240,22 @@ mod tests {
         assert_eq!(ed3.len(), 2);
 
         let (d_clean3, _) = run_in("clean3", &[&dst1_v2, &dst2], &ed3, &srcs2, &exp3, None);
-        let (d_inc3, st_i3) = run_in("inc3", &[&dst1_v2, &dst2], &ed3, &srcs2, &exp3, Some(&cache_dir));
-        assert_eq!(st_i3.edge_misses, 2, "dst_expired 변경이 감지되어 두 간선 모두 무효화되어야 함 (0-FN)");
-        assert_eq!(collect_dir_bytes(&d_clean3.join("shards")), collect_dir_bytes(&d_inc3.join("shards")));
+        let (d_inc3, st_i3) = run_in(
+            "inc3",
+            &[&dst1_v2, &dst2],
+            &ed3,
+            &srcs2,
+            &exp3,
+            Some(&cache_dir),
+        );
+        assert_eq!(
+            st_i3.edge_misses, 2,
+            "dst_expired 변경이 감지되어 두 간선 모두 무효화되어야 함 (0-FN)"
+        );
+        assert_eq!(
+            collect_dir_bytes(&d_clean3.join("shards")),
+            collect_dir_bytes(&d_inc3.join("shards"))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1836,7 +2305,15 @@ mod tests {
             "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 0, "dst_mok": 0,
             "subs": [["위원장", "시장"]]
         });
-        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None, cache_dir: None, knp_sig: "" };
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            ord_deleg: None,
+            knp: None,
+            cache_dir: None,
+            knp_sig: "",
+        };
         let moved = propagate(&[e], &src_laws, &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 1, "조례 준용 규범 1건이 전파되어야 한다");
 
@@ -1849,12 +2326,25 @@ mod tests {
         assert_eq!(files.len(), 1, "샤드 파일 1개: {files:?}");
         let body = std::fs::read_to_string(dir.join("shards").join(&files[0])).unwrap();
         let norm: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
-        assert_eq!(norm["fam"], "시험조례@서울특별시", "전파 규범의 fam 은 원본 조례 fam 이다: {norm}");
-        let (subj, act) = (norm["subj"].as_str().unwrap(), norm["act"].as_str().unwrap());
+        assert_eq!(
+            norm["fam"], "시험조례@서울특별시",
+            "전파 규범의 fam 은 원본 조례 fam 이다: {norm}"
+        );
+        let (subj, act) = (
+            norm["subj"].as_str().unwrap(),
+            norm["act"].as_str().unwrap(),
+        );
         let base_sk = klaw_rec::shard_of(&format!("시험조례|{subj}|{act}"));
         let raw_sk = klaw_rec::shard_of(&format!("시험조례@서울특별시|{subj}|{act}"));
-        assert_ne!(base_sk, raw_sk, "픽스처가 base fam 샤드와 원본 fam 샤드를 구분해야 한다: {subj}/{act}");
-        assert_eq!(files[0], format!("norm-{base_sk:02}.jsonl"), "base fam 샤드에 기록되어야 한다");
+        assert_ne!(
+            base_sk, raw_sk,
+            "픽스처가 base fam 샤드와 원본 fam 샤드를 구분해야 한다: {subj}/{act}"
+        );
+        assert_eq!(
+            files[0],
+            format!("norm-{base_sk:02}.jsonl"),
+            "base fam 샤드에 기록되어야 한다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

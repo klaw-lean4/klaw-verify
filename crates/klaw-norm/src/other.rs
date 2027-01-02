@@ -683,10 +683,8 @@ fn check_dl_slice<W: Write>(
     let edge_has_org: Vec<bool> = srcs
         .iter()
         .map(|v| {
-            require_org.is_some_and(|org| {
-                v.iter()
-                    .any(|d| split_fam_org(s(d, "fam")).1 == Some(org))
-            })
+            require_org
+                .is_some_and(|org| v.iter().any(|d| split_fam_org(s(d, "fam")).1 == Some(org)))
         })
         .collect();
     let edge_org_non_ext: Vec<bool> = srcs
@@ -1024,29 +1022,57 @@ mod tests {
         };
         let run = |name: &str, rows: &[Value]| -> u64 {
             let p = dir.join(name);
-            std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+            std::fs::write(
+                &p,
+                rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap();
             let mut buf = Vec::new();
             check_qty_shard(&p.to_string_lossy(), &mut buf)
         };
         // 양성: 법률 2년 vs 서울 조례 3년 — 격리 해제 전에는 그룹이 갈려 못 찾던 충돌
         assert_eq!(
-            run("qty-pos.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 3)]),
+            run(
+                "qty-pos.jsonl",
+                &[
+                    row("임기시험법", "000001", 1, 2),
+                    row("임기시험법@서울특별시", "000002", 5, 3)
+                ]
+            ),
             1
         );
         // 음성 1: 서울 조례 3년 vs 부산 조례 2년 — 지자체가 달라 구속 관계가 없다
         assert_eq!(
-            run("qty-neg1.jsonl", &[row("임기시험법@서울특별시", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
+            run(
+                "qty-neg1.jsonl",
+                &[
+                    row("임기시험법@서울특별시", "000002", 5, 3),
+                    row("임기시험법@부산광역시", "000003", 5, 2)
+                ]
+            ),
             0
         );
         // 음성 2: 법률 2년 vs 서울 조례 2년 — 구간이 같아 충돌이 아니다
         assert_eq!(
-            run("qty-neg2.jsonl", &[row("임기시험법", "000001", 1, 2), row("임기시험법@서울특별시", "000002", 5, 2)]),
+            run(
+                "qty-neg2.jsonl",
+                &[
+                    row("임기시험법", "000001", 1, 2),
+                    row("임기시험법@서울특별시", "000002", 5, 2)
+                ]
+            ),
             0
         );
         // 음성 3: org 누락으로 fam 에 '@' 가 없는 조례(level 5) vs 다른 지자체 조례 —
         // level 로 조례를 판정하므로 norm 처럼 지자체 간 쌍을 건너뛴다 (validNB-4)
         assert_eq!(
-            run("qty-neg3.jsonl", &[row("임기시험법", "000002", 5, 3), row("임기시험법@부산광역시", "000003", 5, 2)]),
+            run(
+                "qty-neg3.jsonl",
+                &[
+                    row("임기시험법", "000002", 5, 3),
+                    row("임기시험법@부산광역시", "000003", 5, 2)
+                ]
+            ),
             0
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1454,7 +1480,9 @@ mod tests {
 
     struct TempShardGuard(std::path::PathBuf);
     impl Drop for TempShardGuard {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
     fn write_temp_other_shard(tag: &str, row: &Value) -> TempShardGuard {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1462,7 +1490,10 @@ mod tests {
             "klaw_norm_other_{tag}_{}_{}_{}.jsonl",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::write(&p, format!("{row}\n")).unwrap();
         TempShardGuard(p)
@@ -1522,8 +1553,14 @@ mod tests {
         let mut out_l = Vec::new();
         assert_eq!(check_dl_shard(gl.0.to_str().unwrap(), &mut out_l), (0, 0));
 
-        assert!(bool_field(&serde_json::json!({"ordinance": true}), "ordinance"));
-        assert!(!bool_field(&serde_json::json!({"ordinance": false}), "ordinance"));
+        assert!(bool_field(
+            &serde_json::json!({"ordinance": true}),
+            "ordinance"
+        ));
+        assert!(!bool_field(
+            &serde_json::json!({"ordinance": false}),
+            "ordinance"
+        ));
         assert!(!bool_field(&serde_json::json!({}), "ordinance"));
     }
 }

@@ -60,16 +60,14 @@ pub fn canonicalize_clause(raw: &[(u32, bool)]) -> Vec<(u32, bool)> {
 
 /// 정규화된 절이 `(x, false)` 와 `(x, true)` 를 동시에 포함하는 항진절(tautology)인지 판정한다.
 pub fn is_tautology_clause(canon: &[(u32, bool)]) -> bool {
-    canon.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+    canon
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
 }
 
 /// Lean `ResolutionCert.resolveClause` 와 100% 동일한 단일 피벗 Resolution 연산:
 /// `left` 에서 `(pivot, false)` 를, `right` 에서 `(pivot, true)` 를 각각 제거하고 정규 병합한다.
-pub fn resolve_clause(
-    left: &[(u32, bool)],
-    right: &[(u32, bool)],
-    pivot: u32,
-) -> Vec<(u32, bool)> {
+pub fn resolve_clause(left: &[(u32, bool)], right: &[(u32, bool)], pivot: u32) -> Vec<(u32, bool)> {
     let mut out = Vec::with_capacity(left.len() + right.len());
     for &(a, neg) in left {
         if !(a == pivot && !neg) {
@@ -242,7 +240,11 @@ impl NormSatProblem {
         self.clauses.iter().all(|c| {
             c.iter().any(|&(atom, neg)| {
                 let val = true_set.contains(&atom);
-                if neg { !val } else { val }
+                if neg {
+                    !val
+                } else {
+                    val
+                }
             })
         })
     }
@@ -421,7 +423,11 @@ fn dpll_rec(
     if let Some((bit, force_val, unit_node)) = first_unit {
         let bmask = 1u64 << bit;
         let next_assigned = assigned | bmask;
-        let next_values = if force_val { values | bmask } else { values & !bmask };
+        let next_values = if force_val {
+            values | bmask
+        } else {
+            values & !bmask
+        };
         return match dpll_rec(prob, pb, next_assigned, next_values) {
             DpllOut::Sat(w) => DpllOut::Sat(w),
             DpllOut::Unsat(sub) => {
@@ -730,7 +736,10 @@ mod tests {
             assert_eq!(prob_unsat.num_atoms(), n_atoms as usize);
             match solve_norm_sat_cpu(&prob_unsat) {
                 NormSatCert::Unsat(res) => {
-                    assert!(res.verify(), "UNSAT refutation failed for n_atoms={n_atoms}");
+                    assert!(
+                        res.verify(),
+                        "UNSAT refutation failed for n_atoms={n_atoms}"
+                    );
                     assert!(res.steps.len() <= n_atoms as usize + 2);
                 }
                 NormSatCert::Sat(w) => panic!("expected UNSAT for {n_atoms}, got {w:?}"),

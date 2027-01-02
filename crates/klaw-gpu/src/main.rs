@@ -74,7 +74,11 @@ fn handle_earley(payload: &[u8], compact: bool) -> Result<Vec<u8>, String> {
     }
     let (items, gpu_exec, backend_code) = earley_with_remote(&lattices, start_sym, prune)?;
     let resp = BatchEarleyResp { items };
-    let resp_bytes = if compact { resp.encode_compact() } else { resp.encode() };
+    let resp_bytes = if compact {
+        resp.encode_compact()
+    } else {
+        resp.encode()
+    };
     let mut out = Vec::with_capacity(5 + resp_bytes.len());
     out.extend_from_slice(&gpu_exec.to_le_bytes());
     out.push(backend_code);
@@ -82,7 +86,11 @@ fn handle_earley(payload: &[u8], compact: bool) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn local_earley(lattices: &[Vec<Vec<usize>>], start_sym: usize, prune: bool) -> Result<(Vec<EarleyItemResp>, u32), String> {
+fn local_earley(
+    lattices: &[Vec<Vec<usize>>],
+    start_sym: usize,
+    prune: bool,
+) -> Result<(Vec<EarleyItemResp>, u32), String> {
     let outs = earley_parse_batch(&TABLES.grammar, lattices, start_sym, prune)
         .map_err(|e| format!("earley_parse_batch: {e:?}"))?;
     let mut gpu_exec = 0u32;
@@ -115,7 +123,14 @@ fn note_local_rate(slot: &AtomicU64, n: usize, secs: f64) {
     }
     let ns = ((secs * 1e9) / n as f64).max(1.0) as u64;
     let cur = slot.load(Ordering::Relaxed);
-    slot.store(if cur == 0 { ns } else { (cur * 7 + ns * 3) / 10 }, Ordering::Relaxed);
+    slot.store(
+        if cur == 0 {
+            ns
+        } else {
+            (cur * 7 + ns * 3) / 10
+        },
+        Ordering::Relaxed,
+    );
 }
 
 /// 로컬 추정 시간이 충분히 길 때만 원격으로 나눈다(처음엔 한 번 시도해 측정한다).
@@ -126,7 +141,11 @@ fn worth_remote(slot: &AtomicU64, n: usize) -> bool {
 
 fn remote_take(share: &AtomicU64, n: usize) -> usize {
     let k = (n as u64 * share.load(Ordering::Relaxed) / 1000) as usize;
-    if k < MIN_REMOTE_ITEMS { 0 } else { k }
+    if k < MIN_REMOTE_ITEMS {
+        0
+    } else {
+        k
+    }
 }
 
 fn update_share(share: &AtomicU64, n_r: usize, t_r: f64, n_l: usize, t_l: f64) {
@@ -150,7 +169,9 @@ fn earley_with_remote(
 ) -> Result<(Vec<EarleyItemResp>, u32, u8), String> {
     let base = remote::remote_url().filter(|_| prune);
     let eligible: Vec<usize> = match &base {
-        Some(_) => (0..lattices.len()).filter(|&i| remote::remote_eligible(&lattices[i])).collect(),
+        Some(_) => (0..lattices.len())
+            .filter(|&i| remote::remote_eligible(&lattices[i]))
+            .collect(),
         None => Vec::new(),
     };
     let k = if worth_remote(&EARLEY_LOCAL_NS, eligible.len()) {
@@ -184,7 +205,9 @@ fn earley_with_remote(
         let t0 = Instant::now();
         let l = local_earley(&l_lats, start_sym, prune);
         let t_l = t0.elapsed().as_secs_f64();
-        let (r, t_r) = h.join().unwrap_or_else(|_| (Err("remote thread panicked".into()), 0.0));
+        let (r, t_r) = h
+            .join()
+            .unwrap_or_else(|_| (Err("remote thread panicked".into()), 0.0));
         (r, t_r, l, t_l)
     });
     let (l_items, gpu_l) = l_res?;
@@ -209,7 +232,10 @@ fn earley_with_remote(
             }
         }
     }
-    let items: Vec<EarleyItemResp> = out.into_iter().map(|x| x.expect("all sentences filled")).collect();
+    let items: Vec<EarleyItemResp> = out
+        .into_iter()
+        .map(|x| x.expect("all sentences filled"))
+        .collect();
     let code = if gpu_r > 0 {
         remote::REMOTE_BACKEND_CODE.load(Ordering::Relaxed) as u8
     } else {
@@ -281,7 +307,10 @@ fn cmd_probe(as_json: bool) -> ExitCode {
         let _ = write!(&mut ghex, "{b:02x}");
     }
     let (backend, device) = match global_gpu_context() {
-        Some(ctx) => (ctx.backend_kind().as_str().to_string(), ctx.device_name().to_string()),
+        Some(ctx) => (
+            ctx.backend_kind().as_str().to_string(),
+            ctx.device_name().to_string(),
+        ),
         None => ("cpu".to_string(), "cpu-fallback".to_string()),
     };
     if as_json {

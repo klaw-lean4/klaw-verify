@@ -1,6 +1,6 @@
 //! ksem/kequiv.py 포팅: 명시한 국세·지방세 누진 세율표 짝의 함수 동치 검사.
 
-use crate::frac::{Q, q_int};
+use crate::frac::{q_int, Q};
 use crate::json::J;
 use crate::ktax::{lean_row, Row, Table};
 use crate::lean::{lean_doc, prune_stale_lean_checked, write_if_changed};
@@ -109,9 +109,17 @@ pub struct Result1 {
     pub json: J,
 }
 
-fn compare_tables(n: &Table, l: &Table, relation: &'static str) -> (Vec<(&'static str, J)>, &'static str, Option<BigInt>) {
+fn compare_tables(
+    n: &Table,
+    l: &Table,
+    relation: &'static str,
+) -> (Vec<(&'static str, J)>, &'static str, Option<BigInt>) {
     let s = BigInt::from(if relation == "R1" { 1 } else { 10 });
-    let structural = n.rows.len() == l.rows.len() && n.rows.iter().zip(&l.rows).all(|(a, b)| row_corresponds(a, b, &s));
+    let structural = n.rows.len() == l.rows.len()
+        && n.rows
+            .iter()
+            .zip(&l.rows)
+            .all(|(a, b)| row_corresponds(a, b, &s));
     let rows = J::I(l.rows.len() as i64);
     let ten = q_int(BigInt::from(10));
     for x in candidates(&n.rows, &l.rows, &s) {
@@ -131,7 +139,12 @@ fn compare_tables(n: &Table, l: &Table, relation: &'static str) -> (Vec<(&'stati
                 ("row_correspondence", J::Bool(structural)),
                 (
                     "counterexample",
-                    J::Obj(vec![("x", J::Int(x.clone())), ("national_x", J::Int(nx)), ("national", frac_json(&nv)), ("local", frac_json(&lv))]),
+                    J::Obj(vec![
+                        ("x", J::Int(x.clone())),
+                        ("national_x", J::Int(nx)),
+                        ("national", frac_json(&nv)),
+                        ("local", frac_json(&lv)),
+                    ]),
                 ),
             ];
             return (kv, "counterexample", Some(x));
@@ -139,7 +152,12 @@ fn compare_tables(n: &Table, l: &Table, relation: &'static str) -> (Vec<(&'stati
     }
     if structural {
         return (
-            vec![("status", J::s("ok")), ("relation", J::s(relation)), ("rows", rows), ("row_correspondence", J::Bool(true))],
+            vec![
+                ("status", J::s("ok")),
+                ("relation", J::s(relation)),
+                ("rows", rows),
+                ("row_correspondence", J::Bool(true)),
+            ],
             "ok",
             None,
         );
@@ -168,17 +186,34 @@ pub fn scan(tables: &[Table]) -> Vec<Result1> {
     }
     let mut out = Vec::new();
     for (pair, (nk, lk, rel, nf, lf)) in PAIR_SPECS.iter().enumerate() {
-        let mut base = vec![("pair", J::I(pair as i64)), ("national", J::Str(label(nk))), ("local", J::Str(label(lk)))];
+        let mut base = vec![
+            ("pair", J::I(pair as i64)),
+            ("national", J::Str(label(nk))),
+            ("local", J::Str(label(lk))),
+        ];
         let empty = vec![];
         let ns = by.get(&key_owned(nk)).unwrap_or(&empty);
         let ls = by.get(&key_owned(lk)).unwrap_or(&empty);
         let hold = |mut base: Vec<(&'static str, J)>, why: &str| {
             base.push(("status", J::s("hold")));
             base.push(("reason", J::s(why)));
-            Result1 { pair, status: "hold", relation: None, cx: None, json: J::Obj(base) }
+            Result1 {
+                pair,
+                status: "hold",
+                relation: None,
+                cx: None,
+                json: J::Obj(base),
+            }
         };
         if ns.len() != 1 || ls.len() != 1 {
-            out.push(hold(base, if ns.is_empty() || ls.is_empty() { "tableMissing" } else { "tableAmbiguous" }));
+            out.push(hold(
+                base,
+                if ns.is_empty() || ls.is_empty() {
+                    "tableMissing"
+                } else {
+                    "tableAmbiguous"
+                },
+            ));
             continue;
         }
         let (n, l) = (ns[0], ls[0]);
@@ -192,10 +227,22 @@ pub fn scan(tables: &[Table]) -> Vec<Result1> {
             out.push(hold(base, "relationUnclear"));
             continue;
         }
-        let relation: &'static str = if *rel == "R1" { "R1" } else if *rel == "R2" { "R2" } else { panic!("ValueError: {rel}") };
+        let relation: &'static str = if *rel == "R1" {
+            "R1"
+        } else if *rel == "R2" {
+            "R2"
+        } else {
+            panic!("ValueError: {rel}")
+        };
         let (kv, status, cx) = compare_tables(n, l, relation);
         base.extend(kv);
-        out.push(Result1 { pair, status, relation: Some(relation), cx, json: J::Obj(base) });
+        out.push(Result1 {
+            pair,
+            status,
+            relation: Some(relation),
+            cx,
+            json: J::Obj(base),
+        });
     }
     out
 }
@@ -235,24 +282,36 @@ pub fn emit(results: &[Result1], tables: &[Table], out: &Path) -> Vec<String> {
             let sound = format!("{}_sound", relation.to_lowercase());
             let nx = if s == 1 { "x" } else { "10 * x" };
             lines.push(format!("theorem {stem}_rows : {corr} {stem}_national {stem}_local = true := by decide +kernel"));
-            lines.push(format!("/-- 모든 자연수 과세표준에서 {relation} 관계가 성립한다. -/"));
+            lines.push(format!(
+                "/-- 모든 자연수 과세표준에서 {relation} 관계가 성립한다. -/"
+            ));
             lines.push(format!(
                 "theorem {stem}_all (x : Nat) : related 10 (Table.eval {stem}_national ({nx})) (Table.eval {stem}_local x) :="
             ));
-            lines.push(format!("  {sound} {stem}_national {stem}_local {stem}_rows x"));
+            lines.push(format!(
+                "  {sound} {stem}_national {stem}_local {stem}_rows x"
+            ));
         } else {
             let x = r.cx.as_ref().unwrap();
             lines.push(format!("theorem {stem}_counterexample : ¬ related 10 (Table.eval {stem}_national ({s} * {x})) (Table.eval {stem}_local {x}) := by decide +kernel"));
-            lines.push(format!("/-- x = {x}인 반례 때문에 모든 입력의 함수 동치는 성립하지 않는다. -/"));
+            lines.push(format!(
+                "/-- x = {x}인 반례 때문에 모든 입력의 함수 동치는 성립하지 않는다. -/"
+            ));
             lines.push(format!("theorem {stem}_not_all : ¬ (∀ x, related 10 (Table.eval {stem}_national ({s} * x)) (Table.eval {stem}_local x)) :="));
             lines.push(format!("  counterexample_sound {stem}_national {stem}_local {s} 10 {x} {stem}_counterexample"));
         }
         lines.push("\nend KLawC.Equivs\n".into());
         let m = format!("P{p:02}");
-        write_if_changed(&out.join("lean/KLawC/Equivs").join(format!("{m}.lean")), &lines.join("\n"));
+        write_if_changed(
+            &out.join("lean/KLawC/Equivs").join(format!("{m}.lean")),
+            &lines.join("\n"),
+        );
         mods.push(format!("KLawC.Equivs.{m}"));
     }
-    let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
+    let keep: HashSet<String> = mods
+        .iter()
+        .map(|m| format!("{}.lean", m.rsplit('.').next().unwrap()))
+        .collect();
     prune_stale_lean_checked(&out.join("lean/KLawC/Equivs"), &keep);
     mods
 }

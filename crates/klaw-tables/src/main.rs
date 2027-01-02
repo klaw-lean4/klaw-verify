@@ -4062,7 +4062,10 @@ checksum = "aaaa"
         );
         assert_eq!(
             st_cold,
-            Some(subpass_cache::SubpassStats { hits: 0, misses: 10 })
+            Some(subpass_cache::SubpassStats {
+                hits: 0,
+                misses: 10
+            })
         );
         assert_eq!(sum_cold.dumps(), sum_ref.dumps());
         assert_eq!(
@@ -4085,7 +4088,10 @@ checksum = "aaaa"
         );
         assert_eq!(
             st_warm,
-            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+            Some(subpass_cache::SubpassStats {
+                hits: 10,
+                misses: 0
+            })
         );
         assert_eq!(sum_warm.dumps(), sum_ref.dumps());
         assert_eq!(bad_numbers_of(&sum_warm), 3);
@@ -4102,7 +4108,10 @@ checksum = "aaaa"
                 removed_ktax += 1;
             }
         }
-        assert_eq!(removed_ktax, 1, "ktax 캐시 팩 하나를 지워 선택 실행을 만든다");
+        assert_eq!(
+            removed_ktax, 1,
+            "ktax 캐시 팩 하나를 지워 선택 실행을 만든다"
+        );
         let out_sel = root.join("out_sel");
         let (sum_sel, st_sel) = run_all_with_hashes(
             &laws_str,
@@ -4145,7 +4154,10 @@ checksum = "aaaa"
         );
         assert_eq!(
             st_sel_warm,
-            Some(subpass_cache::SubpassStats { hits: 10, misses: 0 })
+            Some(subpass_cache::SubpassStats {
+                hits: 10,
+                misses: 0
+            })
         );
         assert_eq!(
             sum_sel_warm.dumps(),

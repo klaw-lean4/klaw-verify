@@ -458,12 +458,26 @@ fn unbalanced_paren_qty_counts_as_dropped() {
         )]
     };
     // 음성: 괄호 짝이 안 맞으면 수량을 내지 않되 버린 수에 센다 (#22 리뷰)
-    let (st, recs) = klaw_rec::process_rows(&law, &mk("신청인은 3일 이내에 (신고하여야 한다."), None, None, None).unwrap();
+    let (st, recs) = klaw_rec::process_rows(
+        &law,
+        &mk("신청인은 3일 이내에 (신고하여야 한다."),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(recs.qtys.is_empty(), "{:?}", recs.qtys);
     assert_eq!(recs.qty_dropped, 1);
     assert_eq!(st["qty_drop"], json!(1));
     // 양성 대조: 괄호가 없으면 수량이 남고 버린 수는 0이다
-    let (st, recs) = klaw_rec::process_rows(&law, &mk("신청인은 3일 이내에 신고하여야 한다."), None, None, None).unwrap();
+    let (st, recs) = klaw_rec::process_rows(
+        &law,
+        &mk("신청인은 3일 이내에 신고하여야 한다."),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(recs.qtys.len(), 1, "{:?}", recs.qtys);
     assert_eq!(recs.qty_dropped, 0);
     assert_eq!(st["qty_drop"], json!(0));
@@ -495,7 +509,9 @@ fn level_family_key_and_lemma_edges() {
 fn canon_keeps_noun_final_syllable_but_strips_endings() {
     // 음성: 명사 끝 글자(한·인·이·가·지·면)를 어미로 오인해 지우면
     // 서로 다른 조건 원자가 한 글자로 충돌한다 (#22 잔여).
-    for noun in ["제한", "법인", "개인", "북한", "국가", "회의", "유지", "화면"] {
+    for noun in [
+        "제한", "법인", "개인", "북한", "국가", "회의", "유지", "화면",
+    ] {
         assert_eq!(canon(noun), noun, "{noun}");
     }
     // 음성: 어미를 한 번 떼고 난 뒤 명사 끝 글자까지 연쇄로 떼지 않는다.
@@ -540,12 +556,13 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
         json!({"id": "REG22", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
-    };
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
     // 양성: 법령 전체 약칭이 하나면 그 모법이 법령군이다.
     let one = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
+        art(
+            1000,
+            "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+        ),
         art(2000, "법 제5조에 따라 수당을 지급한다.")
     ]));
     assert_eq!(law_ctx(&one, None, None).unwrap().fam, "국가공무원법");
@@ -553,28 +570,50 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
     // 뒤 조의 법령 전체 약칭이 모법이다 (첫 적중 고정 방지).
     let scoped_first = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(2000, "「지방공무원법」(이하 이 조에서 \"법\"이라 한다) 제5조를 준용한다."),
-        art(3000, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다.")
+        art(
+            2000,
+            "「지방공무원법」(이하 이 조에서 \"법\"이라 한다) 제5조를 준용한다."
+        ),
+        art(
+            3000,
+            "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."
+        )
     ]));
-    assert_eq!(law_ctx(&scoped_first, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&scoped_first, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성: 제1조 법령 전체 약칭은 뒤 조의 다른 법 약칭보다 우선한다.
     let early = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            1000,
+            "이 영은 「국가공무원법」(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+        ),
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
     assert_eq!(law_ctx(&early, None, None).unwrap().fam, "국가공무원법");
     // 음성: 제1·2조 정의 없이 서로 다른 법이 둘 다 법령 전체 약칭 \"법\"이면
     // 첫 적중으로 확정하지 않고 자기 이름으로 격리한다.
     let ambig = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(3000, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            3000,
+            "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."
+        ),
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
     assert_eq!(law_ctx(&ambig, None, None).unwrap().fam, "시험보수규정");
     // 음성: 제1조 유일 인용이 목적 인용뿐이면 모법으로 확정하지 않는다.
-    let purpose = mk(json!([
-        art(1000, "이 영은 「국가공무원법」의 목적을 달성하기 위하여 필요한 사항을 규정함을 목적으로 한다.")
-    ]));
+    let purpose = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」의 목적을 달성하기 위하여 필요한 사항을 규정함을 목적으로 한다."
+    )]));
     assert_eq!(law_ctx(&purpose, None, None).unwrap().fam, "시험보수규정");
     // 양성: 제1조 위임 인용은 목적 문장 안에 있어도 모법이다.
     let deleg = mk(json!([
@@ -600,20 +639,30 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
         assert_eq!(law_ctx(&law, None, None).unwrap().fam, "시험보수규정", "{text}");
     }
     // 양성: `의 목적물`은 목적 인용이 아니고, `이 영에서` 약칭은 법령 전체 약칭이다.
-    let obj = mk(json!([
-        art(1000, "이 영은 「국가공무원법」의 목적물을 관리하기 위하여 필요한 사항을 규정한다.")
-    ]));
+    let obj = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」의 목적물을 관리하기 위하여 필요한 사항을 규정한다."
+    )]));
     assert_eq!(law_ctx(&obj, None, None).unwrap().fam, "국가공무원법");
     let whole = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(3000, "「국가공무원법」(이하 이 영에서 \"법\"이라 한다) 제6조에 따라 수당을 지급한다.")
+        art(
+            3000,
+            "「국가공무원법」(이하 이 영에서 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."
+        )
     ]));
     assert_eq!(law_ctx(&whole, None, None).unwrap().fam, "국가공무원법");
     // 양성: 모호 약칭이어도 제1조 유일 위임 인용이 한쪽과 일치하면 그쪽이다.
     let tie = mk(json!([
         art(1000, "이 영은 「국가공무원법」에서 위임된 사항을 규정한다."),
-        art(3000, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            3000,
+            "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."
+        ),
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
     assert_eq!(law_ctx(&tie, None, None).unwrap().fam, "국가공무원법");
     // 음성 (pickle blk-1 잔여): 대괄호 삽입·목적 전용 약칭 선언도 모법 확정이 아니다.
@@ -629,25 +678,47 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
     let purpose_alias_deleg = mk(json!([
         art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다)의 목적을 달성하고 「국가공무원법」에서 위임된 사항을 규정한다.")
     ]));
-    assert_eq!(law_ctx(&purpose_alias_deleg, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&purpose_alias_deleg, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성: 제2조의2 정의 약칭도 조기 정의로 우선한다.
     let early_branch = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(2002, "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            2002,
+            "「국가공무원법」(이하 \"법\"이라 한다) 제6조에 따라 수당을 지급한다."
+        ),
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
-    assert_eq!(law_ctx(&early_branch, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&early_branch, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성: 제1조 위임 인용이 뒤 조 단독 약칭보다 우선한다.
     let deleg_vs_alias = mk(json!([
         art(1000, "이 영은 「국가공무원법」에서 위임된 사항을 규정한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
-    assert_eq!(law_ctx(&deleg_vs_alias, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&deleg_vs_alias, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성: `의 목적사업`은 목적 인용이 아니다.
-    let purpose_biz = mk(json!([
-        art(1000, "이 영은 「국가공무원법」의 목적사업을 지원하기 위하여 필요한 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&purpose_biz, None, None).unwrap().fam, "국가공무원법");
+    let purpose_biz = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」의 목적사업을 지원하기 위하여 필요한 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&purpose_biz, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 음성 (BLK-1): 닫는 괄호 앞 공백·마침표·부연 절, 연속 괄호 블록이
     // 있어도 제1조 목적 전용 약칭·인용은 모법 확정이 아니다.
     for text in [
@@ -673,19 +744,32 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
     // 모법이 탈취되지 않는다.
     let bracket_alias = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(2000, "「국가공무원법」[이하 \"법\"이라 한다] 제6조에 따라 수당을 지급한다.")
+        art(
+            2000,
+            "「국가공무원법」[이하 \"법\"이라 한다] 제6조에 따라 수당을 지급한다."
+        )
     ]));
-    assert_eq!(law_ctx(&bracket_alias, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&bracket_alias, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     let bracket_early = mk(json!([
         art(1000, "이 영은 「국가공무원법」[이하 \"법\"이라 한다]에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&bracket_early, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&bracket_early, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성: 연속 괄호 뒤 약칭 선언도 법령 전체 약칭이다.
-    let consec_alias = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(법률 제1000호)(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&consec_alias, None, None).unwrap().fam, "국가공무원법");
+    let consec_alias = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」(법률 제1000호)(이하 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&consec_alias, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성 (NB-1): `목적부동산`·`목적부지`·`목적과제`·`목적위반`은 목적
     // 인용이 아니므로 제1조 유일 인용이 모법이다.
     for text in [
@@ -695,7 +779,11 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
         "이 영은 「국가공무원법」의 목적위반 여부를 심사하기 위하여 필요한 사항을 규정한다.",
     ] {
         let law = mk(json!([art(1000, text)]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{text}"
+        );
     }
     // 음성 (NB-1): `목적 및 취지`·`목적 구현`·`목적 실현`도 목적 인용이다.
     for text in [
@@ -717,30 +805,52 @@ fn nonstandard_fam_alias_ambiguity_and_purpose_cite_do_not_fix_parent() {
         let law = mk(json!([art(1000, text)]));
         assert_eq!(law_ctx(&law, None, None).unwrap().fam, "시험보수규정", "{text}");
     }
-    let chwiji_obj = mk(json!([
-        art(1000, "이 영은 「국가공무원법」의 취지부동산을 관리하기 위하여 필요한 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&chwiji_obj, None, None).unwrap().fam, "국가공무원법");
+    let chwiji_obj = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」의 취지부동산을 관리하기 위하여 필요한 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&chwiji_obj, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 양성 (NB-2): 제1조 유일 위임은 뒤 조 충돌 약칭이 2개여도 우선한다.
     let deleg_vs_two = mk(json!([
         art(1000, "이 영은 「국가공무원법」에서 위임된 사항을 규정한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."),
-        art(6000, "「교육공무원법」(이하 \"법\"이라 한다) 제6조를 준용한다.")
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        ),
+        art(
+            6000,
+            "「교육공무원법」(이하 \"법\"이라 한다) 제6조를 준용한다."
+        )
     ]));
-    assert_eq!(law_ctx(&deleg_vs_two, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&deleg_vs_two, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 음성 (qwen NB-2): 제2조 목적 전용 약칭도 조기 정의로 확정하지 않는다.
     let art2_purpose = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(2000, "「국가공무원법」(이하 \"법\"이라 한다)의 목적을 달성하기 위하여 필요한 사항을 정한다.")
+        art(
+            2000,
+            "「국가공무원법」(이하 \"법\"이라 한다)의 목적을 달성하기 위하여 필요한 사항을 정한다."
+        )
     ]));
-    assert_eq!(law_ctx(&art2_purpose, None, None).unwrap().fam, "시험보수규정");
+    assert_eq!(
+        law_ctx(&art2_purpose, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // 양성 대조: 제3조 이후 운용 조항의 약칭 선언은 목적 구절이 붙어도
     // 법령 전체 약칭 근거로 유지한다.
     let art5_purpose = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
         art(5000, "「국가공무원법」(이하 \"법\"이라 한다)의 목적을 달성하기 위하여 법 제6조에 따라 수당을 지급한다.")
     ]));
-    assert_eq!(law_ctx(&art5_purpose, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&art5_purpose, None, None).unwrap().fam,
+        "국가공무원법"
+    );
 }
 
 #[test]
@@ -749,9 +859,7 @@ fn issue125_delta_nested_paren_and_purpose_tail_symmetry() {
         json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
-    };
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
     // (#125 BLK-1 N6) 선행 중첩 괄호 블록 뒤 약칭 선언도 모법 전체 약칭으로 수집한다.
     let nested = mk(json!([
         art(1000, "이 영은 「국가공무원법」(법률 제1000호(일부개정))(이하 \"법\"이라 한다)에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
@@ -770,13 +878,21 @@ fn issue125_delta_nested_paren_and_purpose_tail_symmetry() {
         "이 영은 「지방공무원법」의 취지 구현을 위하여 필요한 사항을 규정한다.",
     ] {
         let law = mk(json!([art(1000, text)]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "시험보수규정", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "시험보수규정",
+            "{text}"
+        );
     }
     // 양성 대조: 복합명사(`취지부동산`)는 목적·취지 인용이 아니다.
-    let chwiji_obj = mk(json!([
-        art(1000, "이 영은 「국가공무원법」의 취지부동산을 관리하기 위하여 필요한 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&chwiji_obj, None, None).unwrap().fam, "국가공무원법");
+    let chwiji_obj = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」의 취지부동산을 관리하기 위하여 필요한 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&chwiji_obj, None, None).unwrap().fam,
+        "국가공무원법"
+    );
 }
 
 #[test]
@@ -785,9 +901,7 @@ fn issue125_blk1_closed_block_unclosed_alias_and_nb1_boundaries() {
         json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
-    };
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
     // (#125 BLK-1 B1) 닫힌 블록(`(법률 제1000호)`) 뒤 미닫힘 약칭 괄호의 목적 전용
     // 인용은 제1조 위임 모법을 탈취하지 않는다. 양성: 국가공무원법.
     let b1 = mk(json!([
@@ -796,9 +910,10 @@ fn issue125_blk1_closed_block_unclosed_alias_and_nb1_boundaries() {
     ]));
     assert_eq!(law_ctx(&b1, None, None).unwrap().fam, "국가공무원법");
     // 대조: 같은 미닫힘 약칭이 위임 꼬리이면 전체 약칭으로 수집된다.
-    let b1_full = mk(json!([
-        art(1000, "이 영은 「지방공무원법」(법률 제1000호)(이하 \"법\"이라 한다 에서 위임된 사항을 규정한다.")
-    ]));
+    let b1_full = mk(json!([art(
+        1000,
+        "이 영은 「지방공무원법」(법률 제1000호)(이하 \"법\"이라 한다 에서 위임된 사항을 규정한다."
+    )]));
     assert_eq!(law_ctx(&b1_full, None, None).unwrap().fam, "지방공무원법");
     // (#125 BLK-1 B13) 닫힌 약칭 블록 뒤에 온 미닫힘 약칭의 목적 꼬리도 조기
     // 약칭으로 수집되지 않는다. 양성: 국가공무원법.
@@ -825,10 +940,14 @@ fn issue125_blk1_closed_block_unclosed_alias_and_nb1_boundaries() {
     ]));
     assert_eq!(law_ctx(&b16_full, None, None).unwrap().fam, "지방공무원법");
     // 음성 대조: 미닫힘 한정 약칭만 있으면 모법을 확정하지 않는다.
-    let b16_scoped = mk(json!([
-        art(1000, "이 영은 「지방공무원법」(이하 이 조에서 \"법\"이라 한다 에서 위임된 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&b16_scoped, None, None).unwrap().fam, "시험보수규정");
+    let b16_scoped = mk(json!([art(
+        1000,
+        "이 영은 「지방공무원법」(이하 이 조에서 \"법\"이라 한다 에서 위임된 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&b16_scoped, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // (#125 BLK-1 B18, 델타 회귀) 닫힌 블록 뒤 미닫힘 전체 약칭도 조기 약칭으로
     // 인정해 뒤 조 지방 약칭이 제1조 위임 후보를 탈취하지 못한다.
     let b18 = mk(json!([
@@ -841,7 +960,10 @@ fn issue125_blk1_closed_block_unclosed_alias_and_nb1_boundaries() {
         art(1000, "이 영은 「국가공무원법」(법률 제1000호)에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&b18_no_alias, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&b18_no_alias, None, None).unwrap().fam,
+        "지방공무원법"
+    );
     // (#125 nb-1) 한정·전체 약칭 동시 선언은 선언 순서와 무관하게 전체 약칭을
     // 채택해 특례 인용 단독 확정을 막는다 (두 순서 모두 양성: 국가공무원법).
     for text in [
@@ -858,29 +980,46 @@ fn issue125_blk1_closed_block_unclosed_alias_and_nb1_boundaries() {
     let full_and_scoped = mk(json!([
         art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다)(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다.")
     ]));
-    assert_eq!(law_ctx(&full_and_scoped, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&full_and_scoped, None, None).unwrap().fam,
+        "지방공무원법"
+    );
     // 음성 대조: 한정 선언만 있으면 전체 약칭이 아니므로 모법으로 확정하지 않는다.
-    let scoped_only = mk(json!([
-        art(1000, "이 영은 「지방공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&scoped_only, None, None).unwrap().fam, "시험보수규정");
+    let scoped_only = mk(json!([art(
+        1000,
+        "이 영은 「지방공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&scoped_only, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // (#125 nb-1) 이중 괄호로 감싼 약칭 선언(`((이하 "법"이라 한다))`)도 전체
     // 약칭으로 인정한다. 양성: 특례·뒤 조 약칭이 있어도 국가공무원법.
     let double_paren = mk(json!([
         art(1000, "이 영은 「국가공무원법」((이하 \"법\"이라 한다))에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&double_paren, None, None).unwrap().fam, "국가공무원법");
-    let double_paren_sole = mk(json!([
-        art(1000, "이 영은 「지방공무원법」((이하 \"법\"이라 한다))에서 위임된 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&double_paren_sole, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&double_paren, None, None).unwrap().fam,
+        "국가공무원법"
+    );
+    let double_paren_sole = mk(json!([art(
+        1000,
+        "이 영은 「지방공무원법」((이하 \"법\"이라 한다))에서 위임된 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&double_paren_sole, None, None).unwrap().fam,
+        "지방공무원법"
+    );
     // 음성 대조: 이중 괄호가 약칭 선언이 아니면(`((이하 같다))`) 약칭으로 수집하지 않는다.
     let double_paren_non_alias = mk(json!([
         art(1000, "이 영은 「국가공무원법」((이하 같다))에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&double_paren_non_alias, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&double_paren_non_alias, None, None).unwrap().fam,
+        "지방공무원법"
+    );
 }
 
 #[test]
@@ -889,10 +1028,13 @@ fn issue125_blk2_delayed_close_unclosed_purpose_tail_and_m3_coverage() {
         json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
+    let later = || {
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.",
+        )
     };
-    let later = || art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.");
     // (#125 BLK-1 U2a·U2b·U2c·U2g·U2h) 미닫힘 약칭 `한다` 뒤 구두점·`이하 같다`
     // 부가절이 목적 꼬리 앞에 와도 목적 전용 인용은 제1조 위임 모법을 탈취하지
     // 않는다. 양성: 국가공무원법.
@@ -952,7 +1094,10 @@ fn issue125_blk2_delayed_close_unclosed_purpose_tail_and_m3_coverage() {
     let delayed_quote_only = mk(json!([
         art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다 「국가공무원법」 제5조)에서 위임된 사항을 규정한다.")
     ]));
-    assert_eq!(law_ctx(&delayed_quote_only, None, None).unwrap().fam, "시험보수규정");
+    assert_eq!(
+        law_ctx(&delayed_quote_only, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // 양성 대조: 미닫힘 괄호 뒤 위임 꼬리는 전체 약칭으로 수집된다.
     for text in [
         "이 영은 「지방공무원법」(이하 같다 에서 위임된 사항을 규정한다.",
@@ -960,14 +1105,21 @@ fn issue125_blk2_delayed_close_unclosed_purpose_tail_and_m3_coverage() {
         "이 영은 「지방공무원법」(이하 \"법\"이라 한다 에서 위임된 사항을 규정한다.",
     ] {
         let law = mk(json!([art(1000, text)]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "지방공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "지방공무원법",
+            "{text}"
+        );
     }
     // 음성 대조: 제1조 특례 인용과 뒤 조 약칭만 있으면 뒤 조 약칭이 이긴다.
     let no_purpose_deleg = mk(json!([
         art(1000, "이 영은 「국가공무원법」(법률 제1000호 에서 위임된 사항과 「행정절차법」의 특례를 규정한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&no_purpose_deleg, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&no_purpose_deleg, None, None).unwrap().fam,
+        "지방공무원법"
+    );
     // (#125 nb-1 M3 피복) 제1조 후보 루프의 `!full && scoped` 분기: 한정·전체
     // 선언이 함께 있는 제1조 인용은 후보에서 빠지지 않는다. 제2조 지방 약칭이
     // 함께 있어도 제1조 후보(국가공무원법)가 확정된다.
@@ -975,13 +1127,25 @@ fn issue125_blk2_delayed_close_unclosed_purpose_tail_and_m3_coverage() {
         art(1000, "이 영은 「국가공무원법」(이하 \"법\"이라 한다)(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
         art(2000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&mixed_candidate, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&mixed_candidate, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 대조: 같은 제1조 인용이 한정 선언만 있으면 후보에서 빠져 지방 약칭이 남는다.
     let scoped_candidate = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다."),
-        art(2000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            1000,
+            "이 영은 「국가공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+        ),
+        art(
+            2000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
-    assert_eq!(law_ctx(&scoped_candidate, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&scoped_candidate, None, None).unwrap().fam,
+        "지방공무원법"
+    );
 }
 
 #[test]
@@ -990,10 +1154,13 @@ fn issue125_blk1_blk2_adjacent_noise_and_block_internal_purpose_regression() {
         json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
+    let later = || {
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.",
+        )
     };
-    let later = || art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.");
     // (#125 BLK-1 인접 변형 N2·N3·N4·N5·N6·N7·N8) 미닫힘 약칭 `한다` 뒤에
     // 전각 구두점(`。`·`、`)·말줄임표·대시·접속 부가절(`그리고`)·`이하 같음`이
     // 와도 목적 전용 인용은 제1조 위임 모법을 탈취하지 않는다. 양성: 국가공무원법.
@@ -1064,7 +1231,10 @@ fn issue125_blk1_blk2_adjacent_noise_and_block_internal_purpose_regression() {
     let next_quote = mk(json!([
         art(1000, "이 영은 「국가공무원법」 제5조에 관한 사항을 정한다. 「지방공무원법」의 목적을 달성하기 위하여 필요한 사항을 정한다.")
     ]));
-    assert_eq!(law_ctx(&next_quote, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&next_quote, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // 음성 대조: 같은 전각 구두점·미닫힘 삽입 형태라도 단독 목적 인용은
     // 모법 확정이 아니다.
     for text in [
@@ -1079,14 +1249,21 @@ fn issue125_blk1_blk2_adjacent_noise_and_block_internal_purpose_regression() {
     let delayed_quote_only = mk(json!([
         art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다 「국가공무원법」 제5조)에서 위임된 사항을 규정한다.")
     ]));
-    assert_eq!(law_ctx(&delayed_quote_only, None, None).unwrap().fam, "시험보수규정");
+    assert_eq!(
+        law_ctx(&delayed_quote_only, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // 양성 대조: 미닫힘 괄호 뒤 위임 꼬리는 전체 약칭으로 수집된다.
     for text in [
         "이 영은 「지방공무원법」(이하 \"법\"이라 한다 에서 위임된 사항을 규정한다.",
         "이 영은 「지방공무원법」(일부개정 에서 위임된 사항을 규정한다.",
     ] {
         let law = mk(json!([art(1000, text)]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "지방공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "지방공무원법",
+            "{text}"
+        );
     }
     // (#125 BLK-2 인접 변형) 운용 조항(제5조)에서도 지연 닫힘 블록 안에 목적
     // 구절만 있고 다른 인용이 없으면 오염으로 판정해 약칭으로 확정하지 않는다.
@@ -1094,13 +1271,22 @@ fn issue125_blk1_blk2_adjacent_noise_and_block_internal_purpose_regression() {
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
         art(5000, "「지방공무원법」(이하 \"법\"이라 한다 그리고 의 목적을 달성하기 위한 사항) 제5조를 준용한다.")
     ]));
-    assert_eq!(law_ctx(&later_contam, None, None).unwrap().fam, "시험보수규정");
+    assert_eq!(
+        law_ctx(&later_contam, None, None).unwrap().fam,
+        "시험보수규정"
+    );
     // 양성 대조: 같은 조에서 닫힌 약칭 블록이면 그대로 모법 약칭이다.
     let later_closed = mk(json!([
         art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
-        art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+        )
     ]));
-    assert_eq!(law_ctx(&later_closed, None, None).unwrap().fam, "지방공무원법");
+    assert_eq!(
+        law_ctx(&later_closed, None, None).unwrap().fam,
+        "지방공무원법"
+    );
 }
 
 #[test]
@@ -1112,10 +1298,13 @@ fn issue125_blk1_direct_purpose_attachment_and_nb1_nb2_residuals_regression() {
         json!({"id": "REG125", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
+    let later = || {
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.",
+        )
     };
-    let later = || art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.");
     // (blk-1) 조문·다른 명사에 붙은 목적 구절은 그 인용의 목적 구절이 아니다 —
     // 약칭·제1조 후보를 제외하지 않는다. 뒤 조 지방 약칭이 있어도 국가공무원법.
     for text in [
@@ -1139,7 +1328,10 @@ fn issue125_blk1_direct_purpose_attachment_and_nb1_nb2_residuals_regression() {
         art(1000, "이 영은 「지방공무원법」(이하 \"법\"이라 한다 (의 목적을 달성하고)) 「국가공무원법」에서 위임된 사항을 규정한다."),
         later()
     ]));
-    assert_eq!(law_ctx(&nested_purpose_block, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&nested_purpose_block, None, None).unwrap().fam,
+        "국가공무원법"
+    );
     // INV-10 양성 대조: 인용에 직접 붙은 목적 구절은 종전대로 목적 전용 인용이다.
     for text in [
         "이 영은 「국가공무원법」(이하 \"법\"이라 한다)의 목적을 달성하기 위하여 위임된 사항을 규정한다.",
@@ -1163,13 +1355,26 @@ fn issue125_blk1_direct_purpose_attachment_and_nb1_nb2_residuals_regression() {
             "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 「국가공무원법」에서 위임된 사항을 규정한다."
         );
         let law = mk(json!([art(1000, &text), later()]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{text}"
+        );
         let sole = mk(json!([art(1000, &text)]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "국가공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "국가공무원법",
+            "{text}"
+        );
         // 음성 대조: 같은 꼬리의 단독 목적 인용은 모법 확정이 아니다.
-        let only = format!("이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다.");
+        let only =
+            format!("이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다.");
         let only_law = mk(json!([art(1000, &only)]));
-        assert_eq!(law_ctx(&only_law, None, None).unwrap().fam, "시험보수규정", "{only}");
+        assert_eq!(
+            law_ctx(&only_law, None, None).unwrap().fam,
+            "시험보수규정",
+            "{only}"
+        );
     }
     // (합당 nb-1) 마커 부분문자열 절단 6종: 미닫힘 삽입·지연 닫힘 블록 안에서
     // 목적 구절 앞에 `적용례`·`준용례`·`이에 의하여`가 와도 목적 제외가 동작한다.
@@ -1203,12 +1408,20 @@ fn issue125_blk1_direct_purpose_attachment_and_nb1_nb2_residuals_regression() {
             art(2000, decl),
             later()
         ]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{decl}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{decl}"
+        );
         let sole = mk(json!([
             art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
             art(2000, decl)
         ]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "국가공무원법", "{decl}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "국가공무원법",
+            "{decl}"
+        );
     }
     // 미닫힘 약칭 꼴도 같다.
     for text in [
@@ -1216,12 +1429,17 @@ fn issue125_blk1_direct_purpose_attachment_and_nb1_nb2_residuals_regression() {
         "이 영은 「국가공무원법」(이하 \"모법\"이라 한다 에서 위임된 사항을 규정한다.",
     ] {
         let law = mk(json!([art(1000, text)]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{text}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{text}"
+        );
     }
     // INV-10 양성 대조: `이 조에서` 한정 약칭은 종전대로 전체 약칭이 아니다.
-    let scoped = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다.")
-    ]));
+    let scoped = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」(이하 이 조에서 \"법\"이라 한다)에서 위임된 사항을 규정한다."
+    )]));
     assert_eq!(law_ctx(&scoped, None, None).unwrap().fam, "시험보수규정");
 }
 
@@ -1236,10 +1454,13 @@ fn issue125_gemini_nb1_sang_boundary_and_nb2_long_law_alias_contrast() {
         json!({"id": "REG125_NB", "name": "시험보수규정", "kind": "대통령령", "org": "",
                "articles": arts})
     };
-    let art = |code: i64, text: &str| {
-        json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []})
+    let art = |code: i64, text: &str| json!({"code": code, "title": "", "text": text, "deleted": false, "paras": []});
+    let later = || {
+        art(
+            5000,
+            "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.",
+        )
     };
-    let later = || art(5000, "「지방공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.");
 
     // [NB-1 음성 대조] `상`으로 시작하는 후행·복합 명사(`상실`·`상충`·`상한`·`상의무`)는
     // 목적 전용 인용이 아니므로 제1조 위임·약칭 후보를 가리지 않는다.
@@ -1261,17 +1482,29 @@ fn issue125_gemini_nb1_sang_boundary_and_nb2_long_law_alias_contrast() {
 
     // [NB-1 양성 대조] 붙여쓴 접미사 `-상`(`취지상`·`목적상`·`취지상의`·`목적상으로는`)은
     // 종전대로 목적 전용 인용으로 제외된다.
-    for tail in ["의 취지상", "의 목적상", "의 취지상의 한계 내에서", "의 목적상으로는"] {
+    for tail in [
+        "의 취지상",
+        "의 목적상",
+        "의 취지상의 한계 내에서",
+        "의 목적상으로는",
+    ] {
         let with_deleg = format!(
             "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 「국가공무원법」에서 위임된 사항을 규정한다."
         );
         let law = mk(json!([art(1000, &with_deleg), later()]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{with_deleg}");
-        let only_purpose = format!(
-            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다."
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{with_deleg}"
         );
+        let only_purpose =
+            format!("이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다.");
         let sole = mk(json!([art(1000, &only_purpose)]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "시험보수규정",
+            "{only_purpose}"
+        );
     }
 
     // [NB-2 양성 대조] 법령 접미사로 끝나는 4음절 이상 축약 약칭(닫힘·미닫힘·이중괄호·따옴표 공백)은
@@ -1292,13 +1525,23 @@ fn issue125_gemini_nb1_sang_boundary_and_nb2_long_law_alias_contrast() {
             art(2000, decl),
             later()
         ]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{decl}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{decl}"
+        );
     }
     let unclosed_long = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 \"공무원법\"이라 한다 에서 위임된 사항을 규정한다."),
+        art(
+            1000,
+            "이 영은 「국가공무원법」(이하 \"공무원법\"이라 한다 에서 위임된 사항을 규정한다."
+        ),
         later()
     ]));
-    assert_eq!(law_ctx(&unclosed_long, None, None).unwrap().fam, "국가공무원법");
+    assert_eq!(
+        law_ctx(&unclosed_long, None, None).unwrap().fam,
+        "국가공무원법"
+    );
 
     // [NB-2 음성 대조] 비법령 4음절 이상 약칭(`"징계혐의자"` P4b·`"관계행정기관"`·
     // `"산정방법"`·`"시정명령"`·`"기준연령"`)과 `이 조에서` 한정 4음절 약칭은 모법 약칭으로 수집하지 않는다.
@@ -1313,20 +1556,33 @@ fn issue125_gemini_nb1_sang_boundary_and_nb2_long_law_alias_contrast() {
             art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
             art(2000, non_law_decl)
         ]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{non_law_decl}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "시험보수규정",
+            "{non_law_decl}"
+        );
         let paired = mk(json!([
             art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
             art(2000, non_law_decl),
-            art(5000, "「국가공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+            art(
+                5000,
+                "「국가공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+            )
         ]));
-        assert_eq!(law_ctx(&paired, None, None).unwrap().fam, "국가공무원법", "{non_law_decl}");
+        assert_eq!(
+            law_ctx(&paired, None, None).unwrap().fam,
+            "국가공무원법",
+            "{non_law_decl}"
+        );
     }
     let scoped_long = mk(json!([
         art(1000, "이 영은 「국가공무원법」(이하 이 조에서 \"공무원법\"이라 한다)에서 위임된 사항을 규정한다.")
     ]));
-    assert_eq!(law_ctx(&scoped_long, None, None).unwrap().fam, "시험보수규정");
+    assert_eq!(
+        law_ctx(&scoped_long, None, None).unwrap().fam,
+        "시험보수규정"
+    );
 }
-
 
 #[test]
 fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
@@ -1338,7 +1594,8 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
             "articles": articles,
         })
     };
-    let art = |code: i64, text: &str| json!({"code": code, "deleted": false, "text": text, "paras": []});
+    let art =
+        |code: i64, text: &str| json!({"code": code, "deleted": false, "text": text, "paras": []});
     let later = || art(3000, "제3조 보수는 법 제6조에 따라 지급한다.");
 
     // [NB-A 양성 대조] 따옴표 없는 3~4음절 이상 법령 접미사 약칭(`(이하 공무원법이라 한다)` 등) 수집.
@@ -1362,7 +1619,11 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
             art(2000, decl),
             later()
         ]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{decl}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{decl}"
+        );
     }
 
     // [NB-A 음성 대조] 따옴표 없는 비법령 4음절 이상 약칭·무받침 `이` 어미 명사(`입법추이`)·
@@ -1380,18 +1641,33 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
             art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
             art(2000, non_law_decl)
         ]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{non_law_decl}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "시험보수규정",
+            "{non_law_decl}"
+        );
         let paired = mk(json!([
             art(1000, "이 영은 보수에 관한 사항을 규정함을 목적으로 한다."),
             art(2000, non_law_decl),
-            art(5000, "「국가공무원법」(이하 공무원법이라 한다) 제5조를 준용한다.")
+            art(
+                5000,
+                "「국가공무원법」(이하 공무원법이라 한다) 제5조를 준용한다."
+            )
         ]));
-        assert_eq!(law_ctx(&paired, None, None).unwrap().fam, "국가공무원법", "{non_law_decl}");
+        assert_eq!(
+            law_ctx(&paired, None, None).unwrap().fam,
+            "국가공무원법",
+            "{non_law_decl}"
+        );
     }
-    let scoped_unquoted = mk(json!([
-        art(1000, "이 영은 「국가공무원법」(이하 이 조에서 공무원법이라 한다)에서 위임된 사항을 규정한다.")
-    ]));
-    assert_eq!(law_ctx(&scoped_unquoted, None, None).unwrap().fam, "시험보수규정");
+    let scoped_unquoted = mk(json!([art(
+        1000,
+        "이 영은 「국가공무원법」(이하 이 조에서 공무원법이라 한다)에서 위임된 사항을 규정한다."
+    )]));
+    assert_eq!(
+        law_ctx(&scoped_unquoted, None, None).unwrap().fam,
+        "시험보수규정"
+    );
 
     // [NB-B 양성 대조] 띄어 쓴 목적·취지 조사(`의 목적 을 달성…`·`의 취지 에 따라…`)는 목적 전용 인용으로 제외한다.
     // #153 nb-1 시험 공백 보강: 목록에 이미 있던 나머지 5항목(`에는`·`에서`·`에만`·`와는`·`와도`).
@@ -1425,12 +1701,19 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
             "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 「국가공무원법」에서 위임된 사항을 규정한다."
         );
         let law = mk(json!([art(1000, &with_deleg), later()]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{with_deleg}");
-        let only_purpose = format!(
-            "이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다."
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{with_deleg}"
         );
+        let only_purpose =
+            format!("이 영은 「지방공무원법」(이하 \"법\"이라 한다){tail} 필요한 사항을 규정한다.");
         let sole = mk(json!([art(1000, &only_purpose)]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "시험보수규정",
+            "{only_purpose}"
+        );
     }
 
     // [NB-B & #171 BLK-1 양성 대조] 붙여 쓴 단일·괄호·구두점 경계 목적·취지 조사(`을`·`를`·`에`·`와`)는
@@ -1447,12 +1730,20 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
             "이 영은 「지방공무원법」(이하 \"법\"이라 한다){attached_purpose_tail} 「국가공무원법」에서 위임된 사항을 규정한다."
         );
         let law = mk(json!([art(1000, &with_deleg), later()]));
-        assert_eq!(law_ctx(&law, None, None).unwrap().fam, "국가공무원법", "{with_deleg}");
+        assert_eq!(
+            law_ctx(&law, None, None).unwrap().fam,
+            "국가공무원법",
+            "{with_deleg}"
+        );
         let only_purpose = format!(
             "이 영은 「지방공무원법」(이하 \"법\"이라 한다){attached_purpose_tail} 필요한 사항을 규정한다."
         );
         let sole = mk(json!([art(1000, &only_purpose)]));
-        assert_eq!(law_ctx(&sole, None, None).unwrap().fam, "시험보수규정", "{only_purpose}");
+        assert_eq!(
+            law_ctx(&sole, None, None).unwrap().fam,
+            "시험보수규정",
+            "{only_purpose}"
+        );
     }
 
     // [NB-B & #171 BLK-1 음성 대조] 띄어 쓴 `-상`(`의 목적 상`)과 띄어 쓰거나 붙여 쓴
@@ -1483,7 +1774,10 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
 
         let paired_later = mk(json!([
             art(1000, &sole_txt),
-            art(5000, "「국가공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다.")
+            art(
+                5000,
+                "「국가공무원법」(이하 \"법\"이라 한다) 제5조를 준용한다."
+            )
         ]));
         assert_eq!(
             law_ctx(&paired_later, None, None).unwrap().fam,
@@ -1492,6 +1786,10 @@ fn issue_22_unquoted_long_alias_and_spaced_purpose_particle_contrasts() {
         );
 
         let sole_law = mk(json!([art(1000, &sole_txt), later()]));
-        assert_eq!(law_ctx(&sole_law, None, None).unwrap().fam, "지방공무원법", "{sole_txt}");
+        assert_eq!(
+            law_ctx(&sole_law, None, None).unwrap().fam,
+            "지방공무원법",
+            "{sole_txt}"
+        );
     }
 }

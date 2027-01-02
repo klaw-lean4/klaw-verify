@@ -37,7 +37,9 @@ fn deep_nesting_chain_is_rejected_without_stack_overflow() {
 fn normal_memo_roundtrip_still_works() {
     // 메모 0 에 문자열 "a" 를 넣고 같은 참조를 셋으로 묶어 루트 튜플 하나만 남긴다.
     // (#22 부터 종료 표지 앞 스택에 여분 값이 남은 피클은 거부하므로 루트 하나만 남기는 꼴을 쓴다.)
-    let payload = vec![0x80, 4, b'(', 0x8c, 1, b'a', b'q', 0, b'h', 0, b'h', 0, b't', b'.'];
+    let payload = vec![
+        0x80, 4, b'(', 0x8c, 1, b'a', b'q', 0, b'h', 0, b'h', 0, b't', b'.',
+    ];
     let v = klaw_rec::recpkl::loads(&payload).unwrap();
     assert_eq!(
         v,
@@ -48,8 +50,12 @@ fn normal_memo_roundtrip_still_works() {
         ])
     );
     // 스택에 여분 값이 남는 옛 꼴은 오류다
-    let leftover = vec![0x80, 4, b']', b'q', 0, b']', b'(', b'h', 0, b'h', 0, b'e', b'.'];
-    assert!(klaw_rec::recpkl::loads(&leftover).unwrap_err().contains("여분"));
+    let leftover = vec![
+        0x80, 4, b']', b'q', 0, b']', b'(', b'h', 0, b'h', 0, b'e', b'.',
+    ];
+    assert!(klaw_rec::recpkl::loads(&leftover)
+        .unwrap_err()
+        .contains("여분"));
 }
 
 /// defin_qty 는 줄바꿈으로 끝날 때도 선형으로 판정한다(예전에는 4000자에서 3초대).
@@ -57,12 +63,18 @@ fn normal_memo_roundtrip_still_works() {
 fn defin_qty_with_trailing_newline_is_fast_and_same() {
     assert!(klaw_rec::text::is_defin_qty("기간은 30일 이내로 한다"));
     assert!(klaw_rec::text::is_defin_qty("기간은 30일 이내로 한다\n"));
-    assert!(klaw_rec::text::is_defin_qty("다른 줄\n기간은 30일 이내로 한다\n"));
+    assert!(klaw_rec::text::is_defin_qty(
+        "다른 줄\n기간은 30일 이내로 한다\n"
+    ));
     assert!(!klaw_rec::text::is_defin_qty("기간은 30일 이내로 한다\n\n"));
     let deep = format!("기준은 {}\n", "1".repeat(4000));
     let t = Instant::now();
     assert!(!klaw_rec::text::is_defin_qty(&deep));
-    assert!(t.elapsed() < Duration::from_secs(1), "defin_qty too slow: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "defin_qty too slow: {:?}",
+        t.elapsed()
+    );
 }
 
 /// `klaw-rec` 의 정규식 역추적 상한이 유한해 병적 식이 끝나지 않고 오류로 멈춘다.
@@ -81,12 +93,20 @@ fn pyre_has_finite_backtrack_limit() {
 /// 중첩 괄호가 깊어도 mask_nonbounds 가 선형으로 돈다.
 #[test]
 fn deeply_nested_parentheses_are_masked_linearly() {
-    let deep = format!("{}가{} 10일 이내로 한다", "(".repeat(40_000), ")".repeat(40_000));
+    let deep = format!(
+        "{}가{} 10일 이내로 한다",
+        "(".repeat(40_000),
+        ")".repeat(40_000)
+    );
     let t = Instant::now();
     let (qs, _) = klaw_rec::qty::quantities_ex(&deep).unwrap();
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].0, "day");
-    assert!(t.elapsed() < Duration::from_secs(2), "mask_nonbounds too slow: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "mask_nonbounds too slow: {:?}",
+        t.elapsed()
+    );
 }
 
 /// 자기 자신을 담은 목록(순환 참조)은 고리를 빈 컨테이너로 끊어 읽히고,

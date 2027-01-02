@@ -15,7 +15,10 @@ pub struct Counter {
 
 impl Counter {
     pub fn add(&mut self, k: &Value, n: i64) {
-        self.m.entry(k.to_string()).or_insert_with(|| (k.clone(), 0)).1 += n;
+        self.m
+            .entry(k.to_string())
+            .or_insert_with(|| (k.clone(), 0))
+            .1 += n;
     }
     pub fn incr(&mut self, k: &str) {
         self.add(&Value::String(k.into()), 1);
@@ -26,11 +29,15 @@ impl Counter {
         // 전부 검증한 뒤에 반영한다: 중간 오류에서 앞부분만 더해지면 재시도가 이중 집계가 된다 (#760 리뷰)
         let mut checked: Vec<(&Value, i64)> = vec![];
         for p in pairs.as_array().ok_or("counter is not a list")? {
-            let a = p.as_array().ok_or_else(|| format!("counter 쌍이 목록이 아닙니다: {p}"))?;
+            let a = p
+                .as_array()
+                .ok_or_else(|| format!("counter 쌍이 목록이 아닙니다: {p}"))?;
             if a.len() != 2 {
                 return Err(format!("counter 쌍은 원소 2개여야 합니다: {p}"));
             }
-            let n = a[1].as_i64().ok_or_else(|| format!("counter 수가 정수가 아닙니다: {p}"))?;
+            let n = a[1]
+                .as_i64()
+                .ok_or_else(|| format!("counter 수가 정수가 아닙니다: {p}"))?;
             if n < 0 {
                 return Err(format!("counter 수가 음수입니다: {p}"));
             }
@@ -70,8 +77,22 @@ const CKEYS: [&str; 8] = ["unit", "level", "mod", "rule", "fail", "tail", "at", 
 /// `expired_counts`)로 세므로 absorb 가 더하지 않지만, 모양 검증과 별도
 /// 채널과의 대조(`check_st_expired`)는 한다.
 const ST_KEYS: [&str; 16] = [
-    "unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "ambiguous", "trunc",
-    "unused_defs", "use_before_def", "qty_drop", "local_reserve", "expired", "examples",
+    "unit",
+    "level",
+    "mod",
+    "rule",
+    "fail",
+    "tail",
+    "at",
+    "tags",
+    "ambiguous",
+    "trunc",
+    "unused_defs",
+    "use_before_def",
+    "qty_drop",
+    "local_reserve",
+    "expired",
+    "examples",
 ];
 
 /// `st.expired`·`WorkOut.expired`·segpack `expired_counts` 의 공통 순서.
@@ -81,23 +102,35 @@ pub const EXP_KEYS: [&str; 5] = ["norm", "qty", "def", "deadline", "typing"];
 /// 칸이 없으면 `None`(옛 모양 st: 별도 채널 값만으로 센다). 모양이 깨졌거나
 /// 모르는 이름·중복 이름·음수면 오류다.
 pub fn st_expired_counts(st: &Value) -> R<Option<[i64; 5]>> {
-    let Some(v) = st.get("expired") else { return Ok(None) };
-    let pairs = v.as_array().ok_or_else(|| format!("st.expired 는 목록이어야 합니다: {v}"))?;
+    let Some(v) = st.get("expired") else {
+        return Ok(None);
+    };
+    let pairs = v
+        .as_array()
+        .ok_or_else(|| format!("st.expired 는 목록이어야 합니다: {v}"))?;
     let mut out = [0i64; 5];
     let mut seen = [false; 5];
     for p in pairs {
-        let a = p.as_array().ok_or_else(|| format!("st.expired 쌍이 목록이 아닙니다: {p}"))?;
+        let a = p
+            .as_array()
+            .ok_or_else(|| format!("st.expired 쌍이 목록이 아닙니다: {p}"))?;
         if a.len() != 2 {
             return Err(format!("st.expired 쌍은 원소 2개여야 합니다: {p}"));
         }
-        let name = a[0].as_str().ok_or_else(|| format!("st.expired 이름이 문자열이 아닙니다: {p}"))?;
-        let i = EXP_KEYS.iter().position(|k| *k == name)
+        let name = a[0]
+            .as_str()
+            .ok_or_else(|| format!("st.expired 이름이 문자열이 아닙니다: {p}"))?;
+        let i = EXP_KEYS
+            .iter()
+            .position(|k| *k == name)
             .ok_or_else(|| format!("st.expired 에 모르는 이름이 있습니다: {name}"))?;
         if seen[i] {
             return Err(format!("st.expired 이름이 중복됩니다: {name}"));
         }
         seen[i] = true;
-        let n = a[1].as_i64().ok_or_else(|| format!("st.expired.{name} 는 정수여야 합니다: {p}"))?;
+        let n = a[1]
+            .as_i64()
+            .ok_or_else(|| format!("st.expired.{name} 는 정수여야 합니다: {p}"))?;
         if n < 0 {
             return Err(format!("st.expired.{name} 는 음수일 수 없습니다: {p}"));
         }
@@ -153,10 +186,15 @@ impl Total {
     }
 
     fn absorb_inner(&mut self, st: &Value) -> R<()> {
-        let obj = st.as_object().ok_or_else(|| format!("st 는 객체여야 합니다: {st}"))?;
+        let obj = st
+            .as_object()
+            .ok_or_else(|| format!("st 는 객체여야 합니다: {st}"))?;
         // 모르는 칸을 침묵으로 버리면 새 지표가 coverage 에서 조용히 사라진다 (#19).
-        let mut unknown: Vec<&str> = obj.keys().map(String::as_str)
-            .filter(|k| !ST_KEYS.contains(k)).collect();
+        let mut unknown: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !ST_KEYS.contains(k))
+            .collect();
         if !unknown.is_empty() {
             unknown.sort_unstable();
             return Err(format!("st 에 모르는 칸이 있습니다: {}", unknown.join(",")));
@@ -173,7 +211,9 @@ impl Total {
             match st.get(k) {
                 None => Err(format!("st 에 {k} 칸이 없습니다")),
                 Some(v) => {
-                    let n = v.as_i64().ok_or_else(|| format!("st.{k} 는 정수여야 합니다: {v}"))?;
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| format!("st.{k} 는 정수여야 합니다: {v}"))?;
                     if n < 0 {
                         return Err(format!("st.{k} 는 음수일 수 없습니다: {v}"));
                     }
@@ -190,7 +230,9 @@ impl Total {
             None => return Err("st 에 local_reserve 칸이 없습니다".into()),
             Some(Value::Object(lr)) => {
                 for (k, v) in lr {
-                    let n = v.as_i64().ok_or_else(|| format!("st.local_reserve.{k} 는 정수여야 합니다: {v}"))?;
+                    let n = v
+                        .as_i64()
+                        .ok_or_else(|| format!("st.local_reserve.{k} 는 정수여야 합니다: {v}"))?;
                     if n < 0 {
                         return Err(format!("st.local_reserve.{k} 는 음수일 수 없습니다: {v}"));
                     }
@@ -203,7 +245,9 @@ impl Total {
             None => return Err("st 에 examples 칸이 없습니다".into()),
             Some(Value::Object(ex)) => {
                 for (k, v) in ex {
-                    let a = v.as_array().ok_or_else(|| format!("st.examples.{k} 는 목록이어야 합니다: {v}"))?;
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| format!("st.examples.{k} 는 목록이어야 합니다: {v}"))?;
                     let e = self.examples.entry(k.clone()).or_default();
                     // 상한은 확장한 뒤에 적용한다(39건에 100건이 붙어 139건이 되던 문제, #760)
                     e.extend(a.iter().cloned());
@@ -233,14 +277,20 @@ fn ok_fail_map(it: Vec<(String, i64, i64)>) -> Value {
     }
     let mut o = Map::new();
     for (k, (ok, fail)) in m {
-        let rate = if ok + fail != 0 { round4(ok as f64 / (ok + fail) as f64) } else { json!(0) };
+        let rate = if ok + fail != 0 {
+            round4(ok as f64 / (ok + fail) as f64)
+        } else {
+            json!(0)
+        };
         o.insert(k, json!({"ok": ok, "fail": fail, "rate": rate}));
     }
     Value::Object(o)
 }
 
 fn split_key<'a>(kind: &str, k: &'a Value) -> R<(&'a Value, bool)> {
-    let a = k.as_array().ok_or_else(|| format!("{kind} key is not a pair"))?;
+    let a = k
+        .as_array()
+        .ok_or_else(|| format!("{kind} key is not a pair"))?;
     // 여분 원소를 무시하면 모양이 깨진 unit/level 키가 정상 집계로 접힌다 (#19).
     if a.len() != 2 {
         return Err(format!("{kind} key is not a pair: {k}"));
@@ -273,11 +323,21 @@ fn mc_dict(c: &Counter) -> Value {
 }
 
 fn mc_list(c: &Counter, n: usize) -> Value {
-    Value::Array(c.most_common(Some(n)).into_iter().map(|(k, n)| json!([k, n])).collect())
+    Value::Array(
+        c.most_common(Some(n))
+            .into_iter()
+            .map(|(k, n)| json!([k, n]))
+            .collect(),
+    )
 }
 
 /// `coverage(total, errors)`. `errors` 는 법령 순서의 (id, 메시지).
-pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_layer: bool) -> R<Value> {
+pub fn coverage(
+    t: &Total,
+    errors: &IndexMap<String, String>,
+    version: &str,
+    np_layer: bool,
+) -> R<Value> {
     let mut unit = vec![];
     for (k, n) in t.ci("unit").m.values() {
         let (u, ok) = split_key("unit", k)?;
@@ -304,7 +364,14 @@ pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_
     o.insert("parsed".into(), json!(ok));
     // 단위가 0이면 비율을 정의할 수 없다: 0 으로 적으면 '측정했는데 0' 과 구별되지 않는다 (#760)
     let defined = tot != 0;
-    o.insert("coverage".into(), if defined { round4(ok as f64 / tot as f64) } else { Value::Null });
+    o.insert(
+        "coverage".into(),
+        if defined {
+            round4(ok as f64 / tot as f64)
+        } else {
+            Value::Null
+        },
+    );
     o.insert("coverage_defined".into(), json!(defined));
     o.insert("by_unit".into(), unit);
     o.insert("by_level".into(), level);
@@ -315,8 +382,24 @@ pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_
     o.insert("unused_definitions".into(), json!(t.unused_defs));
     o.insert("use_before_definition".into(), json!(t.use_before_def));
     o.insert("qty_intervals_dropped".into(), json!(t.qty_drop));
-    o.insert("local_reserve".into(), Value::Object(t.local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
-    o.insert("expired_records".into(), Value::Object(t.expired.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
+    o.insert(
+        "local_reserve".into(),
+        Value::Object(
+            t.local_reserve
+                .iter()
+                .map(|(k, &v)| (k.clone(), json!(v)))
+                .collect(),
+        ),
+    );
+    o.insert(
+        "expired_records".into(),
+        Value::Object(
+            t.expired
+                .iter()
+                .map(|(k, &v)| (k.clone(), json!(v)))
+                .collect(),
+        ),
+    );
     o.insert("np_layer".into(), json!(np_layer));
     o.insert("fail_reason".into(), mc_dict(t.ci("fail")));
     o.insert(
@@ -324,8 +407,19 @@ pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_
         json!({"unknown_predicate_tails": mc_list(t.ci("tail"), 60), "grammar_stuck_words": mc_list(t.ci("at"), 60),
                "grammar_stuck_tags": mc_list(t.ci("tags"), 30)}),
     );
-    o.insert("law_errors".into(), Value::Object(errors.iter().map(|(k, v)| (k.clone(), json!(v))).collect()));
-    o.insert("examples".into(), Value::Object(t.examples.iter().map(|(k, v)| (k.clone(), Value::Array(v.clone()))).collect()));
+    o.insert(
+        "law_errors".into(),
+        Value::Object(errors.iter().map(|(k, v)| (k.clone(), json!(v))).collect()),
+    );
+    o.insert(
+        "examples".into(),
+        Value::Object(
+            t.examples
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::Array(v.clone())))
+                .collect(),
+        ),
+    );
     Ok(Value::Object(o))
 }
 
@@ -337,10 +431,22 @@ mod tests {
     #[test]
     fn issue_760_counter_pair_shape_and_negative_counts_rejected() {
         let mut c = Counter::default();
-        assert!(c.update(&json!([["a", 1, 9]])).is_err(), "원소 3개짜리 쌍은 오류여야 함");
-        assert!(c.update(&json!([["a", -3]])).is_err(), "음수 개수는 오류여야 함");
-        assert!(c.update(&json!([["a"]] )).is_err(), "원소 1개짜리 쌍은 오류여야 함");
-        assert!(c.update(&json!([["a", "1"]])).is_err(), "정수가 아닌 개수는 오류여야 함");
+        assert!(
+            c.update(&json!([["a", 1, 9]])).is_err(),
+            "원소 3개짜리 쌍은 오류여야 함"
+        );
+        assert!(
+            c.update(&json!([["a", -3]])).is_err(),
+            "음수 개수는 오류여야 함"
+        );
+        assert!(
+            c.update(&json!([["a"]])).is_err(),
+            "원소 1개짜리 쌍은 오류여야 함"
+        );
+        assert!(
+            c.update(&json!([["a", "1"]])).is_err(),
+            "정수가 아닌 개수는 오류여야 함"
+        );
         assert!(c.update(&json!([["a", 2]])).is_ok());
     }
 
@@ -359,13 +465,22 @@ mod tests {
         assert!(t.absorb(&bad).is_err(), "정수 아닌 집계값은 오류여야 함");
         let mut bad2 = base.clone();
         bad2["local_reserve"] = json!([["thing", 1]]);
-        assert!(t.absorb(&bad2).is_err(), "객체 아닌 local_reserve 는 오류여야 함");
+        assert!(
+            t.absorb(&bad2).is_err(),
+            "객체 아닌 local_reserve 는 오류여야 함"
+        );
         let mut bad3 = base.clone();
         bad3["examples"] = json!("x");
-        assert!(t.absorb(&bad3).is_err(), "객체 아닌 examples 는 오류여야 함");
+        assert!(
+            t.absorb(&bad3).is_err(),
+            "객체 아닌 examples 는 오류여야 함"
+        );
         let mut bad4 = base.clone();
         bad4["examples"] = json!({"k": "x"});
-        assert!(t.absorb(&bad4).is_err(), "목록 아닌 examples 값은 오류여야 함");
+        assert!(
+            t.absorb(&bad4).is_err(),
+            "목록 아닌 examples 값은 오류여야 함"
+        );
     }
 
     /// #760: examples 상한 검사가 확장 전이라 39건에 100건이 붙어 139건이 될 수 있었다.
@@ -382,7 +497,11 @@ mod tests {
         small["examples"] = json!({"k": (0..39).map(|i| json!(i)).collect::<Vec<_>>()});
         t.absorb(&small).unwrap();
         t.absorb(&st).unwrap();
-        assert_eq!(t.examples.get("k").map(|v| v.len()), Some(40), "examples 는 열쇠마다 40건을 넘지 않아야 함");
+        assert_eq!(
+            t.examples.get("k").map(|v| v.len()),
+            Some(40),
+            "examples 는 열쇠마다 40건을 넘지 않아야 함"
+        );
     }
 
     /// #760: mc_dict 의 열쇠 문자열화가 `1`/`"1"` 을 같은 열쇠로 만들어 앞 개수가 덮어써졌다.
@@ -394,7 +513,11 @@ mod tests {
         let v = mc_dict(&c);
         let o = v.as_object().unwrap();
         assert_eq!(o.len(), 1);
-        assert_eq!(o.get("1"), Some(&json!(7)), "충돌한 열쇠는 덮어쓰지 말고 합산해야 함: {v}");
+        assert_eq!(
+            o.get("1"),
+            Some(&json!(7)),
+            "충돌한 열쇠는 덮어쓰지 말고 합산해야 함: {v}"
+        );
     }
 
     /// #760: 단위 합계가 0이면 coverage 가 0으로 나가 측정 없음과 구분되지 않았다.
@@ -402,15 +525,18 @@ mod tests {
     fn issue_760_coverage_of_zero_units_is_undefined() {
         let t = Total::default();
         let c = coverage(&t, &IndexMap::new(), "v", false).unwrap();
-        assert_eq!(c["coverage"], Value::Null, "단위가 0이면 coverage 는 null 이어야 함: {c}");
+        assert_eq!(
+            c["coverage"],
+            Value::Null,
+            "단위가 0이면 coverage 는 null 이어야 함: {c}"
+        );
         assert_eq!(c["coverage_defined"], json!(false));
         let mut t2 = Total::default();
-        t2.c[0].update(&json!([[ ["article", "ok"], 2]])).unwrap();
+        t2.c[0].update(&json!([[["article", "ok"], 2]])).unwrap();
         let c2 = coverage(&t2, &IndexMap::new(), "v", false).unwrap();
         assert_eq!(c2["coverage_defined"], json!(true));
         assert_eq!(c2["coverage"], json!(1.0));
     }
-
 
     /// #760 리뷰: update·absorb 가 오류 전까지의 부분값을 반영하고 음수 집계를 허용했다.
     #[test]
@@ -430,10 +556,17 @@ mod tests {
         bad["ambiguous"] = json!(-5);
         assert!(t.absorb(&bad).is_err(), "음수 집계는 오류여야 함");
         assert_eq!(t.ambiguous, 1, "오류 시 부분 반영되면 안 됨");
-        assert_eq!(t.c[0].m.values().next().map(|(_, n)| *n), Some(3), "오류 시 counter 가 이중 집계되면 안 됨");
+        assert_eq!(
+            t.c[0].m.values().next().map(|(_, n)| *n),
+            Some(3),
+            "오류 시 counter 가 이중 집계되면 안 됨"
+        );
         let mut bad2 = base.clone();
         bad2["local_reserve"] = json!({"x": -1});
-        assert!(t.absorb(&bad2).is_err(), "음수 local_reserve 는 오류여야 함");
+        assert!(
+            t.absorb(&bad2).is_err(),
+            "음수 local_reserve 는 오류여야 함"
+        );
         assert_eq!(t.local_reserve.get("x"), Some(&2));
     }
 
@@ -448,7 +581,15 @@ mod tests {
         });
         assert!(t.absorb(&base).is_ok());
         assert_eq!(t.qty_drop, 2);
-        for key in ["ambiguous", "trunc", "unused_defs", "use_before_def", "qty_drop", "local_reserve", "examples"] {
+        for key in [
+            "ambiguous",
+            "trunc",
+            "unused_defs",
+            "use_before_def",
+            "qty_drop",
+            "local_reserve",
+            "examples",
+        ] {
             let mut bad = base.clone();
             bad.as_object_mut().unwrap().remove(key);
             assert!(t.absorb(&bad).is_err(), "{key} 가 없는 st 는 오류여야 함");
@@ -461,21 +602,39 @@ mod tests {
     fn issue_19_split_key_rejects_extra_elements() {
         // Positive: 원소 2개짜리 unit/level 키는 정상 집계된다.
         let mut t = Total::default();
-        t.c[0].update(&json!([[["article", "ok"], 2], [["article", "fail"], 1]])).unwrap();
+        t.c[0]
+            .update(&json!([[["article", "ok"], 2], [["article", "fail"], 1]]))
+            .unwrap();
         t.c[1].update(&json!([[["law", "ok"], 3]])).unwrap();
         let c = coverage(&t, &IndexMap::new(), "v", false).unwrap();
-        assert_eq!(c["by_unit"]["article"], json!({"ok": 2, "fail": 1, "rate": 0.6667}));
-        assert_eq!(c["by_level"]["law"], json!({"ok": 3, "fail": 0, "rate": 1.0}));
+        assert_eq!(
+            c["by_unit"]["article"],
+            json!({"ok": 2, "fail": 1, "rate": 0.6667})
+        );
+        assert_eq!(
+            c["by_level"]["law"],
+            json!({"ok": 3, "fail": 0, "rate": 1.0})
+        );
         // Negative: 여분 원소가 붙은 unit 키는 오류여야 한다. 문구에는 키 종류와 키 echo(`: {k}`)가 들어간다.
         let mut bad_unit = Total::default();
-        bad_unit.c[0].update(&json!([[["article", "ok", "extra"], 2]])).unwrap();
+        bad_unit.c[0]
+            .update(&json!([[["article", "ok", "extra"], 2]]))
+            .unwrap();
         let e = coverage(&bad_unit, &IndexMap::new(), "v", false).unwrap_err();
-        assert_eq!(e, "unit key is not a pair: [\"article\",\"ok\",\"extra\"]", "unit 키 오류 문구와 키 echo 여야 함: {e}");
+        assert_eq!(
+            e, "unit key is not a pair: [\"article\",\"ok\",\"extra\"]",
+            "unit 키 오류 문구와 키 echo 여야 함: {e}"
+        );
         // Negative: 여분 원소가 붙은 level 키도 오류여야 한다. 문구에는 키 종류와 키 echo(`: {k}`)가 들어간다.
         let mut bad_level = Total::default();
-        bad_level.c[1].update(&json!([[["law", "fail", 0], 1]])).unwrap();
+        bad_level.c[1]
+            .update(&json!([[["law", "fail", 0], 1]]))
+            .unwrap();
         let e = coverage(&bad_level, &IndexMap::new(), "v", false).unwrap_err();
-        assert_eq!(e, "level key is not a pair: [\"law\",\"fail\",0]", "level 키 오류 문구와 키 echo 여야 함: {e}");
+        assert_eq!(
+            e, "level key is not a pair: [\"law\",\"fail\",0]",
+            "level 키 오류 문구와 키 echo 여야 함: {e}"
+        );
     }
 
     /// #19: split_key 는 원소 0·1개 키, 배열이 아닌 unit/level 키, 잘못된 ok/fail 태그를
@@ -508,7 +667,9 @@ mod tests {
         assert_eq!(e, "level key is not a pair");
         // Negative: unit 키의 잘못된 ok/fail 태그 오류 문구는 unit 을 밝혀야 한다.
         let mut bad_unit_tag = Total::default();
-        bad_unit_tag.c[0].update(&json!([[["article", "OK"], 1]])).unwrap();
+        bad_unit_tag.c[0]
+            .update(&json!([[["article", "OK"], 1]]))
+            .unwrap();
         let e = coverage(&bad_unit_tag, &IndexMap::new(), "v", false).unwrap_err();
         assert_eq!(e, "unit key: ok/fail");
         // Negative: level 키의 잘못된 ok/fail 태그 오류 문구도 level 을 밝혀야 한다.
@@ -532,14 +693,20 @@ mod tests {
         let mut bad = base.clone();
         bad["new_metric"] = json!(3);
         let e = t.absorb(&bad).unwrap_err();
-        assert!(e.contains("new_metric"), "오류는 모르는 키를 밝혀야 함: {e}");
+        assert!(
+            e.contains("new_metric"),
+            "오류는 모르는 키를 밝혀야 함: {e}"
+        );
         assert_eq!(t.ambiguous, 1, "오류 시 부분 반영되면 안 됨");
         // 모르는 칸이 여럿이면 정렬해 전부 밝힌다(결정론).
         let mut bad2 = base.clone();
         bad2["zeta"] = json!(1);
         bad2["alpha"] = json!(2);
         let e = t.absorb(&bad2).unwrap_err();
-        assert!(e.contains("alpha,zeta"), "모르는 칸은 정렬해 밝혀야 함: {e}");
+        assert!(
+            e.contains("alpha,zeta"),
+            "모르는 칸은 정렬해 밝혀야 함: {e}"
+        );
         // 객체 아닌 st 는 칸 없음으로 접지 않는다.
         assert!(t.absorb(&json!([1, 2])).is_err(), "목록 st 는 오류여야 함");
         assert!(t.absorb(&Value::Null).is_err(), "null st 는 오류여야 함");
@@ -558,12 +725,22 @@ mod tests {
         });
         // Positive: 모양이 맞으면 통과하고, expired 는 absorb 가 세지 않는다.
         t.absorb(&base).unwrap();
-        assert!(t.expired.is_empty(), "absorb 가 expired 를 더하면 이중 계수: {:?}", t.expired);
+        assert!(
+            t.expired.is_empty(),
+            "absorb 가 expired 를 더하면 이중 계수: {:?}",
+            t.expired
+        );
         assert_eq!(st_expired_counts(&base).unwrap(), Some([2, 0, 0, 0, 1]));
         assert!(check_st_expired(&base, &[2, 0, 0, 0, 1]).is_ok());
         // Negative: 별도 채널과 어긋나면 오류다.
-        assert!(check_st_expired(&base, &[2, 0, 0, 0, 0]).is_err(), "어긋난 만료 집계는 오류여야 함");
-        assert!(check_st_expired(&base, &[-1, 0, 0, 0, 1]).is_err(), "음수 별도 집계는 오류여야 함");
+        assert!(
+            check_st_expired(&base, &[2, 0, 0, 0, 0]).is_err(),
+            "어긋난 만료 집계는 오류여야 함"
+        );
+        assert!(
+            check_st_expired(&base, &[-1, 0, 0, 0, 1]).is_err(),
+            "음수 별도 집계는 오류여야 함"
+        );
         // Negative: 모양 오류는 absorb 에서도 오류다.
         for bad_exp in [
             json!([["bogus", 1]]),
@@ -576,14 +753,20 @@ mod tests {
         ] {
             let mut bad = base.clone();
             bad["expired"] = bad_exp.clone();
-            assert!(t.absorb(&bad).is_err(), "깨진 expired {bad_exp} 는 오류여야 함");
+            assert!(
+                t.absorb(&bad).is_err(),
+                "깨진 expired {bad_exp} 는 오류여야 함"
+            );
         }
         // expired 칸이 없는 옛 모양 st 는 대조를 건너뛴다(별도 채널만으로 센다).
         let mut old = base.clone();
         old.as_object_mut().unwrap().remove("expired");
         assert_eq!(st_expired_counts(&old).unwrap(), None);
         assert!(check_st_expired(&old, &[3, 0, 0, 0, 0]).is_ok());
-        assert!(check_st_expired(&old, &[-3, 0, 0, 0, 0]).is_err(), "옛 모양이어도 음수 별도 집계는 오류여야 함");
+        assert!(
+            check_st_expired(&old, &[-3, 0, 0, 0, 0]).is_err(),
+            "옛 모양이어도 음수 별도 집계는 오류여야 함"
+        );
     }
 
     #[test]

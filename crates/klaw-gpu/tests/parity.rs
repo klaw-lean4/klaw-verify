@@ -8,13 +8,13 @@
 
 use klaw_gpu::{
     decode_earley_job_payload, earley_parse_batch, earley_parse_wire_req,
-    earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256,
-    lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
-    EarleyJobPayload, EarleyPayloadError,
+    earley_parse_wire_req_with_backends, global_gpu_context, grammar_sha256, lattice_to_pos_masks,
+    release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyJobPayload,
+    EarleyPayloadError,
 };
 use ksem_earley::{extract_dag, recognize_with};
 use ksem_front::grammar::{compute_tags, TABLES};
-use ksem_front::lexer::{clean, clauses, lex_pred, lex_refs, sentences};
+use ksem_front::lexer::{clauses, clean, lex_pred, lex_refs, sentences};
 use ksem_front::py::split_ws;
 
 fn sentence_to_tag_lattices(raw: &str) -> Vec<(Vec<Vec<usize>>, &'static str)> {
@@ -150,7 +150,9 @@ fn wire_keb1_ker1_roundtrip_and_tamper_detection() {
     let sample = collect_corpus_lattices();
     let b16_sents: Vec<Vec<u64>> = sample
         .iter()
-        .filter(|(lat, sid)| *sid == s_sym as usize && BucketLen::for_len(lat.len()) == Some(BucketLen::B16))
+        .filter(|(lat, sid)| {
+            *sid == s_sym as usize && BucketLen::for_len(lat.len()) == Some(BucketLen::B16)
+        })
         .take(32)
         .map(|(lat, _)| lattice_to_pos_masks(lat))
         .collect();
@@ -191,7 +193,9 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
     let sample = collect_corpus_lattices();
     let sents: Vec<(Vec<Vec<usize>>, Vec<u64>)> = sample
         .iter()
-        .filter(|(lat, sid)| *sid == s_sym as usize && BucketLen::for_len(lat.len()) == Some(BucketLen::B16))
+        .filter(|(lat, sid)| {
+            *sid == s_sym as usize && BucketLen::for_len(lat.len()) == Some(BucketLen::B16)
+        })
         .take(16)
         .map(|(lat, _)| (lat.clone(), lattice_to_pos_masks(lat)))
         .collect();
@@ -204,7 +208,10 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
         sentences: sents.iter().map(|(_, m)| m.clone()).collect(),
     };
     // 문법 본문(KGR1)을 싣는 KEB2 페이로드가 왕복되고, 해석한 문법·요청으로 실행되어야 한다.
-    let payload = EarleyJobPayload { grammar: g.clone(), request: req.clone() };
+    let payload = EarleyJobPayload {
+        grammar: g.clone(),
+        request: req.clone(),
+    };
     let bytes = payload.encode().expect("KEB2 encode");
     assert_eq!(&bytes[0..4], b"KEB2");
     let decoded = decode_earley_job_payload(&bytes).expect("KEB2 decode");
@@ -214,7 +221,10 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
     let (resp, backends) =
         earley_parse_wire_req_with_backends(&decoded.grammar, &decoded.request).expect("KEB2 실행");
     assert_eq!(backends.len(), sents.len());
-    assert_eq!(resp, earley_parse_wire_req(g, &req).expect("KEB1 직접 실행"));
+    assert_eq!(
+        resp,
+        earley_parse_wire_req(g, &req).expect("KEB1 직접 실행")
+    );
     let assert_backend = parse_assert_backend();
     assert_requested_backend_kind(assert_backend.as_deref());
     let (mut keb_gpu, mut keb_fast, mut keb_fallback) = (0usize, 0usize, 0usize);
@@ -240,10 +250,22 @@ fn keb2_earley_job_payload_runs_wire_req_and_matches_cpu_reference() {
     for (idx, (lat, _)) in sents.iter().enumerate() {
         let cpu = recognize_with(g, lat, s_sym as usize, true).expect("cpu recognize");
         let item = &resp.items[idx];
-        assert_eq!(item.parsed, cpu.parsed(s_sym as usize), "parsed mismatch at {idx}");
-        assert_eq!(item.best_prefix as usize, cpu.best_prefix(), "best_prefix mismatch at {idx}");
+        assert_eq!(
+            item.parsed,
+            cpu.parsed(s_sym as usize),
+            "parsed mismatch at {idx}"
+        );
+        assert_eq!(
+            item.best_prefix as usize,
+            cpu.best_prefix(),
+            "best_prefix mismatch at {idx}"
+        );
         if item.parsed {
-            assert_eq!(item.dag, extract_dag(&cpu, s_sym as usize), "dag mismatch at {idx}");
+            assert_eq!(
+                item.dag,
+                extract_dag(&cpu, s_sym as usize),
+                "dag mismatch at {idx}"
+            );
         }
     }
 
@@ -367,12 +389,23 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
             let cpu_chart = recognize_with(g, lat, target_sym, true).expect("cpu recognize");
             let cpu_parsed = cpu_chart.parsed(target_sym);
             let cpu_best = cpu_chart.best_prefix();
-            assert_eq!(got.parsed, cpu_parsed, "parsed mismatch at idx={idx}, len={}", lat.len());
-            assert_eq!(got.best_prefix, cpu_best, "best_prefix mismatch at idx={idx}, len={}", lat.len());
+            assert_eq!(
+                got.parsed,
+                cpu_parsed,
+                "parsed mismatch at idx={idx}, len={}",
+                lat.len()
+            );
+            assert_eq!(
+                got.best_prefix,
+                cpu_best,
+                "best_prefix mismatch at idx={idx}, len={}",
+                lat.len()
+            );
             if cpu_parsed {
                 let cpu_dag = extract_dag(&cpu_chart, target_sym);
                 assert_eq!(
-                    got.dag, cpu_dag,
+                    got.dag,
+                    cpu_dag,
                     "DAG node numbering mismatch at idx={idx}, len={}",
                     lat.len()
                 );
@@ -400,9 +433,13 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
 #[test]
 fn three_way_backend_verdict_distinguishes_fast_path_from_fallback() {
     assert_eq!(parse_assert_backend_raw(Some("")), None);
-    assert_eq!(parse_assert_backend_raw(Some(" wgpu ")).as_deref(), Some("wgpu"));
+    assert_eq!(
+        parse_assert_backend_raw(Some(" wgpu ")).as_deref(),
+        Some("wgpu")
+    );
 
-    let ok = evaluate_three_way_backend("earley", 98, 47, 0, Some("cuda")).expect("fast-path allowed");
+    let ok =
+        evaluate_three_way_backend("earley", 98, 47, 0, Some("cuda")).expect("fast-path allowed");
     assert!(ok.contains("gpu=98, cpu_fast_path=47, cpu_fallback=0"));
     let skip = evaluate_three_way_backend("earley", 0, 47, 98, None).expect("unset env skips");
     assert!(skip.contains("SKIPPED"));
@@ -431,7 +468,11 @@ fn earley_100k_sentences_gpu_streaming_zero_diff() {
             let c = recognize_with(g, lat, s_sym, true).unwrap();
             let p = c.parsed(s_sym);
             let bp = c.best_prefix();
-            let d = if p { extract_dag(&c, s_sym) } else { Default::default() };
+            let d = if p {
+                extract_dag(&c, s_sym)
+            } else {
+                Default::default()
+            };
             (p, bp, d)
         })
         .collect();

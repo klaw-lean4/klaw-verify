@@ -25,7 +25,12 @@ pub struct Lb {
 
 impl Lb {
     pub fn new(p: &str) -> Lb {
-        Lb { re: rx(p), deny_before: None, deny_after: None, need_after: None }
+        Lb {
+            re: rx(p),
+            deny_before: None,
+            deny_after: None,
+            need_after: None,
+        }
     }
     pub fn not_after(mut self, f: fn(char) -> bool) -> Lb {
         self.deny_before = Some(f);

@@ -17,8 +17,24 @@ const USAGE: &str = "usage: klaw-rec records --laws FILE --sem-dir DIR --sem-ver
 
 /// 받는 옵션 이름. 여기 없는 이름은 오류다.
 const OPTIONS: &[&str] = &[
-    "laws", "sem-dir", "sem-version", "chains", "ord-deleg", "knp", "knp-collect", "kiwi-model", "kiwi-lib",
-    "knp-templates", "knp-keep", "rec-dir", "rec-ver", "rec-ids", "shards", "out", "jobs", "window",
+    "laws",
+    "sem-dir",
+    "sem-version",
+    "chains",
+    "ord-deleg",
+    "knp",
+    "knp-collect",
+    "kiwi-model",
+    "kiwi-lib",
+    "knp-templates",
+    "knp-keep",
+    "rec-dir",
+    "rec-ver",
+    "rec-ids",
+    "shards",
+    "out",
+    "jobs",
+    "window",
 ];
 
 /// `--out` 임시 파일. 실패로 끝날 때(process::exit 는 Drop 을 부르지 않는다) 남기지 않도록 지운다.
@@ -129,7 +145,9 @@ fn parse_args(argv: &[String]) -> Result<HashMap<String, String>, String> {
             return Err(format!("옵션 --{name} 에 값이 없습니다"));
         };
         if v.starts_with("--") {
-            return Err(format!("옵션 --{name} 에 값이 없습니다 (다음 토큰 {v:?} 은(는) 옵션입니다)"));
+            return Err(format!(
+                "옵션 --{name} 에 값이 없습니다 (다음 토큰 {v:?} 은(는) 옵션입니다)"
+            ));
         }
         o.insert(name.to_string(), v.clone());
         i += 2;
@@ -141,7 +159,9 @@ fn parse_args(argv: &[String]) -> Result<HashMap<String, String>, String> {
 fn num(opt: &HashMap<String, String>, k: &str, default: usize) -> Result<usize, String> {
     match opt.get(k) {
         None => Ok(default),
-        Some(s) => s.parse::<usize>().map_err(|_| format!("--{k}: 음이 아닌 정수가 아닙니다: {s:?}")),
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| format!("--{k}: 음이 아닌 정수가 아닙니다: {s:?}")),
     }
 }
 
@@ -176,19 +196,31 @@ impl Config {
         let version = match opt.get("sem-version") {
             Some(v) if !v.is_empty() => v.clone(),
             Some(_) => return Err("--sem-version 이 비어 있습니다".into()),
-            None => return Err(format!("--sem-version 이 필요합니다 (sem 캐시 버전 대조) — {USAGE}")),
+            None => {
+                return Err(format!(
+                    "--sem-version 이 필요합니다 (sem 캐시 버전 대조) — {USAGE}"
+                ))
+            }
         };
         let jobs = num(&opt, "jobs", 0)?;
         if jobs > MAX_JOBS {
             return Err(format!("--jobs 상한({MAX_JOBS})을 넘었습니다: {jobs}"));
         }
-        let threads = if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) };
+        let threads = if jobs > 0 {
+            jobs
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        };
         let window = num(&opt, "window", threads * 4)?;
         if window == 0 {
             return Err("--window 는 1 이상이어야 합니다 (0 은 한 건씩 처리하는 뜻으로 조용히 바뀌었습니다)".into());
         }
         if window > MAX_WINDOW {
-            return Err(format!("--window 상한({MAX_WINDOW})을 넘었습니다: {window}"));
+            return Err(format!(
+                "--window 상한({MAX_WINDOW})을 넘었습니다: {window}"
+            ));
         }
         // 짝이 맞아야 뜻이 있는 옵션: 없으면 조용히 무시되던 것들이다(#742).
         if opt.contains_key("rec-dir") && !opt.contains_key("rec-ver") {
@@ -206,7 +238,10 @@ impl Config {
         if opt.contains_key("knp-keep") && !opt.contains_key("kiwi-model") {
             return Err("--knp-keep 는 --kiwi-model 과 함께 씁니다".into());
         }
-        if opt.contains_key("knp-templates") && !opt.contains_key("knp") && !opt.contains_key("kiwi-model") {
+        if opt.contains_key("knp-templates")
+            && !opt.contains_key("knp")
+            && !opt.contains_key("kiwi-model")
+        {
             return Err("--knp-templates 는 --knp 나 --kiwi-model 과 함께 씁니다".into());
         }
         Ok(Config {
@@ -259,13 +294,20 @@ fn stale_shards(d: &Path) -> Vec<PathBuf> {
     for e in rd {
         let e = e.unwrap_or_else(|err| die(&format!("shards {}: {err}", d.display())));
         let p = e.path();
-        if p.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl")).unwrap_or(false) {
+        if p.extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl"))
+            .unwrap_or(false)
+        {
             stale.push(p);
         }
     }
     for p in &stale {
         match std::fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => die(&format!("shards {}: {} 은(는) 폴더입니다 (지우지 않고 멈춥니다)", d.display(), p.display())),
+            Ok(m) if m.is_dir() => die(&format!(
+                "shards {}: {} 은(는) 폴더입니다 (지우지 않고 멈춥니다)",
+                d.display(),
+                p.display()
+            )),
             Ok(_) => {}
             Err(e) => die(&format!("shards: {}: {e}", p.display())),
         }
@@ -288,9 +330,19 @@ fn commit_shards(staging: &Path, d: &Path) -> Result<(), String> {
     for e in std::fs::read_dir(d).map_err(|e| format!("shards {}: {e}", d.display()))? {
         let e = e.map_err(|e| format!("shards {}: {e}", d.display()))?;
         let p = e.path();
-        if p.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl")).unwrap_or(false) {
-            if std::fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
-                return Err(format!("shards {}: {} 은(는) 폴더입니다 (지우지 않고 멈춥니다)", d.display(), p.display()));
+        if p.extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("jsonl"))
+            .unwrap_or(false)
+        {
+            if std::fs::symlink_metadata(&p)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "shards {}: {} 은(는) 폴더입니다 (지우지 않고 멈춥니다)",
+                    d.display(),
+                    p.display()
+                ));
             }
             old_names.push(e.file_name());
         }
@@ -298,43 +350,71 @@ fn commit_shards(staging: &Path, d: &Path) -> Result<(), String> {
     old_names.sort();
     let backup = d.join(format!(".klaw-rec-old-{}", std::process::id()));
     if backup.exists() {
-        return Err(format!("shards {}: 백업 폴더가 이미 있어 덮지 않습니다 (스테이징 {} 보존)", backup.display(), staging.display()));
+        return Err(format!(
+            "shards {}: 백업 폴더가 이미 있어 덮지 않습니다 (스테이징 {} 보존)",
+            backup.display(),
+            staging.display()
+        ));
     }
-    std::fs::create_dir(&backup).map_err(|e| format!("shards {}: {e} (스테이징 {} 보존)", backup.display(), staging.display()))?;
-    let rollback = |placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> Vec<String> {
-        let mut errs = vec![];
-        for name in placed {
-            if let Err(e) = std::fs::rename(d.join(name), staging.join(name)) {
-                errs.push(format!("{}: {e}", d.join(name).display()));
+    std::fs::create_dir(&backup).map_err(|e| {
+        format!(
+            "shards {}: {e} (스테이징 {} 보존)",
+            backup.display(),
+            staging.display()
+        )
+    })?;
+    let rollback =
+        |placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> Vec<String> {
+            let mut errs = vec![];
+            for name in placed {
+                if let Err(e) = std::fs::rename(d.join(name), staging.join(name)) {
+                    errs.push(format!("{}: {e}", d.join(name).display()));
+                }
             }
-        }
-        for name in moved_old {
-            if let Err(e) = std::fs::rename(backup.join(name), d.join(name)) {
-                errs.push(format!("{}: {e}", backup.join(name).display()));
+            for name in moved_old {
+                if let Err(e) = std::fs::rename(backup.join(name), d.join(name)) {
+                    errs.push(format!("{}: {e}", backup.join(name).display()));
+                }
             }
-        }
-        errs
-    };
-    let fail = |what: String, placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> String {
-        let errs = rollback(placed, moved_old);
-        if errs.is_empty() {
-            let _ = std::fs::remove_dir(&backup);
-            format!("{what} (옛 샤드 복원 완료, 스테이징 {} 보존)", staging.display())
-        } else {
-            format!("{what} (옛 샤드 복원 실패: {}; 백업 {}·스테이징 {} 보존)", errs.join(", "), backup.display(), staging.display())
-        }
-    };
+            errs
+        };
+    let fail =
+        |what: String, placed: &[std::ffi::OsString], moved_old: &[std::ffi::OsString]| -> String {
+            let errs = rollback(placed, moved_old);
+            if errs.is_empty() {
+                let _ = std::fs::remove_dir(&backup);
+                format!(
+                    "{what} (옛 샤드 복원 완료, 스테이징 {} 보존)",
+                    staging.display()
+                )
+            } else {
+                format!(
+                    "{what} (옛 샤드 복원 실패: {}; 백업 {}·스테이징 {} 보존)",
+                    errs.join(", "),
+                    backup.display(),
+                    staging.display()
+                )
+            }
+        };
     let mut moved_old: Vec<std::ffi::OsString> = vec![];
     for name in &old_names {
         if let Err(e) = std::fs::rename(d.join(name), backup.join(name)) {
-            return Err(fail(format!("shard {}: {e}", d.join(name).display()), &[], &moved_old));
+            return Err(fail(
+                format!("shard {}: {e}", d.join(name).display()),
+                &[],
+                &moved_old,
+            ));
         }
         moved_old.push(name.clone());
     }
     let mut placed: Vec<std::ffi::OsString> = vec![];
     for name in &new_names {
         if let Err(e) = std::fs::rename(staging.join(name), d.join(name)) {
-            return Err(fail(format!("shard {}: {e}", d.join(name).display()), &placed, &moved_old));
+            return Err(fail(
+                format!("shard {}: {e}", d.join(name).display()),
+                &placed,
+                &moved_old,
+            ));
         }
         placed.push(name.clone());
     }
@@ -343,7 +423,10 @@ fn commit_shards(staging: &Path, d: &Path) -> Result<(), String> {
         eprintln!("klaw-rec: 옛 샤드 백업 {} 정리 실패: {e}", backup.display());
     }
     if let Err(e) = std::fs::remove_dir_all(staging) {
-        eprintln!("klaw-rec: 샤드 스테이징 {} 정리 실패: {e}", staging.display());
+        eprintln!(
+            "klaw-rec: 샤드 스테이징 {} 정리 실패: {e}",
+            staging.display()
+        );
     }
     Ok(())
 }
@@ -355,7 +438,9 @@ fn resolved(p: &Path, follow_final: bool) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
-        std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
     };
     let (base, tail) = if follow_final {
         (abs.clone(), None)
@@ -425,7 +510,10 @@ fn main() {
         .skip(1)
         .map(|a| match a.into_string() {
             Ok(s) => s,
-            Err(os) => die(&format!("인자가 UTF-8 이 아닙니다: {}", os.to_string_lossy())),
+            Err(os) => die(&format!(
+                "인자가 UTF-8 이 아닙니다: {}",
+                os.to_string_lossy()
+            )),
         })
         .collect();
     if argv.first().map(String::as_str) == Some("--cache-sig") {
@@ -438,12 +526,22 @@ fn main() {
     let cfg = Config::parse(&argv).unwrap_or_else(|e| die(&e));
 
     // 입력을 모두 먼저 연다: 여기서 실패하면 `--out` 도 `--shards` 도 아직 손대지 않았다.
-    let laws_file = File::open(&cfg.laws).unwrap_or_else(|e| die(&format!("laws {}: {e}", cfg.laws)));
+    let laws_file =
+        File::open(&cfg.laws).unwrap_or_else(|e| die(&format!("laws {}: {e}", cfg.laws)));
     let chains = cfg.chains.as_deref().map(|p| read_json_object(p, "chains"));
-    let ord_deleg: Option<std::sync::Arc<klaw_rec::rec::OrdDeleg>> =
-        cfg.ord_deleg.as_deref().and_then(|p| klaw_rec::rec::load_ord_deleg(p).unwrap_or_else(|e| die(&e))).map(std::sync::Arc::new);
-    let rec_ids: Option<HashSet<String>> = cfg.rec_ids.as_deref().map(|p| read_string_list(p, "rec-ids"));
-    let knp = cfg.knp.as_deref().map(|p| read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
+    let ord_deleg: Option<std::sync::Arc<klaw_rec::rec::OrdDeleg>> = cfg
+        .ord_deleg
+        .as_deref()
+        .and_then(|p| klaw_rec::rec::load_ord_deleg(p).unwrap_or_else(|e| die(&e)))
+        .map(std::sync::Arc::new);
+    let rec_ids: Option<HashSet<String>> = cfg
+        .rec_ids
+        .as_deref()
+        .map(|p| read_string_list(p, "rec-ids"));
+    let knp = cfg
+        .knp
+        .as_deref()
+        .map(|p| read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
     let live = match &cfg.kiwi_model {
         Some(_) => {
             let o: HashMap<String, String> = [
@@ -460,9 +558,13 @@ fn main() {
         None => None,
     };
     let knp = knp.or(live);
-    let rec_ver = cfg.rec_ver.as_deref().map(|v| recpkl::ver_of(v).unwrap_or_else(|e| die(&e)));
+    let rec_ver = cfg
+        .rec_ver
+        .as_deref()
+        .map(|v| recpkl::ver_of(v).unwrap_or_else(|e| die(&e)));
     if let Some(d) = &cfg.rec_dir {
-        std::fs::create_dir_all(d).unwrap_or_else(|e| die(&format!("rec dir {}: {e}", d.display())));
+        std::fs::create_dir_all(d)
+            .unwrap_or_else(|e| die(&format!("rec dir {}: {e}", d.display())));
     }
     if cfg.knp_collect.is_some() {
         let _ = rec::KNP_COLLECT.set(Default::default());
@@ -523,7 +625,9 @@ fn main() {
         }
         for (input, d) in &input_dirs {
             if inside_dir(Path::new(p), d) {
-                die(&format!("{what} {p}: 입력 --{input} 디렉터리 안에 있습니다"));
+                die(&format!(
+                    "{what} {p}: 입력 --{input} 디렉터리 안에 있습니다"
+                ));
             }
         }
         for (other, q) in &outputs[..i] {
@@ -532,12 +636,21 @@ fn main() {
             }
         }
     }
-    let open_out = |what: &str, p: &str| File::options().write(true).create(true).open(p).unwrap_or_else(|e| die(&format!("{what} {p}: {e}")));
+    let open_out = |what: &str, p: &str| {
+        File::options()
+            .write(true)
+            .create(true)
+            .open(p)
+            .unwrap_or_else(|e| die(&format!("{what} {p}: {e}")))
+    };
     let templates_file = match (cfg.knp_templates.as_deref(), knp.as_ref()) {
         (Some(p), Some(_)) => Some(open_out("knp-templates", p)),
         _ => None,
     };
-    let collect_file = cfg.knp_collect.as_deref().map(|p| open_out("knp-collect", p));
+    let collect_file = cfg
+        .knp_collect
+        .as_deref()
+        .map(|p| open_out("knp-collect", p));
     // `--out` 은 임시 파일에 쓰고 전부 성공한 뒤 rename 한다(#904). 예전에는 먼저 자르고
     // 직접 썼다: 중간 오류에 옛 산출물이 사라지고 부분 JSONL만 남았으며, process::exit 가
     // BufWriter 꼬리를 버렸다.
@@ -595,7 +708,8 @@ fn main() {
         let _ = stale_shards(d);
         let st = d.join(format!(".klaw-rec-tmp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&st);
-        std::fs::create_dir_all(&st).unwrap_or_else(|e| die(&format!("shards {}: {e}", st.display())));
+        std::fs::create_dir_all(&st)
+            .unwrap_or_else(|e| die(&format!("shards {}: {e}", st.display())));
         if let Ok(mut g) = TMP_SHARD_DIR.lock() {
             *g = Some(st.clone());
         }
@@ -606,7 +720,10 @@ fn main() {
         None => Box::new(BufWriter::new(std::io::stdout().lock())),
     };
     if cfg.jobs > 0 {
-        rayon::ThreadPoolBuilder::new().num_threads(cfg.jobs).build_global().unwrap_or_else(|e| die(&format!("jobs: {e}")));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cfg.jobs)
+            .build_global()
+            .unwrap_or_else(|e| die(&format!("jobs: {e}")));
     }
 
     let sem_dir = &cfg.sem_dir;
@@ -634,7 +751,8 @@ fn main() {
     let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
     let rd = BufReader::new(laws_file);
     let mut lines = rd.lines();
-    let (mut n_laws, mut n_err, mut n_dup, mut n_skip_err, mut n_skip_null) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut n_laws, mut n_err, mut n_dup, mut n_skip_err, mut n_skip_null) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut seen: HashSet<String> = HashSet::new();
     let mut rec_index_entries: Vec<(String, recpkl::P)> = Vec::new();
     let mut lineno = 0usize;
@@ -657,37 +775,49 @@ fn main() {
             if l.trim().is_empty() {
                 continue;
             }
-            let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| die(&format!("laws {}:{lineno}: {e}", cfg.laws)));
+            let v: Value = serde_json::from_str(&l)
+                .unwrap_or_else(|e| die(&format!("laws {}:{lineno}: {e}", cfg.laws)));
             // klaw-xml parse 의 줄({"file","law","err"})이면 law 를 꺼낸다
-            let law = if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
-                if klaw_rec::util::truthy(v.get("err")) {
-                    // 파싱 실패 줄도 출력에 행으로 남긴다(입력 줄 수와 출력 행 수를 맞추고 건너뛴 사실을 산출물에 적는다, #22).
-                    n_skip_err += 1;
-                    batch.push(Job::Skipped(format!("laws {}:{lineno}: 파싱 오류(err) 줄을 건너뛰었습니다", cfg.laws)));
-                    if batch.len() >= window {
-                        break;
-                    }
-                    continue;
-                }
-                match v.get("law") {
-                    Some(Value::Null) | None => {
-                        n_skip_null += 1;
-                        batch.push(Job::Skipped(format!("laws {}:{lineno}: law 가 null 인 줄을 건너뛰었습니다", cfg.laws)));
+            let law =
+                if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none()
+                {
+                    if klaw_rec::util::truthy(v.get("err")) {
+                        // 파싱 실패 줄도 출력에 행으로 남긴다(입력 줄 수와 출력 행 수를 맞추고 건너뛴 사실을 산출물에 적는다, #22).
+                        n_skip_err += 1;
+                        batch.push(Job::Skipped(format!(
+                            "laws {}:{lineno}: 파싱 오류(err) 줄을 건너뛰었습니다",
+                            cfg.laws
+                        )));
                         if batch.len() >= window {
                             break;
                         }
                         continue;
                     }
-                    Some(x) => x.clone(),
-                }
-            } else {
-                v
-            };
+                    match v.get("law") {
+                        Some(Value::Null) | None => {
+                            n_skip_null += 1;
+                            batch.push(Job::Skipped(format!(
+                                "laws {}:{lineno}: law 가 null 인 줄을 건너뛰었습니다",
+                                cfg.laws
+                            )));
+                            if batch.len() >= window {
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(x) => x.clone(),
+                    }
+                } else {
+                    v
+                };
             // 중복 법령 id: 샤드에 두 번 들어가고 레코드 캐시는 같은 파일에 병렬로 쓴다(#742).
             let lid = text::py_str(law.get("id").unwrap_or(&Value::Null));
             let dup = if seen.contains(&lid) {
                 n_dup += 1;
-                Some(format!("laws {}:{lineno}: 중복된 법령 id {lid:?}", cfg.laws))
+                Some(format!(
+                    "laws {}:{lineno}: 중복된 법령 id {lid:?}",
+                    cfg.laws
+                ))
             } else {
                 seen.insert(lid);
                 None
@@ -706,32 +836,54 @@ fn main() {
             .map(|job| {
                 let (law, dup) = match job {
                     Job::Skipped(msg) => {
-                        let o = LawOut { id: Value::Null, st: None, recs: None, err: Some(msg.clone()) };
+                        let o = LawOut {
+                            id: Value::Null,
+                            st: None,
+                            recs: None,
+                            err: Some(msg.clone()),
+                        };
                         return (o, Ok(vec![]), None, true);
                     }
                     Job::Law(law, dup) => (law, dup),
                 };
                 if let Some(e) = dup {
-                    let o = LawOut { id: law.get("id").cloned().unwrap_or(Value::Null), st: None, recs: None, err: Some(e.clone()) };
+                    let o = LawOut {
+                        id: law.get("id").cloned().unwrap_or(Value::Null),
+                        st: None,
+                        recs: None,
+                        err: Some(e.clone()),
+                    };
                     return (o, Ok(vec![]), None, false);
                 }
-                let mut o = process_law(law, sem_dir, version, chains.as_ref(), knp.as_ref(), ord_deleg.as_ref());
+                let mut o = process_law(
+                    law,
+                    sem_dir,
+                    version,
+                    chains.as_ref(),
+                    knp.as_ref(),
+                    ord_deleg.as_ref(),
+                );
                 let mut idx_entry = None;
-                if let (Some(rd), Some(ver), Some(st), Some(recs)) = (rec_dir, &rec_ver, &o.st, &o.recs) {
+                if let (Some(rd), Some(ver), Some(st), Some(recs)) =
+                    (rec_dir, &rec_ver, &o.st, &o.recs)
+                {
                     let lid = text::py_str(&o.id);
                     // volatile(시행 전 조문 있음) 법령은 본 경로처럼 레코드 캐시를 쓰지 않는다.
                     let vol = klaw_rec::util::law_has_future(law);
                     if !vol && rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
-                        let r = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(|cs| {
-                            recpkl::write_rec(rd, ver, law, cs.clone(), st, recs)?;
-                            let sha = recpkl::P::from_json(law.get("sha256").unwrap_or(&Value::Null));
-                            let sig = recpkl::P::Str(format!(
-                                "{}{}",
-                                klaw_rec::util::law_input_sig(law),
-                                format!("|opt:{}", rec_opt.as_deref().unwrap_or(""))
-                            ));
-                            Ok(recpkl::P::Tuple(vec![sha, cs, sig]))
-                        });
+                        let r = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(
+                            |cs| {
+                                recpkl::write_rec(rd, ver, law, cs.clone(), st, recs)?;
+                                let sha =
+                                    recpkl::P::from_json(law.get("sha256").unwrap_or(&Value::Null));
+                                let sig = recpkl::P::Str(format!(
+                                    "{}{}",
+                                    klaw_rec::util::law_input_sig(law),
+                                    format!("|opt:{}", rec_opt.as_deref().unwrap_or(""))
+                                ));
+                                Ok(recpkl::P::Tuple(vec![sha, cs, sig]))
+                            },
+                        );
                         match r {
                             Ok(v) => idx_entry = Some((lid, v)),
                             Err(e) => {
@@ -815,13 +967,19 @@ fn main() {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("_rec_index.pkl");
             // 읽기-수정-쓰기 구간을 klaw-sem 과 같은 잠금으로 직렬화한다 (#22 리뷰).
-            let idx_dir = idx_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+            let idx_dir = idx_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
             let _index_lock = lock_rec_index(&idx_dir);
             let mut idx = match recpkl::Index::try_load(&idx_path, ver) {
                 Ok(i) => i,
                 Err(e) => {
                     eprintln!("klaw-rec: rec index 경고: {e} — 손상된 색인을 새로 씁니다");
-                    recpkl::Index { ver: ver.clone(), map: Default::default() }
+                    recpkl::Index {
+                        ver: ver.clone(),
+                        map: Default::default(),
+                    }
                 }
             };
             let mut dirty = false;
@@ -832,20 +990,30 @@ fn main() {
                 }
             }
             if dirty {
-                idx.save(&idx_path).unwrap_or_else(|e| die(&format!("rec index {}: {e}", idx_path.display())));
+                idx.save(&idx_path)
+                    .unwrap_or_else(|e| die(&format!("rec index {}: {e}", idx_path.display())));
             }
         }
     }
     if let (Some(f), Some(k)) = (templates_file, knp.as_ref()) {
-        f.set_len(0).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+        f.set_len(0)
+            .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
         let mut w = BufWriter::new(f);
-        k.write_templates_to(&mut w).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+        k.write_templates_to(&mut w)
+            .unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
     if let Some(f) = collect_file {
         // 모은 주어 글을 정렬해 한 줄에 하나(JSON 문자열)씩
-        let mut v: Vec<String> = rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
+        let mut v: Vec<String> = rec::KNP_COLLECT
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .drain()
+            .collect();
         v.sort();
-        f.set_len(0).unwrap_or_else(|e| die(&format!("knp-collect: {e}")));
+        f.set_len(0)
+            .unwrap_or_else(|e| die(&format!("knp-collect: {e}")));
         let mut w = BufWriter::new(f);
         for t in v {
             if let Err(e) = serde_json::to_writer(&mut w, &t) {
@@ -887,7 +1055,10 @@ fn main() {
     if let Some((tmp, final_path)) = out_commit.take() {
         drop(out);
         if let Err(e) = std::fs::rename(&tmp, &final_path) {
-            die(&format!("out {}: 이름 바꾸기 실패: {e}", final_path.display()));
+            die(&format!(
+                "out {}: 이름 바꾸기 실패: {e}",
+                final_path.display()
+            ));
         }
         if let Ok(mut g) = TMP_OUT_PATH.lock() {
             *g = None;
@@ -936,13 +1107,41 @@ mod tests {
     #[test]
     fn rejects_unknown_duplicate_and_valueless_options() {
         // `--job 4` 같은 오타는 무시되지 않는다
-        let e = cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--job", "4"]);
+        let e = cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--job",
+            "4",
+        ]);
         assert!(e.contains("알 수 없는 옵션 --job"), "{e}");
         // 대시 없는 `laws FILE` 은 옵션이 아니다
-        let e = cfg_err(&["records", "laws", "a", "--sem-dir", "d", "--sem-version", "1"]);
+        let e = cfg_err(&[
+            "records",
+            "laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+        ]);
         assert!(e.contains("알 수 없는 인자"), "{e}");
         // 같은 옵션이 두 번
-        let e = cfg_err(&["records", "--laws", "a", "--laws", "b", "--sem-dir", "d", "--sem-version", "1"]);
+        let e = cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--laws",
+            "b",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+        ]);
         assert!(e.contains("두 번"), "{e}");
         // 옵션이 다음 옵션을 값으로 삼키지 않는다
         let e = cfg_err(&["records", "--laws", "--sem-dir", "d", "--sem-version", "1"]);
@@ -954,26 +1153,135 @@ mod tests {
 
     #[test]
     fn rejects_bad_numbers_and_requires_sem_version() {
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--jobs", "x"]).contains("--jobs"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--jobs", "-1"]).contains("--jobs"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--window", "0"]).contains("--window"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", ""]).contains("비어"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--jobs",
+            "x"
+        ])
+        .contains("--jobs"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--jobs",
+            "-1"
+        ])
+        .contains("--jobs"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--window",
+            "0"
+        ])
+        .contains("--window"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            ""
+        ])
+        .contains("비어"));
         assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d"]).contains("--sem-version"));
     }
 
     #[test]
     fn rejects_options_without_their_pair() {
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--rec-dir", "r"]).contains("--rec-ver"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--rec-ver", "1"]).contains("--rec-dir"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--rec-ids", "i"]).contains("--rec-dir"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--kiwi-lib", "l"]).contains("--kiwi-model"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--knp-keep", "k"]).contains("--kiwi-model"));
-        assert!(cfg_err(&["records", "--laws", "a", "--sem-dir", "d", "--sem-version", "1", "--knp-templates", "t"]).contains("--knp"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--rec-dir",
+            "r"
+        ])
+        .contains("--rec-ver"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--rec-ver",
+            "1"
+        ])
+        .contains("--rec-dir"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--rec-ids",
+            "i"
+        ])
+        .contains("--rec-dir"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--kiwi-lib",
+            "l"
+        ])
+        .contains("--kiwi-model"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--knp-keep",
+            "k"
+        ])
+        .contains("--kiwi-model"));
+        assert!(cfg_err(&[
+            "records",
+            "--laws",
+            "a",
+            "--sem-dir",
+            "d",
+            "--sem-version",
+            "1",
+            "--knp-templates",
+            "t"
+        ])
+        .contains("--knp"));
     }
 
     #[test]
     fn commit_shards_swaps_and_keeps_non_shard_files() {
-        let d = std::env::temp_dir().join(format!("klaw_rec_commit_shards_ok_{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("klaw_rec_commit_shards_ok_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let shards = d.join("shards");
         let staging = shards.join(".klaw-rec-tmp-test");
@@ -983,8 +1291,14 @@ mod tests {
         std::fs::write(shards.join("keep.txt"), b"KEEP\n").unwrap();
         std::fs::write(staging.join("norm-00.jsonl"), b"NEW\n").unwrap();
         commit_shards(&staging, &shards).unwrap();
-        assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"NEW\n");
-        assert!(!shards.join("def-01.jsonl").exists(), "낡은 샤드는 남지 않는다");
+        assert_eq!(
+            std::fs::read(shards.join("norm-00.jsonl")).unwrap(),
+            b"NEW\n"
+        );
+        assert!(
+            !shards.join("def-01.jsonl").exists(),
+            "낡은 샤드는 남지 않는다"
+        );
         assert_eq!(std::fs::read(shards.join("keep.txt")).unwrap(), b"KEEP\n");
         assert!(!staging.exists(), "스테이징은 정리된다");
         let leftovers: Vec<_> = std::fs::read_dir(&shards)
@@ -992,13 +1306,19 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("klaw-rec-old"))
             .collect();
-        assert!(leftovers.is_empty(), "백업 폴더가 남지 않는다: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "백업 폴더가 남지 않는다: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn commit_shards_rolls_back_on_rename_failure() {
-        let d = std::env::temp_dir().join(format!("klaw_rec_commit_shards_fail_{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!(
+            "klaw_rec_commit_shards_fail_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         let shards = d.join("shards");
         let staging = shards.join(".klaw-rec-tmp-test");
@@ -1013,19 +1333,48 @@ mod tests {
         let err = commit_shards(&staging, &shards).unwrap_err();
         assert!(err.contains("복원 완료"), "{err}");
         // 옛 완전 샤드가 복원되고 새 샤드 원본은 스테이징에 보존된다.
-        assert_eq!(std::fs::read(shards.join("norm-00.jsonl")).unwrap(), b"OLD\n");
-        assert_eq!(std::fs::read(staging.join("norm-00.jsonl")).unwrap(), b"NEW\n");
+        assert_eq!(
+            std::fs::read(shards.join("norm-00.jsonl")).unwrap(),
+            b"OLD\n"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("norm-00.jsonl")).unwrap(),
+            b"NEW\n"
+        );
         assert_eq!(std::fs::read(staging.join("blocker")).unwrap(), b"NEW2\n");
-        assert!(!shards.join("aaa-00.jsonl").exists(), "먼저 들어간 새 샤드도 되돌린다");
-        assert_eq!(std::fs::read(staging.join("aaa-00.jsonl")).unwrap(), b"NEW3\n");
+        assert!(
+            !shards.join("aaa-00.jsonl").exists(),
+            "먼저 들어간 새 샤드도 되돌린다"
+        );
+        assert_eq!(
+            std::fs::read(staging.join("aaa-00.jsonl")).unwrap(),
+            b"NEW3\n"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
     fn reads_a_full_command_line() {
         let c = Config::parse(&args(&[
-            "records", "--laws", "laws.jsonl", "--sem-dir", "out/sem", "--sem-version", "v1", "--chains", "c.json",
-            "--knp", "k.jsonl", "--shards", "out/shards", "--out", "-", "--jobs", "2", "--window", "8",
+            "records",
+            "--laws",
+            "laws.jsonl",
+            "--sem-dir",
+            "out/sem",
+            "--sem-version",
+            "v1",
+            "--chains",
+            "c.json",
+            "--knp",
+            "k.jsonl",
+            "--shards",
+            "out/shards",
+            "--out",
+            "-",
+            "--jobs",
+            "2",
+            "--window",
+            "8",
         ]))
         .unwrap();
         assert_eq!(c.laws, "laws.jsonl");
