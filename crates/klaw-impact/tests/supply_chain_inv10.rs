@@ -5721,13 +5721,13 @@ fn inv10_supply_chain_pinning_positive_and_negative_controls() {
     // validNB-1: `klaw-gov` echo/주석 부분 문자열 공허 통과 차단
     let ci_echo_gov = ci_original
         .replacen(
-            "--rev 92820987492974f4e6d1e7431dcc603e36d3f581",
+            "--rev 279ada60fc04653824f82a2191eab00d3f2f5e2d",
             "--tag v0.1.0",
             1,
         )
         .replacen(
             "klaw-gov supply-chain-check --root .",
-            "echo \"klaw-gov supply-chain-check\" # klaw-gov --rev 92820987492974f4e6d1e7431dcc603e36d3f581 --locked",
+            "echo \"klaw-gov supply-chain-check\" # klaw-gov --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d --locked",
             1,
         );
     assert_ne!(ci_echo_gov, ci_original);
@@ -6249,7 +6249,7 @@ fn inv10_shell_control_operator_simple_execution_controls() {
         std::env::temp_dir().join(format!("klaw_verify_sc_inv10_shell_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_base);
     let ci_original = fs::read_to_string(real_root.join(".github/workflows/ci.yml")).unwrap();
-    let install_line = "cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 92820987492974f4e6d1e7431dcc603e36d3f581 klaw-gov";
+    let install_line = "cargo install --locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov";
     let supply_line = "klaw-gov supply-chain-check --root .";
     assert!(ci_original.contains(install_line));
     assert!(ci_original.contains(supply_line));
