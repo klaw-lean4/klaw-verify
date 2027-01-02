@@ -10015,6 +10015,9 @@ mod tests {
     static SUN_SAFE_PROC_FD_BINDS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     #[cfg(unix)]
+    static SUN_SAFE_PROC_FD_ERR_RETRIES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    #[cfg(unix)]
     static SUN_SAFE_FALLBACK_BINDS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
 
@@ -10033,6 +10036,7 @@ mod tests {
         ShortSymlinkFallback {
             link_path: std::path::PathBuf,
             link_ino: u64,
+            proc_fd_err_retried: bool,
         },
     }
 
@@ -10080,6 +10084,21 @@ mod tests {
         target: &std::path::Path,
         mode: SunSafeBindMode,
     ) -> std::io::Result<(std::os::unix::net::UnixListener, SunSafeBindRoute)> {
+        bind_unix_listener_sun_safe_with_roots(
+            target,
+            mode,
+            std::path::Path::new("/proc/self/fd"),
+            &[std::path::Path::new("/tmp"), std::path::Path::new("/var/tmp")],
+        )
+    }
+
+    #[cfg(unix)]
+    fn bind_unix_listener_sun_safe_with_roots(
+        target: &std::path::Path,
+        mode: SunSafeBindMode,
+        proc_fd_root: &std::path::Path,
+        short_roots: &[&std::path::Path],
+    ) -> std::io::Result<(std::os::unix::net::UnixListener, SunSafeBindRoute)> {
         use std::os::unix::fs::MetadataExt as _;
         use std::os::unix::io::AsRawFd as _;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10097,44 +10116,64 @@ mod tests {
 
         let bound =
             (|| -> std::io::Result<(std::os::unix::net::UnixListener, SunSafeBindRoute)> {
+                let mut proc_fd_err_retried = false;
                 if matches!(
                     mode,
                     SunSafeBindMode::AllowProcFd | SunSafeBindMode::SimulateProcFdBindError
                 ) {
-                    if let Ok(dir_fd) = std::fs::File::open(parent) {
-                        let proc_dir = std::path::PathBuf::from(format!(
-                            "/proc/self/fd/{}",
-                            dir_fd.as_raw_fd()
-                        ));
-                        if proc_dir.exists() {
-                            let proc_res = if matches!(mode, SunSafeBindMode::SimulateProcFdBindError)
-                            {
-                                let _ = std::fs::write(&stage_real, b"partial-stage");
-                                Err(std::io::Error::new(
-                                    std::io::ErrorKind::PermissionDenied,
-                                    "simulated /proc/self/fd bind rejection",
-                                ))
-                            } else {
-                                std::os::unix::net::UnixListener::bind(proc_dir.join(&stage_name))
-                            };
-                            match proc_res {
-                                Ok(listener) => {
-                                    SUN_SAFE_PROC_FD_BINDS
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return Ok((listener, SunSafeBindRoute::ProcSelfFd));
+                    match std::fs::File::open(parent) {
+                        Ok(dir_fd) => {
+                            let proc_dir = proc_fd_root.join(dir_fd.as_raw_fd().to_string());
+                            if proc_dir.exists() {
+                                let proc_res =
+                                    if matches!(mode, SunSafeBindMode::SimulateProcFdBindError) {
+                                        let _ = std::fs::write(&stage_real, b"partial-stage");
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::PermissionDenied,
+                                            "simulated /proc/self/fd bind rejection",
+                                        ))
+                                    } else {
+                                        std::os::unix::net::UnixListener::bind(
+                                            proc_dir.join(&stage_name),
+                                        )
+                                    };
+                                match proc_res {
+                                    Ok(listener) => {
+                                        SUN_SAFE_PROC_FD_BINDS
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        return Ok((listener, SunSafeBindRoute::ProcSelfFd));
+                                    }
+                                    Err(_) => {
+                                        SUN_SAFE_PROC_FD_ERR_RETRIES
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        proc_fd_err_retried = true;
+                                        let _ = std::fs::remove_file(&stage_real);
+                                    }
                                 }
-                                Err(_) => {
-                                    let _ = std::fs::remove_file(&stage_real);
-                                }
+                            } else if matches!(mode, SunSafeBindMode::SimulateProcFdBindError) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::Unsupported,
+                                    "SimulateProcFdBindError requires mounted /proc/self/fd (<fd> absent; non-Linux unix)",
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if matches!(mode, SunSafeBindMode::SimulateProcFdBindError) {
+                                return Err(e);
                             }
                         }
                     }
                 }
-                let short_root = if std::path::Path::new("/tmp").is_dir() {
-                    std::path::Path::new("/tmp")
-                } else {
-                    std::path::Path::new("/var/tmp")
-                };
+                let short_root = short_roots
+                    .iter()
+                    .copied()
+                    .find(|root| root.is_dir())
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "no usable short temporary directory (/tmp or /var/tmp) found",
+                        )
+                    })?;
                 let link_dir = short_root.join(format!(".k68r_{}_{seq:x}", std::process::id()));
                 let _ = std::fs::remove_file(&link_dir);
                 std::os::unix::fs::symlink(parent, &link_dir)?;
@@ -10148,6 +10187,7 @@ mod tests {
                     SunSafeBindRoute::ShortSymlinkFallback {
                         link_path: link_dir,
                         link_ino: link_md.ino(),
+                        proc_fd_err_retried,
                     },
                 ))
             })();
@@ -10311,27 +10351,101 @@ mod tests {
         assert_eq!(raw_err.kind(), std::io::ErrorKind::InvalidInput);
 
         let fallback_prefix = format!(".k68r_{}_", std::process::id());
-        // 비공허 감시(INV-03): 잔재 스캐너가 실제 `/tmp/.k68r_<pid>_*` 심링크를 탐지하고
-        // TempSymlinkGuard Drop 직후 0건으로 수렴하는지 먼저 양성·음성 쌍으로 고정한다 (#262 validNB-1).
-        let short_probe_root = if std::path::Path::new("/tmp").is_dir() {
-            std::path::Path::new("/tmp")
+        // 비공허 감시(INV-03/INV-10, #262 validNB-1 + #265 validNB-A):
+        // 잔재 스캐너가 `/tmp` 와 `/var/tmp` 두 루트를 모두 실제로 순회·정렬·탐지하고
+        // 각 TempSymlinkGuard Drop 단계마다 2건 -> 1건(/var/tmp 단독) -> 0건으로 수렴하는지 고정한다.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                std::path::Path::new("/tmp").is_dir()
+                    && std::path::Path::new("/var/tmp").is_dir(),
+                "Linux must expose both /tmp and /var/tmp for dual-root residual scanner verification (#265)"
+            );
+        }
+        if std::path::Path::new("/tmp").is_dir() && std::path::Path::new("/var/tmp").is_dir() {
+            let probe_tmp = std::path::Path::new("/tmp").join(format!("{fallback_prefix}probe_tmp"));
+            let probe_vartmp =
+                std::path::Path::new("/var/tmp").join(format!("{fallback_prefix}probe_vartmp"));
+            let _ = std::fs::remove_file(&probe_tmp);
+            let _ = std::fs::remove_file(&probe_vartmp);
+            std::os::unix::fs::symlink(&long_shard, &probe_vartmp).unwrap();
+            let probe_vartmp_guard = TempSymlinkGuard(probe_vartmp.clone());
+            std::os::unix::fs::symlink(&long_shard, &probe_tmp).unwrap();
+            let probe_tmp_guard = TempSymlinkGuard(probe_tmp.clone());
+            assert_eq!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix),
+                vec![probe_tmp.clone(), probe_vartmp.clone()],
+                "residual symlink scanner must detect and sort both /tmp and /var/tmp fallback symlinks (#265 validNB-A)"
+            );
+            drop(probe_tmp_guard);
+            assert_eq!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix),
+                vec![probe_vartmp.clone()],
+                "residual symlink scanner must independently detect /var/tmp symlink after /tmp guard drops (#265 validNB-A)"
+            );
+            drop(probe_vartmp_guard);
+            assert!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
+                "TempSymlinkGuard drop must remove /var/tmp fallback symlink immediately (#265 validNB-A)"
+            );
+
+            // `/tmp` 부재 시 `/var/tmp` 폴백 바인드 루트도 실제로 소켓을 생성하고 심링크를 0건으로 정리해야 한다 (#265 validNB-A).
+            let vartmp_sock_path = long_shard.join("vartmp_fallback_sock");
+            let absent_tmp_root = dir.join("absent_tmp_root");
+            let (vartmp_sock, vartmp_route) = bind_unix_listener_sun_safe_with_roots(
+                &vartmp_sock_path,
+                SunSafeBindMode::ForceSymlinkFallback,
+                std::path::Path::new("/proc/self/fd"),
+                &[absent_tmp_root.as_path(), std::path::Path::new("/var/tmp")],
+            )
+            .expect("/var/tmp short-symlink fallback root must bind >SUN_LEN socket when primary /tmp is absent (#265 validNB-A)");
+            let SunSafeBindRoute::ShortSymlinkFallback {
+                link_path: vartmp_link_path,
+                proc_fd_err_retried: vartmp_retried,
+                ..
+            } = vartmp_route
+            else {
+                panic!("ForceSymlinkFallback via /var/tmp must report ShortSymlinkFallback");
+            };
+            assert!(
+                vartmp_link_path.starts_with("/var/tmp"),
+                "fallback link must be placed under /var/tmp when primary root is absent, got {vartmp_link_path:?}"
+            );
+            assert!(!vartmp_retried);
+            assert!(std::fs::symlink_metadata(&vartmp_link_path).is_err());
+            assert!(
+                std::fs::symlink_metadata(&vartmp_sock_path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket()
+            );
+            assert!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
+                "/var/tmp fallback bind must leave zero residual symlinks (#265 validNB-A)"
+            );
+            drop(vartmp_sock);
+            std::fs::remove_file(&vartmp_sock_path).unwrap();
         } else {
-            std::path::Path::new("/var/tmp")
-        };
-        let probe_link = short_probe_root.join(format!("{fallback_prefix}probe"));
-        let _ = std::fs::remove_file(&probe_link);
-        std::os::unix::fs::symlink(&long_shard, &probe_link).unwrap();
-        let probe_guard = TempSymlinkGuard(probe_link.clone());
-        assert_eq!(
-            collect_residual_sun_fallback_symlinks(&fallback_prefix),
-            vec![probe_link.clone()],
-            "residual symlink scanner must detect live fallback symlink before guard drop"
-        );
-        drop(probe_guard);
-        assert!(
-            collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
-            "TempSymlinkGuard drop must remove fallback symlink immediately"
-        );
+            let short_probe_root = if std::path::Path::new("/tmp").is_dir() {
+                std::path::Path::new("/tmp")
+            } else {
+                std::path::Path::new("/var/tmp")
+            };
+            let probe_link = short_probe_root.join(format!("{fallback_prefix}probe"));
+            let _ = std::fs::remove_file(&probe_link);
+            std::os::unix::fs::symlink(&long_shard, &probe_link).unwrap();
+            let probe_guard = TempSymlinkGuard(probe_link.clone());
+            assert_eq!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix),
+                vec![probe_link.clone()],
+                "residual symlink scanner must detect live fallback symlink before guard drop"
+            );
+            drop(probe_guard);
+            assert!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
+                "TempSymlinkGuard drop must remove fallback symlink immediately"
+            );
+        }
 
         std::fs::write(&long_law, b"placeholder").unwrap();
         let (long_sock_md, long_sock_sym) = precheck_regular_cache_file_info(&long_law).unwrap();
@@ -10407,48 +10521,147 @@ mod tests {
 
         // 5b) /proc/self/fd/<fd> 가 존재하더라도 bind 실패 시 부분 스테이지를 정리하고
         //     /tmp 심볼릭 링크 폴백으로 재시도해 소켓을 생성·정리해야 한다 (#262 validNB-1,2).
+        //     비-Linux unix(/proc/self/fd 부재)에서는 공허 통과 대신 Unsupported 오류로 명시 고정한다 (#265 validNB-B, INV-03).
         use std::os::unix::fs::MetadataExt as _;
-        let retry_sock_path = long_shard.join("retry_after_proc_bind_err_sock");
-        let fb_before_retry = SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
-        let (retry_sock, retry_route) = bind_unix_listener_sun_safe_detailed(
-            &retry_sock_path,
-            SunSafeBindMode::SimulateProcFdBindError,
-        )
-        .expect("/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)");
-        let SunSafeBindRoute::ShortSymlinkFallback {
-            link_path: retry_link_path,
-            link_ino: retry_link_ino,
-        } = retry_route
-        else {
-            panic!("proc-fd bind failure retry must report ShortSymlinkFallback, got {retry_route:?}");
-        };
-        assert_ne!(retry_link_ino, 0);
-        assert_ne!(
-            retry_link_ino,
-            std::fs::metadata(&long_shard).unwrap().ino(),
-            "fallback symlink must allocate its own symlink inode distinct from target parent"
-        );
+        #[cfg(target_os = "linux")]
         assert!(
-            std::fs::symlink_metadata(&retry_link_path).is_err(),
-            "fallback symlink path must be unlinked before helper returns (#262 validNB-1)"
+            std::path::Path::new("/proc/self/fd").is_dir(),
+            "Linux must expose /proc/self/fd so step 5b cannot skip error-injection verification (#265 validNB-B)"
+        );
+        let retry_sock_path = long_shard.join("retry_after_proc_bind_err_sock");
+        if std::path::Path::new("/proc/self/fd").is_dir() {
+            let fb_before_retry =
+                SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
+            let er_before_retry =
+                SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+            let (retry_sock, retry_route) = bind_unix_listener_sun_safe_detailed(
+                &retry_sock_path,
+                SunSafeBindMode::SimulateProcFdBindError,
+            )
+            .expect("/proc/self/fd bind failure must retry via short-symlink fallback (#262 validNB-2)");
+            let SunSafeBindRoute::ShortSymlinkFallback {
+                link_path: retry_link_path,
+                link_ino: retry_link_ino,
+                proc_fd_err_retried,
+            } = retry_route
+            else {
+                panic!(
+                    "proc-fd bind failure retry must report ShortSymlinkFallback, got {retry_route:?}"
+                );
+            };
+            assert!(
+                proc_fd_err_retried,
+                "step 5b must actually enter the /proc/self/fd bind-error cleanup branch (#265 validNB-B)"
+            );
+            assert_eq!(
+                SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed)
+                    - er_before_retry,
+                1,
+                "SimulateProcFdBindError must record exactly one proc-fd error retry (#265 validNB-B)"
+            );
+            assert_ne!(retry_link_ino, 0);
+            assert_ne!(
+                retry_link_ino,
+                std::fs::metadata(&long_shard).unwrap().ino(),
+                "fallback symlink must allocate its own symlink inode distinct from target parent"
+            );
+            assert!(
+                std::fs::symlink_metadata(&retry_link_path).is_err(),
+                "fallback symlink path must be unlinked before helper returns (#262 validNB-1)"
+            );
+            assert_eq!(
+                SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed)
+                    - fb_before_retry,
+                1
+            );
+            assert!(
+                std::fs::symlink_metadata(&retry_sock_path)
+                    .unwrap()
+                    .file_type()
+                    .is_socket(),
+                "fallback retry after proc-fd bind error must materialize AF_UNIX socket"
+            );
+            assert!(
+                collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
+                "fallback retry must leave zero residual /tmp symlinks (#262 validNB-1)"
+            );
+            drop(retry_sock);
+            std::fs::remove_file(&retry_sock_path).unwrap();
+        } else {
+            let unsupported_err = match bind_unix_listener_sun_safe_detailed(
+                &retry_sock_path,
+                SunSafeBindMode::SimulateProcFdBindError,
+            ) {
+                Ok(_) => panic!(
+                    "SimulateProcFdBindError must not vacuously pass when /proc/self/fd is absent (#265 validNB-B)"
+                ),
+                Err(e) => e,
+            };
+            assert_eq!(unsupported_err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(
+                unsupported_err.to_string().contains("non-Linux unix"),
+                "non-Linux unix skip/rejection reason must be pinned explicitly: {unsupported_err}"
+            );
+            assert!(std::fs::symlink_metadata(&retry_sock_path).is_err());
+        }
+
+        // 5b-nonlinux) Linux 위에서도 `/proc/self/fd` 부재(비-Linux unix) 조건을 직접 주입해
+        // SimulateProcFdBindError 의 공허 통과 차단(음성)과 AllowProcFd 의 정상 심링크 폴백(양성)을 쌍으로 고정한다 (#265 validNB-B, INV-03/INV-10).
+        let absent_proc_root = dir.join("absent_proc_self_fd");
+        let no_proc_sim_sock = long_shard.join("no_proc_sim_err_sock");
+        let er_before_noproc =
+            SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        let fb_before_noproc =
+            SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed);
+        let no_proc_err = match bind_unix_listener_sun_safe_with_roots(
+            &no_proc_sim_sock,
+            SunSafeBindMode::SimulateProcFdBindError,
+            &absent_proc_root,
+            &[std::path::Path::new("/tmp"), std::path::Path::new("/var/tmp")],
+        ) {
+            Ok(_) => panic!(
+                "SimulateProcFdBindError with absent proc_fd_root must fail closed instead of vacuously falling back (#265 validNB-B)"
+            ),
+            Err(e) => e,
+        };
+        assert_eq!(no_proc_err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(no_proc_err.to_string().contains("non-Linux unix"));
+        assert_eq!(
+            SUN_SAFE_PROC_FD_ERR_RETRIES.load(std::sync::atomic::Ordering::Relaxed)
+                - er_before_noproc,
+            0
         );
         assert_eq!(
-            SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed) - fb_before_retry,
-            1
+            SUN_SAFE_FALLBACK_BINDS.load(std::sync::atomic::Ordering::Relaxed) - fb_before_noproc,
+            0
         );
+        assert!(std::fs::symlink_metadata(&no_proc_sim_sock).is_err());
+
+        let no_proc_allow_sock_path = long_shard.join("no_proc_allow_fallback_sock");
+        let (no_proc_allow_sock, no_proc_allow_route) = bind_unix_listener_sun_safe_with_roots(
+            &no_proc_allow_sock_path,
+            SunSafeBindMode::AllowProcFd,
+            &absent_proc_root,
+            &[std::path::Path::new("/tmp"), std::path::Path::new("/var/tmp")],
+        )
+        .expect("AllowProcFd without /proc/self/fd must fall back cleanly to short symlink (#265 validNB-B)");
+        let SunSafeBindRoute::ShortSymlinkFallback {
+            proc_fd_err_retried: no_proc_retried,
+            ..
+        } = no_proc_allow_route
+        else {
+            panic!("AllowProcFd without /proc/self/fd must report ShortSymlinkFallback");
+        };
         assert!(
-            std::fs::symlink_metadata(&retry_sock_path)
-                .unwrap()
-                .file_type()
-                .is_socket(),
-            "fallback retry after proc-fd bind error must materialize AF_UNIX socket"
+            !no_proc_retried,
+            "absent /proc/self/fd fallback must not claim proc_fd_err_retried"
         );
         assert!(
             collect_residual_sun_fallback_symlinks(&fallback_prefix).is_empty(),
-            "fallback retry must leave zero residual /tmp symlinks (#262 validNB-1)"
+            "absent /proc/self/fd fallback must leave zero residual symlinks"
         );
-        drop(retry_sock);
-        std::fs::remove_file(&retry_sock_path).unwrap();
+        drop(no_proc_allow_sock);
+        std::fs::remove_file(&no_proc_allow_sock_path).unwrap();
 
         // 5c) 폴백 bind 자체가 조기 실패(비디렉터리 부모 ENOTDIR)하더라도 RAII Drop 가드가
         //     생성된 /tmp 심볼릭 링크를 누수 없이 제거해야 한다 (#262 validNB-1).
